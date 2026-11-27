@@ -189,6 +189,7 @@ pub(in crate::neural) fn experience_basis(snapshot: &Snapshot, reference: &str) 
         Some("previous_choice")
     } else if observed_record(snapshot, reference).is_some() { Some("record") }
     else if snapshot.data["new_events"].as_array().into_iter().flatten().any(|e| e["experience"] == reference) { Some("incoming_event") }
+    else if super::context::reconsideration::operator_observation(snapshot, reference).is_some() { Some("reconsidered_message") }
     else if experience::recall::supplied(snapshot, reference) { Some("recalled_pair") }
     else if experience::action::observed(snapshot, reference) { Some("action_with_return") }
     else if deliberation::observed(snapshot, reference).is_some() || deliberation::choice_observed(snapshot, reference) { Some("before_action") }

@@ -18,6 +18,7 @@ mod text;
 
 pub(in crate::neural) struct Grounds {
     pub(in crate::neural) events: Vec<Value>,
+    work_views: Vec<Value>,
     pub(in crate::neural) text: Vec<text::TextRange>,
     pub(in crate::neural) images: Vec<images::Selection>,
 }
@@ -30,6 +31,7 @@ pub(in crate::neural) fn evidence(
 ) -> Result<Grounds> {
     let mut out = Grounds {
         events: Vec::new(),
+        work_views: Vec::new(),
         text: Vec::new(),
         images: Vec::new(),
     };
@@ -43,6 +45,17 @@ pub(in crate::neural) fn evidence(
         if s.data["work"]["reference"] == *r {
             continue;
         } // The full brief is mandatory.
+        if let Some(field) = r.strip_prefix("outcome:").map(|_| "outcomes")
+            .or_else(|| r.strip_prefix("delivery:").map(|_| "deliveries"))
+        {
+            // Bind only the exact top-level projection in the *original input*.
+            // A nested citation isn't a read. Never expand a peer's summary to
+            // the full retained record, or fetch today's head in its place.
+            let view = s.data[field].as_array().into_iter().flatten().find(|v| v["reference"] == *r)
+                .ok_or_else(|| failure("For before_action cite the exact reference of an outcome or delivery view supplied in this input"))?;
+            out.work_views.push(view.clone());
+            continue;
+        }
         if r.starts_with("object:") || r.starts_with("asset:") {
             if let Some(image) = images::reselected(db, s, next, r)? {
                 out.images.push(image);
@@ -98,6 +111,9 @@ pub(in crate::neural) fn carry(
         serde_json::from_value(r["next_context"]["references"].clone())?;
     let grounds = evidence(db, &s, &a, &next)?;
     let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":choice["reason"],"alternatives":choice["alternatives"],"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
+    if !grounds.work_views.is_empty() {
+        frame["work_views_then"] = json!(grounds.work_views);
+    }
     if !grounds.text.is_empty() {
         text::verify_next(data, &grounds.text)?;
         frame["selected_text_for_next_choice"] = serde_json::to_value(grounds.text)?;

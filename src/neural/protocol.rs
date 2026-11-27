@@ -284,7 +284,7 @@ pub enum Continuation {
         /// Use delivery (also result_delivery) for an edition published here or returned to you here, delivery_check for a receiving run on one of your editions, or package_review (also result_review) for a published package finding in this activity or a peer’s published finding returned to you here on your exact edition. A finding is not a delivery acceptance. All triggers are alternatives.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_events: Vec<String>,
-        /// Optional exact participation references from participants in this input. Each must be another accepted, ready peer here. Wake if any one subsequently chooses wait or stop, even without a message. Observe the choice, not task completion. With only this selection, unrelated events do not wake you.
+        /// Optional exact participation references from participants in this input. Each must be another accepted peer here who is ready or has resume_requested=true. Wake if any one subsequently chooses wait or stop, even if they return to their old wait without sending a message. Observe the choice, not task completion. With only this selection, unrelated events do not wake you.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_settled: Vec<String>,
         /// Wake on a new public edition or finding in this activity from a specific accepted peer. Other issuers and private returns do not match. All event, peer and time conditions are alternatives; this does not request work from the peer or filter your inbox.

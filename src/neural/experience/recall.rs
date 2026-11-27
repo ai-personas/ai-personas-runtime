@@ -265,6 +265,9 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
             json!({"via":"inbox","at_decision":input.invocation,"work":input.work,"event":e}),
         );
     }
+    if let Some(record) = crate::neural::context::reconsideration::operator_observation(input, event) {
+        return Some(json!({"via":"wait_reconsideration","at_decision":input.invocation,"record":record}));
+    }
     if let Some(record) = whole_read(input, event) {
         // An experience read may have supplied only the event envelope, not the
         // underlying command streams. Never open those objects on its behalf.

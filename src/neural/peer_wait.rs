@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 /// Bind choices to the roster in the input, not the roster at adoption.
-/// A change of continuation follows a specific ready edition. A publication
+/// A settlement follows a specific ready or explicitly resumed edition. A publication
 /// follows an issuer, whose next public notice need not come from that edition.
 pub(super) fn validate(
     snapshot: &Snapshot,
@@ -35,8 +35,9 @@ pub(super) fn validate(
             })
     };
     for basis in triggers {
-        if !peers().any(|p| p["reference"] == *basis && p["continuation"]["kind"] == "ready") {
-            return Err(failure("To follow a peer's next wait or stop, use the exact participation reference of an accepted, ready peer in participants in this input. An already waiting peer is not promising a further decision."));
+        if !peers().any(|p| p["reference"] == *basis
+            && (p["continuation"]["kind"] == "ready" || p["resume_requested"] == true)) {
+            return Err(failure("Use the exact participation reference of an accepted peer who is ready or has resume_requested=true in this input. An unresumed waiting or stopped peer has not undertaken another decision."));
         }
     }
     for publication in publications {
@@ -162,16 +163,17 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
             || basis.body["declined"] != false
             || !basis.body["departure"].is_null()
             || !basis.body["closed_by_activity"].is_null()
-            || basis.body["continuation"]["kind"] != "ready"
+            || (basis.body["continuation"]["kind"] != "ready" && !basis.body["pending_resume"].is_object())
         {
             return Err(failure(
-                "Invalid ready participation for the selected peer wake",
+                "Invalid ready or explicitly resumed participation for the selected peer wake",
             ));
         }
         let next: Option<(i64, String)> = db.query_row(
             "SELECT v.revision,v.digest FROM versions v JOIN invocations i ON i.id=v.invocation
              JOIN objects o ON o.digest=v.digest WHERE v.kind='participation' AND v.id=?1 AND v.revision>?2
              AND i.work=?3 AND i.actor=?4 AND i.state='accepted'
+             AND json_extract(CAST(o.bytes AS TEXT),'$.pending_resume') IS NULL
              AND json_extract(CAST(o.bytes AS TEXT),'$.continuation.kind') IN ('wait','stop')
              ORDER BY v.revision LIMIT 1", params![basis.reference.id, basis.reference.revision, part.work, peer],
              |r| Ok((r.get(0)?, r.get(1)?)),
