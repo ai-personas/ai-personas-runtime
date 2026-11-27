@@ -200,6 +200,41 @@ pub(super) fn reply_targets_since(db: &Connection, actor: &str, work: &str, afte
     Ok(targets)
 }
 
+/// Incoming human words for an unfinished choice, not a change to the reply
+/// index. Two unthreaded notes can form one operator turn (a request followed
+/// by a clarification). Never infer that the newer note replaces the earlier.
+/// Stop at a conversational or mandate boundary. Threaded/issued/returned
+/// material keeps its single exact envelope; no attachment bodies are read.
+pub(super) fn operator_turn(db: &Connection, reader: &str, work: &str, latest: &str) -> Result<Vec<Value>> {
+    let last = locate(db, Some(reader), latest)?;
+    if last.work != work || last.kind != "user_message" || last.invocation.is_some()
+        || !(last.target == reader || last.target == "*") { return Ok(vec![]); }
+    let envelope = |e: &Experience| -> Result<Value> {
+        let mut record = e.metadata();
+        record["body"] = store::object(db, &e.digest)?;
+        Ok(record)
+    };
+    let plain = |v: &Value| v["body"]["text"].is_string() && v["body"].as_object().is_some_and(|b|
+        b.keys().all(|k| matches!(k.as_str(), "text" | "attachments")));
+    let mut turn = vec![envelope(&last)?];
+    if last.target != reader || !plain(&turn[0]) { return Ok(turn); }
+    let seq = last.id.strip_prefix("event-").ok_or_else(|| failure("Missing operator message event"))?.parse::<i64>()?;
+    let sql = format!("{EVENTS} WHERE e.work=?1 AND e.seq<?2 AND (
+        (e.target IN (?3,'*') AND e.kind IN ('user_message','user_acceptance','requirements_amended','activity_dissolved','invitation'))
+        OR (e.actor=?3 AND e.target='user' AND e.kind IN ('message','reply') AND e.invocation IS NOT NULL)) ORDER BY e.seq DESC");
+    let mut q = db.prepare_cached(&sql)?;
+    let mut prior = q.query(params![work,seq,reader])?;
+    while let Some(row) = prior.next()? {
+        let e = Experience::row(row)?;
+        if e.target != reader || e.actor != last.actor || e.kind != "user_message" || e.invocation.is_some() { break; }
+        let record = envelope(&e)?;
+        if !plain(&record) { break; }
+        turn.push(record);
+    }
+    turn.reverse();
+    Ok(turn)
+}
+
 /// A reply names an exchange the sender received and addresses its original
 /// author. Named local human operators share the user-facing inbox.
 pub(super) fn check_reply(

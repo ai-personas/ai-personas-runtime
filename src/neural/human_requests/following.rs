@@ -47,7 +47,7 @@ pub(super) fn address(handle: &str) -> Option<(&str, i64)> {
         .then_some((id, n))
 }
 
-fn after(part: &Participation, id: &str) -> Option<i64> {
+pub(super) fn after(part: &Participation, id: &str) -> Option<i64> {
     let observed = *part.peer_request_cursors.get(id)?;
     let Continuation::Wait { on_events, .. } = &part.continuation else {
         return None;

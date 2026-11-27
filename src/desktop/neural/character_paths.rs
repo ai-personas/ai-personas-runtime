@@ -239,6 +239,19 @@ impl Window {
                                         if !judgment.is_empty() {
                                             ui.weak(judgment);
                                         }
+                                        if let Some(w) = choice.get("work_choice") {
+                                            let route = &w["independent"];
+                                            ui.label(format!("Still open: {}", s(w, "open_result")));
+                                            ui.strong(match s(route, "kind") {
+                                                "pursue" => "Independent step chosen",
+                                                "defer" => "Avenue deliberately deferred",
+                                                _ => "No useful independent step identified",
+                                            });
+                                            for k in ["action", "reason"] {
+                                                if let Some(text) = route[k].as_str() { ui.label(text); }
+                                            }
+                                            ui.small(format!("Basis at this decision: {}", s(w, "basis")));
+                                        }
                                         if ui.small_button("Open exact response").clicked() {
                                             open = choice["response"].as_str().map(str::to_owned);
                                         }

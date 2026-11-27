@@ -35,9 +35,8 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
     }
 
     // The roster already supplies outgoing desk reports. The reply index, in
-    // contrast, supplies addresses only. Restore the latest *incoming words*
-    // from those human correspondents, only to their intended recipient. No
-    // linked files, peer inboxes, superseded thread or old activity are read.
+    // contrast, supplies addresses only. Restore the incoming operator turn,
+    // not just its last sentence, and only to its intended recipient.
     let mut messages = Vec::new();
     for target in data["reply_targets"].as_array().into_iter().flatten() {
         let Some(r) = target["experience"]
@@ -46,18 +45,10 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
         else {
             continue;
         };
-        if data["new_events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| e["experience"] == r)
-        {
-            continue;
-        }
-        let event = experience::read(db, Some(&part.persona), r)?;
-        let record = &event["record"];
-        if addressed(record, &part.persona, &part.work, r) {
-            messages.push(record.clone());
+        for record in experience::operator_turn(db, &part.persona, &part.work, r)? {
+            if !data["new_events"].as_array().into_iter().flatten().any(|e| e["experience"] == record["reference"]) {
+                messages.push(record);
+            }
         }
     }
 

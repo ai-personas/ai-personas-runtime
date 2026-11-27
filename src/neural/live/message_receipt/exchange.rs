@@ -107,6 +107,9 @@ fn full_input(
         }
         return Ok(Some("incoming_event"));
     }
+    if event.in_operator_turn(s) {
+        return Ok(Some("operator_turn"));
+    }
     for r in supplied(db, s, &BTreeSet::from([handle]))? {
         if r.value["record"].is_object()
             && matches!(r.via, "selection" | "asset.read" | "persona.read")

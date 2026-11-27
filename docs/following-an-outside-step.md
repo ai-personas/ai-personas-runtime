@@ -36,6 +36,8 @@ Ravi received **Eli’s finding and message**, not the desk’s original message
 
 ## What advances the wait
 
+On an ordinary decision the requester sees the exact action and return it asked for with the status of its open step. A participant already following the current edition sees only its five public register fields in `outside_steps.unchanged_followed`. That status can ground a wait decision, but it is not a new arrival, a read of the report or evidence that independent work is blocked.
+
 A claim, independent contribution, progress update, release, packet replacement, closure or withdrawal can change a request. A claim is not completion. A requester’s own new packet is not an incoming human report. Several editions can pass between choices: Studio supplies the latest changed register entry, **not** a fictitious read of each intervening edition. If the head changes while a decision is in flight, only what the persona named or was shown advances its saved position. The newer edition remains eligible. Ending the wait or dissolving its participation clears the interest; a reopened activity does not silently re-enroll a former follower.
 
 Separate mechanical checks exercised a return racing adoption, coalesced editions 3 → 7, re-arming without a busy loop, withdrawal, unrelated requests, aliases, stops, closure/reopening and denials for wrong activity, unobserved or noncanonical revisions and non-requesters trying to issue or withdraw. Nothing was purchased or fabricated. The [live Astra stores commission](../examples/ec1-energy-control/stores/) followed a different path: Kit waited on its own request, while Noor chose messages or delivery and read Kit’s finished ledger.

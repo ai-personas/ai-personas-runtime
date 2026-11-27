@@ -275,6 +275,8 @@ pub(in crate::neural) fn supply(
     let mut outside = json!({"lookup":"human.requests","activity":part.work});
     let mut own = Vec::new();
     let mut changed = Vec::new();
+    let mut unchanged = Vec::new();
+    let ordinary = part.accepted && data["context_recovery"].is_null();
     let mut missing_comparisons = 0usize;
     let mut unavailable = 0usize;
     for id in ids {
@@ -284,14 +286,28 @@ pub(in crate::neural) fn supply(
         };
         if record.body["requester"] == part.persona && active(&record.body) {
             let b = &record.body;
-            own.push(json!({"reference":record.reference.handle(),"title":b["title"],"state":b["state"],
-                "claimed_by":b["claimed_by"],"deliveries":b["deliveries"],"file_count":file_count(&record)}));
+            let mut step = json!({"reference":record.reference.handle(),"title":b["title"],"state":b["state"],
+                "claimed_by":b["claimed_by"],"deliveries":b["deliveries"],"file_count":file_count(&record)});
+            if ordinary {
+                step["action"] = b["action"].clone();
+                step["return_requested"] = b["return_requested"].clone();
+            }
+            own.push(step);
         }
         match following::change(db, part, &record) {
             Ok(Some(change)) => changed.push(change),
+            Ok(None) if ordinary && record.body["requester"] != part.persona
+                && following::after(part, &id) == Some(record.reference.revision) => {
+                // Their selected dependency still has this public status. It
+                // is neither an arrival nor access to the requester's report.
+                unchanged.push(summary(&record));
+            }
             Ok(None) => (),
             Err(_) => missing_comparisons += 1,
         }
+    }
+    if !unchanged.is_empty() {
+        outside["unchanged_followed"] = json!(unchanged);
     }
     if !changed.is_empty() {
         outside["followed_editions"] = json!(changed);

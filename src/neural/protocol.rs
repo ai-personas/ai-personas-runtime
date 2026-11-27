@@ -14,6 +14,9 @@ pub struct DecisionV4 {
     /// Copy the current snapshot's top-level invocation, never an older event id.
     pub invocation: String,
     pub work: WorkJudgment,
+    /// For work_choice_on_wait, distinguish the open result from independent work in this same decision. Not a second appraisal or a wake condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_choice: Option<WorkChoice>,
     pub persona_maintenance: PersonalMaintenance,
     /// Independent of numerical maintenance. When development.behavior_after_result is present, choose local, undecided, next_time or practice. A before_action pause can leave this for the actual choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,7 +45,7 @@ pub struct DecisionV4 {
 
 /// An initial character has no earlier experience or active appraisal. Once
 /// active, publish the same field obligations that adoption actually checks.
-pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
+pub(super) fn decision_schema(active: bool, wait_rule: Option<super::work_choice::Rule>) -> super::Result<Value> {
     let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
     if active {
         schema["required"]
@@ -58,6 +61,16 @@ pub(super) fn decision_schema(active: bool) -> super::Result<Value> {
         schema["then"] = json!({"properties":{"next_context":{
             "required":["appraisal"],"properties":{"appraisal":{"type":"object"}}
         }}});
+    }
+    if let Some(rule) = wait_rule {
+        schema["allOf"] = json!([rule.schema(), {
+            "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
+                "independent":{"properties":{"kind":{"const":"pursue"}}}
+            }}}},
+            "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
+        }]);
+    } else {
+        schema["properties"]["work_choice"] = json!({"type":"null"});
     }
     Ok(schema)
 }
@@ -87,6 +100,29 @@ pub struct WorkJudgment {
     /// Actual outstanding work, not a silently accepted reduction of the need.
     pub remaining: Vec<String>,
 }
+/// Your disposition, not a finding that every possible approach was examined.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkChoice {
+    /// Which part of the original need is still open, or what resolved it? Distinguish establishing a result from investigating it.
+    pub open_result: String,
+    /// An exact observation in this input (e.g. new_events[].experience, a shown outcome, or work.reference for the mandate). A link inside a note isn't a read.
+    pub basis: String,
+    /// Looking beyond the last tactic, what work do you choose about the open result that need not await that dependency?
+    pub independent: IndependentWork,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IndependentWork {
+    /// An independent next step you choose to take, after this decision's operations. Stay ready.
+    Pursue { action: String },
+    /// A specific avenue you see but choose not to pursue now. This is not a claim that it is blocked or exhausted.
+    Defer { action: String, reason: String },
+    /// No useful independent step identified. Explain the limit of what you know and why another approach is not useful now; don't invent one.
+    NoneIdentified { reason: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Judgment {

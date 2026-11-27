@@ -242,6 +242,9 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         "supplied":{"package":format!("object:{digest}"),"numerical":numerical,"paths":paths},"alternate":alternate,
         "coordinates":"Direct terms use direct[row,column]. Hidden inputs use hidden[unit,column], hidden_bias[unit,0] and output[row,unit]. Unlisted weights are zero. By default only hidden units with a nonzero output weight appear.",
         "scope":"Verified supplied inclinations and local forward arithmetic. Any alternate is evaluated on this decision's recorded appraisal."});
+    if let Some(choice) = choice.get("work_choice").filter(|v| v.is_object()) {
+        report["choice"]["work_choice"] = choice.clone();
+    }
     if !accepted.snapshot.image_blobs.is_empty() {
         report["ordered_image_inputs"] = serde_json::to_value(super::image_inputs::ordered(db, &accepted.snapshot.image_blobs)?)?;
     }

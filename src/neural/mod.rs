@@ -25,6 +25,7 @@ pub mod activity_sources;
 mod accepted_choice;
 mod peer_timing;
 mod peer_wait;
+mod work_choice;
 pub mod package_review;
 pub mod relationships;
 mod character;

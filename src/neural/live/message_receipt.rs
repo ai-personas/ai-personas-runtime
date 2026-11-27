@@ -87,6 +87,11 @@ impl Event {
         r["reference"] == self.reference() && self.record_matches(&r["record"])
     }
 
+    fn in_operator_turn(&self, s: &context::Snapshot) -> bool {
+        context::reconsideration::operator_observation(s, &self.reference())
+            .is_some_and(|record| self.record_matches(record))
+    }
+
     fn record_matches(&self, record: &Value) -> bool {
         let reference = self.reference();
         *record == json!({"reference":reference,"work":self.work,
@@ -436,6 +441,8 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
                 .any(|e| update.incoming_matches(e))
             {
                 Some("incoming_event")
+            } else if update.in_operator_turn(s) {
+                Some("operator_turn")
             } else {
                 inputs
                     .iter()

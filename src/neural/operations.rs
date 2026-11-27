@@ -1052,6 +1052,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
         check_references(db,&decision.work.evidence)?;
+        super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
         if let Continuation::Wait{on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             super::peer_wait::validate(snapshot, on_peer_settled, on_peer_publication)?;
@@ -1178,7 +1179,9 @@ pub(super) fn check_observed_reply(
     let supplied_address = snapshot.data["reply_targets"].as_array().is_some_and(|targets| {
         targets.iter().any(|target| target["experience"] == parent && target["recipient_for_reply"] == to)
     });
-    if !supplied_address && !super::development::observed(snapshot, parent) && super::development::deliberation::observed(snapshot,parent).is_none() {
+    if !supplied_address && !super::development::observed(snapshot, parent)
+        && context::reconsideration::operator_observation(snapshot, parent).is_none()
+        && super::development::deliberation::observed(snapshot,parent).is_none() {
         return Err(failure(
             "For reply_to, use the experience:event-N@1 in reply_targets or a received exchange in this input. For an older exchange, read its experience handle with asset.read first. An unthreaded reply can omit reply_to.",
         ));
