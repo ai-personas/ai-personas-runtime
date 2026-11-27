@@ -426,8 +426,21 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
         eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
         ui.add(egui::Label::new(s(frame, "reason")).wrap());
         ui.collapsing("What the persona weighed", |ui| {
-            for alternative in frame["alternatives"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                ui.add(egui::Label::new(format!("•  {alternative}")).wrap());
+            for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
+                if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
+                    ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());
+                }
+            }
+            for route in frame["route_responses"].as_array().into_iter().flatten() {
+                ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
+                    ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");
+                    for (axis, feature) in route["appraisal"]["features"].as_object().into_iter().flatten() {
+                        ui.label(format!("{}: {} · {}", title(axis), feature["value"], s(feature, "interpretation")));
+                    }
+                    for (axis, v) in route["inclinations"].as_object().into_iter().flatten() {
+                        if let Some(n) = v.as_f64() { ui.small(format!("{} {n:+.3}", title(axis))); }
+                    }
+                });
             }
             for (axis, feature) in frame["appraisal"]["features"].as_object().into_iter().flatten() {
                 if let Some(value) = feature["value"].as_f64() {

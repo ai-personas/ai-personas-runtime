@@ -4,10 +4,10 @@ use crate::{
     neural::{
         context::Snapshot,
         failure,
-        protocol::{ContextResource, Persona},
+        protocol::{Alternative, ContextResource, Persona},
         provider_evidence, Result,
     },
-    persona_model::Appraisal,
+    persona_model::{Appraisal, FeatureContract},
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -23,21 +23,63 @@ pub(in crate::neural) struct Grounds {
     pub(in crate::neural) images: Vec<images::Selection>,
 }
 
-pub(in crate::neural) fn evidence(
-    db: &Connection,
-    s: &Snapshot,
-    a: &Appraisal,
-    next: &[ContextResource],
-) -> Result<Grounds> {
+pub(in crate::neural) struct Comparison {
+    pub grounds: Grounds,
+    pub routes: Vec<Value>,
+    pub dependencies: Vec<String>,
+}
+
+/// One common situation and, optionally, the owner's independently grounded
+/// interpretation of pursuing individual routes. Never install a conditional
+/// forecast as the participation's current evaluation or choose the largest output.
+/// Used both at adoption and to reconstruct exactly what reached the fresh call.
+pub(in crate::neural) fn comparison(
+    db: &Connection, s: &Snapshot, common: &Appraisal, alternatives: &[Alternative], next: &[ContextResource],
+) -> Result<Comparison> {
+    let mut names = BTreeSet::new();
+    if alternatives.len() < 2 || alternatives.iter().any(|a| {
+        let name = a.action().trim(); name.is_empty() || !names.insert(name)
+    }) {
+        return Err(failure("Describe at least two distinct, nonblank alternatives before acting"));
+    }
+    let mut appraisals = vec![common];
+    let mut routes = Vec::new();
+    let mut dependencies = BTreeSet::new();
+    let mut package = None;
+    let contract = FeatureContract::standard();
+    for (index, option) in alternatives.iter().enumerate() {
+        let Alternative::Scoped { appraisal, .. } = option else { continue };
+        if s.development_version < 11 || appraisal.reconsideration.is_some() {
+            return Err(failure("A route appraisal is conditional for a single fresh choice; put expiry on the shared appraisal instead"));
+        }
+        if appraisal.features.values().any(|f| f.value.is_none() && !f.evidence.is_empty()) {
+            return Err(failure("For an unknown route feature omit its evidence or omit the feature"));
+        }
+        crate::neural::operations::check_appraisal_input(db, s, appraisal)?;
+        for r in appraisal.features.values().flat_map(|f| &f.evidence) {
+            if !r.starts_with("object:") && !r.starts_with("experience:") { dependencies.insert(r.clone()); }
+        }
+        let model = match &package {
+            Some(model) => model,
+            None => package.insert(crate::neural::character_paths::package(db,
+                s.model.as_deref().ok_or_else(|| failure("Missing route appraisal owner model"))?, &s.actor)?),
+        };
+        let result = model.evaluate(&contract, appraisal).map_err(failure)?;
+        routes.push(json!({"option":index+1,"action":option.action(),"appraisal":appraisal,"inclinations":result.inclinations()}));
+        appraisals.push(appraisal);
+    }
+    let grounds = evidence(db, s, &appraisals, next)?;
+    Ok(Comparison { grounds, routes, dependencies: dependencies.into_iter().collect() })
+}
+
+fn evidence(db: &Connection, s: &Snapshot, appraisals: &[&Appraisal], next: &[ContextResource]) -> Result<Grounds> {
     let mut out = Grounds {
         events: Vec::new(),
         work_views: Vec::new(),
         text: Vec::new(),
         images: Vec::new(),
     };
-    for r in a
-        .features
-        .values()
+    for r in appraisals.iter().flat_map(|a| a.features.values())
         .filter(|f| f.value.is_some())
         .flat_map(|f| &f.evidence)
         .collect::<BTreeSet<_>>()
@@ -68,7 +110,7 @@ pub(in crate::neural) fn evidence(
             out.events.push(actions::observation(db, s, r)?);
         }
     }
-    actions::check_citations(a, &out.events)?;
+    for appraisal in appraisals { actions::check_citations(appraisal, &out.events)?; }
     Ok(out)
 }
 
@@ -109,8 +151,14 @@ pub(in crate::neural) fn carry(
     }
     let next: Vec<ContextResource> =
         serde_json::from_value(r["next_context"]["references"].clone())?;
-    let grounds = evidence(db, &s, &a, &next)?;
-    let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":choice["reason"],"alternatives":choice["alternatives"],"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
+    let alternatives: Vec<Alternative> = serde_json::from_value(choice["alternatives"].clone())?;
+    let Comparison { grounds, routes, .. } = comparison(db, &s, &a, &alternatives, &next)?;
+    let labels: Vec<_> = alternatives.iter().map(Alternative::action).collect();
+    let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":choice["reason"],"alternatives":labels,"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
+    if !routes.is_empty() {
+        frame["route_responses"] = json!(routes);
+        frame["route_scope"] = json!("Conditional inclinations of your same active model on your appraisal of each named option. They are not success probabilities, chosen actions or a reason to transfer one option's feasibility to the whole task. Unscoped options have no separate calculation.");
+    }
     if !grounds.work_views.is_empty() {
         frame["work_views_then"] = json!(grounds.work_views);
     }

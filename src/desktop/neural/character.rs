@@ -893,7 +893,7 @@ impl App {
                             if decision["next_appraisal"]["kind"] == "before_action" {
                                 ui.strong("Paused before choosing");
                                 for (index, option) in decision["next_appraisal"]["alternatives"].as_array().into_iter().flatten().enumerate() {
-                                    if let Some(text) = option.as_str() { ui.label(format!("{}. {text}", index + 1)); }
+                                    if let Some(text) = option.as_str().or(option["action"].as_str()) { ui.label(format!("{}. {text}", index + 1)); }
                                 }
                                 ui.weak("These are the person's alternatives, not actions performed by the pause.");
                             }

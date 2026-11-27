@@ -49,13 +49,7 @@ pub(super) fn check_appraisal(db: &Connection, a: &Appraisal) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn evaluate_appraisal(
-    db: &Connection,
-    snapshot: &Snapshot,
-    persona: &Persona,
-    part: &mut Participation,
-    appraisal: &Appraisal,
-) -> Result<Value> {
+pub(super) fn check_appraisal_input(db: &Connection, snapshot: &Snapshot, appraisal: &Appraisal) -> Result<()> {
     check_appraisal(db, appraisal)?;
     if snapshot.development_version >= 4 {
         let mut known = appraisal.features.values().filter(|feature| feature.value.is_some()).peekable();
@@ -77,6 +71,17 @@ pub(super) fn evaluate_appraisal(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn evaluate_appraisal(
+    db: &Connection,
+    snapshot: &Snapshot,
+    persona: &Persona,
+    part: &mut Participation,
+    appraisal: &Appraisal,
+) -> Result<Value> {
+    check_appraisal_input(db, snapshot, appraisal)?;
     let evaluation = context::model(db, persona)?
         .evaluate(&FeatureContract::standard(), appraisal)
         .map_err(failure)?;

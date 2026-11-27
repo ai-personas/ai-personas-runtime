@@ -1,5 +1,5 @@
-//! Evidence for reconsidering a voluntary wait. This is request context, not
-//! a scheduler signal, inferred emotion, or host decision about feasibility.
+//! A character-grounded choice of approach on unfinished work, before entering
+//! a wait as well as when reconsidering one. Never a scheduler signal.
 use super::Snapshot;
 use crate::neural::{
     experience,
@@ -17,9 +17,16 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
                 Judgment::Ongoing | Judgment::Partial | Judgment::Blocked
             )
     });
-    if !matches!(part.continuation, Continuation::Wait { .. })
-        || !part.accepted
-        || !unfinished
+    // An individual judgment of sufficiency can coexist with unfinished shared
+    // outcomes. Use their visible, authored states; don't infer feasibility.
+    let outstanding = data["outcomes"].as_array().into_iter().flatten().any(|v| {
+        v["state"].as_str().or(v["record"]["state"].as_str()).is_some_and(|s| s != "claimed_complete")
+    });
+    let from = match part.continuation {
+        Continuation::Ready { .. } => "ready", Continuation::Wait { .. } => "wait", Continuation::Stop { .. } => return Ok(None),
+    };
+    if !part.accepted || part.declined || part.departure.is_some() || part.closed_by_activity.is_some()
+        || !(unfinished || outstanding)
         || data["work"]["record"]["kind"] != "task"
         || !data["context_recovery"].is_null()
         || !data["identity"]["active_model"].is_string()
@@ -72,7 +79,7 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
             .as_array()
             .into_iter()
             .flatten()
-            .any(|p| p == "persistence" || p == "initiative")
+            .any(|p| p == "exploration" || p == "persistence" || p == "initiative")
         {
             inputs.insert(
                 axis.clone(),
@@ -81,10 +88,10 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
         }
     }
     Ok(Some(json!({
-        "basis":basis, "evaluation":evaluation["reference"],
-        "persistence":evaluation["outputs"]["persistence"], "initiative":evaluation["outputs"]["initiative"],
+        "from_continuation":from, "basis":basis, "evaluation":evaluation["reference"],
+        "exploration":evaluation["outputs"]["exploration"], "persistence":evaluation["outputs"]["persistence"], "initiative":evaluation["outputs"]["initiative"],
         "connected_inputs_null_if_unknown":inputs, "earlier_operator_messages":messages,
-        "scope":"Reconsider the unfinished task, not just the last impediment. Compare a specific independent avenue you could pursue now with the dependency you previously waited for. Would it advance the original need or only repeat work? A missing final proof does not prevent all research or reversible work. A peer's wait, your previous desk report and an outside request are not promises that someone else will do it. Earlier operator messages are history, not new arrivals or amendments."
+        "scope":"Use your own inclinations when GENERATING options, not only after deciding what is feasible. What did the last result rule out, specifically? Distinguish repeating that tactic, trying a materially different approach with a checkable result, and waiting for an actual dependency. Look back at the original need and addressed directions for a lead your last attempt did not test. If one is worth pursuing, take a concrete step yourself. If the comparison turns on the route, before_action can calculate your model on each option separately. You can decline a route or wait; don't invent busywork, evidence, authority or a promise from a peer. Earlier messages are history, not fresh arrivals."
     })))
 }
 
@@ -104,8 +111,10 @@ pub(in crate::neural) fn operator_observation<'a>(s: &'a Snapshot, r: &str) -> O
     if !s.data["context_recovery"].is_null() {
         return None;
     }
-    s.data["decision_continuity"]["reconsider_wait"]["earlier_operator_messages"]
-        .as_array()?
+    let continuity = &s.data["decision_continuity"];
+    // Historical receipts bind the old wait-only frame under its original name.
+    let frame = continuity.get("unfinished_choice").or_else(|| continuity.get("reconsider_wait"))?;
+    frame["earlier_operator_messages"].as_array()?
         .iter()
         .find(|record| addressed(record, &s.actor, &s.work, r))
 }

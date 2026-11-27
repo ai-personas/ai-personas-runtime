@@ -116,6 +116,7 @@ pub(super) fn select_appraisal(
         .operations
         .iter()
         .any(|op| op.tool == "persona.evaluate");
+    let mut route_dependencies = Vec::new();
     let reason = match &decision.next_context.appraisal {
         Some(AppraisalChoice::Baseline { reason }) => {
             if snapshot.development_version >= 6 && snapshot.model.is_some() && reason.trim().is_empty() {
@@ -129,14 +130,16 @@ pub(super) fn select_appraisal(
         Some(AppraisalChoice::BeforeAction { appraisal, reason, alternatives }) => {
             if snapshot.development_version<8 || snapshot.model.is_none() || !snapshot.data["context_recovery"].is_null() || !decision.operations.is_empty() || !decision.examining.is_empty() || decision.reply.is_some()
                 || !matches!(decision.next_model,NextModel::Preserve) || !matches!(&decision.persona_maintenance, super::protocol::PersonalMaintenance::Ordinary(super::protocol::Maintenance::NoChange{..}))
-                || !matches!(&decision.continuation,super::protocol::Continuation::Ready{..}) || reason.trim().is_empty() || alternatives.iter().any(|s|s.trim().is_empty()) || alternatives[0].trim()==alternatives[1].trim() {
+                || !matches!(&decision.continuation,super::protocol::Continuation::Ready{..}) || reason.trim().is_empty() {
                 return Err(failure("Before acting, appraise two distinct alternatives on an ordinary input, keep the model, choose ready and hold the actual operations and reply for the fresh decision. Use evaluate if acting independently now."));
             }
             // Ground the pause in the actual completed input, not just the prepared desk.
             let receipt: String = db.query_row("SELECT receipt FROM invocations WHERE id=?1", [&snapshot.invocation], |r| r.get(0))?;
             verify_input(db, snapshot, &snapshot.invocation, &store::object(db, &receipt)?)?;
-            super::development::deliberation::evidence(db, snapshot, appraisal, &decision.next_context.references)?;
-            let result=super::operations::evaluate_appraisal(db,snapshot,persona,part,appraisal)?;
+            let options = super::development::deliberation::comparison(db, snapshot, appraisal, alternatives, &decision.next_context.references)?;
+            let mut result=super::operations::evaluate_appraisal(db,snapshot,persona,part,appraisal)?;
+            if !options.routes.is_empty() { result["route_responses"] = json!(options.routes); }
+            route_dependencies = options.dependencies;
             let digest=store::put(db,&result)?;
             store::event(db,&snapshot.work,&snapshot.actor,&snapshot.actor,"appraisal_selected",&json!({"method":"before_action","result":format!("object:{digest}"),"reason":reason}),Some(&snapshot.invocation))?;
             reason.clone()
@@ -189,6 +192,7 @@ pub(super) fn select_appraisal(
             .ok_or_else(|| failure("Appraisal requires an active model"))?,
         decision: snapshot.invocation.clone(),
         reason,
+        route_dependencies,
     }))
 }
 
@@ -255,7 +259,7 @@ pub(super) fn contextual(
     }
     let appraisal: crate::persona_model::Appraisal =
         serde_json::from_value(view["appraisal"].clone())?;
-    for reference in appraisal.features.values().flat_map(|f| &f.evidence) {
+    for reference in appraisal.features.values().flat_map(|f| &f.evidence).chain(&selected.route_dependencies) {
         if reference.starts_with("object:") || reference.starts_with("experience:") {
             continue;
         }
@@ -328,7 +332,7 @@ pub(super) fn supply_body(snapshot: &Snapshot, source: &str, receipt: &str, resp
     let data = &snapshot.data;
     let contextual = &data["last_contextual_evaluation"];
     let audit = &attempt["audit"];
-    json!({
+    let mut body = json!({
         "invocation":snapshot.invocation,"owner":snapshot.actor,"work":snapshot.work,"epoch":snapshot.epoch,
         "package":snapshot.model,"numerical":data["identity"]["numerical"],
         "contract":data["baseline_character"]["contract"],"configuration":format!("persona:{}@{}",snapshot.actor,snapshot.persona_revision),
@@ -338,7 +342,11 @@ pub(super) fn supply_body(snapshot: &Snapshot, source: &str, receipt: &str, resp
         "image_inputs":snapshot.image_blobs,"provider_image_audit":audit.get("image_inputs").cloned().unwrap_or_else(||json!([])),
         "snapshot":format!("object:{source}"),"provider_receipt":format!("object:{receipt}"),
         "response":format!("object:{response}"),"observation":"supplied"
-    })
+    });
+    if let Some(routes) = data["decision_continuity"]["before_action"].get("route_responses") {
+        body["route_responses"] = routes.clone();
+    }
+    body
 }
 
 /// A use is written once, on provider return. Its library head is not the

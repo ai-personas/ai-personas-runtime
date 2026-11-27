@@ -266,7 +266,8 @@ pub(in crate::neural) fn previous_observation(input: &Snapshot, event: &str) -> 
         );
     }
     if let Some(record) = crate::neural::context::reconsideration::operator_observation(input, event) {
-        return Some(json!({"via":"wait_reconsideration","at_decision":input.invocation,"record":record}));
+        let via = if input.data["decision_continuity"]["unfinished_choice"].is_object() { "unfinished_choice" } else { "wait_reconsideration" };
+        return Some(json!({"via":via,"at_decision":input.invocation,"record":record}));
     }
     if let Some(record) = whole_read(input, event) {
         // An experience read may have supplied only the event envelope, not the

@@ -193,9 +193,23 @@ pub enum AppraisalChoice {
     /// the situation lacks evidence, nor a request to invent feature values.
     Baseline { #[serde(default)] #[schemars(required)] reason: String },
     Evaluate { appraisal: Appraisal, reason: String },
-    /// Pause before choosing between real alternatives. Carry observed event evidence. For selected text, reselect the same exact file or byte range. For a supplied image, reselect its whole exact reference. No work action or reply in this first response.
-    BeforeAction { appraisal: Appraisal, alternatives: [String; 2], reason: String },
+    /// Appraise shared facts before acting. Describe at least two distinct alternatives; an option with its own appraisal asks how YOUR model responds to that route specifically. The fresh decision, not the host, chooses. Reselect cited text ranges and whole images. No work operation or reply at the pause.
+    BeforeAction { appraisal: Appraisal, #[schemars(length(min = 2))] alternatives: Vec<Alternative>, reason: String },
     Reuse { evaluation: String, reason: String },
+}
+
+/// Plain text uses the common situation. A conditional appraisal has its own
+/// evidence and unknowns; it neither replaces current affect nor scores success.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Alternative {
+    Plain(String),
+    Scoped { action: String, appraisal: Appraisal },
+}
+impl Alternative {
+    pub fn action(&self) -> &str {
+        match self { Self::Plain(text) | Self::Scoped { action: text, .. } => text }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +219,10 @@ pub struct AppraisalUse {
     pub work_version: String,
     pub decision: String,
     pub reason: String,
+    /// Mutable editions behind route-only forecasts at a pause. They must still
+    /// match for the fresh comparison; ordinary reuse selects the common appraisal alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_dependencies: Vec<String>,
 }
 
 /// A whole exact resource, or an explicit byte excerpt of retained UTF-8 data.

@@ -103,6 +103,7 @@ pub fn pre_action_source(
         || e["provenance"]["record"] != format!("object:{digest}")
         || result["evaluation"] != computed_ref
         || e["reference"] != computed_ref
+        || result.get("route_responses") != supplied.get("route_responses")
         || result["result"] != serde_json::to_value(&computed)?
         || e["outputs"] != serde_json::to_value(computed.inclinations())?
     {
@@ -259,6 +260,9 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         }).collect::<Vec<_>>();
         report["received_pause"] = json!({"decision":source,"reason":frame["reason"],
             "alternatives":frame["alternatives"],"appraisal":appraisal,"different_from_baseline":differences});
+        if let Some(routes) = frame.get("route_responses") {
+            report["received_pause"]["route_responses"] = routes.clone();
+        }
         if let Some(events) = frame["evidence_then"].as_array() {
             returns::attach(db, &mut report["received_pause"], &appraisal, events);
         }
@@ -272,7 +276,8 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     if next["appraisal"]["kind"] == "before_action" {
         let appraisal = serde_json::from_value(next["appraisal"]["appraisal"].clone())?;
         let selection: Vec<_> = serde_json::from_value(next["references"].clone())?;
-        let grounds = super::development::deliberation::evidence(db, &accepted.snapshot, &appraisal, &selection)?;
+        let alternatives: Vec<super::protocol::Alternative> = serde_json::from_value(next["appraisal"]["alternatives"].clone())?;
+        let grounds = super::development::deliberation::comparison(db, &accepted.snapshot, &appraisal, &alternatives, &selection)?.grounds;
         report["requested_pause"] = json!({"reason":next["appraisal"]["reason"],
             "alternatives":next["appraisal"]["alternatives"],"appraisal":appraisal});
         returns::attach(db, &mut report["requested_pause"], &appraisal, &grounds.events);
