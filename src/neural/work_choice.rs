@@ -1,5 +1,5 @@
-//! A wait on unfinished work is a choice about the goal, not just its latest
-//! tactic. Record that choice on the original response, before any effects.
+//! Optional account of the owner's independent work. Validate a stated choice
+//! before effects; a reasoned wait does not require a second decision procedure.
 use super::{
     context::{self, Snapshot},
     development, failure, human_requests,
@@ -7,63 +7,34 @@ use super::{
     Result,
 };
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::Value;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Rule {
-    Required,
-    IfJudgingWorkUnfinished,
+pub(super) fn available(data: &Value) -> bool {
+    let part = &data["participation"];
+    data["identity"]["active_model"].is_string()
+        && data["context_recovery"].is_null()
+        && data["work"]["record"]["kind"] == "task"
+        && data["work"]["record"]["phase"] == "open"
+        && part["accepted"] == true && part["declined"] == false
+        && part["departure"].is_null() && part["closed_by_activity"].is_null()
+        && matches!(part["continuation"]["kind"].as_str(), Some("ready" | "wait"))
 }
 
-impl Rule {
-    pub(super) fn for_input(data: &Value) -> Option<Self> {
-        let part = &data["participation"];
-        if !data["identity"]["active_model"].is_string()
-            || !data["context_recovery"].is_null()
-            || data["work"]["record"]["kind"] != "task"
-            || data["work"]["record"]["phase"] != "open"
-            || part["accepted"] != true
-            || part["declined"] != false
-            || !part["departure"].is_null()
-            || !part["closed_by_activity"].is_null()
-            || !matches!(
-                part["continuation"]["kind"].as_str(),
-                Some("ready" | "wait")
-            )
-        {
-            return None;
-        }
-        Some(
-            if data["decision_continuity"]["unfinished_choice"].is_object() {
-                Self::Required
-            } else {
-                // A persona can discover a blocker on its *first* ordinary turn.
-                Self::IfJudgingWorkUnfinished
-            },
-        )
-    }
+// A response recovered after interruption belongs to its frozen input. Earlier
+// inputs with a mandatory field are not retroactively made optional.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Offered { Optional, Required, IfJudgingWorkUnfinished }
 
-    pub(super) fn schema(self) -> Value {
-        let mut when = json!({"continuation":{"properties":{"kind":{"const":"wait"}}}});
-        if let Self::IfJudgingWorkUnfinished = self {
-            when["work"] = json!({"anyOf":[
-                {"properties":{"status":{"enum":["ongoing","partial","blocked"]}}},
-                {"properties":{"remaining":{"minItems":1}}}
-            ]});
-        }
-        json!({"if":{"properties":when},"then":{"required":["work_choice"],"properties":{"work_choice":{"type":"object"}}}})
-    }
-
+impl Offered {
     fn needs_choice(self, decision: &DecisionV4) -> bool {
-        matches!(decision.continuation, Continuation::Wait { .. })
-            && (matches!(self, Self::Required)
-                || !decision.work.remaining.is_empty()
-                || matches!(
-                    decision.work.status,
-                    Judgment::Ongoing | Judgment::Partial | Judgment::Blocked
-                ))
+        matches!(decision.continuation, Continuation::Wait { .. }) && match self {
+            Self::Optional => false,
+            Self::Required => true,
+            Self::IfJudgingWorkUnfinished => !decision.work.remaining.is_empty()
+                || matches!(decision.work.status, Judgment::Ongoing | Judgment::Partial | Judgment::Blocked),
+        }
     }
 }
 
@@ -141,7 +112,7 @@ pub(super) fn validate(db: &Connection, s: &Snapshot, decision: &DecisionV4) -> 
             ))
         };
     };
-    let rule: Rule = serde_json::from_value(offered.clone())?;
+    let rule: Offered = serde_json::from_value(offered.clone())?;
     let Some(choice) = &decision.work_choice else {
         return if rule.needs_choice(decision) {
             Err(failure("For this unfinished wait, give work_choice {open_result, basis, independent}. Separate the pending result from any avenue you could investigate without it. Defer a named route with a reason, or give none_identified and why; waiting is valid."))

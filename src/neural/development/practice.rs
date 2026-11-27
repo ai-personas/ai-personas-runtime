@@ -100,7 +100,7 @@ pub(in crate::neural) fn scope(data: &Value) -> Option<Value> {
             }
         }
     }
-    (!outcomes.is_empty()).then(||json!({"outcomes":outcomes,"choice":"Choose behavior independently of persona_maintenance: local if this stays here, undecided if you reserve judgment, next_time with your own scoped experiment, or practice in an actual action now. No numeric change is required or rewarded. A next_time intention is not an application."}))
+    (!outcomes.is_empty()).then(||json!({"outcomes":outcomes}))
 }
 
 pub(in crate::neural) fn receipt<'a>(s: &'a Snapshot, reference: &str) -> Option<&'a Value> {
@@ -133,8 +133,10 @@ pub(in crate::neural) fn consider(
         Some(AppraisalChoice::BeforeAction { .. })
     );
     let Some(choice) = &d.behavior else {
+        // Older requests explicitly asked for this additional scope judgment.
+        // A newly observed return is evidence, not a command to generalize it.
         if s.development_version >= 9
-            && s.data["development"]["behavior_after_result"].is_object()
+            && s.data["development"]["behavior_after_result"]["choice"].is_string()
             && !orient
         {
             return Err(failure("The consequence of an actual choice is on your desk. Separately from any numerical change, choose behavior: {kind:local,reason}, {kind:undecided,reason}, {kind:next_time,plan} or {kind:practice,plan,action}. No duty to generalize or edit."));

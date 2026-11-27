@@ -1,5 +1,5 @@
-//! A character-grounded choice of approach on unfinished work, before entering
-//! a wait as well as when reconsidering one. Never a scheduler signal.
+//! Addressed work history for the owner's unfinished choice, whether ready
+//! or reconsidering a wait. Never a trait filter or a scheduler signal.
 use super::Snapshot;
 use crate::neural::{
     experience,
@@ -7,7 +7,7 @@ use crate::neural::{
     Result,
 };
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Result<Option<Value>> {
     let unfinished = part.last_judgment.as_ref().is_some_and(|j| {
@@ -52,38 +52,9 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
         }
     }
 
-    let contextual = &data["last_contextual_evaluation"];
-    let (basis, evaluation) = if contextual["outputs"].is_object() {
-        (if contextual["shared_input"] == "all_unknown" { "baseline" } else { "contextual" }, contextual)
-    } else {
-        ("baseline", &data["baseline_character"])
-    };
-    // Show paths of *this* active package, not an OCEAN lookup table or a
-    // threshold that makes every persona persistent. Unknown is not low.
-    let mut inputs = Map::new();
-    for (axis, paths) in data["identity"]["appraisal_structure"]["input_to_outputs"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        if paths
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|p| p == "exploration" || p == "persistence" || p == "initiative")
-        {
-            inputs.insert(
-                axis.clone(),
-                evaluation["appraisal"]["features"][axis]["value"].clone(),
-            );
-        }
-    }
-    Ok(Some(json!({
-        "from_continuation":from, "basis":basis, "evaluation":evaluation["reference"],
-        "exploration":evaluation["outputs"]["exploration"], "persistence":evaluation["outputs"]["persistence"], "initiative":evaluation["outputs"]["initiative"],
-        "connected_inputs_null_if_unknown":inputs, "earlier_operator_messages":messages,
-        "scope":"Use your own inclinations when GENERATING options, not only after deciding what is feasible. What did the last result rule out, specifically? Distinguish repeating that tactic, trying a materially different approach with a checkable result, and waiting for an actual dependency. Look back at the original need and addressed directions for a lead your last attempt did not test. If one is worth pursuing, take a concrete step yourself. If the comparison turns on the route, before_action can calculate your model on each option separately. You can decline a route or wait; don't invent busywork, evidence, authority or a promise from a peer. Earlier messages are history, not fresh arrivals."
-    })))
+    // This is work history. The owner’s complete numerical evaluation has its
+    // own place in the input; don't select traits or prescribe a method here.
+    Ok(Some(json!({"from_continuation":from, "earlier_operator_messages":messages})))
 }
 
 fn addressed(record: &Value, actor: &str, work: &str, reference: &str) -> bool {

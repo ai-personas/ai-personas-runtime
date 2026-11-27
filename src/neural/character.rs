@@ -303,6 +303,18 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
         || audit["prompt_sha256"] != crate::store::sha256_bytes(prompt.as_bytes()) {
         return Err(failure("Completed provider call does not match its retained input"));
     }
+    if snapshot.development_version >= 13 {
+        if let Some(model) = &snapshot.model {
+            let data = &snapshot.data;
+            let source = if data["last_contextual_evaluation"]["outputs"].is_object() {
+                "last_contextual_evaluation"
+            } else { "baseline_character" };
+            if data["identity"]["inclinations_from"] != source || data[source]["model"] != model.as_str()
+                || !data[source]["outputs"].is_object() {
+                return Err(failure("Current inclination source differs from the supplied model evaluation"));
+            }
+        }
+    }
     let images: Vec<_> = context::image_inputs(db, snapshot)?.iter().map(crate::provider::ImageInput::audit).collect();
     let supplied = audit.get("image_inputs").cloned().unwrap_or_else(|| json!([]));
     if supplied != json!(images) {

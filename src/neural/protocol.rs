@@ -14,11 +14,11 @@ pub struct DecisionV4 {
     /// Copy the current snapshot's top-level invocation, never an older event id.
     pub invocation: String,
     pub work: WorkJudgment,
-    /// For work_choice_on_wait, distinguish the open result from independent work in this same decision. Not a second appraisal or a wake condition.
+    /// Optional when offered: your disposition of independent work. Neither an appraisal nor a wake condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_choice: Option<WorkChoice>,
     pub persona_maintenance: PersonalMaintenance,
-    /// Independent of numerical maintenance. When development.behavior_after_result is present, choose local, undecided, next_time or practice. A before_action pause can leave this for the actual choice.
+    /// Optional account of what this experience means for later behavior, independent of the required numerical maintenance decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<super::development::practice::Choice>,
     /// For every active-character decision, list the exact observed experiences
@@ -45,7 +45,7 @@ pub struct DecisionV4 {
 
 /// An initial character has no earlier experience or active appraisal. Once
 /// active, publish the same field obligations that adoption actually checks.
-pub(super) fn decision_schema(active: bool, wait_rule: Option<super::work_choice::Rule>) -> super::Result<Value> {
+pub(super) fn decision_schema(active: bool, work_choice_available: bool) -> super::Result<Value> {
     let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
     if active {
         schema["required"]
@@ -62,8 +62,8 @@ pub(super) fn decision_schema(active: bool, wait_rule: Option<super::work_choice
             "required":["appraisal"],"properties":{"appraisal":{"type":"object"}}
         }}});
     }
-    if let Some(rule) = wait_rule {
-        schema["allOf"] = json!([rule.schema(), {
+    if work_choice_available {
+        schema["allOf"] = json!([{
             "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
                 "independent":{"properties":{"kind":{"const":"pursue"}}}
             }}}},
@@ -108,7 +108,7 @@ pub struct WorkChoice {
     pub open_result: String,
     /// An exact observation in this input (e.g. new_events[].experience, a shown outcome, or work.reference for the mandate). A link inside a note isn't a read.
     pub basis: String,
-    /// Looking beyond the last tactic, what work do you choose about the open result that need not await that dependency?
+    /// Your own choice about independent work on that result.
     pub independent: IndependentWork,
 }
 
