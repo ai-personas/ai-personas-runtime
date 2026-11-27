@@ -137,7 +137,7 @@ pub(super) fn select_appraisal(
             let receipt: String = db.query_row("SELECT receipt FROM invocations WHERE id=?1", [&snapshot.invocation], |r| r.get(0))?;
             verify_input(db, snapshot, &snapshot.invocation, &store::object(db, &receipt)?)?;
             let options = super::development::deliberation::comparison(db, snapshot, appraisal, alternatives, &decision.next_context.references)?;
-            let mut result=super::operations::evaluate_appraisal(db,snapshot,persona,part,appraisal)?;
+            let mut result=super::operations::record_appraisal(db,persona,part,appraisal)?;
             if !options.routes.is_empty() { result["route_responses"] = json!(options.routes); }
             route_dependencies = options.dependencies;
             let digest=store::put(db,&result)?;
@@ -160,6 +160,9 @@ pub(super) fn select_appraisal(
             reason.clone()
         }
         Some(AppraisalChoice::Reuse { evaluation, reason }) => {
+            if snapshot.data["last_contextual_evaluation"]["shared_input"] == "all_unknown" {
+                return Err(failure("Route responses apply to one choice. Use baseline or appraise current facts rather than reusing an all-unknown common input."));
+            }
             if reason.trim().is_empty()
                 || evaluated
                 || !matches!(decision.next_model, NextModel::Preserve)
@@ -280,6 +283,9 @@ pub(super) fn contextual(
         stale.dedup();
         view = json!({"reference":selected.evaluation,"changed_dependencies":stale,
             "status":"refresh_appraisal","outputs_supplied":false});
+    }
+    if appraisal.features.is_empty() && view["outputs"].is_object() {
+        view["shared_input"] = json!("all_unknown");
     }
     if let Some(report) = review {
         view["reconsideration"] = report;

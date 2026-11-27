@@ -431,6 +431,14 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
                     ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());
                 }
             }
+            if frame["shared_input"] == "all_unknown" { ui.small("No feature was scored for all options. The shared result is the unknown-input baseline."); }
+            for report in frame["peer_reports_then"].as_array().into_iter().flatten() {
+                let source = &report["publication"];
+                ui.collapsing(format!("Desk report · {} · #{}", s(source,"author"), source["event"]), |ui| {
+                    ui.label(s(&report["record"], "text"));
+                    ui.small("What the peer reported, not an independent read of any linked source.");
+                });
+            }
             for route in frame["route_responses"].as_array().into_iter().flatten() {
                 ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
                     ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");

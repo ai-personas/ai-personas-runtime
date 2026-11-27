@@ -19,6 +19,7 @@ mod text;
 pub(in crate::neural) struct Grounds {
     pub(in crate::neural) events: Vec<Value>,
     work_views: Vec<Value>,
+    pub(in crate::neural) peer_reports: Vec<Value>,
     pub(in crate::neural) text: Vec<text::TextRange>,
     pub(in crate::neural) images: Vec<images::Selection>,
 }
@@ -37,7 +38,7 @@ pub(in crate::neural) fn comparison(
     db: &Connection, s: &Snapshot, common: &Appraisal, alternatives: &[Alternative], next: &[ContextResource],
 ) -> Result<Comparison> {
     let mut names = BTreeSet::new();
-    if alternatives.len() < 2 || alternatives.iter().any(|a| {
+    if (s.development_version < 11 && alternatives.len() != 2) || alternatives.len() < 2 || alternatives.iter().any(|a| {
         let name = a.action().trim(); name.is_empty() || !names.insert(name)
     }) {
         return Err(failure("Describe at least two distinct, nonblank alternatives before acting"));
@@ -68,6 +69,13 @@ pub(in crate::neural) fn comparison(
         routes.push(json!({"option":index+1,"action":option.action(),"appraisal":appraisal,"inclinations":result.inclinations()}));
         appraisals.push(appraisal);
     }
+    // The routes may have known features even when no feature is common to
+    // all of them. Do not require an invented global value to get their outputs.
+    if !routes.is_empty() && common.features.is_empty() {
+        crate::neural::operations::check_appraisal(db, common)?;
+    } else {
+        crate::neural::operations::check_appraisal_input(db, s, common)?;
+    }
     let grounds = evidence(db, s, &appraisals, next)?;
     Ok(Comparison { grounds, routes, dependencies: dependencies.into_iter().collect() })
 }
@@ -76,6 +84,7 @@ fn evidence(db: &Connection, s: &Snapshot, appraisals: &[&Appraisal], next: &[Co
     let mut out = Grounds {
         events: Vec::new(),
         work_views: Vec::new(),
+        peer_reports: Vec::new(),
         text: Vec::new(),
         images: Vec::new(),
     };
@@ -102,7 +111,18 @@ fn evidence(db: &Connection, s: &Snapshot, appraisals: &[&Appraisal], next: &[Co
             if let Some(image) = images::reselected(db, s, next, r)? {
                 out.images.push(image);
             } else {
-                out.text.extend(text::reselected(&s.data, next, r)?);
+                match text::reselected(&s.data, next, r) {
+                    Ok(ranges) => out.text.extend(ranges),
+                    Err(err) => {
+                        // A report printed in full in the frozen roster is
+                        // not a referenced file. Preserve its actual author,
+                        // edition and bytes, not its links or a peer's inbox.
+                        let report = crate::neural::context::roster::shown(db, s, r)
+                            .filter(|_| s.development_version >= 11 && s.data["context_recovery"].is_null());
+                        let Some((publication, record)) = report else { return Err(err) };
+                        out.peer_reports.push(json!({"reference":r,"publication":publication,"record":record}));
+                    }
+                }
             }
             continue;
         }
@@ -157,10 +177,14 @@ pub(in crate::neural) fn carry(
     let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":choice["reason"],"alternatives":labels,"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
     if !routes.is_empty() {
         frame["route_responses"] = json!(routes);
+        if a.features.is_empty() { frame["shared_input"] = json!("all_unknown"); }
         frame["route_scope"] = json!("Conditional inclinations of your same active model on your appraisal of each named option. They are not success probabilities, chosen actions or a reason to transfer one option's feasibility to the whole task. Unscoped options have no separate calculation.");
     }
     if !grounds.work_views.is_empty() {
         frame["work_views_then"] = json!(grounds.work_views);
+    }
+    if !grounds.peer_reports.is_empty() {
+        frame["peer_reports_then"] = json!(grounds.peer_reports);
     }
     if !grounds.text.is_empty() {
         text::verify_next(data, &grounds.text)?;

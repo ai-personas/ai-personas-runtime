@@ -260,8 +260,8 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         }).collect::<Vec<_>>();
         report["received_pause"] = json!({"decision":source,"reason":frame["reason"],
             "alternatives":frame["alternatives"],"appraisal":appraisal,"different_from_baseline":differences});
-        if let Some(routes) = frame.get("route_responses") {
-            report["received_pause"]["route_responses"] = routes.clone();
+        for field in ["route_responses", "shared_input", "peer_reports_then"] {
+            if let Some(value) = frame.get(field) { report["received_pause"][field] = value.clone(); }
         }
         if let Some(events) = frame["evidence_then"].as_array() {
             returns::attach(db, &mut report["received_pause"], &appraisal, events);
@@ -280,6 +280,7 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
         let grounds = super::development::deliberation::comparison(db, &accepted.snapshot, &appraisal, &alternatives, &selection)?.grounds;
         report["requested_pause"] = json!({"reason":next["appraisal"]["reason"],
             "alternatives":next["appraisal"]["alternatives"],"appraisal":appraisal});
+        if !grounds.peer_reports.is_empty() { report["requested_pause"]["peer_reports_then"] = json!(grounds.peer_reports); }
         returns::attach(db, &mut report["requested_pause"], &appraisal, &grounds.events);
         if !grounds.images.is_empty() {
             report["images_selected_for_next_choice"] = serde_json::to_value(grounds.images)?;

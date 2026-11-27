@@ -82,6 +82,12 @@ pub(super) fn evaluate_appraisal(
     appraisal: &Appraisal,
 ) -> Result<Value> {
     check_appraisal_input(db, snapshot, appraisal)?;
+    record_appraisal(db, persona, part, appraisal)
+}
+
+/// Record only the chosen common appraisal. Call after validating an ordinary
+/// evaluation or a full before-action comparison, never for a hypothetical route.
+pub(super) fn record_appraisal(db: &Connection, persona: &Persona, part: &mut Participation, appraisal: &Appraisal) -> Result<Value> {
     let evaluation = context::model(db, persona)?
         .evaluate(&FeatureContract::standard(), appraisal)
         .map_err(failure)?;

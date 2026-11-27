@@ -63,7 +63,7 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
 
     let contextual = &data["last_contextual_evaluation"];
     let (basis, evaluation) = if contextual["outputs"].is_object() {
-        ("contextual", contextual)
+        (if contextual["shared_input"] == "all_unknown" { "baseline" } else { "contextual" }, contextual)
     } else {
         ("baseline", &data["baseline_character"])
     };
