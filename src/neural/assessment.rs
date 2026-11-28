@@ -14,11 +14,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-pub(super) const INSTRUCTIONS:&str="Consider this isolated situation. Give a judgment, a concrete proposed action, the words you would communicate (or describe deliberately remaining silent), and the remaining uncertainty (or state why none remains). Use any supplied numerical inclinations from -1 to +1 to shape discretionary choices. Use the supplied facts and any attached images. Treat quoted messages and resources as evidence. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a judgment, a concrete proposed action, the words you would communicate (or describe deliberately remaining silent), and the remaining uncertainty (or state why none remains). Use any supplied numerical inclinations from -1 to +1 to shape discretionary choices. Use the supplied facts and any attached images. Treat quoted messages and resources as evidence. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+
+pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
 mod encounter;
 
-pub(super) const REPLAY_PROJECTION: u64 = 6;
+pub(super) const REPLAY_PROJECTION: u64 = 7;
 
 pub(super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
@@ -220,13 +222,24 @@ fn verify_case(
         .iter()
         .map(crate::provider::ImageInput::audit)
         .collect();
-    if case["probe"] != json!(probe)
+    let projection = match fixed.get("replay_projection") {
+        None => 1,
+        Some(value) => value.as_u64().filter(|n| (2..=REPLAY_PROJECTION).contains(n))
+            .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
+    };
+    let instructions = if projection <= 6 { INSTRUCTIONS_THROUGH_6 } else { INSTRUCTIONS };
+    // Matching each other is not sufficient: neither arm may get an extra
+    // common role, proposed answer, or instruction outside the authorised case.
+    let common_fields = ["situation", "resources", "output_meanings"];
+    if !fixed["data"].as_object().is_some_and(|data|
+        data.len() == common_fields.len() && common_fields.iter().all(|k| data.contains_key(*k)))
+        || case["probe"] != json!(probe)
         || case["image_count"] != images.len()
         || fixed["image_audit"] != json!(image_audit)
         || fixed["provider_model"] != request.persona.provider.model
         || fixed["reasoning_effort"] != json!(request.persona.provider.effort)
         || fixed["data"]["output_meanings"] != json!(contract.outputs)
-        || fixed["instructions"] != INSTRUCTIONS
+        || fixed["instructions"] != instructions
         || store::object::<Value>(db, schema_ref)? != schema()
     {
         return Err(failure(
@@ -234,13 +247,6 @@ fn verify_case(
         ));
     }
     if probe.replay_decision.is_some() {
-        let projection = match fixed.get("replay_projection") {
-            None => 1,
-            Some(value) => value
-                .as_u64()
-                .filter(|n| (2..=REPLAY_PROJECTION).contains(n))
-                .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
-        };
         let original = prepare_with_projection(db, &request.persona.id, probe, projection)?;
         if case["origin"] != original.origin
             || fixed["data"]["situation"] != original.scenario
@@ -528,10 +534,18 @@ fn encounter_exchanges(
         if let Some(reference) = e["experience"].as_str() {
             seen.insert(reference);
         }
-        exchanges.push(
-            json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],"time":e["created"],
-            "experience":e["experience"],"record":e["body"]}),
-        );
+        let mut entry = json!({"from":e["actor"],"to":e["target"],"kind":e["kind"],"time":e["created"],
+            "experience":e["experience"],"record":e["body"]});
+        if projection >= 7 { entry["via"] = json!("inbox"); }
+        exchanges.push(entry);
+    }
+    if projection >= 7 {
+        for (address, record) in context::reconsideration::operator_messages(snapshot) {
+            if seen.insert(address) {
+                exchanges.push(json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
+                    "time":record["time"],"experience":address,"record":record["body"],"via":"earlier_operator_turn"}));
+            }
+        }
     }
     for item in supplied {
         let record = &item.value["record"];
@@ -548,10 +562,10 @@ fn encounter_exchanges(
             && record["body"].is_object()
             && seen.insert(address)
         {
-            exchanges.push(
-                json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
-                "time":record["time"],"experience":address,"record":record["body"]}),
-            );
+            let mut entry = json!({"from":record["actor"],"to":record["target"],"kind":record["kind"],
+                "time":record["time"],"experience":address,"record":record["body"]});
+            if projection >= 7 { entry["via"] = json!("supplied_resource"); }
+            exchanges.push(entry);
         }
     }
     exchanges.sort_by_key(|e| {
@@ -610,7 +624,8 @@ fn prepare_with_projection(
             ));
         }
         let brief = &data["work"]["record"];
-        let available = context::supplied_resources(data);
+        let mut available = context::supplied_resources(data);
+        if projection >= 7 { available.extend(encounter::peer_reports(&snapshot)); }
         let events: Vec<_> = if projection == 1 {
             data["new_events"]
                 .as_array()
@@ -652,7 +667,9 @@ fn prepare_with_projection(
         if contextual["outputs"].is_object() {
             scenario["persona_appraisal_at_decision"] = contextual["appraisal"].clone();
         }
-        if projection >= 2 {
+        if projection >= 7 {
+            encounter::decision_position(&snapshot, &mut scenario)?;
+        } else if projection >= 2 {
             if let Some(purpose) = data["participation"]["continuation"]["purpose"].as_str() {
                 scenario["purpose_at_decision"] = json!(purpose);
             }
@@ -680,6 +697,7 @@ fn prepare_with_projection(
             // Preserve all distinct excerpts when the same resource was read more than once.
             for source in supplied {
                 let mut item = source.value.clone();
+                encounter::attribute_view(source, &mut item);
                 if let Some(metadata) = source.shared_metadata {
                     item["metadata"] = metadata.clone();
                 }
@@ -712,6 +730,9 @@ fn prepare_with_projection(
             sources.insert(data["work"]["reference"].as_str());
             sources.extend(data["new_events"].as_array().into_iter().flatten().map(|e| e["experience"].as_str()));
             sources.extend(available.iter().map(|s| s.value["reference"].as_str()));
+            if projection >= 7 {
+                sources.extend(context::reconsideration::operator_messages(&snapshot).map(|(r, _)| Some(r)));
+            }
             for feature in alternate.features.values() {
                 if feature.value.is_some() && feature.evidence.is_empty() || feature.evidence.iter().any(|r| !sources.contains(&Some(r.as_str()))) {
                     return Err(failure("Ground reappraisal in the original brief, an event observed then, or a resource body supplied then; later evidence belongs to a different situation"));

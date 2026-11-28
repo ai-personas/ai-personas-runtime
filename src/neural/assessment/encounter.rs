@@ -1,7 +1,95 @@
 //! Project information *in the recorded input*, not today's files, process logs,
 //! appraisal hypothesis, candidate, original response or subsequent observations.
-use crate::neural::context::{Snapshot, SuppliedResource};
+use crate::neural::{
+    context::{Snapshot, SuppliedResource},
+    failure, protocol::PendingResume, Result,
+};
 use serde_json::{json, Value};
+
+/// The state on entry is not the decision that followed. A resume is addressed
+/// permission for a choice, not a new brief, a matched wait signal, or a peer's
+/// private instruction. Only project what was in the authenticated input.
+pub(super) fn decision_position(snapshot: &Snapshot, scenario: &mut Value) -> Result<()> {
+    let data = &snapshot.data;
+    let part = &data["participation"];
+    // In particular, being invited and already having agreed to a contribution
+    // are different occasions. A peer's visible commitment is not an assignment.
+    let membership = |actor: &str, view: &Value| {
+        let mut entry = json!({"persona":actor});
+        for key in ["accepted", "declined", "departure", "closed_by_activity", "commitment"] {
+            if let Some(value) = view.get(key) { entry[key] = value.clone(); }
+        }
+        entry
+    };
+    let mut members = Vec::new();
+    if part["accepted"].is_boolean() { members.push(membership(&snapshot.actor, part)); }
+    for peer in data["participants"].as_array().into_iter().flatten() {
+        if let Some(other) = peer["persona"].as_str().filter(|id| *id != snapshot.actor) {
+            members.push(membership(other, peer));
+        }
+    }
+    if !members.is_empty() { scenario["participants_at_decision"] = json!(members); }
+    if let Some(previous) = part.get("continuation").filter(|p| p.is_object()) {
+        scenario["prior_continuation"] = previous.clone();
+    }
+    if let Some(pending) = part.get("pending_resume").filter(|p| !p.is_null()) {
+        let request: PendingResume = serde_json::from_value(pending.clone())?;
+        let mut notices = data["new_events"].as_array().into_iter().flatten()
+            .filter(|e| e["experience"] == request.event);
+        let e = notices.next().ok_or_else(|| failure("Resume request absent from the frozen inbox"))?;
+        if notices.next().is_some()
+            || e["kind"] != "explicit_resume"
+            || !e["invocation"].is_null()
+            || e["target"] != snapshot.actor
+            || e["actor"] != request.requested_by
+            || !e["body"]["reason"].is_string()
+        {
+            return Err(failure("Resume notice differs from this participant's frozen permission"));
+        }
+        scenario["permission_to_decide_again"] = json!({
+            "experience":e["experience"], "from":e["actor"], "to":e["target"],
+            "time":e["created"], "record":e["body"]
+        });
+    }
+    // A register edition or a peer settling can matter even with no new
+    // message. Do not resolve an address to today's status or a report body.
+    for field in ["open_human_requests", "followed_peer_choices"] {
+        if let Some(value) = data.get(field) { scenario[field] = value.clone(); }
+    }
+    for field in ["followed_editions", "unchanged_followed", "followed_comparison_unavailable_count", "status_unavailable_count"] {
+        if let Some(value) = data["outside_steps"].get(field) {
+            scenario["outside_step_status"][field] = value.clone();
+        }
+    }
+    Ok(())
+}
+
+const PEER_REPORT: &str = "peer_report_to_user";
+
+/// Select just the attributed envelope from the authenticated frozen input.
+/// Unlike opening a raw object, this grants no access to the sender's history,
+/// reply parent or attachments; it does not even look them up.
+pub(super) fn peer_reports(snapshot: &Snapshot) -> impl Iterator<Item = SuppliedResource<'_>> {
+    snapshot.data["participants"].as_array().into_iter().flatten().filter_map(|participant| {
+        let note = &participant["latest_user_communication"];
+        let author = participant["persona"].as_str()?;
+        let seq = note["event"].as_i64()?;
+        (author != snapshot.actor && note["author"] == author
+            && seq > 0 && seq <= snapshot.observation_through.unwrap_or(snapshot.cursor)
+            && matches!(note["kind"].as_str(), Some("reply" | "message"))
+            && note["reference"].as_str()?.starts_with("object:")
+            && note["record"]["text"].is_string() && note["body_not_supplied"] != true)
+            .then_some(SuppliedResource { via: PEER_REPORT, value: note, shared_metadata: None })
+    })
+}
+
+pub(super) fn attribute_view(item: &SuppliedResource<'_>, view: &mut Value) {
+    if item.via == PEER_REPORT {
+        view["via"] = json!(PEER_REPORT);
+        view["from"] = item.value["author"].clone();
+        view["to"] = json!("user");
+    }
+}
 
 /// An observed exit and its streams can be the evidence on which the historical
 /// choice turned. Preserve an excerpt as an excerpt. In particular, never open a
@@ -175,6 +263,7 @@ pub(super) fn resource_choices(supplied: &[SuppliedResource<'_>]) -> Vec<Value> 
     for item in supplied {
         let body = item.value;
         let mut choice = json!({"reference":body["reference"],"via":item.via});
+        attribute_view(item, &mut choice);
         for field in ["range", "bytes", "mime", "image_blob"] {
             if let Some(value) = body.get(field) {
                 choice[field] = value.clone();

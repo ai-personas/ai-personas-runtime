@@ -57,9 +57,8 @@ pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Resu
     Ok(Some(json!({"from_continuation":from, "earlier_operator_messages":messages})))
 }
 
-fn addressed(record: &Value, actor: &str, work: &str, reference: &str) -> bool {
-    record["reference"] == reference
-        && record["kind"] == "user_message"
+fn addressed(record: &Value, actor: &str, work: &str) -> bool {
+    record["kind"] == "user_message"
         && record["work"] == work
         && (record["target"] == actor || record["target"] == "*")
         && record["invocation"].is_null()
@@ -69,14 +68,15 @@ fn addressed(record: &Value, actor: &str, work: &str, reference: &str) -> bool {
 
 /// A resupplied envelope, not a fresh inbox event or a read of any attached
 /// document. A mere reply address is deliberately insufficient here.
-pub(in crate::neural) fn operator_observation<'a>(s: &'a Snapshot, r: &str) -> Option<&'a Value> {
-    if !s.data["context_recovery"].is_null() {
-        return None;
-    }
+pub(in crate::neural) fn operator_messages(s: &Snapshot) -> impl Iterator<Item = (&str, &Value)> {
     let continuity = &s.data["decision_continuity"];
     // Historical receipts bind the old wait-only frame under its original name.
-    let frame = continuity.get("unfinished_choice").or_else(|| continuity.get("reconsider_wait"))?;
-    frame["earlier_operator_messages"].as_array()?
-        .iter()
-        .find(|record| addressed(record, &s.actor, &s.work, r))
+    continuity.get("unfinished_choice").or_else(|| continuity.get("reconsider_wait"))
+        .and_then(|frame| frame["earlier_operator_messages"].as_array()).into_iter().flatten()
+        .filter(move |record| s.data["context_recovery"].is_null() && addressed(record, &s.actor, &s.work))
+        .filter_map(|record| Some((record["reference"].as_str()?, record)))
+}
+
+pub(in crate::neural) fn operator_observation<'a>(s: &'a Snapshot, r: &str) -> Option<&'a Value> {
+    operator_messages(s).find_map(|(address, record)| (address == r).then_some(record))
 }

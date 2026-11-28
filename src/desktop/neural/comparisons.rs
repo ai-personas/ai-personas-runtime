@@ -111,7 +111,10 @@ impl Encounter {
                             if count > 0 { ui.strong("Available to select, not added as resources"); }
                             for r in report["available_resources"].as_array().into_iter().flatten() {
                                 let range = r.get("range").map(|v| format!(" · bytes {v}")).unwrap_or_default();
-                                ui.add(egui::Label::new(format!("{} · {}{range}", s(r, "via"), s(r, "reference"))).wrap());
+                                let origin = if r["via"] == "peer_report_to_user" {
+                                    format!("{}’s report to the user", s(r, "from"))
+                                } else { s(r, "via").to_owned() };
+                                ui.add(egui::Label::new(format!("{origin} · {}{range}", s(r, "reference"))).wrap());
                             }
                             record_link(ui, "Inspect original input outside preview ↗", report["origin"]["original_input"].as_str(), &mut inspect);
                         });
@@ -210,6 +213,26 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
             amendment["time"].as_i64(),
         );
     }
+    let prior = &scenario["prior_continuation"];
+    attributed_text(ui, format!("Before this decision · {}", title(s(prior, "kind"))),
+        prior["reason"].as_str().or(prior["purpose"].as_str()), None);
+    let resume = &scenario["permission_to_decide_again"];
+    if let Some(reason) = resume["record"]["reason"].as_str() {
+        attributed_text(ui, format!("Permission to decide again · {} → {}", s(resume,"from"), s(resume,"to")),
+            Some(reason), resume["time"].as_i64());
+        record_link(ui, "Open resume request ↗", resume["experience"].as_str(), inspect);
+    }
+    let details = |ui: &mut Ui, label: &str, value: &Value| {
+        ui.collapsing(label, |ui| { ui.monospace(serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())); });
+    };
+    for (name, label) in [("participants_at_decision", "Participants and recorded commitments"),
+        ("open_human_requests", "Owner’s open outside steps"), ("outside_step_status", "Outside-step register observations"),
+        ("followed_peer_choices", "Observed peer choices")] {
+        if let Some(value) = scenario.get(name) {
+            details(ui, label, value);
+        }
+    }
+    if prior["kind"] == "wait" { details(ui, "Recorded wait conditions", prior); }
     let previous = &scenario["previous_message_to_user"];
     attributed_text(
         ui,
@@ -224,9 +247,14 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
     {
         ui.push_id(e["experience"].as_str().unwrap_or_default(), |ui| {
             let text = exchange_text(&e["record"]).or(e["text"].as_str());
+            let source = match e["via"].as_str() {
+                Some("earlier_operator_turn") => "Earlier addressed message".to_owned(),
+                Some("supplied_resource") => format!("Previously supplied {}", title(s(e, "kind"))),
+                _ => title(s(e, "kind")),
+            };
             attributed_text(
                 ui,
-                format!("{} · {}", title(s(e, "kind")), s(e, "from")),
+                format!("{source} · {}", s(e, "from")),
                 text,
                 e["time"].as_i64(),
             );
