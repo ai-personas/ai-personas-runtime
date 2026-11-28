@@ -21,8 +21,9 @@ pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would yo
 mod arm;
 mod encounter;
 mod paused;
+mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 8;
+pub(super) const REPLAY_PROJECTION: u64 = 9;
 
 pub(super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
@@ -680,6 +681,9 @@ fn prepare_with_projection(
             if let Some(purpose) = data["participation"]["continuation"]["purpose"].as_str() {
                 scenario["purpose_at_decision"] = json!(purpose);
             }
+        }
+        if projection >= 9 {
+            if let Some(view) = questions::project(db, snapshot)? { scenario["personal_questions_then"] = view; }
         }
         if projection >= 5 {
             let results = encounter::command_results(snapshot, projection);

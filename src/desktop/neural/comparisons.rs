@@ -233,6 +233,22 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
             details(ui, label, value);
         }
     }
+    if let Some(view) = scenario.get("personal_questions_then") {
+        ui.collapsing("Owner’s questions at this choice", |ui| {
+            if let Some(n) = view["open_count"].as_u64() { ui.label(format!("{n} open at the time of the decision")); }
+            for cue in view.get("recent_personal_reminder").filter(|v| v.is_object()).into_iter()
+                .chain(view["personal_reminders"].as_array().into_iter().flatten())
+                .chain(view["revisit_cues"].as_array().into_iter().flatten()) {
+                ui.push_id(cue["reference"].as_str(), |ui| {
+                    if let Some(text) = cue["question"].as_str() { ui.strong(text); }
+                    if let Some(condition) = cue["condition"].as_str().or(cue["revisit"]["condition"].as_str()) { ui.label(condition); }
+                    details(ui, "Cue as supplied", cue);
+                });
+            }
+            if view["later_feedback"].as_array().is_some_and(|v| !v.is_empty()) { details(ui, "Feedback addresses shown then", &view["later_feedback"]); }
+            ui.weak("A reminder is not a full read, an instruction, or evidence that the person used it.");
+        });
+    }
     if let Some(pause) = scenario.get("before_action") {
         ui.strong("Alternatives the participant had already considered");
         for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate() {

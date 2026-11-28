@@ -67,7 +67,7 @@ Before running, we specified the receiving questions. Can Leo use the line to re
 
 **0/4** booking lines released Leo. For example, the temporary package under reappraisal asked, “could you stay on standby until her recording slot is confirmed?” **4/4** permit replies preserved both useful distinctions. The language about a crew deadline varied, but all four permit plans supported finding one; none established that a deadline had been agreed. Ren noted that the signing might itself establish a definite booking. Recognizing that ambiguity in a judgment did not release the backup in the proposed line.
 
-At the recorded baseline the packages produced identical inputs to the reasoning model, so the variation in wording there cannot be credited to the coefficient. Clarification alone differed under reappraisal; it did **not** change the practical decision on these samples. The planning and wording studies are independent samples, and Ren chose different retrospective appraisal values in each. They are not a controlled estimate of the effect of deleting a working note. Neither stage supplies evidence of lasting numerical benefit, nor do these results establish that the change could never help elsewhere.
+At the recorded baseline the packages produced identical inputs to the reasoning model, so the variation in wording there cannot be credited to the coefficient. Clarification alone differed under reappraisal; it did **not** change the practical decision on these samples. The planning and wording studies are independent samples, and Ren chose different retrospective appraisal values in each. They are not a controlled estimate of the effect of deleting a working note. There was also a difference between the ordinary occasions and their reconstruction: each of the four original decisions received five of Ren’s own reminders, including Ren’s question about clarification under ambiguity. None of those reminders was reproduced in the sampled arms. The pairs still show what was proposed for the shared input actually sent; they do not show what changing the coefficient would do in the presence of those reminders. A new comparison preview preserves the cues as shown, without turning their links into reads. Neither stage supplies evidence of lasting numerical benefit, nor do these results establish that the change could never help elsewhere.
 
 Assessment `assessment:assessment-034edadd27594fb58ecbf95b2f0b9157@1`: five accepted review decisions, eight isolated arms, all 13 inputs and terminal outputs checked. Usage: 114,044 input tokens (zero cached), 5,543 output. The review stopped. No new question, application, candidate, activation, outside contact or replacement sample.
 
@@ -114,8 +114,10 @@ The [Studio timeline](desktop.md#which-character-made-the-switch) reads the inpu
 | Nell through #291 | 10 | 9 | 4 | 1 | 1 |
 | Nell through #1590 (includes the first interval) | 116 | 115 | 4 | 1 | 1 |
 | Nell through #1755 | 130 | 129 | 4 | 1 | 1 |
+| Nell through #2035 | 159 | 158 | 4 | 1 | 1 |
 | Ravi through #1590 | 15 | 14 | 4 | 2 | 1 |
 | Ravi through #1755 | 26 | 25 | 4 | 2 | 1 |
+| Ravi through #2035 | 86 | 85 | 4 | 2 | 1 |
 
 The full-question inputs are included in the cue counts here. For each question, two inputs contained a selected record, one a tool result, and one a practice receipt. In the user-operated interval after #1590, Nell’s 14 additional accepted inputs each contained a revisit cue and an activity-feedback pointer. Ravi’s eleven contained a revisit cue but not that pointer. Neither received its full question again, applied it again or recorded a new finding. Those reminders are not new evidence that the practice helped.
 
