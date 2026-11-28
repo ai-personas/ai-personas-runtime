@@ -209,12 +209,10 @@ pub struct ContextChoice {
     pub references: Vec<ContextResource>,
     /// Complete selection of helpful tool schemas, not a permission list.
     pub tools: Vec<String>,
-    /// Your concise factual handoff to the next decision, replacing the previous
-    /// note. Preserve discoveries, current decisions, working tool invocations,
-    /// failed approaches, exact evidence pointers and the next concrete action
-    /// that will otherwise be forgotten. Distinguish observed from pending.
-    /// This is working context, not character or a runtime-written summary.
-    /// Empty clears the note; bootstrap notes are not carried into active work.
+    /// Your own handoff to the next decision, replacing the previous note.
+    /// What to retain is your choice; distinguish observed from pending.
+    /// No proposed action is required. Empty clears the note. This is work
+    /// context, not character; bootstrap notes are not carried into active work.
     pub working_note: String,
     /// Optional explanation of this explicit selection. Omission does not keep
     /// the previous selection or supply an inferred rationale.

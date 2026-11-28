@@ -43,6 +43,17 @@ pub fn pre_action_source(
     work: &str,
     call: &str,
 ) -> Result<Option<String>> {
+    Ok(received_pause(db, owner, work, call)?.map(|(source, _)| source))
+}
+
+/// Return the verified choice itself so a historical view cannot pair the
+/// authentic pause address with appraisals or actions from some other input.
+pub(super) fn received_pause(
+    db: &Connection,
+    owner: &str,
+    work: &str,
+    call: &str,
+) -> Result<Option<(String, super::provider_evidence::Accepted)>> {
     let accepted = super::provider_evidence::accepted(db, owner, call, true)?;
     let s = &accepted.snapshot;
     if s.work != work {
@@ -111,7 +122,7 @@ pub fn pre_action_source(
             "The recorded pause and supplied numerical result disagree",
         ));
     }
-    Ok(Some(format!("experience:{source}@1")))
+    Ok(Some((format!("experience:{source}@1"), accepted)))
 }
 
 pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Value> {

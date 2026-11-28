@@ -1,5 +1,5 @@
-//! Addressed work history for the owner's unfinished choice, whether ready
-//! or reconsidering a wait. Never a trait filter or a scheduler signal.
+//! The owner's earlier choices and addressed work history. Not current
+//! appraisal, a trait filter or a scheduler signal.
 use super::Snapshot;
 use crate::neural::{
     experience,
@@ -8,6 +8,41 @@ use crate::neural::{
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
+
+/// Only the owner's known input values, not the evidence bodies, interpretations
+/// or numerical outputs from the old request. An explicit zero is still known.
+fn known_values(appraisal: &Value) -> Value {
+    let known = appraisal["features"].as_object().into_iter().flatten().filter_map(|(id, f)| {
+        let value = f.get("value").filter(|v| v.is_number())?;
+        Some((id.clone(), value.clone()))
+    });
+    Value::Object(known.collect())
+}
+
+/// Summarize just the immediately preceding comparison, irrespective of how
+/// the owner continued. An unverifiable optional memory must neither invent a
+/// forecast nor prevent the current participant from deciding.
+pub(super) fn comparison_then(db: &Connection, owner: &str, work: &str, call: &str) -> Value {
+    let Ok(Some((source, accepted))) = crate::neural::character_paths::received_pause(db, owner, work, call)
+    else {
+        return json!({"available":false,"reason":"The earlier comparison could not be verified."});
+    };
+    let data = &accepted.snapshot.data;
+    let frame = &data["decision_continuity"]["before_action"];
+    let mut history = json!({
+        "pause": source, "alternatives": frame["alternatives"],
+        "shared_values": known_values(&data["last_contextual_evaluation"]["appraisal"]),
+        "continuation": accepted.response["continuation"]["kind"],
+        "scope": "Options you considered then, not a limit on your choices now. Values are your earlier appraisals, not current facts, inclinations or a ranking. Omitted inputs were unknown. Each route refers to its numbered alternative (starting at 1)."
+    });
+    if let Some(routes) = frame["route_responses"].as_array() {
+        let values: Vec<_> = routes.iter().map(|r| {
+            json!({"option": r["option"], "values": known_values(&r["appraisal"])})
+        }).collect();
+        history["route_values"] = Value::Array(values);
+    }
+    history
+}
 
 pub(super) fn frame(db: &Connection, part: &Participation, data: &Value) -> Result<Option<Value>> {
     let unfinished = part.last_judgment.as_ref().is_some_and(|j| {
