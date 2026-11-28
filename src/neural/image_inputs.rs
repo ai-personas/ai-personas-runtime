@@ -3,10 +3,10 @@
 //! which image objects were sent, and in what order.
 use super::{context, failure, store, Result};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct Input {
     pub object: String,
     pub mime: String,

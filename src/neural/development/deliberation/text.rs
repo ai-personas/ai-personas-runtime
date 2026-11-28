@@ -2,11 +2,11 @@
 //! repeating its contents in two parts of the next prompt. Use the frozen
 //! reader envelopes only; never reopen a host path or resolve today's head.
 use crate::neural::{failure, protocol::ContextResource, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub(in crate::neural) struct TextRange {
     reference: String,
     range: [usize; 2],
@@ -19,7 +19,7 @@ pub(in crate::neural) struct TextRange {
 }
 
 impl TextRange {
-    fn observed(read: &Value) -> Option<Self> {
+    pub(super) fn observed(read: &Value) -> Option<Self> {
         let reference = read["reference"].as_str()?;
         let content = match reference.strip_prefix("object:") {
             Some(digest) => digest,

@@ -315,7 +315,7 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
                 let outputs=arm["evaluation"]["outputs"].as_object().map(|axes|axes.iter()
                     .map(|(name,axis)|(name.clone(),axis["value"].clone())).collect::<serde_json::Map<_,_>>());
                 json!({"arm":arm["arm"],"response":arm["response"],"state":arm["state"],"error":arm["error"],
-                    "outputs":outputs,"receipt":arm["receipt"]})
+                    "outputs":outputs,"option_inclinations":arm["option_inclinations"],"receipt":arm["receipt"]})
             }).collect::<Vec<_>>();
             cases.push(json!({"origin":case["origin"],"situation":case["probe"]["situation"],"matched_input":case["matched_input"],
                 "image_count":case["image_count"],"arms":arms}));

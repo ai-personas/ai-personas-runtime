@@ -100,7 +100,8 @@ impl Encounter {
                         });
                         ui.label("Default input for a new comparison of this decision. No model is called and no command is run.");
                         let count = report["available_resources"].as_array().map_or(0, Vec::len);
-                        ui.weak(format!("Recorded appraisal · No extra resources selected ({count} views available)"));
+                        let carried = report["resources"].as_array().map_or(0, Vec::len);
+                        ui.weak(format!("Recorded appraisal · {carried} resource views carried from the pause · {count} views in the selection index"));
                         ui.separator();
                         feedback::show(ui, status, &report["situation"]);
                         egui::CollapsingHeader::new("Brief, exchanges and other inputs").id_salt(decision)
@@ -108,7 +109,7 @@ impl Encounter {
                             .show(ui, |ui| before_choice(ui, report, None, &mut inspect));
                         ui.collapsing("Input provenance", |ui| {
                             ui.small(format!("Replay projection {} · {decision}", report["replay_projection"]));
-                            if count > 0 { ui.strong("Available to select, not added as resources"); }
+                            if count > 0 { ui.strong("Recorded views available for explicit selection"); }
                             for r in report["available_resources"].as_array().into_iter().flatten() {
                                 let range = r.get("range").map(|v| format!(" · bytes {v}")).unwrap_or_default();
                                 let origin = if r["via"] == "peer_report_to_user" {
@@ -227,10 +228,18 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
     };
     for (name, label) in [("participants_at_decision", "Participants and recorded commitments"),
         ("open_human_requests", "Owner’s open outside steps"), ("outside_step_status", "Outside-step register observations"),
-        ("followed_peer_choices", "Observed peer choices")] {
+        ("followed_peer_choices", "Observed peer choices"), ("previous_comparison", "Earlier comparison as remembered then")] {
         if let Some(value) = scenario.get(name) {
             details(ui, label, value);
         }
+    }
+    if let Some(pause) = scenario.get("before_action") {
+        ui.strong("Alternatives the participant had already considered");
+        for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate() {
+            if let Some(text) = option.as_str() { ui.label(format!("{}. {text}", i + 1)); }
+        }
+        ui.weak("Not a ranking or a required choice. Conditional inclinations, if any, are calculated separately for each numerical arm.");
+        details(ui, "Appraisals and evidence from the pause", pause);
     }
     if prior["kind"] == "wait" { details(ui, "Recorded wait conditions", prior); }
     let previous = &scenario["previous_message_to_user"];
@@ -496,9 +505,9 @@ impl App {
                                                 })
                                                 .collect::<Vec<_>>();
                                             ui.small(if changes.is_empty() {
-                                                "Equal numerical outputs for this situation".into()
+                                                "Equal outputs on the common appraisal".into()
                                             } else {
-                                                changes.join("   ·   ")
+                                                format!("Common appraisal · {}", changes.join("   ·   "))
                                             });
                                         }
                                         ui.add_space(5.);
@@ -556,6 +565,16 @@ impl App {
                     ui.strong(label);
                     ui.add(egui::Label::new(text).wrap());
                 }
+            }
+            if let Some(options) = arm["option_inclinations"].as_array() {
+                egui::CollapsingHeader::new("Conditional inclinations by option").id_salt(("options", s(arm, "arm"))).show(ui, |ui| {
+                    for option in options {
+                        ui.strong(format!("Option {}", option["option"]));
+                        for (name, value) in option["inclinations"].as_object().into_iter().flatten() {
+                            if let Some(n) = value.as_f64() { ui.label(format!("{} {n:+.3}", title(name))); }
+                        }
+                    }
+                });
             }
             if let Some(r) = arm["receipt"].as_str() {
                 if ui.small_button("Provider receipt ↗").clicked() {

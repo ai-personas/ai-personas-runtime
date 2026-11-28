@@ -197,6 +197,31 @@ pub(in crate::neural) fn carry(
     Ok(Some(frame))
 }
 
+/// Recover exactly the frozen reader envelopes named by a verified frame, in
+/// selection order. The same text-range and whole-image identities as `carry`
+/// apply. Do not expand an excerpt, substitute an asset or reopen a path.
+pub(in crate::neural) fn carried_reads(db: &Connection, data: &Value, frame: &Value) -> Result<Vec<Value>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut retain = |proof: &Value, matches: &dyn Fn(&Value) -> Result<bool>| -> Result<()> {
+        for (index, read) in data["selected_resources"].as_array().into_iter().flatten().enumerate() {
+            if read.get("opened_from").is_none() && read["reference"] == proof["reference"] && matches(read)? {
+                found.insert(index, read.clone());
+                return Ok(());
+            }
+        }
+        Err(failure("Cannot match the exact resource reselected for this comparison"))
+    };
+    for proof in frame["selected_text_for_next_choice"].as_array().into_iter().flatten() {
+        let expected: text::TextRange = serde_json::from_value(proof.clone())?;
+        retain(proof, &|read| Ok(text::TextRange::observed(read).as_ref() == Some(&expected)))?;
+    }
+    for proof in frame["reselected_images"].as_array().into_iter().flatten() {
+        let image: crate::neural::image_inputs::Input = serde_json::from_value(proof.clone())?;
+        retain(proof, &|read| image.matches_read(db, read, true))?;
+    }
+    Ok(found.into_values().collect())
+}
+
 pub(super) fn choice_observed(s: &Snapshot, decision: &str) -> bool {
     s.data["decision_continuity"]["before_action"]["evidence_then"]
         .as_array()

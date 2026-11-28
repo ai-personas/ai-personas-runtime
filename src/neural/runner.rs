@@ -417,14 +417,9 @@ async fn assess(
                 interrupted = Some(error.to_string());
                 break;
             }
-            let evaluation = package
-                .map(|p| p.evaluate(&contract, &case.appraisal).map_err(failure))
-                .transpose()?;
+            let numbers = case.numerics(&contract, package)?;
             let model = package.map(|p| p.digest().map_err(failure)).transpose()?;
-            let mut data = fixed.clone();
-            if let Some(e) = &evaluation {
-                data["character"] = json!(e.inclinations());
-            }
+            let data = numbers.data(&fixed);
             let call = super::id("probe")?;
             let prefix = super::assessment::INSTRUCTIONS;
             let prompt = format!("{prefix}{}", serde_json::to_string(&data)?);
@@ -447,7 +442,8 @@ async fn assess(
                 Ok(())
             })?;
             let mut arm =
-                json!({"arm":name,"model":model,"evaluation":evaluation,"invocation":call});
+                json!({"arm":name,"model":model,"evaluation":numbers.evaluation,"invocation":call});
+            if let Some(values) = numbers.option_inclinations { arm["option_inclinations"] = values; }
             let outcome = invoke(root, work, actor, persona.provider.clone(), request, true).await;
             let valid = match outcome {
                 Ok(output) => {

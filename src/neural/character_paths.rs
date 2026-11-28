@@ -55,10 +55,20 @@ pub(super) fn received_pause(
     call: &str,
 ) -> Result<Option<(String, super::provider_evidence::Accepted)>> {
     let accepted = super::provider_evidence::accepted(db, owner, call, true)?;
-    let s = &accepted.snapshot;
-    if s.work != work {
+    if accepted.snapshot.work != work {
         return Err(failure("The recorded decision belongs to another activity"));
     }
+    Ok(verified_pause_source(db, &accepted)?.map(|source| (source, accepted)))
+}
+
+/// `accepted` must include input verification. Use the same checked frame for
+/// ordinary history, inspection and isolated replay; none of them infers a
+/// comparison merely from a prior purpose, an appraisal or a working note.
+pub(super) fn verified_pause_source(
+    db: &Connection, accepted: &super::provider_evidence::Accepted,
+) -> Result<Option<String>> {
+    let s = &accepted.snapshot;
+    let (owner, work) = (s.actor.as_str(), s.work.as_str());
     let supplied = &s.data["decision_continuity"]["before_action"];
     if supplied.is_null() {
         return Ok(None);
@@ -122,7 +132,7 @@ pub(super) fn received_pause(
             "The recorded pause and supplied numerical result disagree",
         ));
     }
-    Ok(Some((format!("experience:{source}@1"), accepted)))
+    Ok(Some(format!("experience:{source}@1")))
 }
 
 pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Value> {

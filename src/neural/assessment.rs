@@ -18,9 +18,11 @@ const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a j
 
 pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
+mod arm;
 mod encounter;
+mod paused;
 
-pub(super) const REPLAY_PROJECTION: u64 = 7;
+pub(super) const REPLAY_PROJECTION: u64 = 8;
 
 pub(super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
@@ -210,7 +212,7 @@ fn verify_case(
     index: usize,
     case: &Value,
     fixed: &Value,
-) -> Result<()> {
+) -> Result<Vec<paused::Route>> {
     let probe = &request.input.probes[index];
     let contract = FeatureContract::standard();
     let schema_ref = fixed["output_schema"]
@@ -246,6 +248,7 @@ fn verify_case(
             "Matched comparison case differs from its authorized inputs",
         ));
     }
+    let mut routes = Vec::new();
     if probe.replay_decision.is_some() {
         let original = prepare_with_projection(db, &request.persona.id, probe, projection)?;
         if case["origin"] != original.origin
@@ -258,6 +261,7 @@ fn verify_case(
                 "Comparison differs from the original pre-decision encounter",
             ));
         }
+        routes = original.routes;
     } else {
         let resources = fixed["data"]["resources"]
             .as_array()
@@ -275,7 +279,7 @@ fn verify_case(
             return Err(failure("Hypothetical comparison differs from the requested situation, appraisal or resources"));
         }
     }
-    Ok(())
+    Ok(routes)
 }
 
 /// Verify older assessments against their own retained inputs and receipts.
@@ -324,6 +328,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
     let mut matched_outputs = 0usize;
     let contract = FeatureContract::standard();
     for (index, case) in cases.iter().enumerate() {
+        let mut routes = Vec::new();
         let fixed = if authorization.is_some() || body["format"] == "matched-behavior-v2" {
             let reference = case["matched_input"]
                 .as_str()
@@ -331,7 +336,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .ok_or_else(|| failure("Missing shared input"))?;
             let fixed: Value = store::object(db, reference)?;
             if let Some(request) = &authorization {
-                verify_case(db, request, index, case, &fixed)?;
+                routes = verify_case(db, request, index, case, &fixed)?;
             }
             Some(fixed)
         } else {
@@ -415,22 +420,13 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 ));
             }
             matched_outputs += usize::from(returned_output(db, call, &receipt, &attempt, &bytes)?);
-            if let Some(digest) = model.as_str() {
-                let package: ModelPackage = store::object(db, digest)?;
-                let evaluation = package.evaluate(&contract, &appraisal).map_err(failure)?;
-                if evaluation.model != digest
-                    || json!(evaluation) != arm["evaluation"]
-                    || input["data"]["character"] != json!(evaluation.inclinations())
-                {
-                    return Err(failure("Recorded behavior comparison differs from the numerical evaluation actually supplied"));
-                }
-            }
+            let package = if name == "no_character" { None } else {
+                let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
+                Some(super::character_paths::package(db, digest, &actor)?)
+            };
+            let numbers = arm::Numerics::evaluate(&contract, package.as_ref(), &appraisal, &routes)?;
+            numbers.verify(model, &input["data"], arm)?;
             if let Some(fixed) = &fixed {
-                let mut data = input["data"].clone();
-                let inclinations = data
-                    .as_object_mut()
-                    .ok_or_else(|| failure("Missing comparison data"))?
-                    .remove("character");
                 let prefix = fixed["instructions"]
                     .as_str()
                     .ok_or_else(|| failure("Missing common instructions"))?;
@@ -438,8 +434,8 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     .as_str()
                     .and_then(|r| r.strip_prefix("object:"))
                     .ok_or_else(|| failure("Missing schema reference"))?;
-                if data != fixed["data"]
-                    || inclinations.is_some() != (name != "no_character")
+                if fixed["data"].get("character").is_some() || fixed["data"].get("option_inclinations").is_some()
+                    || input["data"] != numbers.data(&fixed["data"])
                     || input["matched_input"] != case["matched_input"]
                     || prompt != format!("{prefix}{}", serde_json::to_string(&input["data"])?)
                     || audit["schema_sha256"] != format
@@ -472,7 +468,14 @@ pub(super) struct Inputs {
     pub appraisal: Appraisal,
     pub images: Vec<(String, String)>,
     pub origin: Value,
+    routes: Vec<paused::Route>,
     available_resources: Vec<Value>,
+}
+
+impl Inputs {
+    pub(super) fn numerics(&self, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
+        arm::Numerics::evaluate(contract, package, &self.appraisal, &self.routes)
+    }
 }
 
 /// The author can inspect exactly what both arms would get before spending a call.
@@ -586,6 +589,8 @@ fn prepare_with_projection(
     projection: u64,
 ) -> Result<Inputs> {
     let mut available_resources = Vec::new();
+    let mut routes = Vec::new();
+    let mut image_order = None;
     let (scenario, resources, appraisal, origin) = if let Some(reference) = &probe.replay_decision {
         if !probe.situation.trim().is_empty() {
             return Err(failure("A replay uses the frozen situation. Omit situation or use a separate hypothetical probe"));
@@ -597,15 +602,17 @@ fn prepare_with_projection(
             .ok_or_else(|| failure("Replay requires one of your accepted decisions"))?;
         // Authenticate the accepted source, including its ordered input and any
         // declared final output. The original answer is not part of the case.
-        let super::provider_evidence::Accepted { input_digest: source, receipt_digest: receipt, snapshot, .. } =
-            super::provider_evidence::accepted(db, actor, call, true)?;
+        let accepted = super::provider_evidence::accepted(db, actor, call, true)?;
+        let source = &accepted.input_digest;
+        let receipt = &accepted.receipt_digest;
+        let snapshot = &accepted.snapshot;
         if snapshot.model.is_none() || !snapshot.data["context_recovery"].is_null() {
             return Err(failure(
                 "Replay requires an ordinary, full-context decision made with an active character",
             ));
         }
         let data = &snapshot.data;
-        let attempt: Value = store::object(db, &receipt)?;
+        let attempt: Value = store::object(db, receipt)?;
         let audit = &attempt["audit"];
         let contextual = &data["last_contextual_evaluation"];
         let evaluation = if contextual["outputs"].is_object() {
@@ -625,7 +632,7 @@ fn prepare_with_projection(
         }
         let brief = &data["work"]["record"];
         let mut available = context::supplied_resources(data);
-        if projection >= 7 { available.extend(encounter::peer_reports(&snapshot)); }
+        if projection >= 7 { available.extend(encounter::peer_reports(snapshot)); }
         let events: Vec<_> = if projection == 1 {
             data["new_events"]
                 .as_array()
@@ -638,7 +645,7 @@ fn prepare_with_projection(
                 })
                 .collect()
         } else {
-            encounter_exchanges(&snapshot, &available, projection)
+            encounter_exchanges(snapshot, &available, projection)
         };
         let mut scenario = json!({"activity":brief["kind"],"original_need":brief["original_need"],"amendments":brief["amendments"],
             "incoming_exchanges":events});
@@ -668,22 +675,28 @@ fn prepare_with_projection(
             scenario["persona_appraisal_at_decision"] = contextual["appraisal"].clone();
         }
         if projection >= 7 {
-            encounter::decision_position(&snapshot, &mut scenario)?;
+            encounter::decision_position(snapshot, &mut scenario)?;
         } else if projection >= 2 {
             if let Some(purpose) = data["participation"]["continuation"]["purpose"].as_str() {
                 scenario["purpose_at_decision"] = json!(purpose);
             }
         }
         if projection >= 5 {
-            let results = encounter::command_results(&snapshot, projection);
+            let results = encounter::command_results(snapshot, projection);
             if !results.is_empty() { scenario["local_command_results"] = json!(results); }
             available_resources = encounter::resource_choices(&available);
         }
         if projection >= 6 {
-            let observations = encounter::edition_feedback(&snapshot)?;
+            let observations = encounter::edition_feedback(snapshot)?;
             if !observations.is_empty() { scenario["edition_feedback"] = json!(observations); }
         }
         let mut resources = Vec::new();
+        if projection >= 8 {
+            let pause = paused::project(db, &accepted, &mut scenario)?;
+            resources = pause.resources;
+            routes = pause.routes;
+            if scenario.get("before_action").is_some() { image_order = Some(snapshot.image_blobs.clone()); }
+        }
         for r in &probe.references {
             let supplied = available
                 .iter()
@@ -731,10 +744,13 @@ fn prepare_with_projection(
             sources.extend(data["new_events"].as_array().into_iter().flatten().map(|e| e["experience"].as_str()));
             sources.extend(available.iter().map(|s| s.value["reference"].as_str()));
             if projection >= 7 {
-                sources.extend(context::reconsideration::operator_messages(&snapshot).map(|(r, _)| Some(r)));
+                sources.extend(context::reconsideration::operator_messages(snapshot).map(|(r, _)| Some(r)));
             }
+            if !routes.is_empty() { origin["reappraisal_scope"] = json!("common_only; recorded option appraisals unchanged"); }
             for feature in alternate.features.values() {
-                if feature.value.is_some() && feature.evidence.is_empty() || feature.evidence.iter().any(|r| !sources.contains(&Some(r.as_str()))) {
+                let grounded = |r: &String| sources.contains(&Some(r.as_str())) || (projection >= 8
+                    && paused::grounded(&scenario["before_action"], r, &feature.evidence));
+                if feature.value.is_some() && feature.evidence.is_empty() || !feature.evidence.iter().all(grounded) {
                     return Err(failure("Ground reappraisal in the original brief, an event observed then, or a resource body supplied then; later evidence belongs to a different situation"));
                 }
             }
@@ -769,7 +785,7 @@ fn prepare_with_projection(
     };
     operations::check_appraisal(db, &appraisal)?;
     let mut seen = BTreeSet::new();
-    let images = resources
+    let mut images: Vec<(String, String)> = resources
         .iter()
         .filter_map(|r| {
             Some((
@@ -779,12 +795,20 @@ fn prepare_with_projection(
         })
         .filter(|(digest, _)| seen.insert(digest.clone()))
         .collect();
+    if let Some(order) = image_order {
+        // A selected subset of the original visual encounter, not the order
+        // in which a resource happened to be cited or rediscovered.
+        let ordered: Vec<_> = order.into_iter().filter(|image| images.contains(image)).collect();
+        if ordered.len() != images.len() { return Err(failure("Compared images do not match the visual choice")); }
+        images = ordered;
+    }
     Ok(Inputs {
         scenario,
         resources,
         appraisal,
         images,
         origin,
+        routes,
         available_resources,
     })
 }
