@@ -4,7 +4,7 @@ use crate::{
     neural::{
         context::Snapshot,
         failure,
-        protocol::{Alternative, ContextResource, Persona},
+        protocol::{Alternative, AppraisalChoice, ContextResource, Persona},
         provider_evidence, Result,
     },
     persona_model::{Appraisal, FeatureContract},
@@ -37,11 +37,18 @@ pub(in crate::neural) struct Comparison {
 pub(in crate::neural) fn comparison(
     db: &Connection, s: &Snapshot, common: &Appraisal, alternatives: &[Alternative], next: &[ContextResource],
 ) -> Result<Comparison> {
+    // Reconstruct retained comparisons against the contract the owner saw.
+    if s.development_version < 11 && alternatives.len() != 2 {
+        return Err(failure("This input required exactly two alternatives before acting"));
+    }
+    if s.development_version < 17 && alternatives.len() < 2 {
+        return Err(failure("This input required at least two alternatives before acting"));
+    }
     let mut names = BTreeSet::new();
-    if (s.development_version < 11 && alternatives.len() != 2) || alternatives.len() < 2 || alternatives.iter().any(|a| {
+    if alternatives.iter().any(|a| {
         let name = a.action().trim(); name.is_empty() || !names.insert(name)
     }) {
-        return Err(failure("Describe at least two distinct, nonblank alternatives before acting"));
+        return Err(failure("Each option you name must be distinct and nonblank"));
     }
     let mut appraisals = vec![common];
     let mut routes = Vec::new();
@@ -134,6 +141,15 @@ fn evidence(db: &Connection, s: &Snapshot, appraisals: &[&Appraisal], next: &[Co
     Ok(out)
 }
 
+/// Read the actual authored form in both the fresh input and its later inspection.
+/// An omitted option list is empty; null or a malformed list is not a choice.
+pub(in crate::neural) fn requested(choice: &Value) -> Result<(Appraisal, Vec<Alternative>, String)> {
+    match serde_json::from_value(choice.clone())? {
+        AppraisalChoice::BeforeAction { appraisal, alternatives, reason } => Ok((appraisal, alternatives, reason)),
+        _ => Err(failure("The earlier decision did not choose a pre-action appraisal")),
+    }
+}
+
 pub(in crate::neural) fn carry(
     db: &Connection,
     data: &Value,
@@ -154,15 +170,13 @@ pub(in crate::neural) fn carry(
     let source = provider_evidence::accepted(db, owner, id, true)?;
     let s = source.snapshot;
     let r = source.response;
-    let choice = &r["next_context"]["appraisal"];
-    let a = serde_json::from_value::<Appraisal>(choice["appraisal"].clone())?;
+    let (a, alternatives, reason) = requested(&r["next_context"]["appraisal"])?;
     if s.development_version < 8
         || s.work != work
         || s.model != p.model
         || s.epoch != p.epoch
         || !s.data["context_recovery"].is_null()
         || s.data["work"]["reference"] != data["work"]["reference"]
-        || choice["kind"] != "before_action"
         || serde_json::to_value(&a)? != e["appraisal"]
     {
         return Err(failure(
@@ -171,10 +185,9 @@ pub(in crate::neural) fn carry(
     }
     let next: Vec<ContextResource> =
         serde_json::from_value(r["next_context"]["references"].clone())?;
-    let alternatives: Vec<Alternative> = serde_json::from_value(choice["alternatives"].clone())?;
     let Comparison { grounds, routes, .. } = comparison(db, &s, &a, &alternatives, &next)?;
     let labels: Vec<_> = alternatives.iter().map(Alternative::action).collect();
-    let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":choice["reason"],"alternatives":labels,"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
+    let mut frame = json!({"owner":owner,"work":work,"source":format!("experience:{id}@1"),"model":p.model,"epoch":p.epoch,"evaluation":e["reference"],"reason":reason,"alternatives":labels,"evidence_then":grounds.events,"scope":"The decision is still yours. These JSON observations informed your appraisal before action, not new events or fresh files. Image bytes require explicit selection. Check any new arrivals before proceeding."});
     if !routes.is_empty() {
         frame["route_responses"] = json!(routes);
         if a.features.is_empty() { frame["shared_input"] = json!("all_unknown"); }

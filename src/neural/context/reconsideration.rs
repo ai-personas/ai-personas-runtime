@@ -35,6 +35,9 @@ pub(super) fn comparison_then(db: &Connection, owner: &str, work: &str, call: &s
         "continuation": accepted.response["continuation"]["kind"],
         "scope": "Options you considered then, not a limit on your choices now. Values are your earlier appraisals, not current facts, inclinations or a ranking. Omitted inputs were unknown. Each route refers to its numbered alternative (starting at 1)."
     });
+    if frame["alternatives"].as_array().is_some_and(Vec::is_empty) {
+        history["scope"] = json!("You named no options at that pause. Values are your earlier appraisal, not current facts or inclinations. Omitted inputs were unknown.");
+    }
     if let Some(routes) = frame["route_responses"].as_array() {
         let values: Vec<_> = routes.iter().map(|r| {
             json!({"option": r["option"], "values": known_values(&r["appraisal"])})

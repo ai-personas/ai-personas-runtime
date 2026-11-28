@@ -439,6 +439,7 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
         eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
         ui.add(egui::Label::new(s(frame, "reason")).wrap());
         ui.collapsing("What the persona weighed", |ui| {
+            if frame["alternatives"].as_array().is_some_and(Vec::is_empty) { ui.small("No options named at the pause."); }
             for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
                 if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
                     ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());

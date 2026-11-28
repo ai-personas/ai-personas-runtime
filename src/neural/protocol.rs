@@ -197,9 +197,9 @@ pub enum NextModel {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextChoice {
-    /// With an active character, explicitly choose baseline, evaluate known
-    /// observations, or reuse a supplied evaluation. A persona.evaluate
-    /// operation also selects its fresh result for the next call.
+    /// With an active character, choose baseline, evaluate, before_action to
+    /// hold a choice for your appraisal, or reuse a supplied evaluation. A
+    /// persona.evaluate operation also selects its fresh result for the next call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appraisal: Option<AppraisalChoice>,
     /// Complete explicit resource selection for the next decision. Newly read
@@ -227,8 +227,14 @@ pub enum AppraisalChoice {
     /// the situation lacks evidence, nor a request to invent feature values.
     Baseline { #[serde(default)] #[schemars(required)] reason: String },
     Evaluate { appraisal: Appraisal, reason: String },
-    /// Appraise shared facts before acting. Describe at least two distinct alternatives; an option with its own appraisal asks how YOUR model responds to that route specifically. The fresh decision, not the host, chooses. Reselect cited text ranges and whole images. No work operation or reply at the pause.
-    BeforeAction { appraisal: Appraisal, #[schemars(length(min = 2))] alternatives: Vec<Alternative>, reason: String },
+    /// Hold the choice to receive your inclinations with the observations you appraised. You need not name an action first. Reselect cited text ranges and whole images. No work operation or reply at the pause.
+    BeforeAction {
+        appraisal: Appraisal,
+        /// Options you already want to consider, if any. Each name must be distinct and nonblank. An option with its own appraisal asks for your conditional inclinations, not an action score.
+        #[serde(default)]
+        alternatives: Vec<Alternative>,
+        reason: String,
+    },
     Reuse { evaluation: String, reason: String },
 }
 

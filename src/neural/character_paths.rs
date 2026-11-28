@@ -298,12 +298,11 @@ pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Va
     // above. A pause alone does not establish a subsequent model input.
     let next = &choice["next_context"];
     if next["appraisal"]["kind"] == "before_action" {
-        let appraisal = serde_json::from_value(next["appraisal"]["appraisal"].clone())?;
+        let (appraisal, alternatives, reason) = super::development::deliberation::requested(&next["appraisal"])?;
         let selection: Vec<_> = serde_json::from_value(next["references"].clone())?;
-        let alternatives: Vec<super::protocol::Alternative> = serde_json::from_value(next["appraisal"]["alternatives"].clone())?;
         let grounds = super::development::deliberation::comparison(db, &accepted.snapshot, &appraisal, &alternatives, &selection)?.grounds;
-        report["requested_pause"] = json!({"reason":next["appraisal"]["reason"],
-            "alternatives":next["appraisal"]["alternatives"],"appraisal":appraisal});
+        report["requested_pause"] = json!({"reason":reason,
+            "alternatives":next["appraisal"].get("alternatives").unwrap_or(&json!([])),"appraisal":appraisal});
         if !grounds.peer_reports.is_empty() { report["requested_pause"]["peer_reports_then"] = json!(grounds.peer_reports); }
         returns::attach(db, &mut report["requested_pause"], &appraisal, &grounds.events);
         if !grounds.images.is_empty() {

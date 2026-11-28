@@ -43,6 +43,9 @@ pub(super) fn project(
     let frame = &continuity["before_action"];
     let mut view = json!({"pause":source,"owner":s.actor,"reason":frame["reason"],"alternatives":frame["alternatives"],
         "scope":"Options you considered, not a prescribed shortlist. Option numbers start at 1. Any option_inclinations are tendencies on your appraisal of that option, not a ranking or a choice."});
+    if frame["alternatives"].as_array().is_some_and(Vec::is_empty) {
+        view["scope"] = json!("You paused on the observation without naming any options. What to do is still your choice.");
+    }
     let mut routes = Vec::new();
     for row in frame["route_responses"].as_array().into_iter().flatten() {
         routes.push(Route {

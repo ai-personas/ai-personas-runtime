@@ -250,7 +250,9 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
         });
     }
     if let Some(pause) = scenario.get("before_action") {
-        ui.strong("Alternatives the participant had already considered");
+        ui.strong(if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
+            "Appraisal before naming any options"
+        } else { "Options the participant had already considered" });
         for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate() {
             if let Some(text) = option.as_str() { ui.label(format!("{}. {text}", i + 1)); }
         }

@@ -889,7 +889,7 @@ impl App {
                                 if ui.small_button("Open earlier pause →").on_hover_text(source).clicked() {
                                     self.open_resource(ui.ctx(), source.to_owned());
                                 }
-                                ui.weak("The alternatives and numerical result reached this choice. That does not show what the person would have chosen without them.");
+                                ui.weak("The numerical result and its grounds reached this choice. That does not show what the person would have chosen without them.");
                             } else if let Some(error) = decision["pre_action"]["error"].as_str() {
                                 ui.label(format!("Pre-action link not verified: {error}"));
                             }
@@ -898,7 +898,11 @@ impl App {
                                 for (index, option) in decision["next_appraisal"]["alternatives"].as_array().into_iter().flatten().enumerate() {
                                     if let Some(text) = option.as_str().or(option["action"].as_str()) { ui.label(format!("{}. {text}", index + 1)); }
                                 }
-                                ui.weak("These are the person's alternatives, not actions performed by the pause.");
+                                if decision["next_appraisal"]["alternatives"].as_array().is_none_or(Vec::is_empty) {
+                                    ui.weak("No options named at the pause.");
+                                } else {
+                                    ui.weak("These are the person's options, not actions performed by the pause.");
+                                }
                             }
                             if let Some(choice) = decision["next_appraisal"]["kind"].as_str() {
                                 ui.small(format!("Next appraisal · {}", title(choice)));
