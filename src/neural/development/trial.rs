@@ -1,7 +1,7 @@
-//! A persona may propose a literal edit while the choice and its consequence
-//! are still on its desk. Nothing here picks a trait, fits a weight, activates a
+//! A persona may propose a literal edit based on its own observed choice, with
+//! or without a separately observed outcome. Nothing picks a trait, fits a weight, activates a
 //! model, runs an assessment or compares the persona with another owner.
-use super::{consequence, observed_experience, Update};
+use super::{consequence, observed_experience, observed_record, Update};
 use crate::neural::{
     context::{self, Snapshot},
     experience, failure, operations,
@@ -9,7 +9,7 @@ use crate::neural::{
     provider_evidence, store, Result,
 };
 use crate::persona_model::{Appraisal, Edit, FeatureContract, ModelPackage, ParameterPatch};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,15 +31,25 @@ pub struct Protection {
     pub inclinations: Vec<String>,
 }
 
+/// Explicit null means the owner is investigating a choice, not claiming a result.
+/// The field is required in both forms: a missing outcome is not a chosen basis.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TrialOutcome {
+    Observed(String),
+    NotCited(()),
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Trial {
     /// Your own accepted experience:call-ID@1, not another person's interpretation.
     pub decision: String,
     /// An observed experience:event-N@1: a direct result, linked response, later tool
-    /// observation of yours or incoming event in that activity. See the earlier choice's
-    /// outcome_sources_now. Sequence is not causation.
-    pub outcome: String,
+    /// observation or incoming event in that activity. Or explicitly null to investigate
+    /// your full read or immediately previous card of the choice itself, without citing
+    /// a consequence. What you sent is not feedback received.
+    pub outcome: TrialOutcome,
     pub question: String,
     /// Your interpretation of what happened, not an externally assigned lesson.
     pub reason: String,
@@ -56,6 +66,62 @@ pub struct Trial {
     pub protect: Option<Protection>,
 }
 
+/// Verify what the owner actually had to go on when no separate outcome is cited.
+/// Do not upgrade a citation, search result, or outgoing message to a decision read.
+fn choice_on_desk(
+    db: &Connection,
+    current: &Snapshot,
+    reference: &str,
+    meta: &Value,
+    earlier: &provider_evidence::Accepted,
+) -> Result<&'static str> {
+    let s = &earlier.snapshot;
+    let input = format!("object:{}", earlier.input_digest);
+    if let Some(read) = observed_record(current, reference) {
+        if meta
+            .as_object()
+            .is_some_and(|fields| fields.iter().all(|(k, v)| read.get(k) == Some(v)))
+            && read["snapshot"] == input
+            && read["provider_receipt"] == format!("object:{}", earlier.receipt_digest)
+            && read
+                .get("character_use")
+                .is_none_or(|v| *v == format!("character_use:{}@1", s.invocation))
+            && read["body"] == earlier.response
+        {
+            return Ok("full_decision");
+        }
+        return Err(failure(
+            "The supplied decision read differs from the accepted choice",
+        ));
+    }
+    let card = &current.data["decision_continuity"]["previous_work_decision"];
+    if card["experience"] == reference && s.work == current.work {
+        let last: Option<(String, String, i64, i64)> = db.query_row(
+            "SELECT id,response,created,updated FROM invocations WHERE actor=?1 AND work=?2 AND state='accepted' AND response IS NOT NULL
+             AND rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2) ORDER BY rowid DESC LIMIT 1",
+            params![current.actor, current.work, current.invocation], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((call, response, start, end)) = last.filter(|r| r.0 == s.invocation) {
+            let prior: Value = store::object(db, &earlier.input_digest)?;
+            let expected = context::choice_card(
+                &call,
+                &earlier.input_digest,
+                &response,
+                (start, end),
+                &prior,
+                &earlier.response,
+            )?;
+            if expected
+                .as_object()
+                .is_some_and(|fields| fields.iter().all(|(k, v)| card.get(k) == Some(v)))
+                && card.get("work_choice") == expected.get("work_choice")
+            {
+                return Ok("previous_choice_card");
+            }
+        }
+    }
+    Err(failure("A trial on your choice alone needs your immediately previous choice card or the full read of your own earlier decision"))
+}
+
 /// Recover the source owner's actual input, not the latest head or another
 /// person's appraisal of what the situation meant. The active predecessor can
 /// be newer than the historical source; label all three projections separately.
@@ -66,6 +132,7 @@ fn replay(
     before: &ModelPackage,
     after: &ModelPackage,
     contract: &FeatureContract,
+    choice_only: bool,
 ) -> Result<Value> {
     observed_experience(db, snapshot, reference)?;
     let meta = experience::metadata(db, Some(&snapshot.actor), reference)?;
@@ -73,7 +140,8 @@ fn replay(
         .as_str()
         .filter(|_| meta["kind"] == "accepted_decision")
         .ok_or_else(|| failure("Choose an observed ordinary decision of your own"))?;
-    let source = provider_evidence::accepted(db, &snapshot.actor, call, false)?.snapshot;
+    let earlier = provider_evidence::accepted(db, &snapshot.actor, call, false)?;
+    let source = &earlier.snapshot;
     let digest = source
         .model
         .as_deref()
@@ -121,11 +189,19 @@ fn replay(
         .keys()
         .filter(|axis| old[*axis] != proposed[*axis])
         .collect();
-    Ok(
-        json!({"decision":reference,"character_use":usage.reference.handle(),"work":source.work,
+    let mut report = json!({"decision":reference,"character_use":usage.reference.handle(),"work":source.work,
         "historical_package":digest,"original_basis":basis,"original_evaluation":supplied["reference"],
-        "source_outputs":historical,"before":old,"after":proposed,"changed_outputs":changed}),
-    )
+        "source_outputs":historical,"before":old,"after":proposed,"changed_outputs":changed});
+    if choice_only {
+        if !store::written_by(db, &usage, call)? {
+            return Err(failure(
+                "The source character use was not written for that choice",
+            ));
+        }
+        report["choice_observed_as"] =
+            json!(choice_on_desk(db, snapshot, reference, &meta, &earlier)?);
+    }
+    Ok(report)
 }
 
 /// Reconstruct an authored candidate without writing any state. Both proposal
@@ -152,16 +228,25 @@ pub(in crate::neural) fn material(
     {
         return Err(failure("A personal trial needs ordinary evidence, a question, interpretation, prediction, a strength to preserve and another possible explanation"));
     }
-    if ![&trial.decision, &trial.outcome]
-        .iter()
-        .all(|r| considered.contains(r))
-    {
+    let outcome = match &trial.outcome {
+        TrialOutcome::Observed(event) => Some(event),
+        TrialOutcome::NotCited(()) if snapshot.development_version >= 16 => None,
+        TrialOutcome::NotCited(()) => {
+            return Err(failure(
+                "This trial input required an observed outcome event",
+            ))
+        }
+    };
+    let evidence: Vec<_> = std::iter::once(&trial.decision)
+        .chain(outcome)
+        .cloned()
+        .collect();
+    if !evidence.iter().all(|r| considered.contains(r)) {
         return Err(failure(
-            "Include the choice and the observed outcome of your trial in considered_experience",
+            "Include the trial's choice and any cited outcome in considered_experience",
         ));
     }
     let contract = FeatureContract::standard();
-    let evidence = vec![trial.decision.clone(), trial.outcome.clone()];
     let after = before
         .patch(
             &contract,
@@ -178,13 +263,32 @@ pub(in crate::neural) fn material(
     {
         return Err(failure("This trial changes no numerical parameter; keep the current model or propose a literal difference"));
     }
-    let trigger = replay(db, snapshot, &trial.decision, before, &after, &contract)?;
-    let (relation, boundary) = consequence(db, snapshot, &trial.decision, &trial.outcome)?;
+    let trigger = replay(
+        db,
+        snapshot,
+        &trial.decision,
+        before,
+        &after,
+        &contract,
+        outcome.is_none(),
+    )?;
+    // An invalid claimed outcome must fail. Never fall back to choice-only.
+    let consequence = outcome
+        .map(|r| consequence(db, snapshot, &trial.decision, r))
+        .transpose()?;
     let protection = if let Some(guard) = &trial.protect {
         let case = if guard.decision == trial.decision {
             trigger.clone()
         } else {
-            replay(db, snapshot, &guard.decision, before, &after, &contract)?
+            replay(
+                db,
+                snapshot,
+                &guard.decision,
+                before,
+                &after,
+                &contract,
+                false,
+            )?
         };
         let mut seen = BTreeSet::new();
         if guard.inclinations.is_empty() {
@@ -207,11 +311,15 @@ pub(in crate::neural) fn material(
     } else {
         None
     };
-    Ok((
-        after,
-        json!({"trigger":trigger,"outcome":trial.outcome,"decision_effects":boundary,"relation":relation,
-        "preserve":trial.preserve,"protection":protection,"scope":"Forward arithmetic on recorded inputs, not a behavioral assessment or proof of improvement."}),
-    ))
+    let mut probes = json!({"trigger":trigger,"outcome":outcome,"preserve":trial.preserve,"protection":protection,
+        "scope":"Forward arithmetic on recorded inputs, not a behavioral assessment or proof of improvement."});
+    if let Some((relation, boundary)) = consequence {
+        probes["relation"] = json!(relation);
+        probes["decision_effects"] = json!(boundary);
+    } else {
+        probes["relation"] = json!("own_choice_only");
+    }
+    Ok((after, probes))
 }
 
 fn create(

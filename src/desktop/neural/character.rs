@@ -854,6 +854,9 @@ impl App {
                             }
                             if maintenance["kind"] == "trial" {
                                 ui.strong(s(maintenance, "question"));
+                                if maintenance.get("outcome").is_some_and(Value::is_null) {
+                                    ui.label("Based on the earlier choice itself; no outcome cited.");
+                                }
                                 for (label, key) in [("Prediction", "prediction"), ("Worth preserving", "preserve"), ("Other possible cause", "alternative_explanation")] {
                                     ui.label(format!("{label}: {}", s(maintenance, key)));
                                 }
