@@ -917,7 +917,7 @@ impl App {
                                     "persona.paths" => "Recorded numerical paths",
                                     "persona.replay_input" => "Preview of a prior encounter",
                                     "persona.patch" => "Parameter candidate",
-                                    "persona.assess" => "Candidate comparison",
+                                    "persona.assess" => "Character comparison",
                                     other => other,
                                 };
                                 ui.small(format!("Requested: {label}"));

@@ -287,6 +287,13 @@ impl<'de> Deserialize<'de> for DirectSettings {
     }
 }
 impl DirectSettings {
+    pub(crate) fn configuration_sha256(&self) -> Result<String, ProviderError> {
+        Ok(digest(&encoded(&json!({
+            "settings": self,
+            "transport_profile": self.mode.wire_profile(),
+        })).map_err(ProviderError::Rejected)?))
+    }
+
     pub(crate) fn selection(&self, model: &str, effort: &str) -> Result<Self, ProviderError> {
         let mut next = self.clone();
         if next.model != model || next.effort != effort {
@@ -1291,13 +1298,7 @@ impl DirectProvider {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ProviderError> {
         settings.validate()?;
-        let configuration_sha256 = digest(
-            &encoded(&json!({
-                "settings": &settings,
-                "transport_profile": settings.mode.wire_profile(),
-            }))
-            .map_err(ProviderError::Rejected)?,
-        );
+        let configuration_sha256 = settings.configuration_sha256()?;
         Ok(Self {
             inner: Arc::new(Inner {
                 settings,

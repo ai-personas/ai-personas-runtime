@@ -19,6 +19,8 @@ const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a j
 pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
 mod arm;
+mod control;
+pub(super) use control::Subject;
 mod encounter;
 mod paused;
 mod questions;
@@ -59,44 +61,22 @@ pub(super) fn response(bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-/// Resolve against the character revision that authorized the operation. Both
-/// live dispatch and later verification use that same revision.
-pub(super) fn subject(
-    db: &Connection,
-    persona: &Persona,
-    input: &AssessModel,
-) -> Result<Option<store::Record>> {
-    let active = persona
-        .model
-        .as_deref()
-        .ok_or_else(|| failure("Activate a character before comparing its behavior"))?;
-    match (&input.candidate, &input.active_model) {
-        (Some(reference), None) => {
-            let candidate = super::revision_uses::issued_candidate(db, &persona.id, reference)?;
-            if candidate.reference.kind != "candidate"
-                || candidate.body["owner"] != persona.id
-                || candidate.body["predecessor"] != active
-            {
-                return Err(failure(
-                    "Assessment candidate has stale predecessor or wrong owner",
-                ));
-            }
-            Ok(Some(candidate))
-        }
-        (None, Some(reference))
-            if reference.strip_prefix("object:").unwrap_or(reference) == active =>
-        {
-            Ok(None)
-        }
-        (None, Some(_)) => Err(failure(
-            "Select your exact active_model digest from identity",
-        )),
-        _ => Err(failure("Choose exactly one of candidate or active_model")),
+/// Before preparing a paid request, bind the queued operation (including
+/// resolved references) to the owner's actual accepted decision, not just its ID.
+pub(super) fn dispatch_source(db: &Connection, actor: &str, work: &str, call: &str, op: &super::protocol::Operation) -> Result<Snapshot> {
+    let author = super::provider_evidence::accepted(db, actor, call, true)?;
+    let ordinal = author.response["operations"].as_array().and_then(|ops| ops.iter().position(|v| v["id"] == op.id));
+    let ordinal = ordinal.ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
+    if author.snapshot.work != work || op.tool != "persona.assess"
+        || !super::accepted_choice::matches_effect(db, &author, ordinal, &json!(op))? {
+        return Err(failure("Comparison was not requested by this accepted choice"));
     }
+    Ok(author.snapshot)
 }
 
 struct AuthorizedComparison {
     input: AssessModel,
+    subject: Subject,
     persona: Persona,
     work: String,
     configuration: String,
@@ -174,11 +154,7 @@ fn authorized_comparison(
         .find(|op| op["id"] == operation && op["tool"] == "persona.assess")
         .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
     let input: AssessModel = serde_json::from_value(op["input"].clone())?;
-    let requested_kind = if input.candidate.is_some() {
-        "candidate_revision"
-    } else {
-        "current_character"
-    };
+    let subject = Subject::resolve(db, &persona, &input, snapshot.development_version)?;
     if decision["invocation"] != source
         || snapshot.work != work
         || snapshot.actor != actor
@@ -187,7 +163,7 @@ fn authorized_comparison(
         || body["owner"] != actor
         || body["active_model"] != json!(persona.model)
         || body["predecessor"] != body["active_model"]
-        || body["comparison_kind"] != requested_kind
+        || body["comparison_kind"] != subject.kind()
         || body["candidate"] != json!(input.candidate)
     {
         return Err(failure(
@@ -200,6 +176,7 @@ fn authorized_comparison(
         .to_owned();
     Ok(AuthorizedComparison {
         input,
+        subject,
         persona,
         work,
         configuration,
@@ -250,8 +227,11 @@ fn verify_case(
         ));
     }
     let mut routes = Vec::new();
-    if probe.replay_decision.is_some() {
-        let original = prepare_with_projection(db, &request.persona.id, probe, projection)?;
+    if probe.replay_decision.is_some() || matches!(request.subject, Subject::ContextualResponse) {
+        let original = request.subject.project(db, &request.persona, probe, projection)?;
+        if matches!(request.subject, Subject::ContextualResponse) && original.origin["common_response_control"]["configuration_sha256"] != request.configuration {
+            return Err(failure("Comparison configuration differs from the original contextual choice"));
+        }
         if case["origin"] != original.origin
             || fixed["data"]["situation"] != original.scenario
             || fixed["data"]["resources"] != json!(original.resources)
@@ -303,14 +283,16 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
         None | Some("matched-behavior-v1" | "matched-behavior-v2") => None,
         _ => return Err(failure("Unknown assessment format")),
     };
-    let candidate = if let Some(request) = &authorization {
+    let legacy;
+    let subject = if let Some(request) = &authorization {
         if cases.len() != request.input.probes.len() {
             return Err(failure(
                 "Assessment case count differs from the accepted operation",
             ));
         }
-        subject(db, &request.persona, &request.input)?
+        &request.subject
     } else {
+        if body["comparison_kind"] == "contextual_response" { return Err(failure("Contextual control requires its authorizing operation")); }
         let reference = body["candidate"]
             .as_str()
             .ok_or_else(|| failure("Missing assessed candidate"))?;
@@ -323,7 +305,8 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 "Assessment owner or predecessor differs from the candidate",
             ));
         }
-        Some(candidate)
+        legacy = Subject::Candidate(candidate);
+        &legacy
     };
     let mut calls = BTreeSet::new();
     let mut matched_outputs = 0usize;
@@ -350,18 +333,14 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .unwrap_or(&case["probe"]["appraisal"])
                 .clone(),
         )?;
-        let mut variants = vec![("active", &body["predecessor"])];
-        if let Some(candidate) = &candidate {
-            variants.push(("candidate", &candidate.body["model"]));
-        }
-        if candidate.is_none() || case["probe"]["include_no_character"] == true {
-            variants.push(("no_character", &Value::Null));
-        }
+        let variants = subject.arms(case["probe"]["include_no_character"] == true)?;
         let arms = case["arms"]
             .as_array()
             .filter(|a| a.len() == variants.len())
             .ok_or_else(|| failure("A requested comparison arm is missing"))?;
-        for (arm, (name, model)) in arms.iter().zip(variants) {
+        for (arm, &condition) in arms.iter().zip(variants) {
+            let name = condition.name();
+            let model = condition.package(&body["predecessor"], subject.candidate().map(|r| &r.body["model"]))?.unwrap_or(&Value::Null);
             let call = arm["invocation"]
                 .as_str()
                 .ok_or_else(|| failure("Comparison arm lacks a call"))?;
@@ -425,7 +404,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
                 Some(super::character_paths::package(db, digest, &actor)?)
             };
-            let numbers = arm::Numerics::evaluate(&contract, package.as_ref(), &appraisal, &routes)?;
+            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes)?;
             numbers.verify(model, &input["data"], arm)?;
             if let Some(fixed) = &fixed {
                 let prefix = fixed["instructions"]
@@ -474,8 +453,8 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub(super) fn numerics(&self, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
-        arm::Numerics::evaluate(contract, package, &self.appraisal, &self.routes)
+    pub(super) fn numerics(&self, condition: arm::Condition, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
+        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes)
     }
 }
 
@@ -484,13 +463,24 @@ impl Inputs {
 pub fn inspect(db: &Connection, actor: &str, query: super::tools::ReplayInput) -> Result<Value> {
     let probe = Probe { replay_decision: Some(query.decision), situation: String::new(),
         references: query.references, appraisal: None, reappraisal: query.reappraisal, include_no_character: false };
-    let case = prepare(db, actor, &probe)?;
-    Ok(json!({"replay_projection":REPLAY_PROJECTION,"origin":case.origin,"situation":case.scenario,"resources":case.resources,
-        "available_resources":case.available_resources,"appraisal":case.appraisal,"ordered_image_blobs":case.images}))
-}
-
-pub(super) fn prepare(db: &Connection, actor: &str, probe: &Probe) -> Result<Inputs> {
-    prepare_with_projection(db, actor, probe, REPLAY_PROJECTION)
+    let (case, pair) = if query.own_baseline {
+        let persona: Persona = serde_json::from_value(store::required(db, "persona", actor)?.body)?;
+        let case = Subject::ContextualResponse.prepare(db, &persona, &probe)?;
+        let package = context::model(db, &persona)?;
+        let contract = FeatureContract::standard();
+        let mut pair = json!({"scope":"Preview only; no samples requested. Both retain the recorded facts and option-specific outputs."});
+        for &condition in Subject::ContextualResponse.arms(false)? {
+            let numbers = case.numerics(condition, &contract, Some(&package))?;
+            pair[condition.name()] = numbers.data(&json!({}));
+        }
+        (case, Some(pair))
+    } else {
+        (prepare_with_projection(db, actor, &probe, REPLAY_PROJECTION, None)?, None)
+    };
+    let mut view = json!({"replay_projection":REPLAY_PROJECTION,"origin":case.origin,"situation":case.scenario,"resources":case.resources,
+        "available_resources":case.available_resources,"appraisal":case.appraisal,"ordered_image_blobs":case.images});
+    if let Some(pair) = pair { view["numerical_control_preview"] = pair; }
+    Ok(view)
 }
 
 fn is_exchange(kind: &Value) -> bool {
@@ -588,6 +578,7 @@ fn prepare_with_projection(
     actor: &str,
     probe: &Probe,
     projection: u64,
+    baseline_control: Option<&Persona>,
 ) -> Result<Inputs> {
     let mut available_resources = Vec::new();
     let mut routes = Vec::new();
@@ -738,6 +729,9 @@ fn prepare_with_projection(
             "original_receipt":format!("object:{receipt}"),"original_reported_model":attempt["reported_model"],
             "original_reported_effort":attempt["reported_effort"],"original_prompt_sha256":audit["prompt_sha256"],
             "work":snapshot.work,"brief":data["work"]["reference"],"supplied_evaluation":evaluation["reference"]});
+        if let Some(persona) = baseline_control {
+            origin["common_response_control"] = control::sources(db, persona, &accepted, &attempt)?;
+        }
         let appraisal = if let Some(alternate) = &probe.reappraisal {
             if projection < 4 || probe.appraisal.is_some() || alternate.reconsideration.is_some() {
                 return Err(failure("For a retrospective comparison choose reappraisal alone; there is no live expiry or later selection"));

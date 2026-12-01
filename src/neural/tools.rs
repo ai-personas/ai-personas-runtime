@@ -344,7 +344,7 @@ pub struct Probe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_decision: Option<String>,
     /// For a candidate, also sample the same inputs with numerical inclinations omitted.
-    /// An active_model comparison always includes this control.
+    /// A default active_model comparison already uses omission; own_baseline has no omission arm.
     #[serde(default)]
     pub include_no_character: bool,
 }
@@ -359,6 +359,15 @@ pub struct ReplayInput {
     /// Optional retrospective interpretation of sources available at that encounter.
     #[serde(default)]
     pub reappraisal: Option<crate::persona_model::Appraisal>,
+    /// Preview the contextual/own-baseline pair for your current package, without requesting samples.
+    #[serde(default)]
+    pub own_baseline: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveControl {
+    OmitInclinations,
+    OwnBaseline,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -366,10 +375,15 @@ pub struct AssessModel {
     /// Choose an exact inactive candidate to compare with its active predecessor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<String>,
-    /// Alternatively choose your exact identity.active_model digest to compare its numerical
-    /// inclinations with the same provider reasoning without them. No proposed edit is needed.
+    /// Alternatively choose your exact identity.active_model digest. No proposed edit is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
+    /// For active_model only. Default: omit_inclinations. With own_baseline, replay a choice that
+    /// received this model's contextual outputs with the same reasoning configuration. Keep the
+    /// recorded appraisal, selected evidence and any per-option inclinations in BOTH samples;
+    /// substitute only your own baseline for the common outputs in the control. No reappraisal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ActiveControl>,
     pub probes: Vec<Probe>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -401,7 +415,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("persona.paths","Trace an accepted choice of your own to the actual appraisal, output weights and active or inactive hidden paths. Optionally compare a retained package on that exact input, offline."),
     ("persona.patch","Directly replace literal parameters against an exact predecessor and return forward-only before/after probes. Does not activate."),
     ("persona.replay_input","Inspect the exact frozen situation, observed local command outputs, selected resources and available source handles for replaying one of your own choices. No model call or tool re-execution."),
-    ("persona.assess","Compare your exact active_model with its numerical inclinations omitted, or a candidate with its active predecessor. Use matched, tool-free provider calls on prior encounters or hypothetical choices."),
+    ("persona.assess","Compare your active character with its inclinations omitted, its contextual response with its own baseline on a recorded choice, or a candidate with its active predecessor. Samples are isolated; no actions execute."),
     ("relationship.contacts","Discover named peers and human operators from your own exchanges, plus addresses of your own relationship notes. Counts describe recorded contact."),
     ("relationship.history","Find exact direct exchanges, witnessed contributions and earlier revisions of your own note on a named persona or operator. Returns addresses; read selected experiences with asset.read."),
     ("relationship.record","Create, revise or reopen your own scoped interpretation of a counterpart. Cite exact experiences whose bodies you observed, including an exchange with this counterpart. A supporting resource change belongs in asset_maintenance."),

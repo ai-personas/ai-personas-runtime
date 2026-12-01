@@ -368,24 +368,25 @@ async fn assess(
     work: &str,
     actor: &str,
     invocation: &str,
-    operation: &str,
-    input: &tools::AssessModel,
+    op: &Operation,
 ) -> Result<Value> {
     let mut store = Store::open(root)?;
-    let source = source_snapshot(&store.db, invocation)?;
+    let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
+    let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
+    let operation = &op.id;
     let persona = source_persona(&store.db, &source)?;
-    let candidate = super::assessment::subject(&store.db, &persona, input)?;
+    let subject = super::assessment::Subject::resolve(&store.db, &persona, &input, source.development_version)?;
     let old = context::model(&store.db, &persona)?;
-    let new = candidate.as_ref().map(|record| {
+    let new = subject.candidate().map(|record| {
         let digest = record.body["model"].as_str().ok_or_else(|| failure("Candidate missing model"))?;
         store::object::<ModelPackage>(&store.db, digest)
     }).transpose()?;
-    let kind = if new.is_some() { "candidate_revision" } else { "current_character" };
+    let kind = subject.kind();
     let contract = FeatureContract::standard();
     let cases = input
         .probes
         .iter()
-        .map(|probe| super::assessment::prepare(&store.db, actor, probe))
+        .map(|probe| subject.prepare(&store.db, &persona, probe))
         .collect::<Result<Vec<_>>>()?;
     let schema = super::assessment::schema();
     let schema_digest = store::put(&store.db, &schema)?;
@@ -404,20 +405,15 @@ async fn assess(
                 "provider_model":persona.provider.model,"reasoning_effort":persona.provider.effort
             }),
         )?;
-        let mut variants = vec![("active", Some(&old))];
-        if let Some(candidate) = &new {
-            variants.push(("candidate", Some(candidate)));
-        }
-        if new.is_none() || probe.include_no_character {
-            variants.push(("no_character", None));
-        }
         let mut arms = Vec::new();
-        for (name, package) in variants {
+        for &condition in subject.arms(probe.include_no_character)? {
+            let name = condition.name();
+            let package = condition.package(&old, new.as_ref())?;
             if let Err(error) = assessment_authority(&store.db, &source) {
                 interrupted = Some(error.to_string());
                 break;
             }
-            let numbers = case.numerics(&contract, package)?;
+            let numbers = case.numerics(condition, &contract, package)?;
             let model = package.map(|p| p.digest().map_err(failure)).transpose()?;
             let data = numbers.data(&fixed);
             let call = super::id("probe")?;
@@ -639,17 +635,7 @@ async fn external(
                 json!({"path":path,"reference":format!("object:{blob}"),"image_blob":blob,"mime":mime,"bytes":bytes.len(),"next_context":"Exact captured bytes are supplied as image input. Select reference in next_context.references to keep this image in later decisions without recapturing its host file."}),
             )
         }
-        "persona.assess" => {
-            assess(
-                root,
-                work,
-                actor,
-                invocation,
-                &op.id,
-                &serde_json::from_value(op.input.clone())?,
-            )
-            .await
-        }
+        "persona.assess" => assess(root, work, actor, invocation, op).await,
         _ => Err(failure("unrecognized external effect")),
     }
 }

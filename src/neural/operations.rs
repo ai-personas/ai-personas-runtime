@@ -1094,7 +1094,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
             if tools::is_external(&op.tool) {
-                validate_external(db,&persona,&op)?;
+                validate_external(db,&persona,&op,snapshot.development_version)?;
                 let operation=store::put(db,&op)?;
                 db.execute("INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL)",params![id("effect")?,snapshot.invocation,ordinal as i64,snapshot.work,snapshot.actor,operation])?;
             }else{
@@ -1189,7 +1189,7 @@ pub(super) fn check_observed_reply(
     super::experience::check_reply(db, &snapshot.work, Some(&snapshot.actor), to, parent)
 }
 
-pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> Result<()> {
+pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, version: u32) -> Result<()> {
     match op.tool.as_str() {
         "command.install" => {super::commands::validate_install(db,&decode(&op.input)?)?;}
         "command.run" => super::commands::validate_run(db,&decode(&op.input)?)?,
@@ -1263,9 +1263,9 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation) -> 
             if x.probes.is_empty() {
                 return Err(failure("assessment needs actual situations to compare"));
             }
-            super::assessment::subject(db,persona,&x)?;
+            let subject = super::assessment::Subject::resolve(db, persona, &x, version)?;
             for p in &x.probes {
-                super::assessment::prepare(db,&persona.id,p)?;
+                subject.prepare(db, persona, p)?;
             }
         }
         _ => return Err(failure("unknown external tool")),

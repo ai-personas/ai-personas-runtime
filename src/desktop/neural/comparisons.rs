@@ -45,7 +45,7 @@ impl Encounter {
                 Basis::Matched(matched) => data::comparison_encounter(&root, &decision, matched.as_deref()),
                 Basis::Preview { owner, work, input, .. } => data::open(&root).and_then(|db| {
                     let preview = ai_personas::neural::replay_input(&db, &owner, ai_personas::neural::tools::ReplayInput {
-                        decision, references: Vec::new(), reappraisal: None,
+                        decision, references: Vec::new(), reappraisal: None, own_baseline: false,
                     })?;
                     if preview["origin"]["original_input"] != input || preview["origin"]["work"] != work {
                         return Err(ai_personas::neural::failure("The input differs from the selected journal entry."));
@@ -415,7 +415,7 @@ impl App {
         }
         let current = records
             .iter()
-            .filter(|r| r["kind"] == "current_character")
+            .filter(|r| matches!(r["kind"].as_str(), Some("current_character" | "contextual_response")))
             .count();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.comparison_filter, 0, "All");
@@ -435,14 +435,17 @@ impl App {
             .id_salt(("comparisons", &self.persona))
             .show(ui, |ui| {
                 for record in records {
-                    let current = record["kind"] == "current_character";
+                    let contextual = record["kind"] == "contextual_response";
+                    let current = contextual || record["kind"] == "current_character";
                     if (self.comparison_filter == 1 && !current)
                         || (self.comparison_filter == 2 && current)
                     {
                         continue;
                     }
-                    let name = if current {
-                        "Current character and ordinary reasoning"
+                    let name = if contextual {
+                        "Contextual response and the same character’s baseline"
+                    } else if current {
+                        "Current character and reasoning without numerical inclinations"
                     } else {
                         self.snapshot
                             .candidates
@@ -522,11 +525,18 @@ impl App {
                                                     })
                                                 })
                                                 .collect::<Vec<_>>();
-                                            ui.small(if changes.is_empty() {
-                                                "Equal outputs on the common appraisal".into()
-                                            } else {
-                                                format!("Common appraisal · {}", changes.join("   ·   "))
-                                            });
+                                            let label = if contextual { "Contextual → own baseline" } else { "Common appraisal" };
+                                            ui.small(if changes.is_empty() { format!("{label} · equal common outputs") }
+                                                else { format!("{label} · {}", changes.join("   ·   ")) });
+                                            if contextual {
+                                                ui.weak("Only the common numerical response is varied. Both see the recorded appraisal and any per-option inclinations.");
+                                                let source = &case["origin"]["common_response_control"];
+                                                for (key, label) in [("contextual", "Original contextual evaluation ↗"), ("own_baseline", "Original baseline evaluation ↗")] {
+                                                    if let Some(r) = source[key].as_str() {
+                                                        if ui.small_button(label).clicked() { self.open_resource(ui.ctx(), r.into()); }
+                                                    }
+                                                }
+                                            }
                                         }
                                         ui.add_space(5.);
                                         if !arms.is_empty()
@@ -566,7 +576,10 @@ impl App {
             let (label, color) = match arm["arm"].as_str() {
                 Some("active") => ("Active inclinations", theme::ACCENT),
                 Some("candidate") => ("Proposed character", PURPLE),
-                _ => ("Numerical inclinations omitted", theme::palette(ui).muted),
+                Some("no_character") => ("Numerical inclinations omitted", theme::palette(ui).muted),
+                Some("contextual") => ("Recorded contextual response", theme::ACCENT),
+                Some("own_baseline") => ("Own baseline response", PURPLE),
+                _ => ("Unrecognized condition", theme::palette(ui).muted),
             };
             theme::badge(ui, label, color);
             if let Some(error) = arm["error"].as_str() {

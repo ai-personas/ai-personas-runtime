@@ -357,6 +357,9 @@ pub enum Command {
         /// Preview an explicitly hypothetical reappraisal from this JSON file. Does not run inference.
         #[arg(long)]
         reappraisal: Option<PathBuf>,
+        /// Show the recorded contextual response and the same active character's baseline; no samples run.
+        #[arg(long, conflicts_with = "reappraisal")]
+        own_baseline: bool,
     },
     /// Compare each persona's adopted character generations on one hypothetical input, offline.
     CharacterAtlas {
@@ -823,10 +826,10 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                     context::appraisal_context(db,&part)
                 }),
                 Command::VerifyAssessment{reference}=>store.snapshot(|db|super::assessment::verify(db,&store::exact(db,&reference)?)),
-                Command::ReplayInput{decision,resources,reappraisal}=>store.snapshot(|db|{
+                Command::ReplayInput{decision,resources,reappraisal,own_baseline}=>store.snapshot(|db|{
                     let original=super::experience::metadata(db,None,&decision)?;
                     let actor=original["actor"].as_str().ok_or_else(||failure("Missing original actor"))?;
-                    super::assessment::inspect(db,actor,super::tools::ReplayInput{decision,references:resources,
+                    super::assessment::inspect(db,actor,super::tools::ReplayInput{decision,references:resources,own_baseline,
                         reappraisal:reappraisal.as_deref().map(read_json).transpose()?})
                 }),
                 Command::Audit=>audit(&mut store),
