@@ -25,6 +25,8 @@ mod comparisons;
 mod explorer;
 mod data;
 mod home;
+mod ecosystem;
+mod deliveries_hub;
 mod home_index;
 mod home_live;
 mod society;
@@ -81,6 +83,7 @@ enum Editor {
     #[default]
     Home,
     Studio,
+    Deliveries,
     Delivery,
     People,
     Inbox,
@@ -93,7 +96,7 @@ enum Editor {
     Usage,
 }
 impl Editor {
-    fn is_workspace_view(self) -> bool { matches!(self, Self::Home | Self::Atlas) }
+    fn is_workspace_view(self) -> bool { matches!(self, Self::Home | Self::Deliveries | Self::Atlas) }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -149,6 +152,7 @@ pub struct App {
     home: home::Home,
     home_updates: home_updates::Updates,
     workspace_find: workspace_find::Finder,
+    deliveries_hub: deliveries_hub::Hub,
     delivery_desk: delivery_desk::Desk,
     file_history: file_history::History,
     delivery_followups: delivery_followups::Panel,
@@ -275,6 +279,7 @@ impl App {
             home: Default::default(),
             home_updates: Default::default(),
             workspace_find: Default::default(),
+            deliveries_hub: Default::default(),
             delivery_desk: delivery_desk::Desk::new(gl),
             file_history: Default::default(),
             delivery_followups: Default::default(),
@@ -812,6 +817,7 @@ impl eframe::App for App {
                 match self.layout.editor {
                 Editor::Home => self.workspace_home(ui),
                 Editor::Studio => self.studio(ui),
+                Editor::Deliveries => self.deliveries_hub(ui),
                 Editor::Delivery => self.home_package_page(ui),
                 Editor::People => self.people(ui),
                 Editor::Inbox => self.human_inbox(ui),

@@ -45,9 +45,16 @@ impl App {
                     } else {
                         format!("Needs you · {waiting}")
                     };
+                    let deliv_count = self.home_index.deliveries.len();
+                    let deliv_label = if deliv_count == 0 {
+                        "Deliveries".to_owned()
+                    } else {
+                        format!("Deliveries · {deliv_count}")
+                    };
                     let pages = [
                         (Editor::Home, "Overview"),
                         (Editor::Studio, "Activity"),
+                        (Editor::Deliveries, deliv_label.as_str()),
                         (Editor::People, "Personas"),
                         (Editor::Inbox, inbox_label.as_str()),
                         (Editor::Conversations, "Conversations"),
@@ -57,7 +64,8 @@ impl App {
                         (Editor::Usage, "Usage"),
                     ];
                     let active = match self.layout.editor {
-                        Editor::Responsibilities | Editor::Agreements | Editor::Delivery => Editor::Studio,
+                        Editor::Responsibilities | Editor::Agreements => Editor::Studio,
+                        Editor::Delivery => Editor::Deliveries,
                         other => other,
                     };
                     let current = match self.layout.editor {
@@ -311,7 +319,8 @@ impl App {
 
     fn editor_name(&self) -> &'static str {
         match self.layout.editor {
-            Editor::Home => "Overview", Editor::Studio => "Activity", Editor::Delivery => "Delivery",
+            Editor::Home => "Overview", Editor::Studio => "Activity", Editor::Deliveries => "Deliveries",
+            Editor::Delivery => "Delivery",
             Editor::People => "Personas", Editor::Inbox => "Needs you", Editor::Conversations => "Conversations",
             Editor::Artifacts => "Artifacts", Editor::Character => "Character Lab", Editor::Atlas => "Character Atlas",
             Editor::Usage => "Usage", Editor::Responsibilities => "Responsibility board", Editor::Agreements => "Agreement book",
@@ -325,8 +334,11 @@ impl App {
             if design::rail_link(ui, Icon::Folder, "Workspace library", false).clicked() { self.open_library(); }
             let waiting = self.home_index.requests.len();
             let inbox = if waiting == 0 { "Needs you".into() } else { format!("Needs you  ·  {waiting}") };
+            let deliv = self.home_index.deliveries.len();
+            let deliveries = if deliv == 0 { "Deliveries".into() } else { format!("Deliveries  ·  {deliv}") };
             for (group, pages) in [
-                ("Workspace", &[(Editor::Home, Icon::Workspaces, "Overview"), (Editor::People, Icon::People, "Personas"),
+                ("Workspace", &[(Editor::Home, Icon::Workspaces, "Overview"), (Editor::Deliveries, Icon::Files, deliveries.as_str()),
+                    (Editor::People, Icon::People, "Personas"),
                     (Editor::Studio, Icon::Activity, "Activity"), (Editor::Conversations, Icon::Conversation, "Conversations"),
                     (Editor::Inbox, Icon::Questions, inbox.as_str())][..]),
                 ("Explore", &[(Editor::Artifacts, Icon::Folder, "Artifacts"), (Editor::Character, Icon::Settings, "Character Lab"),
@@ -334,8 +346,9 @@ impl App {
             ] {
                 design::rail_group(ui, group);
                 for &(page, icon, label) in pages {
-                    let selected = self.layout.editor == page || (page == Editor::Studio &&
-                        matches!(self.layout.editor, Editor::Responsibilities | Editor::Agreements | Editor::Delivery));
+                    let selected = self.layout.editor == page
+                        || (page == Editor::Studio && matches!(self.layout.editor, Editor::Responsibilities | Editor::Agreements))
+                        || (page == Editor::Deliveries && self.layout.editor == Editor::Delivery);
                     if design::rail_link(ui, icon, label, selected).clicked() {
                         self.layout.editor = page;
                         if page == Editor::Inbox { self.inbox.active_list(); }

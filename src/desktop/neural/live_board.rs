@@ -926,6 +926,46 @@ impl App {
                 self.address_in_live(person);
             }
         });
+        // Compact live Mind Strip: Epoch + Appraisal Basis + top 3 live character drives
+        let epoch = self
+            .records("personas")
+            .iter()
+            .find(|r| s(&r["body"], "id") == person)
+            .and_then(|r| r["body"]["epoch"].as_u64())
+            .unwrap_or(0);
+        let (live_eval, _base_eval, basis_code, basis_label) =
+            ecosystem::persona_live_eval(self, person, Some(&self.work));
+        if epoch > 0 || live_eval.is_some() {
+            let mut open_lab = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                theme::badge(ui, &format!("E{epoch}"), color);
+                theme::badge(
+                    ui,
+                    if basis_code == "contextual" { "Contextual" } else { basis_label },
+                    if basis_code == "contextual" { TEAL } else { p.muted },
+                );
+                if ui
+                    .link(RichText::new("Mind →").size(11.))
+                    .on_hover_text("Inspect live character network in Character Lab")
+                    .clicked()
+                {
+                    open_lab = true;
+                }
+            });
+            if let Some(ev) = live_eval {
+                let drives = ecosystem::top_drives(ev, 3)
+                    .into_iter()
+                    .map(|(k, v)| format!("{k} {:+.2}", v))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                ui.label(RichText::new(drives).monospace().size(10.5).color(p.muted));
+            }
+            if open_lab {
+                self.persona = person.to_owned();
+                self.layout.editor = Editor::Character;
+            }
+        }
         let calls = self
             .snapshot
             .active

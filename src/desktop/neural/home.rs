@@ -5,6 +5,7 @@ mod my_work;
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum View {
     #[default]
+    Ecosystem,
     Society,
     WorkDesk,
     MyWork,
@@ -12,6 +13,7 @@ enum View {
 
 #[derive(Default)]
 pub(super) struct Home {
+    pub(super) ecosystem: ecosystem::Ecosystem,
     pub(super) loom: loom::Loom,
     pub(super) society: society::Society,
     view: View,
@@ -77,6 +79,8 @@ impl App {
                 self.home_heading(ui);
                 ui.add_space(10.);
                 ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.home.view, View::Ecosystem, "Ecosystem")
+                        .on_hover_text("Live spatial overview of persona minds, activities, and produced deliverables");
                     ui.selectable_value(&mut self.home.view, View::Society, "Society");
                     ui.selectable_value(&mut self.home.view, View::WorkDesk, "Work desk");
                     ui.selectable_value(&mut self.home.view, View::MyWork, "My work")
@@ -95,6 +99,7 @@ impl App {
                 });
                 ui.separator();
                 match self.home.view {
+                    View::Ecosystem => return self.ecosystem_view(ui),
                     View::Society => return self.society_view(ui),
                     View::MyWork => return self.my_work(ui),
                     View::WorkDesk => {}
