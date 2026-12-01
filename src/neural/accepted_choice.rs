@@ -384,6 +384,11 @@ impl Choice {
                 expected == *b
             }
             "work.outcome" => operations::outcome::matches(db, snapshot, op, record)?,
+            "development.update" => {
+                record.reference.kind == "development"
+                    && b["owner"] == snapshot.actor
+                    && b["interpretation"]["question"] == op.input["question"]
+            }
             "result.deliver" => {
                 let declared: tools::Deliver = serde_json::from_value(op.input.clone())?;
                 declared.validate_dispatches()?;

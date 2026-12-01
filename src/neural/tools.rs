@@ -464,6 +464,8 @@ pub const NAMES: &[(&str,&str)] = &[
     ("work.assume","Accept an exact currently unowned unfinished outcome in this activity. Only a participating volunteer can do this for themself."),
     ("work.handoff","Offer an exact unfinished outcome to another participant, withdraw your offer or answer an offer addressed to you. Responsibility transfers only on the recipient's accepted response."),
     ("work.outcome","Record/update your intended outcome, exact artifacts, remaining work and dependencies. Returns the exact outcome revision, reusable here as $operation_id. Authored assessment does not prove correctness."),
+    ("work.outcomes","Search and page through all outcomes in this activity (including completed historical outcomes omitted from the compact snapshot). Returns exact outcome references and status metadata."),
+    ("work.deliveries","Search and page through all deliveries issued in this activity (including older editions omitted from the compact snapshot). Returns exact delivery references, titles, scopes, and review status."),
     ("work.request","Originate a separate task or optional social conversation. Invitees choose whether to participate. Their replies and deliveries return to you in this activity. Wait for request_return for results, declines or departures, or request_status for membership decisions. Use work.respond to correspond."),
     ("work.requests","Trace a separate activity you originated here or the origin of this activity. Returns exact request, delivery and reply addresses. Choose a founding request to see its paginated correspondence."),
     ("work.briefs","Find your received brief editions by the original request or amendment wording, across activities. Results give previews, exact work editions and receiving choices, not the complete brief or attachments. Use asset.read or select the exact edition for its full record."),
@@ -498,7 +500,7 @@ pub fn describe(name: &str) -> Result<Value> {
         .ok_or_else(|| failure(format!("unknown tool {name}")))?
         .1;
     let inputs = match name {
-        "tools.search" | "history.search" | "development.search" => schema::<Search>()?,
+        "tools.search" | "history.search" | "development.search" | "work.outcomes" | "work.deliveries" => schema::<Search>()?,
         "experience.search" => schema::<ExperienceQuery>()?,
         "experience.images" => schema::<super::visual_history::Query>()?,
         "asset.list" => schema::<super::discovery::FolderQuery>()?,
@@ -613,7 +615,7 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
             query.expression()?;
             Ok(())
         }
-        "tools.search" | "history.search" | "development.search" => {
+        "tools.search" | "history.search" | "development.search" | "work.outcomes" | "work.deliveries" => {
             let x: Search = serde_json::from_value(value.clone())?;
             if x.regex {
                 regex::Regex::new(&x.query)?;

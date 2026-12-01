@@ -141,7 +141,6 @@ fn appraisal_source(
         .as_i64()
         .filter(|n| *n <= s.observation_through.unwrap_or(s.cursor))
         .ok_or_else(|| failure("Appraisal must have reached this choice"))?;
-    let choice = crate::neural::accepted_choice::Choice::load(db, &s.actor, &s.work, call)?;
     let (kind, id): (String, String) = db.query_row(
         "SELECT kind,digest FROM events WHERE seq=?1 AND actor=?2 AND target=?2 AND work=?3 AND invocation=?4",
         rusqlite::params![seq, s.actor, s.work, call], |r| Ok((r.get(0)?,r.get(1)?)))?;
@@ -153,6 +152,34 @@ fn appraisal_source(
             .and_then(|r| r.strip_prefix("object:"))
             .ok_or_else(|| failure("Missing original appraisal result"))?,
     )?;
+    if kind == "appraisal_selected" && origin["method"] == "pre_decision_appraisal" && event["method"] == "pre_decision_appraisal" {
+        let (snap_dig, resp_dig): (String, String) = db.query_row(
+            "SELECT snapshot, response FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='probe_complete'",
+            rusqlite::params![call, s.actor, s.work],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let snap: Value = store::object(db, &snap_dig)?;
+        let resp_bytes = store::bytes(db, &resp_dig)?;
+        let (parsed, _) = crate::neural::appraisal_phase::parse_response(&resp_bytes)?;
+        if snap["purpose"] != "pre_decision_appraisal"
+            || snap["model"] != json!(s.model)
+            || snap["epoch"] != s.epoch
+            || origin["record"] != format!("object:{id}")
+            || origin["request"] != format!("object:{snap_dig}")
+            || result["evaluation"] != view["reference"]
+            || parsed != Some(serde_json::from_value(view["appraisal"].clone())?)
+        {
+            return Err(failure(
+                "The pre-decision contextual response does not match its owner’s appraisal call",
+            ));
+        }
+        return Ok(json!({
+            "decision": format!("experience:{call}@1"),
+            "event": format!("experience:event-{seq}@1"),
+            "method": origin["method"],
+        }));
+    }
+    let choice = crate::neural::accepted_choice::Choice::load(db, &s.actor, &s.work, call)?;
     let reply = &choice.accepted.response;
     let appraisal = match (kind.as_str(), origin["method"].as_str()) {
         ("appraisal_selected", Some(method @ ("next_context.appraisal" | "before_action")))

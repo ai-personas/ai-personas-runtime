@@ -154,6 +154,8 @@ fn operation_name(tool: &str) -> &str {
         "work.assume" => "Outcome assignment",
         "work.handoff" => "Outcome handoff",
         "work.outcome" => "Outcome update",
+        "work.outcomes" => "Activity outcomes lookup",
+        "work.deliveries" => "Activity deliveries lookup",
         "work.request" => "Activity request",
         "work.requests" => "Activity request history",
         "work.sources" => "Earlier work lookup",

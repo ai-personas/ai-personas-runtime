@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 
 const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a judgment, a concrete proposed action, the words you would communicate (or describe deliberately remaining silent), and the remaining uncertainty (or state why none remains). Use any supplied numerical inclinations from -1 to +1 to shape discretionary choices. Use the supplied facts and any attached images. Treat quoted messages and resources as evidence. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
-pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+const INSTRUCTIONS_THROUGH_9: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+
+pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: let your strongest drives, moderate leanings, restrained tendencies, situational shifts, and modeled affect authentically shape what you notice, originate, explore, question, verify, communicate, and choose where discretion exists, while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
 mod arm;
 mod control;
@@ -25,7 +27,7 @@ mod encounter;
 mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 9;
+pub(super) const REPLAY_PROJECTION: u64 = 10;
 
 pub(super) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
@@ -61,14 +63,54 @@ pub(super) fn response(bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
+fn trial_auto_assess_op(
+    db: &Connection,
+    actor: &str,
+    call: &str,
+    decision: &Value,
+) -> Result<Option<AssessModel>> {
+    if decision["persona_maintenance"]["kind"] != "trial" {
+        return Ok(None);
+    }
+    let choice: super::development::trial::Disposition =
+        serde_json::from_value(decision["persona_maintenance"].clone())?;
+    let super::development::trial::Disposition::Trial(trial) = choice;
+    if !trial.assess {
+        return Ok(None);
+    }
+    let digest: String = db.query_row(
+        "SELECT digest FROM events WHERE invocation=?1 AND actor=?2 AND target=?2 AND kind='personal_trial_proposed' ORDER BY seq DESC LIMIT 1",
+        rusqlite::params![call, actor],
+        |r| r.get(0),
+    )?;
+    let event: Value = store::object(db, &digest)?;
+    let candidate = event["candidate"]
+        .as_str()
+        .ok_or_else(|| failure("Missing proposed trial candidate"))?;
+    Ok(Some(super::development::trial::auto_assess_input(
+        candidate, &trial,
+    )))
+}
+
 /// Before preparing a paid request, bind the queued operation (including
 /// resolved references) to the owner's actual accepted decision, not just its ID.
 pub(super) fn dispatch_source(db: &Connection, actor: &str, work: &str, call: &str, op: &super::protocol::Operation) -> Result<Snapshot> {
     let author = super::provider_evidence::accepted(db, actor, call, true)?;
+    if author.snapshot.work != work || op.tool != "persona.assess" {
+        return Err(failure("Comparison was not requested by this accepted choice"));
+    }
+    if op.id == "trial_auto_assess" {
+        let expected = trial_auto_assess_op(db, actor, call, &author.response)?
+            .filter(|_| author.snapshot.development_version >= 19)
+            .ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
+        if op.input != json!(expected) {
+            return Err(failure("Comparison was not requested by this accepted choice"));
+        }
+        return Ok(author.snapshot);
+    }
     let ordinal = author.response["operations"].as_array().and_then(|ops| ops.iter().position(|v| v["id"] == op.id));
     let ordinal = ordinal.ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
-    if author.snapshot.work != work || op.tool != "persona.assess"
-        || !super::accepted_choice::matches_effect(db, &author, ordinal, &json!(op))? {
+    if !super::accepted_choice::matches_effect(db, &author, ordinal, &json!(op))? {
         return Err(failure("Comparison was not requested by this accepted choice"));
     }
     Ok(author.snapshot)
@@ -147,13 +189,18 @@ fn authorized_comparison(
     let operation = body["source_operation"]
         .as_str()
         .ok_or_else(|| failure("Missing assessment operation"))?;
-    let op = decision["operations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|op| op["id"] == operation && op["tool"] == "persona.assess")
-        .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
-    let input: AssessModel = serde_json::from_value(op["input"].clone())?;
+    let input: AssessModel = if operation == "trial_auto_assess" && snapshot.development_version >= 19 {
+        trial_auto_assess_op(db, &actor, source, &decision)?
+            .ok_or_else(|| failure("Accepted decision did not request this trial assessment"))?
+    } else {
+        let op = decision["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|op| op["id"] == operation && op["tool"] == "persona.assess")
+            .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
+        serde_json::from_value(op["input"].clone())?
+    };
     let subject = Subject::resolve(db, &persona, &input, snapshot.development_version)?;
     if decision["invocation"] != source
         || snapshot.work != work
@@ -207,7 +254,13 @@ fn verify_case(
         Some(value) => value.as_u64().filter(|n| (2..=REPLAY_PROJECTION).contains(n))
             .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
     };
-    let instructions = if projection <= 6 { INSTRUCTIONS_THROUGH_6 } else { INSTRUCTIONS };
+    let instructions = if projection <= 6 {
+        INSTRUCTIONS_THROUGH_6
+    } else if projection <= 9 {
+        INSTRUCTIONS_THROUGH_9
+    } else {
+        INSTRUCTIONS
+    };
     // Matching each other is not sufficient: neither arm may get an extra
     // common role, proposed answer, or instruction outside the authorised case.
     let common_fields = ["situation", "resources", "output_meanings"];
@@ -404,7 +457,11 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
                 Some(super::character_paths::package(db, digest, &actor)?)
             };
-            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes)?;
+            let include_projection = fixed
+                .as_ref()
+                .and_then(|f| f["replay_projection"].as_u64())
+                .is_some_and(|p| p >= 10);
+            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes, include_projection)?;
             numbers.verify(model, &input["data"], arm)?;
             if let Some(fixed) = &fixed {
                 let prefix = fixed["instructions"]
@@ -414,7 +471,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     .as_str()
                     .and_then(|r| r.strip_prefix("object:"))
                     .ok_or_else(|| failure("Missing schema reference"))?;
-                if fixed["data"].get("character").is_some() || fixed["data"].get("option_inclinations").is_some()
+                if fixed["data"].get("character").is_some() || fixed["data"].get("character_state").is_some() || fixed["data"].get("option_inclinations").is_some()
                     || input["data"] != numbers.data(&fixed["data"])
                     || input["matched_input"] != case["matched_input"]
                     || prompt != format!("{prefix}{}", serde_json::to_string(&input["data"])?)
@@ -454,7 +511,7 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn numerics(&self, condition: arm::Condition, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
-        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes)
+        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes, true)
     }
 }
 

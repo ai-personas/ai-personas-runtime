@@ -40,6 +40,10 @@ pub enum TrialOutcome {
     NotCited(()),
 }
 
+fn default_assess() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Trial {
@@ -60,10 +64,54 @@ pub struct Trial {
     pub alternative_explanation: String,
     /// Your exact identity.active_model digest. Coordinates and numbers are your choice.
     pub expected_model: String,
+    /// Optional new hidden-unit count (>= current) when adding nonlinear interaction units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_units: Option<usize>,
     pub edits: Vec<Edit>,
     /// Optional numerical guard on a case you choose; not a population norm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect: Option<Protection>,
+    /// Automatically queue a matched active-vs-candidate behavioral comparison (persona.assess)
+    /// on the triggering decision (and any distinct protect decision). Defaults to true.
+    #[serde(default = "default_assess")]
+    pub assess: bool,
+    /// Optional grounded retrospective appraisal for the auto-queued comparison on trial.decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_appraisal: Option<Appraisal>,
+}
+
+/// Deterministic matched assessment request derived from a trial with assess=true.
+pub(in crate::neural) fn auto_assess_input(
+    candidate: &str,
+    trial: &Trial,
+) -> crate::neural::tools::AssessModel {
+    use crate::neural::tools::{AssessModel, Probe};
+    let mut probes = vec![Probe {
+        situation: String::new(),
+        appraisal: None,
+        reappraisal: trial.probe_appraisal.clone(),
+        references: vec![],
+        replay_decision: Some(trial.decision.clone()),
+        include_no_character: false,
+    }];
+    if let Some(guard) = &trial.protect {
+        if guard.decision != trial.decision {
+            probes.push(Probe {
+                situation: String::new(),
+                appraisal: None,
+                reappraisal: None,
+                references: vec![],
+                replay_decision: Some(guard.decision.clone()),
+                include_no_character: false,
+            });
+        }
+    }
+    AssessModel {
+        candidate: Some(candidate.to_owned()),
+        active_model: None,
+        control: None,
+        probes,
+    }
 }
 
 /// Verify what the owner actually had to go on when no separate outcome is cited.
@@ -252,6 +300,7 @@ pub(in crate::neural) fn material(
             &contract,
             &ParameterPatch {
                 expected_model: trial.expected_model.clone(),
+                hidden_units: trial.hidden_units,
                 edits: trial.edits.clone(),
                 reason: trial.reason.clone(),
                 evidence,
@@ -375,9 +424,13 @@ pub(crate) fn propose(
     persona: &Persona,
     choice: &Disposition,
     considered: &[String],
-) -> Result<()> {
+) -> Result<(String, Option<crate::neural::tools::AssessModel>)> {
     let Disposition::Trial(trial) = choice;
     let result = create(db, snapshot, persona, trial, considered)?;
+    let candidate = result["candidate"]
+        .as_str()
+        .ok_or_else(|| failure("Missing proposed trial candidate reference"))?
+        .to_owned();
     let digest = store::put(db, &result)?;
     store::event(
         db,
@@ -385,8 +438,10 @@ pub(crate) fn propose(
         &snapshot.actor,
         &snapshot.actor,
         "personal_trial_proposed",
-        &json!({"candidate":result["candidate"],"development":result["development"],"result":format!("object:{digest}")}),
+        &json!({"candidate":&candidate,"development":result["development"],"result":format!("object:{digest}"),"auto_assess":trial.assess}),
         Some(&snapshot.invocation),
     )?;
-    Ok(())
+    let assess = (snapshot.development_version >= 19 && trial.assess)
+        .then(|| auto_assess_input(&candidate, trial));
+    Ok((candidate, assess))
 }

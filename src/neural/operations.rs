@@ -171,6 +171,7 @@ fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> 
                     "delivery",
                     "deliveries",
                     "evidence",
+                    "development",
                 ]
                 .contains(&key.as_str())
                 {
@@ -205,7 +206,7 @@ pub(super) fn resolve_operation(op: &mut Operation, aliases: &BTreeMap<String, S
     Ok(())
 }
 pub(super) fn returns_alias(tool: &str) -> bool {
-    matches!(tool, "asset.save" | "asset.register" | "asset.organize" | "work.outcome" | "relationship.record" | "relationship.retire" | "result.review" | "result.deliver" | "human.request" | "human.issue_packet" | "human.withdraw" | "work.propose_agreement" | "work.agreement_position")
+    matches!(tool, "asset.save" | "asset.register" | "asset.organize" | "work.outcome" | "development.update" | "relationship.record" | "relationship.retire" | "result.review" | "result.deliver" | "human.request" | "human.issue_packet" | "human.withdraw" | "work.propose_agreement" | "work.agreement_position")
 }
 
 pub(super) fn apply_organization(body: &mut Value, previous: &str, actor: &str, work: &str, change: &tools::AssetMetadata) {
@@ -570,8 +571,8 @@ fn internal(
             }
             check_references(db, &x.patch.evidence)?;
             if let Some(question)=&x.development {
-                super::development::owned(db,actor,question)?;
-                if !super::development::observed(snapshot,question) {
+                let dev_record = super::development::owned(db,actor,question)?;
+                if !super::development::observed(snapshot,question) && !store::written_by(db, &dev_record, call)? {
                     return Err(failure("Read your current development question before proposing the patch"));
                 }
             } else if snapshot.development_version>0 {
@@ -689,6 +690,102 @@ fn internal(
         "work.assume" => super::membership::assume(db,snapshot,part,decode(input)?),
         "work.handoff" => super::handoff::execute(db,snapshot,decode(input)?),
         "work.outcome" => outcome::record(db, snapshot, &operation.id, decode(input)?),
+        "work.outcomes" => {
+            let query: tools::Search = decode(input)?;
+            let mut order = BTreeMap::<String, i64>::new();
+            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='outcome' GROUP BY id")?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (oid, rowid) = row?;
+                order.insert(oid, rowid);
+            }
+            let mut records = store::in_work(db, "outcome", work)?;
+            records.sort_by(|a, b| {
+                order.get(&b.reference.id).copied().unwrap_or(0)
+                    .cmp(&order.get(&a.reference.id).copied().unwrap_or(0))
+            });
+            let ownership = super::handoff::ownership(db, &records)?;
+            let mut hits = Vec::new();
+            for r in records {
+                let handle = r.reference.handle();
+                let searchable = format!(
+                    "{handle} {} {} {}",
+                    r.body["owner"].as_str().unwrap_or(""),
+                    r.body["state"].as_str().unwrap_or(""),
+                    r.body["description"].as_str().unwrap_or("")
+                );
+                if tools::matches(&query, &searchable)? {
+                    hits.push(json!({
+                        "reference": handle,
+                        "owner": r.body["owner"],
+                        "state": r.body["state"],
+                        "description": r.body["description"],
+                        "remaining": r.body["remaining"],
+                        "assumptions": r.body["assumptions"],
+                        "dependencies": r.body["dependencies"],
+                        "follow_through": ownership.get(&handle),
+                        "artifact_count": r.body["artifacts"].as_array().map(Vec::len),
+                        "evidence_count": r.body["evidence"].as_array().map(Vec::len),
+                    }));
+                }
+            }
+            let total = hits.len();
+            let items: Vec<_> = hits.into_iter().skip(query.offset).take(query.page_size).collect();
+            Ok(json!({
+                "total": total,
+                "offset": query.offset,
+                "items": items,
+                "body_supplied": false,
+                "scope": "Outcomes in this activity, newest first. Read an exact outcome handle with asset.read for full artifacts and evidence."
+            }))
+        }
+        "work.deliveries" => {
+            let query: tools::Search = decode(input)?;
+            let mut order = BTreeMap::<String, i64>::new();
+            let mut q = db.prepare("SELECT id, MAX(rowid) FROM versions WHERE kind='delivery' GROUP BY id")?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (did, rowid) = row?;
+                order.insert(did, rowid);
+            }
+            let reviews = store::delivery_reviews(db)?;
+            let mandates = store::delivery_mandates(db, Some(work))?;
+            let mut records: Vec<_> = store::list(db, "delivery")?.into_iter().filter(|r| r.body["work"] == *work).collect();
+            records.sort_by(|a, b| {
+                order.get(&b.reference.id).copied().unwrap_or(0)
+                    .cmp(&order.get(&a.reference.id).copied().unwrap_or(0))
+            });
+            let mut hits = Vec::new();
+            for r in records {
+                let handle = r.reference.handle();
+                let searchable = format!(
+                    "{handle} {} {} {}",
+                    r.body["owner"].as_str().unwrap_or(""),
+                    r.body["title"].as_str().unwrap_or(""),
+                    r.body["scope"].as_str().unwrap_or("")
+                );
+                if tools::matches(&query, &searchable)? {
+                    hits.push(json!({
+                        "reference": handle,
+                        "owner": r.body["owner"],
+                        "title": r.body["title"],
+                        "scope": r.body["scope"],
+                        "review": reviews.get(&handle),
+                        "remaining": r.body["remaining"],
+                        "mandate": mandates.get(&handle),
+                        "artifact_count": r.body["artifacts"].as_array().map(Vec::len),
+                        "evidence_count": r.body["evidence"].as_array().map(Vec::len),
+                    }));
+                }
+            }
+            let total = hits.len();
+            let items: Vec<_> = hits.into_iter().skip(query.offset).take(query.page_size).collect();
+            Ok(json!({
+                "total": total,
+                "offset": query.offset,
+                "items": items,
+                "body_supplied": false,
+                "scope": "Deliveries in this activity, newest first. Read an exact delivery handle with asset.read for full artifacts and evidence."
+            }))
+        }
         "human.requests" => super::human_requests::register::list(db, &snapshot.work, decode(input)?),
         "human.request" => super::human_requests::create(db,snapshot,decode(input)?),
         "human.issue_packet" => super::human_requests::issue_packet(db,snapshot,decode(input)?),
@@ -1062,6 +1159,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata, not observed candidate/assessment bodies. Recover the needed evidence before activating or rolling back a character model."));}
         if switching&&!decision.operations.is_empty(){return Err(failure("activate/rollback in a separate response with no operations; the next call uses the replacement model"));}
         // Host commands may be read-only; explicit asset mutations must be acknowledged.
+        let mut auto_assess: Option<tools::AssessModel> = None;
         match &decision.persona_maintenance {
             PersonalMaintenance::Ordinary(choice) => maintenance(choice,&decision.operations,tools::Channel::PersonaMaintenance,switching)
                 .map_err(|e|failure(format!("persona_maintenance: {e}")))?,
@@ -1069,7 +1167,8 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 if switching || !part.accepted || part.declined || decision.operations.iter().any(|op| tools::Channel::PersonaMaintenance.required(&op.tool)) {
                     return Err(failure("Propose one personal trial during accepted work, preserving your active character; assess or change its binding separately"));
                 }
-                super::development::trial::propose(db,snapshot,&persona,trial,decision.considered_experience.as_deref().unwrap_or(&[]))?;
+                let (_candidate, assess_input) = super::development::trial::propose(db,snapshot,&persona,trial,decision.considered_experience.as_deref().unwrap_or(&[]))?;
+                auto_assess = assess_input;
             }
         }
         maintenance(&decision.asset_maintenance,&decision.operations,tools::Channel::AssetMaintenance,false)
@@ -1082,6 +1181,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if op.id.trim().is_empty() || !ids.insert(&op.id) {
                 return Err(failure(format!("operations[{ordinal}].id is duplicate or blank")));
             }
+            if auto_assess.is_some() && op.id == "trial_auto_assess" {
+                return Err(failure("Operation ID trial_auto_assess is reserved when proposing an auto-assessed personal trial"));
+            }
             tools::validate(&op.tool, &op.input)
                 .map_err(|error| failure(format!("operations[{ordinal}] ({}): {error}", op.tool)))?;
         }
@@ -1091,7 +1193,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             resolve_operation(&mut op,&aliases)?;
             if part.departure.is_some(){return Err(failure("work.leave ends your operations in this activity; issue it last and stop"));}
             if persona.model.is_none()&&!matches!(op.tool.as_str(),"persona.initialize"|"persona.read"|"tools.search"|"tools.describe"|"asset.read") {return Err(failure("initialize and activate your character before accepting or doing work"));}
-            if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
+            if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"work.outcomes"|"work.deliveries"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
             if tools::is_external(&op.tool) {
                 validate_external(db,&persona,&op,snapshot.development_version)?;
@@ -1166,6 +1268,19 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 "first_event_exclusive":first_event_exclusive,"last_event":last_event,"response":format!("object:{response}")}),Some(call))?;
         }
         db.execute("UPDATE invocations SET state='accepted',updated=?2 WHERE id=?1",params![snapshot.invocation,now()])?;
+        if let Some(assess_input) = auto_assess {
+            let auto_op = Operation {
+                id: "trial_auto_assess".into(),
+                tool: "persona.assess".into(),
+                input: serde_json::to_value(&assess_input)?,
+            };
+            validate_external(db, &persona, &auto_op, snapshot.development_version)?;
+            let operation = store::put(db, &auto_op)?;
+            db.execute(
+                "INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL)",
+                params![id("effect")?, snapshot.invocation, -1_i64, snapshot.work, snapshot.actor, operation],
+            )?;
+        }
         Ok(retained)
     })
 }

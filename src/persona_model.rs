@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod paths;
+pub mod projection;
 pub use paths::OutputPaths;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -414,6 +415,15 @@ impl ModelPackage {
             return Err("patch requires the exact predecessor, reason and literal edits".into());
         }
         let mut candidate = self.clone();
+        if let Some(units) = patch.hidden_units {
+            if units < self.hidden_units {
+                return Err(format!(
+                    "hidden_units ({units}) cannot shrink below current hidden_units ({})",
+                    self.hidden_units
+                ));
+            }
+            candidate.hidden_units = units;
+        }
         let mut parameters: BTreeMap<_, _> = self
             .parameters
             .iter()
@@ -421,16 +431,21 @@ impl ModelPackage {
             .collect();
         let mut seen = BTreeSet::new();
         for edit in &patch.edits {
-            self.check_coordinate(contract, edit.tensor, edit.row, edit.column)?;
-            let key = (edit.tensor, edit.row, edit.column);
-            if !seen.insert(key)
-                || !edit.value.is_finite()
-                || !edit.expected.is_finite()
-                || parameters.get(&key).copied().unwrap_or(0.0) != edit.expected
-            {
-                return Err(format!("conflicting or invalid literal edit at {key:?}"));
+            let resolved = edit.resolve(contract)?;
+            candidate.check_coordinate(contract, resolved.tensor, resolved.row, resolved.column)?;
+            let key = (resolved.tensor, resolved.row, resolved.column);
+            let current_value = parameters.get(&key).copied().unwrap_or(0.0);
+            if !seen.insert(key) || !resolved.value.is_finite() {
+                return Err(format!("duplicate or nonfinite literal edit at {key:?}"));
             }
-            parameters.insert(key, edit.value);
+            if let Some(expected) = resolved.expected {
+                if !expected.is_finite() || (current_value - expected).abs() > 1e-9 {
+                    return Err(format!(
+                        "conflicting expected value at {key:?}: current is {current_value}, expected {expected}"
+                    ));
+                }
+            }
+            parameters.insert(key, resolved.value);
         }
         candidate.parameters = parameters
             .into_iter()
@@ -505,19 +520,165 @@ impl Appraisal {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChannel {
+    #[default]
+    Value,
+    Known,
+}
+
+/// Readable named-axis parameter edit. Resolves deterministically to exact
+/// tensor coordinates without manual matrix indexing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum NamedEdit {
+    /// Edit an output bias by output axis name (e.g. {"bias":"exploration","value":1.2}).
+    Bias {
+        bias: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<f64>,
+        value: f64,
+    },
+    /// Edit a direct input->output weight by axis names (e.g. {"output":"exploration","input":"evidence_conflict","value":0.55}).
+    Direct {
+        output: String,
+        input: String,
+        #[serde(default)]
+        channel: InputChannel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<f64>,
+        value: f64,
+    },
+    /// Edit a hidden-unit input weight by unit index and input axis name.
+    HiddenInput {
+        hidden_unit: usize,
+        input: String,
+        #[serde(default)]
+        channel: InputChannel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<f64>,
+        value: f64,
+    },
+    /// Edit a hidden-unit bias by unit index.
+    HiddenBias {
+        hidden_bias: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<f64>,
+        value: f64,
+    },
+    /// Edit a hidden->output weight by output axis name and hidden unit index.
+    HiddenOutput {
+        output: String,
+        hidden_unit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<f64>,
+        value: f64,
+    },
+}
+
+/// Raw matrix coordinate edit (retained for exact coordinate addressing).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Edit {
+pub struct RawEdit {
     pub tensor: Tensor,
     pub row: usize,
     pub column: usize,
-    pub expected: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<f64>,
     pub value: f64,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Edit {
+    /// Preferred readable form using axis names (bias, direct output<-input, or hidden unit).
+    Named(NamedEdit),
+    /// Exact matrix coordinates (tensor, row, column).
+    Raw(RawEdit),
+}
+
+pub struct ResolvedEdit {
+    pub tensor: Tensor,
+    pub row: usize,
+    pub column: usize,
+    pub expected: Option<f64>,
+    pub value: f64,
+}
+
+impl Edit {
+    pub fn resolve(&self, contract: &FeatureContract) -> Result<ResolvedEdit> {
+        let out_idx = |name: &str| -> Result<usize> {
+            contract
+                .outputs
+                .iter()
+                .position(|a| a.id == name)
+                .ok_or_else(|| format!("unknown output axis '{name}'"))
+        };
+        let in_col = |name: &str, channel: InputChannel| -> Result<usize> {
+            let idx = contract
+                .inputs
+                .iter()
+                .position(|a| a.id == name)
+                .ok_or_else(|| format!("unknown input axis '{name}'"))?;
+            Ok(idx * 2 + usize::from(channel == InputChannel::Known))
+        };
+        match self {
+            Self::Raw(raw) => Ok(ResolvedEdit {
+                tensor: raw.tensor,
+                row: raw.row,
+                column: raw.column,
+                expected: raw.expected,
+                value: raw.value,
+            }),
+            Self::Named(named) => match named {
+                NamedEdit::Bias { bias, expected, value } => Ok(ResolvedEdit {
+                    tensor: Tensor::Bias,
+                    row: out_idx(bias)?,
+                    column: 0,
+                    expected: *expected,
+                    value: *value,
+                }),
+                NamedEdit::Direct { output, input, channel, expected, value } => Ok(ResolvedEdit {
+                    tensor: Tensor::Direct,
+                    row: out_idx(output)?,
+                    column: in_col(input, *channel)?,
+                    expected: *expected,
+                    value: *value,
+                }),
+                NamedEdit::HiddenInput { hidden_unit, input, channel, expected, value } => Ok(ResolvedEdit {
+                    tensor: Tensor::Hidden,
+                    row: *hidden_unit,
+                    column: in_col(input, *channel)?,
+                    expected: *expected,
+                    value: *value,
+                }),
+                NamedEdit::HiddenBias { hidden_bias, expected, value } => Ok(ResolvedEdit {
+                    tensor: Tensor::HiddenBias,
+                    row: *hidden_bias,
+                    column: 0,
+                    expected: *expected,
+                    value: *value,
+                }),
+                NamedEdit::HiddenOutput { output, hidden_unit, expected, value } => Ok(ResolvedEdit {
+                    tensor: Tensor::Output,
+                    row: out_idx(output)?,
+                    column: *hidden_unit,
+                    expected: *expected,
+                    value: *value,
+                }),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterPatch {
     pub expected_model: String,
+    /// Optional new hidden-unit count (>= current) when adding nonlinear interaction units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_units: Option<usize>,
     pub edits: Vec<Edit>,
     pub reason: String,
     pub evidence: Vec<String>,

@@ -364,6 +364,11 @@ pub(super) fn supply_body(snapshot: &Snapshot, source: &str, receipt: &str, resp
     if let Some(routes) = data["decision_continuity"]["before_action"].get("route_responses") {
         body["route_responses"] = routes.clone();
     }
+    if snapshot.development_version >= 19 {
+        if let Some(state) = data.get("character_state").filter(|v| v.is_object()) {
+            body["character_state"] = state.clone();
+        }
+    }
     body
 }
 

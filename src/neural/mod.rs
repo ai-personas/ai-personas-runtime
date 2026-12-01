@@ -9,6 +9,7 @@ pub mod footprint;
 pub mod geometry;
 pub mod html_print;
 mod archive;
+mod appraisal_phase;
 mod assessment;
 pub use assessment::inspect as replay_input;
 pub mod asset_feedback;

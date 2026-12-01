@@ -43,6 +43,7 @@ impl Condition {
 
 pub(in crate::neural) struct Numerics {
     pub(in crate::neural) evaluation: Option<Evaluation>,
+    pub(in crate::neural) character_state: Option<Value>,
     pub(in crate::neural) option_inclinations: Option<Value>,
 }
 
@@ -53,6 +54,7 @@ impl Numerics {
         package: Option<&ModelPackage>,
         common: &Appraisal,
         routes: &[Route],
+        include_projection: bool,
     ) -> Result<Self> {
         if (condition == Condition::Omitted) != package.is_none() {
             return Err(failure("Numerical comparison arm and package differ"));
@@ -60,16 +62,40 @@ impl Numerics {
         let Some(p) = package else {
             return Ok(Self {
                 evaluation: None,
+                character_state: None,
                 option_inclinations: None,
             });
         };
         let baseline = Appraisal::default();
-        let common = if condition == Condition::OwnBaseline {
+        let baseline_eval = p.evaluate(contract, &baseline).map_err(failure)?;
+        let effective = if condition == Condition::OwnBaseline {
             &baseline
         } else {
             common
         };
-        let evaluation = p.evaluate(contract, common).map_err(failure)?;
+        let contextual = effective
+            .features
+            .values()
+            .any(|f| f.value.is_some());
+        let evaluation = if contextual {
+            p.evaluate(contract, effective).map_err(failure)?
+        } else {
+            baseline_eval.clone()
+        };
+        let character_state = if include_projection {
+            Some(
+                crate::persona_model::projection::character_state(
+                    p,
+                    contract,
+                    &evaluation,
+                    &baseline_eval,
+                    contextual,
+                )
+                .map_err(failure)?,
+            )
+        } else {
+            None
+        };
         let mut conditional = Vec::new();
         for r in routes {
             let e = p.evaluate(contract, &r.appraisal).map_err(failure)?;
@@ -77,12 +103,16 @@ impl Numerics {
         }
         Ok(Self {
             evaluation: Some(evaluation),
+            character_state,
             option_inclinations: (!conditional.is_empty()).then_some(Value::Array(conditional)),
         })
     }
 
     pub(in crate::neural) fn data(&self, fixed: &Value) -> Value {
         let mut data = fixed.clone();
+        if let Some(state) = &self.character_state {
+            data["character_state"] = state.clone();
+        }
         if let Some(e) = &self.evaluation {
             data["character"] = json!(e.inclinations());
         }
@@ -102,9 +132,17 @@ impl Numerics {
             {
                 return Err(failure("Recorded behavior comparison differs from the numerical evaluation actually supplied"));
             }
-        } else if input.get("character").is_some() || !arm["evaluation"].is_null() {
+        } else if input.get("character").is_some()
+            || input.get("character_state").is_some()
+            || !arm["evaluation"].is_null()
+        {
             return Err(failure(
                 "Omitted-character arm contains a numerical evaluation",
+            ));
+        }
+        if input.get("character_state") != self.character_state.as_ref() {
+            return Err(failure(
+                "Recorded behavior comparison differs from the projected character state",
             ));
         }
         if input.get("option_inclinations") != self.option_inclinations.as_ref()

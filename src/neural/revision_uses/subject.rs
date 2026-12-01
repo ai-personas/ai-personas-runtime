@@ -70,7 +70,14 @@ fn candidate(db: &Connection, who: Option<&str>, handle: &str) -> Result<Proposa
                 (input.package, None)
             }
             (Some("persona.patch"), Some(parent)) => {
-                let input: PatchModel = serde_json::from_value(op["input"].clone())?;
+                let mut input: PatchModel = serde_json::from_value(op["input"].clone())?;
+                if input.development.as_deref().is_some_and(|s| s.starts_with('$')) {
+                    let choice = crate::neural::accepted_choice::Choice::recorded(db, owner, &call)?;
+                    let (resolved_op, _, _) = choice.operation(db, "persona.patch", "candidate", &json!(handle))?;
+                    if resolved_op.id == op["id"].as_str().unwrap_or_default() {
+                        input = serde_json::from_value(resolved_op.input)?;
+                    }
+                }
                 (
                     parent.patch(&contract, &input.patch).map_err(failure)?,
                     input.development,

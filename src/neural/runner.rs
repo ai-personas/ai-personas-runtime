@@ -167,8 +167,12 @@ pub async fn invoke(
         if probe {
             let object:String=db.query_row("SELECT snapshot FROM invocations WHERE id=?1",[&call_id],|r|r.get(0))?;
             let prepared:Value=store::object(db,&object)?;
-            let original=prepared["source_invocation"].as_str().ok_or_else(||failure("Comparison lacks its authorizing decision"))?;
-            assessment_authority(db,&source_snapshot(db,original)?)?;
+            if prepared["purpose"] == "pre_decision_appraisal" {
+                super::appraisal_phase::check_authority(db, &prepared)?;
+            } else {
+                let original=prepared["source_invocation"].as_str().ok_or_else(||failure("Comparison lacks its authorizing decision"))?;
+                assessment_authority(db,&source_snapshot(db,original)?)?;
+            }
         } else {
             let current = store::required(db,"work",work)?;
             if current.body["last_dissolution"].is_string() {
@@ -285,6 +289,12 @@ fn admission_paused(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -> Result<()> {
+    if let Err(error) = super::appraisal_phase::maybe_appraise(root, work, actor, session).await {
+        eprintln!(
+            "{}",
+            json!({"event":"pre_decision_appraisal_skipped","actor":actor,"work":work,"reason":error.to_string()})
+        );
+    }
     let mut store = Store::open(root)?;
     let Some(snapshot) = context::prepare_when(&mut store, work, actor, |db| {
         Ok(crate::process_control::signal().is_none() && !admission_paused(db)?

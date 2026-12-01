@@ -372,7 +372,8 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
         }));
     }
     let mut q = db.prepare("SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,
-        CASE WHEN i.state LIKE 'probe_%' OR json_type(CAST(o.bytes AS TEXT),'$.source_invocation')='text' THEN 'assessment'
+        CASE WHEN json_extract(CAST(o.bytes AS TEXT),'$.purpose')='pre_decision_appraisal' THEN 'appraisal'
+             WHEN i.state LIKE 'probe_%' OR json_type(CAST(o.bytes AS TEXT),'$.source_invocation')='text' THEN 'assessment'
              WHEN json_type(CAST(o.bytes AS TEXT),'$.data.context_recovery')='object' THEN 'context_recovery'
              WHEN json_type(CAST(o.bytes AS TEXT),'$.model')='text' THEN 'ordinary'
              WHEN json_type(CAST(o.bytes AS TEXT),'$.model')='null' THEN 'initialization' ELSE 'unknown' END,
