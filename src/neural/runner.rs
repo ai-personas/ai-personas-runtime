@@ -162,12 +162,14 @@ pub async fn invoke(
     })
     .await??;
     let audit = prepared.audit().clone();
-    store.transaction(|db|{
+    let is_appraisal = store.transaction(|db|{
         if store::stopped(db,work,actor)?.is_some()||crate::process_control::signal().is_some(){return Err(failure("control stopped before provider dispatch"));}
+        let mut appraisal_probe = false;
         if probe {
             let object:String=db.query_row("SELECT snapshot FROM invocations WHERE id=?1",[&call_id],|r|r.get(0))?;
             let prepared:Value=store::object(db,&object)?;
             if prepared["purpose"] == "pre_decision_appraisal" {
+                appraisal_probe = true;
                 super::appraisal_phase::check_authority(db, &prepared)?;
             } else {
                 let original=prepared["source_invocation"].as_str().ok_or_else(||failure("Comparison lacks its authorizing decision"))?;
@@ -185,7 +187,7 @@ pub async fn invoke(
         }
         let digest=store::put(db,&audit)?;
         let changed=db.execute("UPDATE invocations SET state=?2,receipt=?3,updated=?4 WHERE id=?1 AND state IN ('prepared','probe_prepared')",params![call_id,if probe{"probe_dispatched"}else{"dispatched"},digest,now()])?;
-        if changed!=1{return Err(failure("provider dispatch no longer owned"));}Ok(())
+        if changed!=1{return Err(failure("provider dispatch no longer owned"));}Ok(appraisal_probe)
     })?;
     // Only ordinary active-character decisions can have a public draft. A
     // missing or unreadable observation must not prevent provider dispatch.
@@ -200,7 +202,14 @@ pub async fn invoke(
     };
     let mut progress = super::live::Publisher::new(root, &call_id);
     let pending = prepared.dispatch(cancellation.clone());
-    eprintln!("{}", json!({"event": if probe { "assessment_dispatched" } else { "decision_dispatched" },
+    let dispatch_event = if is_appraisal {
+        "pre_decision_appraisal_dispatched"
+    } else if probe {
+        "assessment_dispatched"
+    } else {
+        "decision_dispatched"
+    };
+    eprintln!("{}", json!({"event": dispatch_event,
         "actor": actor, "work": work, "invocation": call_id, "model": intent.model,
         "effort": intent.effort, "prompt_bytes": audit.prompt_bytes}));
     tokio::pin!(pending);

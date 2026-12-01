@@ -219,16 +219,16 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
     if let Some(digest) = body["result"].as_str().and_then(|r| r.strip_prefix("object:")) {
         if let Ok(result) = store::object::<Value>(db, digest) {
             let serialized = serde_json::to_string(&result).unwrap_or_default();
-            if serialized.len() > 2400 {
-                body["result_preview"] = json!(truncate_utf8(&serialized, 2400));
+            if serialized.len() > 1000 {
+                body["result_preview"] = json!(truncate_utf8(&serialized, 1000));
             } else {
                 body["result_summary"] = result;
             }
         }
     }
     let body_str = serde_json::to_string(&body).unwrap_or_default();
-    let compact_body = if body_str.len() > 3500 {
-        json!({"preview": truncate_utf8(&body_str, 3500)})
+    let compact_body = if body_str.len() > 1600 {
+        json!({"preview": truncate_utf8(&body_str, 1600)})
     } else {
         body
     };
