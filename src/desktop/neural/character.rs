@@ -12,6 +12,16 @@ pub(super) enum InputView {
     Baseline,
 }
 
+fn disposition_color(kind: &str, p: theme::Palette) -> Color32 {
+    match kind {
+        "supported" | "confirmed" | "adopted" | "change" | "activate" => TEAL,
+        "trial" | "observed" | "practice" | "next_time" | "revisit" => PURPLE,
+        "refuted" | "rejected" | "rollback" | "closed" => theme::ACCENT,
+        "defer" | "deferred" | "open" | "undecided" => theme::BLUE,
+        _ => p.muted,
+    }
+}
+
 impl App {
     fn evaluation(&self, view: InputView) -> Option<(Evaluation, bool)> {
         let character = self.snapshot.characters.get(&self.persona)?;
@@ -117,6 +127,7 @@ impl App {
             ui.weak("Select a persona in the outliner.");
             return;
         }
+        let p = theme::palette(ui);
         let label = s(&person, "label");
         let color = self.color(&self.persona);
         ui.horizontal(|ui| {
@@ -126,7 +137,7 @@ impl App {
                 ui.label(
                     RichText::new(self.persona_state(&self.persona))
                         .small()
-                        .color(color),
+                        .color(p.ink(color)),
                 );
             });
         });
@@ -427,8 +438,9 @@ impl App {
         if let Some(cues) = metadata["cues"].as_array() {
             ui.add_space(12.);
             eyebrow(ui, "Discovery cues");
+            let cue_color = theme::palette(ui).ink(theme::ACCENT);
             for cue in cues {
-                ui.add(egui::Label::new(RichText::new(cue.as_str().unwrap_or("")).small().color(theme::ACCENT)).wrap());
+                ui.add(egui::Label::new(RichText::new(cue.as_str().unwrap_or("")).small().color(cue_color)).wrap());
             }
         }
         let deliveries: Vec<Value> = self
@@ -464,10 +476,11 @@ impl App {
                 self.layout.editor = Editor::Atlas;
             }
         });
+        let p = theme::palette(ui);
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
-            for p in self.records("personas").to_vec() {
-                let b = &p["body"];
+            for person_rec in self.records("personas").to_vec() {
+                let b = &person_rec["body"];
                 let id = s(b, "id");
                 let ep = b["epoch"].as_u64().unwrap_or(0);
                 let label = if ep > 0 {
@@ -477,7 +490,7 @@ impl App {
                 };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(label).color(self.color(id)))
+                        egui::Button::new(RichText::new(label).color(p.ink(self.color(id))))
                             .selected(self.persona == id),
                     )
                     .clicked()
@@ -736,317 +749,769 @@ impl App {
             });
     }
     fn character_development_contents(&mut self, ui: &mut Ui) {
-        let questions:Vec<_>=self.records("development").iter()
-            .filter(|q|q["body"]["owner"]==self.persona).cloned().collect();
-        section(ui,"Development questions",&format!("{}",questions.len()));
-        if questions.is_empty() { ui.weak("This persona has not opened a development question."); }
+        let p = theme::palette(ui);
+        let questions: Vec<_> = self
+            .records("development")
+            .iter()
+            .filter(|q| q["body"]["owner"] == self.persona)
+            .cloned()
+            .collect();
+        section(ui, "Development questions", &format!("{}", questions.len()));
+        if questions.is_empty() {
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.weak("This persona has not opened a development question.");
+            });
+        }
         for question in questions {
-            let body=&question["body"];
-            let detail=&body["interpretation"];
-            let id=s(&question["reference"],"id");
-            let reference=format!("development:{id}@{}",question["reference"]["revision"]);
-            let applications:Vec<_>=self.records("question_applications").iter().filter(|r|r["question_id"]==id).cloned().collect();
-            ui.push_id(&reference,|ui|{
-                let text=s(detail,"question");
-                let pending = applications.iter().flat_map(|a| a["linked_responses_now"].as_array().into_iter().flatten())
-                    .filter(|r| r["interpretations"].as_array().is_some_and(Vec::is_empty)).count();
-                let mut heading = excerpt(text,if ui.available_width() < 510. {44} else {68});
-                let closed = detail["disposition"] == "closed";
-                let follow_ups = body["follow_ups"].as_array().map_or(0, Vec::len);
-                if follow_ups > 0 { heading.push_str(&format!(" · {}", counted(follow_ups as u64, "follow-up", "follow-ups"))); }
-                let practice = body["disposition_subject"]["kind"] == "practice_application";
-                let disposition = detail["disposition"].as_str().map(|s| match (practice, s) {
-                    (true, "supported") => "Practice supported".to_owned(),
-                    (true, _) => "Practice observed".to_owned(),
-                    _ => title(s),
-                });
-                if let Some(status) = &disposition { heading.push_str(&format!(" · {status}")); }
-                if pending > 0 { heading.push_str(&format!(" · {} without a recorded finding", counted(pending as u64, "return", "returns"))); }
-                // CollapsingHeader's default single-line text otherwise widens the entire scroll area.
-                let wrap = (ui.available_width() - ui.spacing().indent - 2. * ui.spacing().button_padding.x).max(1.);
-                let heading = egui::WidgetText::from(heading).into_galley(ui, Some(egui::TextWrapMode::Wrap), wrap, egui::TextStyle::Button);
-                egui::CollapsingHeader::new(heading).id_salt("question").show(ui,|ui|{
-                    ui.add(egui::Label::new(RichText::new(text).strong()).wrap());
-                    if let Some(status) = &disposition {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small("Recorded disposition");
-                            theme::badge(ui, status, theme::palette(ui).muted);
-                            if let Some(call) = body["origin_decision"].as_str() {
-                                if ui.link("Opening decision").clicked() {
-                                    self.open_resource(ui.ctx(), format!("experience:{call}@1"));
-                                }
-                            }
-                        });
-                    }
-                    if closed {
-                        if let Some(reason) = body["closure"]["reason"].as_str() {
-                            ui.label(format!("Closed · {reason}"));
-                            if let Some(decision) = body["closure"]["decision"].as_str() {
-                                if ui.small_button("Closure decision ↗").clicked() { self.open_resource(ui.ctx(),format!("experience:{decision}@1")); }
-                            }
-                        }
-                    }
-                    if practice { ui.weak("This verdict is about one use of a practice, not changed weights. Trace the question history to check its evidence."); }
-                    self.development_follow_ups(ui, &reference, body);
-                    if let Some(text)=detail["interpretation"].as_str(){ui.label(text);}
-                    if let Some(text)=detail["prediction"].as_str(){ui.small(format!("Prediction · {text}"));}
-                    if let Some(text)=detail["alternatives"].as_str(){ui.small(format!("Alternative considered · {text}"));}
-                    if let Some(condition)=detail["revisit"]["condition"].as_str(){
-                        let label=if closed {"Previous revisit condition"} else {"Revisit when"};
-                        ui.small(format!("{label} · {condition}"));
-                    }
-                    for r in detail["evidence"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if ui.small_button(r).clicked(){self.open_resource(ui.ctx(),r.into());}
-                    }
+            let body = &question["body"];
+            let detail = &body["interpretation"];
+            let id = s(&question["reference"], "id");
+            let reference = format!("development:{id}@{}", question["reference"]["revision"]);
+            let applications: Vec<_> = self
+                .records("question_applications")
+                .iter()
+                .filter(|r| r["question_id"] == id)
+                .cloned()
+                .collect();
+            let text = s(detail, "question");
+            let pending = applications
+                .iter()
+                .flat_map(|a| a["linked_responses_now"].as_array().into_iter().flatten())
+                .filter(|r| r["interpretations"].as_array().is_some_and(Vec::is_empty))
+                .count();
+            let closed = detail["disposition"] == "closed";
+            let follow_ups = body["follow_ups"].as_array().map_or(0, Vec::len);
+            let practice = body["disposition_subject"]["kind"] == "practice_application";
+            let disp_raw = detail["disposition"].as_str().unwrap_or("");
+            let disp_hue = disposition_color(disp_raw, p);
+            let disposition = detail["disposition"].as_str().map(|s| match (practice, s) {
+                (true, "supported") => "Practice supported".to_owned(),
+                (true, _) => "Practice observed".to_owned(),
+                _ => title(s),
+            });
+            ui.push_id(&reference, |ui| {
+                let frame = card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Open full question").clicked(){self.open_resource(ui.ctx(),reference.clone());}
-                        if ui.small_button("Trace question history…").clicked(){
-                            self.question_history.open(ui.ctx(),&self.root,reference.clone(),text.to_owned());
+                        if let Some(status) = &disposition {
+                            theme::badge(ui, status, p.ink(disp_hue));
+                        }
+                        if closed && disposition.as_deref() != Some("Closed") {
+                            theme::badge(ui, "Closed", p.ink(theme::ACCENT));
+                        }
+                        if follow_ups > 0 {
+                            theme::badge(
+                                ui,
+                                &counted(follow_ups as u64, "follow-up", "follow-ups"),
+                                p.ink(PURPLE),
+                            );
+                        }
+                        if !applications.is_empty() {
+                            theme::badge(
+                                ui,
+                                &counted(applications.len() as u64, "application", "applications"),
+                                p.muted,
+                            );
+                        }
+                        if pending > 0 {
+                            theme::badge(
+                                ui,
+                                &format!(
+                                    "{} without finding",
+                                    counted(pending as u64, "return", "returns")
+                                ),
+                                p.ink(theme::ACCENT),
+                            );
                         }
                     });
-                    for application in &applications {
-                        ui.separator();
-                        let work=self.records("work").iter().find(|w|w["body"]["id"]==application["work"])
-                            .map(|w|activity_title(&w["body"])).unwrap_or("Activity");
-                        let role = if application["action"].is_object() { "Tried an action" } else { "Examined this question" };
-                        ui.strong(format!("{role} in {}",excerpt(work,88)));
-                        ui.label(s(application,"watch_for"));
-                        if ui.small_button(format!("Application record · epoch {}",application["epoch"])).clicked(){
-                            self.open_resource(ui.ctx(),s(application,"reference").into());
-                        }
-                        for feedback in application["linked_responses_now"].as_array().into_iter().flatten(){
-                            let relation=title(s(feedback,"relation"));
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button(format!("{relation} #{} from {} ↗",feedback["sequence"],self.label(s(feedback,"author"))))
-                                    .on_hover_text(s(feedback,"experience")).clicked(){
-                                    self.open_resource(ui.ctx(),s(feedback,"experience").into());
-                                }
-                                if let Some(interpretations) = feedback["interpretations"].as_array() {
-                                    if interpretations.is_empty() { ui.weak("No recorded question finding"); }
-                                    for decision in interpretations.iter().filter_map(Value::as_str) {
-                                        if ui.small_button("Interpreted ↗").on_hover_text(decision).clicked() {
-                                            self.open_resource(ui.ctx(),decision.into());
+                    ui.add_space(4.);
+                    let heading = excerpt(text, if ui.available_width() < 510. { 54 } else { 88 });
+                    // CollapsingHeader's default single-line text otherwise widens the entire scroll area.
+                    let wrap = (ui.available_width()
+                        - ui.spacing().indent
+                        - 2. * ui.spacing().button_padding.x)
+                        .max(1.);
+                    let heading = egui::WidgetText::from(RichText::new(heading).strong())
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Wrap),
+                            wrap,
+                            egui::TextStyle::Button,
+                        );
+                    egui::CollapsingHeader::new(heading)
+                        .id_salt("question")
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(text).strong()).wrap());
+                            if let Some(status) = &disposition {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.small("Recorded disposition");
+                                    theme::badge(ui, status, p.ink(disp_hue));
+                                    if let Some(call) = body["origin_decision"].as_str() {
+                                        if ui.link("Opening decision").clicked() {
+                                            self.open_resource(
+                                                ui.ctx(),
+                                                format!("experience:{call}@1"),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            if closed {
+                                if let Some(reason) = body["closure"]["reason"].as_str() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Closed · {reason}"))
+                                                .color(p.ink(theme::ACCENT)),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(decision) = body["closure"]["decision"].as_str() {
+                                        if ui.small_button("Closure decision ↗").clicked() {
+                                            self.open_resource(
+                                                ui.ctx(),
+                                                format!("experience:{decision}@1"),
+                                            );
                                         }
                                     }
                                 }
+                            }
+                            if practice {
+                                ui.weak("This verdict is about one use of a practice, not changed weights. Trace the question history to check its evidence.");
+                            }
+                            self.development_follow_ups(ui, &reference, body);
+                            if let Some(text) = detail["interpretation"].as_str() {
+                                ui.add(egui::Label::new(text).wrap());
+                            }
+                            if let Some(text) = detail["prediction"].as_str() {
+                                ui.small(format!("Prediction · {text}"));
+                            }
+                            if let Some(text) = detail["alternatives"].as_str() {
+                                ui.small(format!("Alternative considered · {text}"));
+                            }
+                            if let Some(condition) = detail["revisit"]["condition"].as_str() {
+                                let label = if closed {
+                                    "Previous revisit condition"
+                                } else {
+                                    "Revisit when"
+                                };
+                                ui.small(format!("{label} · {condition}"));
+                            }
+                            for r in detail["evidence"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                            {
+                                if ui.small_button(r).clicked() {
+                                    self.open_resource(ui.ctx(), r.into());
+                                }
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("Open full question").clicked() {
+                                    self.open_resource(ui.ctx(), reference.clone());
+                                }
+                                if ui.small_button("Trace question history…").clicked() {
+                                    self.question_history.open(
+                                        ui.ctx(),
+                                        &self.root,
+                                        reference.clone(),
+                                        text.to_owned(),
+                                    );
+                                }
                             });
-                        }
-                        for item in body["question_observations"].as_array().into_iter().flatten().filter(|o|o["observation"]["application"]==application["reference"]){
-                            let note=&item["observation"];
-                            ui.strong(title(s(note,"finding")));
-                            ui.label(s(note,"interpretation"));
-                            if ui.small_button("Observed outcome ↗").clicked(){self.open_resource(ui.ctx(),s(note,"outcome").into());}
-                        }
-                    }
+                            for application in &applications {
+                                ui.add_space(6.);
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(6)
+                                    .inner_margin(8)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        let work = self
+                                            .records("work")
+                                            .iter()
+                                            .find(|w| w["body"]["id"] == application["work"])
+                                            .map(|w| activity_title(&w["body"]))
+                                            .unwrap_or("Activity");
+                                        let role = if application["action"].is_object() {
+                                            "Tried an action"
+                                        } else {
+                                            "Examined this question"
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some(ep) = application["epoch"].as_u64() {
+                                                theme::badge(
+                                                    ui,
+                                                    &format!("Epoch {ep}"),
+                                                    p.ink(TEAL),
+                                                );
+                                            }
+                                            ui.strong(format!("{role} in {}", excerpt(work, 88)));
+                                        });
+                                        let watch = s(application, "watch_for");
+                                        if !watch.is_empty() {
+                                            ui.add(egui::Label::new(watch).wrap());
+                                        }
+                                        if ui
+                                            .small_button("Application record ↗")
+                                            .on_hover_text(s(application, "reference"))
+                                            .clicked()
+                                        {
+                                            self.open_resource(
+                                                ui.ctx(),
+                                                s(application, "reference").into(),
+                                            );
+                                        }
+                                        for feedback in application["linked_responses_now"]
+                                            .as_array()
+                                            .into_iter()
+                                            .flatten()
+                                        {
+                                            let relation = title(s(feedback, "relation"));
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .small_button(format!(
+                                                        "{relation} #{} from {} ↗",
+                                                        feedback["sequence"],
+                                                        self.label(s(feedback, "author"))
+                                                    ))
+                                                    .on_hover_text(s(feedback, "experience"))
+                                                    .clicked()
+                                                {
+                                                    self.open_resource(
+                                                        ui.ctx(),
+                                                        s(feedback, "experience").into(),
+                                                    );
+                                                }
+                                                if let Some(interpretations) =
+                                                    feedback["interpretations"].as_array()
+                                                {
+                                                    if interpretations.is_empty() {
+                                                        ui.weak("No recorded question finding");
+                                                    }
+                                                    for decision in interpretations
+                                                        .iter()
+                                                        .filter_map(Value::as_str)
+                                                    {
+                                                        if ui
+                                                            .small_button("Interpreted ↗")
+                                                            .on_hover_text(decision)
+                                                            .clicked()
+                                                        {
+                                                            self.open_resource(
+                                                                ui.ctx(),
+                                                                decision.into(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        for item in body["question_observations"]
+                                            .as_array()
+                                            .into_iter()
+                                            .flatten()
+                                            .filter(|o| {
+                                                o["observation"]["application"]
+                                                    == application["reference"]
+                                            })
+                                        {
+                                            let note = &item["observation"];
+                                            let finding = s(note, "finding");
+                                            ui.add_space(4.);
+                                            ui.horizontal_wrapped(|ui| {
+                                                theme::badge(
+                                                    ui,
+                                                    &title(finding),
+                                                    p.ink(disposition_color(finding, p)),
+                                                );
+                                                if ui.small_button("Observed outcome ↗").clicked() {
+                                                    self.open_resource(
+                                                        ui.ctx(),
+                                                        s(note, "outcome").into(),
+                                                    );
+                                                }
+                                            });
+                                            ui.add(
+                                                egui::Label::new(s(note, "interpretation")).wrap(),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
                 });
+                let r = frame.response.rect.shrink(1.);
+                ui.painter().line_segment(
+                    [
+                        r.left_top() + egui::vec2(1., 7.),
+                        r.left_bottom() + egui::vec2(1., -7.),
+                    ],
+                    Stroke::new(2.5_f32, p.ink(disp_hue)),
+                );
             });
+            ui.add_space(8.);
         }
-        ui.add_space(14.);
+        ui.add_space(12.);
 
         ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.development_all_work, "Across all tasks").changed() {
+            if ui
+                .checkbox(&mut self.development_all_work, "Across all tasks")
+                .changed()
+            {
                 self.development_anchor.clear();
             }
-            ui.weak(if self.development_all_work { "Continuing persona history" } else { "Selected task only" });
+            ui.weak(if self.development_all_work {
+                "Continuing persona history"
+            } else {
+                "Selected task only"
+            });
         });
-        let decisions: Vec<&Value> = self.character_decisions.iter().rev()
-            .filter(|d| d["actor"] == self.persona && (self.development_all_work || d["work"] == self.work))
+        let decisions: Vec<&Value> = self
+            .character_decisions
+            .iter()
+            .rev()
+            .filter(|d| {
+                d["actor"] == self.persona && (self.development_all_work || d["work"] == self.work)
+            })
             .collect();
         if decisions.is_empty() {
-            ui.add_space(15.);
-            ui.weak("No accepted character-maintenance decisions in this scope.");
+            ui.add_space(10.);
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.weak("No accepted character-maintenance decisions in this scope.");
+            });
             return;
         }
-        let no_change = decisions.iter().filter(|d| d["maintenance"]["kind"] == "no_change").count();
-        let trials = decisions.iter().filter(|d| d["maintenance"]["kind"] == "trial").count();
-        let edits = trials + decisions.iter().flat_map(|d| d["operations"].as_array().into_iter().flatten())
-            .filter(|op| op["tool"] == "persona.patch").count();
-        let bindings = decisions.iter().filter(|d| matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback"))).count();
-        ui.add_space(12.);
+        let no_change = decisions
+            .iter()
+            .filter(|d| d["maintenance"]["kind"] == "no_change")
+            .count();
+        let trials = decisions
+            .iter()
+            .filter(|d| d["maintenance"]["kind"] == "trial")
+            .count();
+        let edits = trials
+            + decisions
+                .iter()
+                .flat_map(|d| d["operations"].as_array().into_iter().flatten())
+                .filter(|op| op["tool"] == "persona.patch")
+                .count();
+        let bindings = decisions
+            .iter()
+            .filter(|d| matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback")))
+            .count();
+        ui.add_space(10.);
         card(ui).show(ui, |ui| {
-            let labels = [counted(decisions.len() as u64, "accepted decision", "accepted decisions"),
+            ui.set_min_width(ui.available_width());
+            let items = [
+                (
+                    counted(decisions.len() as u64, "accepted decision", "accepted decisions"),
+                    p.ink(self.color(&self.persona)),
+                ),
+                (
                     counted(no_change as u64, "no-change choice", "no-change choices"),
-                    format!("{edits} parameter {}", if edits == 1 { "proposal" } else { "proposals" }),
-                    format!("{bindings} model {}", if bindings == 1 { "switch" } else { "switches" })];
+                    p.muted,
+                ),
+                (
+                    format!(
+                        "{edits} parameter {}",
+                        if edits == 1 { "proposal" } else { "proposals" }
+                    ),
+                    p.ink(PURPLE),
+                ),
+                (
+                    format!(
+                        "{bindings} model {}",
+                        if bindings == 1 { "switch" } else { "switches" }
+                    ),
+                    p.ink(TEAL),
+                ),
+            ];
             let columns = if ui.available_width() >= 820. { 4 } else { 2 };
             ui.columns(columns, |columns| {
                 let count = columns.len();
-                for (index, label) in labels.iter().enumerate() {
-                    theme::badge(&mut columns[index % count], label, self.color(&self.persona));
+                for (index, (label, tint)) in items.iter().enumerate() {
+                    theme::badge(&mut columns[index % count], label, *tint);
                     columns[index % count].add_space(6.);
                 }
             });
-            ui.add_space(8.);
+            ui.add_space(6.);
             ui.weak("Includes initialization. Model switches are accepted activation or rollback choices. Counts describe decisions, not useful learning; appraisals, parameter proposals and comparisons remain distinct.");
         });
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in ["All choices", "No change", "Declared change", "Deferred", "Personal trials", "Behavior after a result", "Before acting"].iter().enumerate() {
-                if ui.selectable_value(&mut self.development_filter, index, *label).changed() {
+            for (index, label) in [
+                "All choices",
+                "No change",
+                "Declared change",
+                "Deferred",
+                "Personal trials",
+                "Behavior after a result",
+                "Before acting",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if ui
+                    .selectable_value(&mut self.development_filter, index, *label)
+                    .changed()
+                {
                     self.development_anchor.clear();
                 }
             }
         });
-        let visible: Vec<&Value> = decisions.into_iter().filter(|d| match self.development_filter {
-            1 => d["maintenance"]["kind"] == "no_change",
-            2 => d["maintenance"]["kind"] == "change",
-            3 => d["maintenance"]["kind"] == "defer",
-            4 => d["maintenance"]["kind"] == "trial",
-            5 => d["behavior"].is_object(),
-            6 => d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object(),
-            _ => true,
-        }).collect();
+        let visible: Vec<&Value> = decisions
+            .into_iter()
+            .filter(|d| match self.development_filter {
+                1 => d["maintenance"]["kind"] == "no_change",
+                2 => d["maintenance"]["kind"] == "change",
+                3 => d["maintenance"]["kind"] == "defer",
+                4 => d["maintenance"]["kind"] == "trial",
+                5 => d["behavior"].is_object(),
+                6 => d["next_appraisal"]["kind"] == "before_action" || d["pre_action"].is_object(),
+                _ => true,
+            })
+            .collect();
         const PAGE: usize = 25;
-        let mut start = visible.iter().position(|d| d["invocation"] == self.development_anchor).unwrap_or(0);
+        let mut start = visible
+            .iter()
+            .position(|d| d["invocation"] == self.development_anchor)
+            .unwrap_or(0);
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(start > 0, egui::Button::new("← Newer")).clicked() {
                 start = start.saturating_sub(PAGE);
-                self.development_anchor = if start == 0 { String::new() } else { s(visible[start], "invocation").into() };
+                self.development_anchor = if start == 0 {
+                    String::new()
+                } else {
+                    s(visible[start], "invocation").into()
+                };
             }
-            ui.small(format!("{}–{} of {} matching decisions", if visible.is_empty() { 0 } else { start + 1 }, (start + PAGE).min(visible.len()), visible.len()));
-            if ui.add_enabled(start + PAGE < visible.len(), egui::Button::new("Older →")).clicked() {
+            ui.small(format!(
+                "{}–{} of {} matching decisions",
+                if visible.is_empty() { 0 } else { start + 1 },
+                (start + PAGE).min(visible.len()),
+                visible.len()
+            ));
+            if ui
+                .add_enabled(start + PAGE < visible.len(), egui::Button::new("Older →"))
+                .clicked()
+            {
                 start += PAGE;
                 self.development_anchor = s(visible[start], "invocation").into();
             }
         });
         // Only the visible page is copied before opening a resource can mutate
         // the editor; retaining history does not require laying it all out.
-        let page: Vec<Value> = visible.iter().skip(start).take(PAGE)
-            .map(|d| (*d).clone()).collect();
+        let page: Vec<Value> = visible
+            .iter()
+            .skip(start)
+            .take(PAGE)
+            .map(|d| (*d).clone())
+            .collect();
         ui.add_space(8.);
         ui.vertical(|ui| {
-                if page.is_empty() { ui.weak("No accepted choices match this filter."); }
-                for decision in &page {
-                    ui.push_id(s(decision, "invocation"), |ui| {
-                        card(ui).show(ui, |ui| {
-                            let maintenance = &decision["maintenance"];
-                            ui.horizontal_wrapped(|ui| {
-                                let kind = s(maintenance, "kind");
-                                let label = if kind.is_empty() { "Disposition unavailable".into() } else { title(kind) };
-                                theme::badge(ui, &label, self.color(&self.persona));
-                                ui.small(decision["accepted_utc"].as_str().map(str::to_owned)
-                                    .unwrap_or_else(|| format!("Unix {}", decision["accepted"])));
-                                let next = s(&decision["next_model"], "kind");
-                                ui.weak(if next.is_empty() { "Next model unavailable".into() } else { format!("Next model: {}", title(next)) });
-                            });
-                            ui.add_space(7.);
-                            let reason = s(maintenance, "reason");
-                            ui.add(egui::Label::new(if reason.is_empty() { "No reason is present in this retained field; inspect the exact decision." } else { reason }).wrap());
-                            let behavior=&decision["behavior"];
-                            if let Some(scope)=behavior["kind"].as_str() {
-                                ui.strong(match scope {"local"=>"Kept this result local", "undecided"=>"Reserved judgment", "next_time"=>"Experiment for a later occasion", "practice"=>"Tried an approach in this decision", _=>"Behavioral choice"});
-                                if let Some(reason)=behavior["reason"].as_str(){ui.label(reason);}
-                                let plan=&behavior["plan"];
-                                if plan.is_object(){
-                                    for (label,key) in [("When","when"),("Approach","approach"),("Alternative","alternative"),("Prediction","watch_for"),("Worth preserving","preserve")] {
-                                        if let Some(text)=plan[key].as_str(){ui.label(format!("{label}: {text}"));}
-                                    }
-                                    if let Some(r)=plan["outcome"].as_str(){if ui.small_button("Observed consequence →").on_hover_text(r).clicked(){self.open_resource(ui.ctx(),r.into());}}
-                                    if behavior["action"].is_object(){ui.label(format!("Action tried: {}",behavior["action"]));}
-                                    ui.weak("A forecast, not a finding. Look for a later observation and the author’s interpretation.");
+            if page.is_empty() {
+                card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.weak("No accepted choices match this filter.");
+                });
+            }
+            for decision in &page {
+                ui.push_id(s(decision, "invocation"), |ui| {
+                    let maintenance = &decision["maintenance"];
+                    let kind = s(maintenance, "kind");
+                    let next = s(&decision["next_model"], "kind");
+                    let disp_hue = disposition_color(kind, p);
+                    let card_accent = if next == "activate" {
+                        TEAL
+                    } else if next == "rollback" {
+                        theme::ACCENT
+                    } else {
+                        disp_hue
+                    };
+                    let frame = card(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            let label = if kind.is_empty() {
+                                "Disposition unavailable".into()
+                            } else {
+                                title(kind)
+                            };
+                            theme::badge(ui, &label, p.ink(disp_hue));
+                            match next {
+                                "activate" => theme::badge(ui, "Model switch · Activate", p.ink(TEAL)),
+                                "rollback" => {
+                                    theme::badge(ui, "Model switch · Rollback", p.ink(theme::ACCENT))
+                                }
+                                "" => {
+                                    ui.weak("Next model unavailable");
+                                }
+                                other => {
+                                    ui.weak(format!("Next model: {}", title(other)));
                                 }
                             }
-                            if maintenance["kind"] == "trial" {
-                                ui.strong(s(maintenance, "question"));
-                                if maintenance.get("outcome").is_some_and(Value::is_null) {
-                                    ui.label("Based on the earlier choice itself; no outcome cited.");
+                            if let Some(basis) = decision["basis"].as_str() {
+                                theme::badge(
+                                    ui,
+                                    &title(basis),
+                                    if basis == "contextual" {
+                                        p.ink(TEAL)
+                                    } else {
+                                        p.muted
+                                    },
+                                );
+                            }
+                            ui.small(
+                                decision["accepted_utc"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("Unix {}", decision["accepted"])),
+                            );
+                        });
+                        ui.add_space(7.);
+                        let reason = s(maintenance, "reason");
+                        ui.add(
+                            egui::Label::new(if reason.is_empty() {
+                                "No reason is present in this retained field; inspect the exact decision."
+                            } else {
+                                reason
+                            })
+                            .wrap(),
+                        );
+                        let behavior = &decision["behavior"];
+                        if let Some(scope) = behavior["kind"].as_str() {
+                            ui.add_space(5.);
+                            let scope_label = match scope {
+                                "local" => "Kept this result local",
+                                "undecided" => "Reserved judgment",
+                                "next_time" => "Experiment for a later occasion",
+                                "practice" => "Tried an approach in this decision",
+                                _ => "Behavioral choice",
+                            };
+                            theme::badge(ui, scope_label, p.ink(disposition_color(scope, p)));
+                            if let Some(reason) = behavior["reason"].as_str() {
+                                ui.add(egui::Label::new(reason).wrap());
+                            }
+                            let plan = &behavior["plan"];
+                            if plan.is_object() {
+                                for (label, key) in [
+                                    ("When", "when"),
+                                    ("Approach", "approach"),
+                                    ("Alternative", "alternative"),
+                                    ("Prediction", "watch_for"),
+                                    ("Worth preserving", "preserve"),
+                                ] {
+                                    if let Some(text) = plan[key].as_str() {
+                                        ui.label(format!("{label}: {text}"));
+                                    }
                                 }
-                                for (label, key) in [("Prediction", "prediction"), ("Worth preserving", "preserve"), ("Other possible cause", "alternative_explanation")] {
-                                    ui.label(format!("{label}: {}", s(maintenance, key)));
+                                if let Some(r) = plan["outcome"].as_str() {
+                                    if ui
+                                        .small_button("Observed consequence →")
+                                        .on_hover_text(r)
+                                        .clicked()
+                                    {
+                                        self.open_resource(ui.ctx(), r.into());
+                                    }
                                 }
-                                ui.horizontal_wrapped(|ui| {
-                                    for (label, key) in [("Earlier choice", "decision"), ("Observed outcome", "outcome")] {
-                                        if let Some(r) = maintenance[key].as_str() {
-                                            if ui.small_button(label).on_hover_text(r).clicked() { self.open_resource(ui.ctx(), r.into()); }
+                                if behavior["action"].is_object() {
+                                    ui.label(format!("Action tried: {}", behavior["action"]));
+                                }
+                                ui.weak("A forecast, not a finding. Look for a later observation and the author’s interpretation.");
+                            }
+                        }
+                        if maintenance["kind"] == "trial" {
+                            ui.add_space(6.);
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(6)
+                                .inner_margin(8)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.strong(s(maintenance, "question"));
+                                    if maintenance.get("outcome").is_some_and(Value::is_null) {
+                                        ui.label("Based on the earlier choice itself; no outcome cited.");
+                                    }
+                                    for (label, key) in [
+                                        ("Prediction", "prediction"),
+                                        ("Worth preserving", "preserve"),
+                                        ("Other possible cause", "alternative_explanation"),
+                                    ] {
+                                        ui.label(format!("{label}: {}", s(maintenance, key)));
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, key) in [
+                                            ("Earlier choice", "decision"),
+                                            ("Observed outcome", "outcome"),
+                                        ] {
+                                            if let Some(r) = maintenance[key].as_str() {
+                                                if ui
+                                                    .small_button(label)
+                                                    .on_hover_text(r)
+                                                    .clicked()
+                                                {
+                                                    self.open_resource(ui.ctx(), r.into());
+                                                }
+                                            }
                                         }
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    for (label, key) in [("Candidate as proposed", "candidate"), ("Personal question", "development"), ("Before & after on recorded inputs", "result")] {
-                                        if let Some(r) = decision["trial"][key].as_str() {
-                                            if ui.small_button(label).on_hover_text(r).clicked() { self.open_resource(ui.ctx(), r.into()); }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, key) in [
+                                            ("Candidate as proposed", "candidate"),
+                                            ("Personal question", "development"),
+                                            ("Before & after on recorded inputs", "result"),
+                                        ] {
+                                            if let Some(r) = decision["trial"][key].as_str() {
+                                                if ui
+                                                    .small_button(label)
+                                                    .on_hover_text(r)
+                                                    .clicked()
+                                                {
+                                                    self.open_resource(ui.ctx(), r.into());
+                                                }
+                                            }
                                         }
-                                    }
+                                    });
+                                    ui.weak("Proposed numerical experiment. Comparison, adoption and benefit are separate observations.");
                                 });
-                                ui.weak("Proposed numerical experiment. Comparison, adoption and benefit are separate observations.");
-                            }
-                            for version in decision["deferred_questions"].as_array().into_iter().flatten() {
-                                if let Some(reference) = version["written"].as_str() {
-                                    if ui.small_button("Open the question this choice retained →").on_hover_text(reference).clicked() {
-                                        self.open_resource(ui.ctx(), reference.into());
-                                    }
+                        }
+                        for version in decision["deferred_questions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(reference) = version["written"].as_str() {
+                                if ui
+                                    .small_button("Open the question this choice retained →")
+                                    .on_hover_text(reference)
+                                    .clicked()
+                                {
+                                    self.open_resource(ui.ctx(), reference.into());
                                 }
                             }
-                            if let Some(source) = decision["pre_action"]["source"].as_str() {
-                                ui.strong("Received the pre-action appraisal");
-                                ui.label(s(&decision["judgment"], "reason"));
-                                if ui.small_button("Open earlier pause →").on_hover_text(source).clicked() {
-                                    self.open_resource(ui.ctx(), source.to_owned());
-                                }
-                                ui.weak("The numerical result and its grounds reached this choice. That does not show what the person would have chosen without them.");
-                            } else if let Some(error) = decision["pre_action"]["error"].as_str() {
-                                ui.label(format!("Pre-action link not verified: {error}"));
+                        }
+                        if let Some(source) = decision["pre_action"]["source"].as_str() {
+                            ui.strong("Received the pre-action appraisal");
+                            ui.label(s(&decision["judgment"], "reason"));
+                            if ui
+                                .small_button("Open earlier pause →")
+                                .on_hover_text(source)
+                                .clicked()
+                            {
+                                self.open_resource(ui.ctx(), source.to_owned());
                             }
-                            if decision["next_appraisal"]["kind"] == "before_action" {
-                                ui.strong("Paused before choosing");
-                                for (index, option) in decision["next_appraisal"]["alternatives"].as_array().into_iter().flatten().enumerate() {
-                                    if let Some(text) = option.as_str().or(option["action"].as_str()) { ui.label(format!("{}. {text}", index + 1)); }
-                                }
-                                if decision["next_appraisal"]["alternatives"].as_array().is_none_or(Vec::is_empty) {
-                                    ui.weak("No options named at the pause.");
-                                } else {
-                                    ui.weak("These are the person's options, not actions performed by the pause.");
-                                }
-                            }
-                            if let Some(choice) = decision["next_appraisal"]["kind"].as_str() {
-                                ui.small(format!("Next appraisal · {}", title(choice)));
-                                if let Some(reason) = decision["next_appraisal"]["reason"].as_str() {
-                                    ui.label(reason);
-                                }
-                            }
-                            for operation in decision["operations"].as_array().into_iter().flatten() {
-                                let label = match s(operation, "tool") {
-                                    "persona.initialize" => "Initial parameters",
-                                    "persona.evaluate" => "Contextual appraisal",
-                                    "persona.paths" => "Recorded numerical paths",
-                                    "persona.replay_input" => "Preview of a prior encounter",
-                                    "persona.patch" => "Parameter candidate",
-                                    "persona.assess" => "Character comparison",
-                                    other => other,
-                                };
-                                ui.small(format!("Requested: {label}"));
-                            }
-                            if decision["next_model"]["kind"] != "preserve" {
-                                let reason = s(&decision["next_model"], "reason");
-                                if !reason.is_empty() { ui.add(egui::Label::new(reason).wrap()); }
-                                if let Some(candidate) = decision["next_model"]["candidate"].as_str() {
-                                    if ui.small_button("Inspect chosen candidate →").clicked() { self.open_resource(ui.ctx(), candidate.into()); }
+                            ui.weak("The numerical result and its grounds reached this choice. That does not show what the person would have chosen without them.");
+                        } else if let Some(error) = decision["pre_action"]["error"].as_str() {
+                            ui.label(format!("Pre-action link not verified: {error}"));
+                        }
+                        if decision["next_appraisal"]["kind"] == "before_action" {
+                            ui.strong("Paused before choosing");
+                            for (index, option) in decision["next_appraisal"]["alternatives"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .enumerate()
+                            {
+                                if let Some(text) =
+                                    option.as_str().or(option["action"].as_str())
+                                {
+                                    ui.label(format!("{}. {text}", index + 1));
                                 }
                             }
-                            if self.development_all_work {
-                                let work = s(decision, "work");
-                                let need = self.records("work").iter().find(|w| w["body"]["id"] == work)
-                                    .map(|w| activity_title(&w["body"])).unwrap_or(work);
-                                ui.add(egui::Label::new(RichText::new(format!("Task: {}", excerpt(need, 100))).small().weak()).wrap())
-                                    .on_hover_text(need);
+                            if decision["next_appraisal"]["alternatives"]
+                                .as_array()
+                                .is_none_or(Vec::is_empty)
+                            {
+                                ui.weak("No options named at the pause.");
+                            } else {
+                                ui.weak("These are the person's options, not actions performed by the pause.");
                             }
-                            ui.add_space(8.);
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(r)=decision["character_use"].as_str() {
-                                    if ui.small_button("Numerical paths…").clicked(){self.character_paths.open(ui.ctx(), &self.root, decision);}
-                                    if ui.small_button("Character supplied →").clicked(){self.open_resource(ui.ctx(),r.into());}
+                        }
+                        if let Some(choice) = decision["next_appraisal"]["kind"].as_str() {
+                            ui.small(format!("Next appraisal · {}", title(choice)));
+                            if let Some(reason) = decision["next_appraisal"]["reason"].as_str() {
+                                ui.label(reason);
+                            }
+                        }
+                        for operation in decision["operations"].as_array().into_iter().flatten() {
+                            let label = match s(operation, "tool") {
+                                "persona.initialize" => "Initial parameters",
+                                "persona.evaluate" => "Contextual appraisal",
+                                "persona.paths" => "Recorded numerical paths",
+                                "persona.replay_input" => "Preview of a prior encounter",
+                                "persona.patch" => "Parameter candidate",
+                                "persona.assess" => "Character comparison",
+                                other => other,
+                            };
+                            ui.small(format!("Requested: {label}"));
+                        }
+                        if decision["next_model"]["kind"] != "preserve" {
+                            let reason = s(&decision["next_model"], "reason");
+                            if !reason.is_empty() {
+                                ui.add(egui::Label::new(reason).wrap());
+                            }
+                            if let Some(candidate) = decision["next_model"]["candidate"].as_str() {
+                                if ui.small_button("Inspect chosen candidate →").clicked() {
+                                    self.open_resource(ui.ctx(), candidate.into());
                                 }
-                                if ui.small_button("Inspect decision →").clicked() { self.open_resource(ui.ctx(), s(decision, "response").into()); }
-                                if ui.small_button("Supplied context →").clicked() { self.open_resource(ui.ctx(), s(decision, "request").into()); }
-                            });
+                            }
+                        }
+                        if self.development_all_work {
+                            let work = s(decision, "work");
+                            let need = self
+                                .records("work")
+                                .iter()
+                                .find(|w| w["body"]["id"] == work)
+                                .map(|w| activity_title(&w["body"]))
+                                .unwrap_or(work);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Task: {}", excerpt(need, 100)))
+                                        .small()
+                                        .weak(),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(need);
+                        }
+                        ui.add_space(8.);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(r) = decision["character_use"].as_str() {
+                                if ui.small_button("Numerical paths…").clicked() {
+                                    self.character_paths.open(ui.ctx(), &self.root, decision);
+                                }
+                                if ui.small_button("Character supplied →").clicked() {
+                                    self.open_resource(ui.ctx(), r.into());
+                                }
+                            }
+                            if ui.small_button("Inspect decision →").clicked() {
+                                self.open_resource(ui.ctx(), s(decision, "response").into());
+                            }
+                            if ui.small_button("Supplied context →").clicked() {
+                                self.open_resource(ui.ctx(), s(decision, "request").into());
+                            }
                         });
                     });
-                    ui.add_space(9.);
-                }
-            });
+                    let r = frame.response.rect.shrink(1.);
+                    ui.painter().line_segment(
+                        [
+                            r.left_top() + egui::vec2(1., 7.),
+                            r.left_bottom() + egui::vec2(1., -7.),
+                        ],
+                        Stroke::new(2.5_f32, p.ink(card_accent)),
+                    );
+                });
+                ui.add_space(9.);
+            }
+        });
     }
     fn output_bars(&self, ui: &mut Ui, evaluation: &Evaluation, compact: bool) {
-        let color = self.color(&self.persona);
+        let p = theme::palette(ui);
+        let color = p.ink(self.color(&self.persona));
+        let neg_color = p.ink(theme::ACCENT);
         for axis in FeatureContract::standard().outputs {
             let Some(output) = evaluation.outputs.get(&axis.id) else {
                 continue;
@@ -1058,7 +1523,7 @@ impl App {
                         RichText::new(format!("{:+.3}", output.value))
                             .monospace()
                             .size(if compact { 11. } else { 13. })
-                            .color(color),
+                            .color(if output.value >= 0. { color } else { neg_color }),
                     );
                 });
             });
@@ -1068,25 +1533,21 @@ impl App {
             );
             let midpoint = rect.center().x;
             let end = midpoint + output.value as f32 * rect.width() / 2.;
-            ui.painter().rect_filled(rect, 2, theme::palette(ui).field);
+            ui.painter().rect_filled(rect, 2, p.field);
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(
                     egui::pos2(midpoint.min(end), rect.top()),
                     egui::pos2(midpoint.max(end), rect.bottom()),
                 ),
                 2,
-                if output.value >= 0. {
-                    color
-                } else {
-                    theme::ACCENT
-                },
+                if output.value >= 0. { color } else { neg_color },
             );
             ui.painter().line_segment(
                 [
                     egui::pos2(midpoint, rect.top() - 1.),
                     egui::pos2(midpoint, rect.bottom() + 1.),
                 ],
-                Stroke::new(1., theme::palette(ui).muted),
+                Stroke::new(1.0_f32, p.muted),
             );
             response.on_hover_text(format!("{}\nOutput = tanh(bias + direct + interaction)\nBias {:+.4} · direct {:+.4} · interaction {:+.4}",axis.meaning,output.bias,output.direct,output.interaction));
             ui.add_space(if compact { 4. } else { 10. });
@@ -1104,7 +1565,17 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
         let p = ui.painter_at(rect);
         let palette = theme::palette(ui);
+        let pos_ink = palette.ink(TEAL);
+        let neg_ink = palette.ink(theme::ACCENT);
+        let hidden_ink = palette.ink(PURPLE);
+        let person_ink = palette.ink(self.color(&self.persona));
         p.rect_filled(rect, 6, palette.field);
+        p.rect_stroke(
+            rect,
+            6,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
+        );
         let left = rect.left() + 175.;
         let mid = rect.center().x;
         let right = rect.right() - 170.;
@@ -1166,19 +1637,15 @@ impl App {
                 _ => None,
             };
             if let Some((a, b)) = ends {
-                let color = if weight.value >= 0. {
-                    TEAL
-                } else {
-                    theme::ACCENT
-                }
-                .gamma_multiply(if weight.tensor == Tensor::Direct {
-                    0.15
-                } else {
-                    0.4
-                });
+                let color = if weight.value >= 0. { pos_ink } else { neg_ink }
+                    .gamma_multiply(if weight.tensor == Tensor::Direct {
+                        0.20
+                    } else {
+                        0.45
+                    });
                 p.line_segment(
                     [a, b],
-                    Stroke::new(0.5 + (weight.value.abs() as f32).min(2.), color),
+                    Stroke::new(0.5_f32 + (weight.value.abs() as f32).min(2.0_f32), color),
                 );
             }
         }
@@ -1186,9 +1653,9 @@ impl App {
             let pos = input[i];
             let f = evaluation.appraisal.features.get(&axis.id);
             let value = f.and_then(|f| f.value);
-            let color = if value.is_some() { TEAL } else { palette.muted };
+            let color = if value.is_some() { pos_ink } else { palette.muted };
             p.circle_filled(pos - egui::vec2(0., 3.), 3., color);
-            p.circle_stroke(pos + egui::vec2(0., 3.), 3., Stroke::new(1., color));
+            p.circle_stroke(pos + egui::vec2(0., 3.), 3., Stroke::new(1.0_f32, color));
             p.text(
                 pos - egui::vec2(12., 0.),
                 egui::Align2::RIGHT_CENTER,
@@ -1212,7 +1679,7 @@ impl App {
         for (i, pos) in hidden.iter().enumerate() {
             let value = evaluation.hidden.get(i).copied().unwrap_or(0.);
             p.circle_filled(*pos, 18., palette.panel);
-            p.circle_stroke(*pos, 18., Stroke::new(1.5, PURPLE));
+            p.circle_stroke(*pos, 18., Stroke::new(1.5_f32, hidden_ink));
             p.text(
                 *pos,
                 egui::Align2::CENTER_CENTER,
@@ -1225,7 +1692,7 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 format!("{value:.3}"),
                 FontId::monospace(10.),
-                PURPLE,
+                hidden_ink,
             );
         }
         for (i, axis) in contract.outputs.iter().enumerate() {
@@ -1235,7 +1702,7 @@ impl App {
                 .get(&axis.id)
                 .map(|o| o.value)
                 .unwrap_or(0.);
-            p.circle_filled(pos, 5., self.color(&self.persona));
+            p.circle_filled(pos, 5., person_ink);
             p.text(
                 pos + egui::vec2(12., -5.),
                 egui::Align2::LEFT_CENTER,
@@ -1248,7 +1715,7 @@ impl App {
                 egui::Align2::LEFT_CENTER,
                 format!("{value:+.3}"),
                 FontId::monospace(10.),
-                self.color(&self.persona),
+                person_ink,
             );
             ui.interact(
                 egui::Rect::from_center_size(pos + egui::vec2(70., 0.), egui::vec2(150., 24.)),
@@ -1259,121 +1726,357 @@ impl App {
         }
     }
     fn parameter_table(&mut self, ui: &mut Ui, character: &data::Character) {
-        ui.label("Literal numerical coefficients authored by the persona. Unspecified coordinates are exactly zero.");
+        let p = theme::palette(ui);
+        let contract = FeatureContract::standard();
+        let mut output_bias = 0usize;
+        let mut hidden_bias = 0usize;
+        let mut direct_count = 0usize;
+        let mut hidden_in_count = 0usize;
+        let mut hidden_out_count = 0usize;
+        let mut positive_count = 0usize;
+        let mut negative_count = 0usize;
+        let mut max_abs = 0.0_f64;
+        for param in &character.model.parameters {
+            match param.tensor {
+                Tensor::Bias => output_bias += 1,
+                Tensor::HiddenBias => hidden_bias += 1,
+                Tensor::Direct => direct_count += 1,
+                Tensor::Hidden => hidden_in_count += 1,
+                Tensor::Output => hidden_out_count += 1,
+            }
+            if param.value >= 0. {
+                positive_count += 1;
+            } else {
+                negative_count += 1;
+            }
+            max_abs = max_abs.max(param.value.abs());
+        }
+        let bias_total = output_bias + hidden_bias;
+        let hidden_total = hidden_in_count + hidden_out_count;
+        let pos_ink = p.ink(TEAL);
+        let neg_ink = p.ink(theme::ACCENT);
+
+        card(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                eyebrow(ui, "Stored coefficients");
+                theme::badge(ui, &format!("Bias · {bias_total}"), p.muted);
+                theme::badge(ui, &format!("Direct · {direct_count}"), pos_ink);
+                theme::badge(ui, &format!("Hidden · {hidden_total}"), p.ink(PURPLE));
+                ui.label(
+                    RichText::new(format!("+{positive_count}"))
+                        .monospace()
+                        .size(12.)
+                        .strong()
+                        .color(pos_ink),
+                )
+                .on_hover_text("Non-negative stored coefficients");
+                ui.label(
+                    RichText::new(format!("−{negative_count}"))
+                        .monospace()
+                        .size(12.)
+                        .strong()
+                        .color(neg_ink),
+                )
+                .on_hover_text("Negative stored coefficients");
+            });
+            ui.add_space(4.);
+            ui.small("Literal numerical coefficients authored by the persona. Unspecified coordinates are exactly zero.");
+        });
+        ui.add_space(8.);
+
+        fn tensor_display(t: &str) -> &str {
+            match t {
+                "" => "All tensors",
+                "bias" => "Output bias",
+                "direct" => "Direct (Input → Output)",
+                "hidden" => "Hidden (Input → Hidden)",
+                "hidden_bias" => "Hidden bias",
+                "output" => "Hidden → Output",
+                other => other,
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.parameter_filter)
-                    .hint_text("Filter axis or coordinate…")
-                    .desired_width(250.),
+                    .hint_text("Filter axis, hidden unit, or coordinate…")
+                    .desired_width(260.),
             );
             egui::ComboBox::from_id_salt("tensor-filter")
-                .selected_text(if self.tensor_filter.is_empty() {
-                    "All tensors"
-                } else {
-                    &self.tensor_filter
-                })
+                .selected_text(tensor_display(&self.tensor_filter))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.tensor_filter, String::new(), "All tensors");
                     for name in ["bias", "direct", "hidden", "hidden_bias", "output"] {
-                        ui.selectable_value(&mut self.tensor_filter, name.into(), name);
+                        ui.selectable_value(
+                            &mut self.tensor_filter,
+                            name.into(),
+                            tensor_display(name),
+                        );
                     }
                 });
         });
-        let contract = FeatureContract::standard();
+
+        let output_name = |row: usize| {
+            contract
+                .outputs
+                .get(row)
+                .map(|a| title(&a.id))
+                .unwrap_or_else(|| format!("Output {}", row + 1))
+        };
+        let input_name = |col: usize| {
+            let axis = contract
+                .inputs
+                .get(col / 2)
+                .map(|a| title(&a.id))
+                .unwrap_or_else(|| format!("Input {}", col / 2 + 1));
+            let channel = if col % 2 == 0 { "value" } else { "known" };
+            (axis, channel)
+        };
+
         let query = self.parameter_filter.to_lowercase();
-        let rows: Vec<(String, String, String, f64)> = character
+        struct ParamRow {
+            role: &'static str,
+            role_color: Color32,
+            pathway: String,
+            coordinate: String,
+            value: f64,
+        }
+        let rows: Vec<ParamRow> = character
             .model
             .parameters
             .iter()
-            .filter_map(|p| {
-                let tensor = match p.tensor {
-                    Tensor::Bias => "bias",
-                    Tensor::Direct => "direct",
-                    Tensor::Hidden => "hidden",
-                    Tensor::HiddenBias => "hidden_bias",
-                    Tensor::Output => "output",
+            .filter_map(|param| {
+                let (tensor, role, role_color) = match param.tensor {
+                    Tensor::Bias => ("bias", "Bias", p.muted),
+                    Tensor::Direct => ("direct", "Input → Output", TEAL),
+                    Tensor::Hidden => ("hidden", "Input → Hidden", PURPLE),
+                    Tensor::HiddenBias => ("hidden_bias", "Hidden bias", p.muted),
+                    Tensor::Output => ("output", "Hidden → Output", theme::BLUE),
                 };
-                let target = if matches!(p.tensor, Tensor::Hidden | Tensor::HiddenBias) {
-                    format!("h{}", p.row + 1)
+                let raw_target = if matches!(param.tensor, Tensor::Hidden | Tensor::HiddenBias) {
+                    format!("h{}", param.row + 1)
                 } else {
-                    contract.outputs[p.row].id.clone()
+                    contract
+                        .outputs
+                        .get(param.row)
+                        .map(|a| a.id.clone())
+                        .unwrap_or_else(|| format!("output_{}", param.row))
                 };
-                let from = match p.tensor {
+                let raw_from = match param.tensor {
                     Tensor::Bias | Tensor::HiddenBias => "constant".into(),
-                    Tensor::Output => format!("h{}", p.column + 1),
+                    Tensor::Output => format!("h{}", param.column + 1),
                     _ => format!(
                         "{} / {}",
-                        contract.inputs[p.column / 2].id,
-                        if p.column % 2 == 0 { "value" } else { "known" }
+                        contract
+                            .inputs
+                            .get(param.column / 2)
+                            .map(|a| a.id.as_str())
+                            .unwrap_or("input"),
+                        if param.column % 2 == 0 { "value" } else { "known" }
                     ),
                 };
-                let coordinate = format!("{tensor}[{},{}]", p.row, p.column);
+                let pathway = match param.tensor {
+                    Tensor::Bias => format!("Bias → {}", output_name(param.row)),
+                    Tensor::HiddenBias => format!("Bias → Hidden h{}", param.row + 1),
+                    Tensor::Direct => {
+                        let (inp, ch) = input_name(param.column);
+                        format!("{inp} ({ch}) → {}", output_name(param.row))
+                    }
+                    Tensor::Hidden => {
+                        let (inp, ch) = input_name(param.column);
+                        format!("{inp} ({ch}) → Hidden h{}", param.row + 1)
+                    }
+                    Tensor::Output => {
+                        format!("Hidden h{} → {}", param.column + 1, output_name(param.row))
+                    }
+                };
+                let coordinate = format!("{tensor}[{},{}]", param.row, param.column);
                 if (!self.tensor_filter.is_empty() && self.tensor_filter != tensor)
                     || (!query.is_empty()
-                        && !format!("{coordinate} {target} {from}")
+                        && !format!("{coordinate} {raw_target} {raw_from} {pathway} {role}")
                             .to_lowercase()
                             .contains(&query))
                 {
                     None
                 } else {
-                    Some((coordinate, from, target, p.value))
+                    Some(ParamRow {
+                        role,
+                        role_color,
+                        pathway,
+                        coordinate,
+                        value: param.value,
+                    })
                 }
             })
             .collect();
+
         ui.small(format!(
             "{} of {}",
             rows.len(),
-            counted(character.model.parameters.len() as u64, "stored coefficient", "stored coefficients")
+            counted(
+                character.model.parameters.len() as u64,
+                "stored coefficient",
+                "stored coefficients"
+            )
         ));
-        ui.add_space(8.);
+        ui.add_space(6.);
+        if rows.is_empty() {
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.weak("No stored coefficients match this filter.");
+            });
+            return;
+        }
+
         let available = ui.available_width();
-        let coordinate_width = (available * 0.24).max(130.);
-        let input_width = (available * 0.34).max(160.);
-        let target_width = (available * 0.24).max(130.);
-        ui.horizontal(|ui| {
-            for (label, width) in [
-                ("Coordinate", coordinate_width),
-                ("Source", input_width),
-                ("Target", target_width),
-                ("Value", 75.),
-            ] {
-                ui.add_sized(
-                    [width, 24.],
-                    egui::Label::new(RichText::new(label).strong()),
-                );
+        let role_width = 116.0_f32;
+        let coord_width = (available * 0.20).clamp(118.0_f32, 165.0_f32);
+        let value_width = 136.0_f32;
+        let pathway_width =
+            (available - role_width - coord_width - value_width - 36.0_f32).max(200.0_f32);
+        fn left_cell(ui: &mut Ui, width: f32, widget: egui::Label, tip: Option<&str>) {
+            let resp = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, 23.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(width);
+                        ui.add(widget)
+                    },
+                )
+                .inner;
+            if let Some(tip) = tip {
+                resp.on_hover_text(tip);
             }
-        });
+        }
+
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(4, 0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    left_cell(
+                        ui,
+                        role_width,
+                        egui::Label::new(RichText::new("Tensor").strong()),
+                        None,
+                    );
+                    left_cell(
+                        ui,
+                        pathway_width,
+                        egui::Label::new(RichText::new("Named pathway").strong()),
+                        None,
+                    );
+                    left_cell(
+                        ui,
+                        coord_width,
+                        egui::Label::new(RichText::new("Coordinate").strong()),
+                        None,
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(value_width, 23.),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Weight").strong());
+                        },
+                    );
+                });
+            });
         ui.separator();
+
+        let scale = max_abs.max(1e-6);
         egui::ScrollArea::both()
             .id_salt("parameter-rows")
-            .show_rows(ui, 28., rows.len(), |ui, range| {
+            .show_rows(ui, 32., rows.len(), |ui, range| {
                 for i in range {
-                    let (a, b, c, value) = &rows[i];
+                    let row = &rows[i];
                     let background = if i % 2 == 0 {
-                        theme::palette(ui).field
+                        p.field
                     } else {
                         Color32::TRANSPARENT
                     };
-                    egui::Frame::new().fill(background).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (text, width) in
-                                [(a, coordinate_width), (b, input_width), (c, target_width)]
-                            {
-                                ui.add_sized(
-                                    [width, 23.],
-                                    egui::Label::new(RichText::new(text).monospace().size(12.))
+                    let tint = if row.value >= 0. { pos_ink } else { neg_ink };
+                    let hover = format!(
+                        "{}\n{}\nWeight: {:+.6}",
+                        row.pathway, row.coordinate, row.value
+                    );
+                    egui::Frame::new()
+                        .fill(background)
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                left_cell(
+                                    ui,
+                                    role_width,
+                                    egui::Label::new(
+                                        RichText::new(row.role)
+                                            .small()
+                                            .strong()
+                                            .color(p.ink(row.role_color)),
+                                    )
+                                    .truncate(),
+                                    Some(&hover),
+                                );
+                                left_cell(
+                                    ui,
+                                    pathway_width,
+                                    egui::Label::new(RichText::new(&row.pathway).size(13.5))
                                         .truncate(),
-                                )
-                                .on_hover_text(text);
-                            }
-                            ui.label(
-                                RichText::new(format!("{value:+.5}"))
-                                    .monospace()
-                                    .size(12.)
-                                    .color(if *value >= 0. { TEAL } else { theme::ACCENT }),
-                            );
+                                    Some(&hover),
+                                );
+                                left_cell(
+                                    ui,
+                                    coord_width,
+                                    egui::Label::new(
+                                        RichText::new(&row.coordinate)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                    Some(&hover),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(value_width, 23.),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:+.5}", row.value))
+                                                .monospace()
+                                                .size(12.5)
+                                                .strong()
+                                                .color(tint),
+                                        )
+                                        .on_hover_text(&hover);
+                                        let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                                            egui::vec2(42., 7.),
+                                            egui::Sense::hover(),
+                                        );
+                                        let mid = bar_rect.center().x;
+                                        let frac =
+                                            (row.value / scale).clamp(-1.0, 1.0) as f32;
+                                        let end = mid + frac * (bar_rect.width() * 0.5);
+                                        ui.painter().rect_filled(bar_rect, 2, p.header);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(mid.min(end), bar_rect.top()),
+                                                egui::pos2(mid.max(end), bar_rect.bottom()),
+                                            ),
+                                            2,
+                                            tint,
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(mid, bar_rect.top() - 1.),
+                                                egui::pos2(mid, bar_rect.bottom() + 1.),
+                                            ],
+                                            Stroke::new(1.0_f32, p.muted),
+                                        );
+                                        bar_resp.on_hover_text(&hover);
+                                    },
+                                );
+                            });
                         });
-                    });
                 }
             });
     }

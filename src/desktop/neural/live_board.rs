@@ -64,17 +64,7 @@ impl Filter {
         let tool = s(&event["body"], "tool");
         let is_tool = kind == "tool_result";
         let file = event["tool_outcome"]["file_reference"].is_string();
-        let problem = event["tool_outcome"]["problem"] == true
-            || matches!(
-                kind,
-                "provider_failure"
-                    | "decision_rejected"
-                    | "character_input_unverified"
-                    | "uncertain_effect"
-                    | "uncertain_job"
-                    | "runner_failure"
-                    | "recovered_invocation"
-            );
+        let problem = is_problem_event(event);
         match self {
             Self::Highlights if is_tool => {
                 file || problem
@@ -155,6 +145,8 @@ pub(super) struct Board {
     message_requested: bool,
     filter: Filter,
     person: String,
+    search: String,
+    person_labels: BTreeMap<String, String>,
     indexed: usize,
     matches: Vec<usize>,
     hold: Option<Hold>,
@@ -176,6 +168,8 @@ impl Default for Board {
             message_requested: false,
             filter: Filter::Highlights,
             person: String::new(),
+            search: String::new(),
+            person_labels: BTreeMap::new(),
             indexed: 0,
             matches: Vec::new(),
             hold: None,
@@ -207,6 +201,7 @@ impl Board {
         self.pane = Pane::Timeline;
         self.filter = Filter::All;
         self.person = person.to_owned();
+        self.search.clear();
         self.hold = None;
         self.reset_filter();
     }
@@ -217,6 +212,7 @@ impl Board {
         self.pane = Pane::Timeline;
         self.filter = Filter::All;
         self.person.clear();
+        self.search.clear();
         self.reset_filter();
         self.hold = Some(Hold::new(sequence, observed));
         self.expanded = Some(sequence);
@@ -256,12 +252,14 @@ impl Board {
         if self.indexed > events.len() {
             self.reset_filter();
         }
+        let needle = self.search.trim().to_lowercase();
         for (offset, event) in events[self.indexed..].iter().enumerate() {
             if event["work"] != self.scope
                 || !self.filter.includes(event)
                 || !(self.person.is_empty()
                     || event["actor"] == self.person
                     || recipient(event) == self.person)
+                || (!needle.is_empty() && !event_matches_search(event, &needle, &self.person_labels))
             {
                 continue;
             }
@@ -312,6 +310,91 @@ impl Board {
             }
         }
     }
+}
+
+fn is_problem_event(event: &Value) -> bool {
+    event["tool_outcome"]["problem"] == true
+        || matches!(
+            s(event, "kind"),
+            "provider_failure"
+                | "decision_rejected"
+                | "character_input_unverified"
+                | "uncertain_effect"
+                | "uncertain_job"
+                | "runner_failure"
+                | "recovered_invocation"
+        )
+}
+
+fn timeline_accent(event: &Value, p: theme::Palette) -> Option<Color32> {
+    if is_problem_event(event) {
+        return Some(p.ink(Color32::from_rgb(237, 133, 130)));
+    }
+    match s(event, "kind") {
+        "delivery" | "request_delivery" => Some(p.ink(PURPLE)),
+        "package_review" => Some(match s(&event["body"], "verdict") {
+            "concern" => p.ink(theme::ACCENT),
+            "supported" => p.ink(TEAL),
+            _ => p.ink(PURPLE),
+        }),
+        "user_acceptance" => Some(if event["body"]["decision"]["accepted"] == true {
+            p.ink(theme::GREEN)
+        } else {
+            p.ink(theme::ACCENT)
+        }),
+        _ => None,
+    }
+}
+
+fn event_matches_search(
+    event: &Value,
+    needle: &str,
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    let contains = |hay: &str| !hay.is_empty() && hay.to_lowercase().contains(needle);
+    let actor = s(event, "actor");
+    let target = recipient(event);
+    if contains(actor)
+        || contains(target)
+        || labels.get(actor).is_some_and(|l| l.contains(needle))
+        || labels.get(target).is_some_and(|l| l.contains(needle))
+        || contains(s(event, "kind"))
+        || contains(event_text(event))
+    {
+        return true;
+    }
+    let body = &event["body"];
+    let outcome = &event["tool_outcome"];
+    if contains(s(body, "tool"))
+        || contains(s(body, "title"))
+        || contains(s(body, "delivery_title"))
+        || contains(s(outcome, "label"))
+        || contains(s(outcome, "file_path"))
+        || contains(s(outcome, "file_reference"))
+        || contains(s(outcome, "final_url"))
+    {
+        return true;
+    }
+    if let Some(seq) = event["event"].as_i64() {
+        if format!("#{seq}").contains(needle) {
+            return true;
+        }
+    }
+    if let Some(outputs) = outcome["outputs"].as_object() {
+        if outputs.keys().any(|name| name.to_lowercase().contains(needle)) {
+            return true;
+        }
+    }
+    if let Some(attachments) = body["attachments"].as_array() {
+        if attachments
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .any(|name| name.to_lowercase().contains(needle))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn recipient(event: &Value) -> &str {
@@ -877,10 +960,36 @@ impl App {
                         }
                         for person in people {
                             ui.push_id(person, |ui| {
-                                ui.separator();
-                                ui.add_space(3.);
-                                self.live_person(ui, person, now);
-                                ui.add_space(4.);
+                                let working =
+                                    self.runner_observation.has_worker(&self.work, person);
+                                let stripe = if working {
+                                    p.ink(TEAL)
+                                } else {
+                                    p.ink(self.color(person))
+                                };
+                                let inner = egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin {
+                                        left: 11,
+                                        right: 8,
+                                        top: 8,
+                                        bottom: 8,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        self.live_person(ui, person, now);
+                                    });
+                                let rect = inner.response.rect.shrink(1.0_f32);
+                                ui.painter().line_segment(
+                                    [
+                                        rect.left_top() + egui::vec2(1.25_f32, 6.0_f32),
+                                        rect.left_bottom() + egui::vec2(1.25_f32, -6.0_f32),
+                                    ],
+                                    Stroke::new(2.5_f32, stripe),
+                                );
+                                ui.add_space(6.);
                             });
                         }
                     });
@@ -927,7 +1036,8 @@ impl App {
                 self.address_in_live(person);
             }
         });
-        // Compact live Mind Strip: Epoch + Appraisal Basis + top 3 live character drives
+        // Compact timeline filter toggle + live Mind Strip (Epoch + Appraisal Basis + top 3 live character drives)
+        let filtered = self.live_board.person == person;
         let epoch = self
             .records("personas")
             .iter()
@@ -936,10 +1046,30 @@ impl App {
             .unwrap_or(0);
         let (live_eval, base_eval, basis_code, basis_label) =
             ecosystem::persona_live_eval(self, person, Some(&self.work));
-        if epoch > 0 || live_eval.is_some() {
-            let mut open_lab = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
+        let mut toggle_filter = false;
+        let mut open_lab = false;
+        ui.add_space(3.);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            let filter_btn = egui::Button::new(
+                RichText::new(if filtered { "Filtered" } else { "Filter" })
+                    .size(11.)
+                    .color(if filtered { color } else { p.text }),
+            )
+            .small()
+            .selected(filtered);
+            if ui
+                .add(filter_btn)
+                .on_hover_text(if filtered {
+                    format!("Showing {name} in timeline · click to show everyone")
+                } else {
+                    format!("Focus timeline on {name}")
+                })
+                .clicked()
+            {
+                toggle_filter = true;
+            }
+            if epoch > 0 || live_eval.is_some() {
                 theme::badge(ui, &format!("E{epoch}"), color);
                 theme::badge(
                     ui,
@@ -953,32 +1083,41 @@ impl App {
                 {
                     open_lab = true;
                 }
-            });
-            if let Some(ev) = live_eval {
-                let drives = ecosystem::top_drives(ev, 3)
-                    .into_iter()
-                    .map(|(k, v)| {
-                        let delta = if basis_code == "contextual" {
-                            base_eval
-                                .and_then(|b| b.outputs.get(&k))
-                                .map(|b| v - b.value)
-                                .filter(|d| d.abs() >= 0.08)
-                        } else {
-                            None
-                        };
-                        match delta {
-                            Some(d) => format!("{} {:+.2} ({:+.2})", title(&k), v, d),
-                            None => format!("{} {:+.2}", title(&k), v),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                ui.label(RichText::new(drives).monospace().size(10.5).color(p.muted));
             }
-            if open_lab {
-                self.persona = person.to_owned();
-                self.layout.editor = Editor::Character;
+        });
+        if let Some(ev) = live_eval {
+            let drives = ecosystem::top_drives(ev, 3)
+                .into_iter()
+                .map(|(k, v)| {
+                    let delta = if basis_code == "contextual" {
+                        base_eval
+                            .and_then(|b| b.outputs.get(&k))
+                            .map(|b| v - b.value)
+                            .filter(|d| d.abs() >= 0.08)
+                    } else {
+                        None
+                    };
+                    match delta {
+                        Some(d) => format!("{} {:+.2} ({:+.2})", title(&k), v, d),
+                        None => format!("{} {:+.2}", title(&k), v),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            ui.label(RichText::new(drives).monospace().size(10.5).color(p.muted));
+        }
+        if toggle_filter {
+            if filtered {
+                self.live_board.person.clear();
+            } else {
+                self.live_board.person = person.to_owned();
+                self.live_board.pane = Pane::Timeline;
             }
+            self.live_board.reset_filter();
+        }
+        if open_lab {
+            self.persona = person.to_owned();
+            self.layout.editor = Editor::Character;
         }
         let calls = self
             .snapshot
@@ -1203,7 +1342,7 @@ fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
     painter.hline(
         area.x_range(),
         area.bottom(),
-        Stroke::new(1., theme::palette(ui).hover),
+        Stroke::new(1.0_f32, theme::palette(ui).hover),
     );
     let points = samples
         .iter()
@@ -1216,7 +1355,7 @@ fn draw_trace(ui: &mut Ui, samples: &VecDeque<(i64, u64)>, color: Color32) {
             )
         })
         .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.6, color)));
+    painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, color)));
     painter.circle_filled(area.right_top(), 2., color);
     response.on_hover_text(format!(
         "Observed response-stream bytes · {} to {} B in {}",
@@ -1271,9 +1410,63 @@ enum EventAction {
     Expand(Option<i64>),
 }
 
+fn problems_badge(ui: &mut Ui, count: usize, active: bool) -> egui::Response {
+    let warm = theme::palette(ui).ink(theme::ACCENT);
+    let label = counted(count as u64, "problem", "problems");
+    egui::Frame::new()
+        .fill(warm.gamma_multiply(if active { 0.22 } else { 0.12 }))
+        .stroke(Stroke::new(
+            0.75_f32,
+            warm.gamma_multiply(if active { 0.55 } else { 0.30 }),
+        ))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .corner_radius(6)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .size(theme::SMALL_TEXT)
+                    .color(warm),
+            );
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if active {
+            "Showing problems · click to return to highlights"
+        } else {
+            "Filter timeline to problem events"
+        })
+}
+
 impl App {
+    fn sync_search_labels(&mut self) {
+        self.live_board.person_labels.clear();
+        if self.live_board.search.trim().is_empty() {
+            return;
+        }
+        let Some(personas) = self.snapshot.status["personas"].as_array() else {
+            return;
+        };
+        for r in personas {
+            let id = s(&r["body"], "id");
+            let label = s(&r["body"], "label");
+            if !id.is_empty() && !label.is_empty() {
+                self.live_board
+                    .person_labels
+                    .insert(id.to_owned(), label.to_lowercase());
+            }
+        }
+    }
+
     fn live_timeline(&mut self, ui: &mut Ui, people: &[String], wide: bool) {
         let p = theme::palette(ui);
+        self.sync_search_labels();
+        self.live_board.index(&self.events);
+        let problems = self
+            .events
+            .iter()
+            .filter(|e| e["work"] == self.work && is_problem_event(e))
+            .count();
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -1282,13 +1475,53 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 if wide {
-                    ui.horizontal(|ui| {
-                        theme::glyph(ui, Icon::Activity, p.accent);
+                    ui.horizontal_wrapped(|ui| {
+                        theme::glyph(ui, Icon::Activity, p.ink(theme::ACCENT));
                         ui.label(RichText::new("Timeline").size(17.).strong());
+                        small_text(
+                            ui,
+                            counted(self.live_board.matches.len() as u64, "event", "events"),
+                        );
+                        if problems > 0
+                            && problems_badge(ui, problems, self.live_board.filter == Filter::Problems)
+                                .clicked()
+                        {
+                            self.live_board.filter = if self.live_board.filter == Filter::Problems {
+                                Filter::Highlights
+                            } else {
+                                Filter::Problems
+                            };
+                            self.live_board.reset_filter();
+                            self.live_board.index(&self.events);
+                        }
                     });
-                    ui.add_space(3.);
+                    ui.add_space(4.);
+                } else if problems > 0 || !self.live_board.matches.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        small_text(
+                            ui,
+                            counted(self.live_board.matches.len() as u64, "event", "events"),
+                        );
+                        if problems > 0
+                            && problems_badge(ui, problems, self.live_board.filter == Filter::Problems)
+                                .clicked()
+                        {
+                            self.live_board.filter = if self.live_board.filter == Filter::Problems {
+                                Filter::Highlights
+                            } else {
+                                Filter::Problems
+                            };
+                            self.live_board.reset_filter();
+                            self.live_board.index(&self.events);
+                        }
+                    });
+                    ui.add_space(2.);
                 }
-                let before = (self.live_board.filter, self.live_board.person.clone());
+                let before = (
+                    self.live_board.filter,
+                    self.live_board.person.clone(),
+                    self.live_board.search.clone(),
+                );
                 let end = ui.horizontal_wrapped(|ui| {
                     let name = Filter::OPTIONS
                         .iter()
@@ -1322,7 +1555,25 @@ impl App {
                                 ui.selectable_value(&mut self.live_board.person, id.clone(), name);
                             }
                         });
-                    if before.0 != self.live_board.filter || before.1 != self.live_board.person {
+                    let search_w = (ui.available_width() - 135.).clamp(110., 190.);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_board.search)
+                            .hint_text("Search timeline…")
+                            .desired_width(search_w),
+                    );
+                    if !self.live_board.search.is_empty()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text("Clear timeline search")
+                            .clicked()
+                    {
+                        self.live_board.search.clear();
+                    }
+                    if before.0 != self.live_board.filter
+                        || before.1 != self.live_board.person
+                        || before.2 != self.live_board.search
+                    {
+                        self.sync_search_labels();
                         self.live_board.reset_filter();
                     }
                     self.live_board.follow_control(ui, &self.events, self.cursor)
@@ -1349,11 +1600,13 @@ impl App {
                         ui.strong("No events in this view");
                         if self.live_board.filter == Filter::All
                             && self.live_board.person.is_empty()
+                            && self.live_board.search.trim().is_empty()
                         {
                             ui.weak("Activity will appear here when the runtime records an event.");
                         } else if ui.link("Show all events").clicked() {
                             self.live_board.filter = Filter::All;
                             self.live_board.person.clear();
+                            self.live_board.search.clear();
                             self.live_board.reset_filter();
                         }
                         return;
@@ -1461,9 +1714,20 @@ impl App {
         };
         let heading = self.event_heading(event);
         let reference = || format!("experience:event-{seq}@1");
+        let accent = timeline_accent(event, p);
         let mut action = None;
-        ui.add_space(3.);
-        ui.horizontal_top(|ui| {
+        let row = egui::Frame::new()
+            .fill(accent.map_or(Color32::TRANSPARENT, |c| c.gamma_multiply(0.04)))
+            .corner_radius(4)
+            .inner_margin(egui::Margin {
+                left: if accent.is_some() { 10 } else { 0 },
+                right: if accent.is_some() { 4 } else { 0 },
+                top: 3,
+                bottom: 3,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_top(|ui| {
             if persona {
                 if avatar(ui, &who, tint, 26.)
                     .on_hover_text(format!("Open {who}"))
@@ -1573,8 +1837,10 @@ impl App {
                 }
                 if let Some(file) = result["file_reference"].as_str() {
                     let path = result["file_path"].as_str().unwrap_or(file);
+                    let (tag, tag_color) = ecosystem::format_pill(path);
                     ui.horizontal(|ui| {
-                        theme::glyph(ui, Icon::Files, p.accent);
+                        theme::glyph(ui, Icon::Files, p.ink(tag_color));
+                        theme::badge(ui, tag, tag_color);
                         if ui
                             .add(
                                 egui::Label::new(RichText::new(path).color(p.accent).size(13.))
@@ -1607,7 +1873,9 @@ impl App {
                         ui.weak("Observed before launch. Later edits in the shared directory do not change these input bytes.");
                         for (name, input) in inputs {
                             let Some(object) = input["object"].as_str() else { continue; };
+                            let (tag, tag_color) = ecosystem::format_pill(name);
                             ui.horizontal_wrapped(|ui| {
+                                theme::badge(ui, tag, tag_color);
                                 if ui.link(name).on_hover_text(s(input, "reference")).clicked() {
                                     action = Some(EventAction::SourceFile { source: s(result,"receipt").into(), object: object.into(), name: name.clone() });
                                 }
@@ -1624,8 +1892,10 @@ impl App {
                             ui.small("Working files saved with this run");
                             for (name, file) in files {
                                 let Some(object) = file["object"].as_str() else { continue };
+                                let (tag, tag_color) = ecosystem::format_pill(name);
                                 ui.horizontal_wrapped(|ui| {
-                                    theme::glyph(ui, Icon::Files, p.accent);
+                                    theme::glyph(ui, Icon::Files, p.ink(tag_color));
+                                    theme::badge(ui, tag, tag_color);
                                     if ui.link(name).on_hover_text(format!("{run}\n{object}")).clicked() {
                                         action = Some(EventAction::SourceFile {
                                             source: run.into(), object: object.into(), name: name.clone(),
@@ -1676,8 +1946,10 @@ impl App {
                             ui.weak("Frozen for this persona’s later decisions. Open a name to inspect the complete captured file.");
                             for f in files {
                                 let (Some(name), Some(object)) = (f["path"].as_str(), f["reference"].as_str()) else {continue};
+                                let (tag, tag_color) = ecosystem::format_pill(name);
                                 ui.horizontal_wrapped(|ui| {
-                                    theme::glyph(ui, Icon::Files, p.accent);
+                                    theme::glyph(ui, Icon::Files, p.ink(tag_color));
+                                    theme::badge(ui, tag, tag_color);
                                     if ui.link(name).on_hover_text(object).clicked() {
                                         action = Some(EventAction::SourceFile {source:view.into(), object:object.into(), name:name.into()});
                                     }
@@ -1821,7 +2093,18 @@ impl App {
                     }
                 });
             });
-        });
+                });
+            });
+        if let Some(bar_color) = accent {
+            let r = row.response.rect;
+            ui.painter().line_segment(
+                [
+                    r.left_top() + egui::vec2(2.0_f32, 4.0_f32),
+                    r.left_bottom() + egui::vec2(2.0_f32, -4.0_f32),
+                ],
+                Stroke::new(2.5_f32, bar_color),
+            );
+        }
         action
     }
 

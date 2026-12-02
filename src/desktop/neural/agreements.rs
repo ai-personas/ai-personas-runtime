@@ -177,7 +177,8 @@ impl Book {
                     }
                 });
                 ui.add_space(6.);
-                ui.label(RichText::new("Agreement book").size(28.).strong());
+                eyebrow(ui, "ACTIVITY  /  AGREEMENT BOOK");
+                ui.label(design::display("Agreement book", 28.0_f32));
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                     if ui.button("Retry").clicked() {
@@ -195,8 +196,8 @@ impl Book {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(counted(total, "edition", "editions"));
                     if report.index["ended"] == true {
-                        ui.weak("Activity ended");
-                    } else if ui.small_button("Propose terms…").clicked() {
+                        theme::badge(ui, "Activity ended", theme::ACCENT);
+                    } else if total > 0 && ui.small_button("Propose terms…").clicked() {
                         action = Some(Action::Compose(Form::proposal(
                             &self.work,
                             operator,
@@ -207,9 +208,37 @@ impl Book {
                 });
                 ui.add_space(10.);
                 if total == 0 {
-                    ui.label(
-                        "People in this activity can propose terms and record their own responses.",
-                    );
+                    let palette = theme::palette(ui);
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(8)
+                        .inner_margin(18)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            eyebrow(ui, "NO EDITIONS RECORDED");
+                            ui.add_space(3.);
+                            ui.label(
+                                RichText::new("No agreement editions yet")
+                                    .size(18.0_f32)
+                                    .strong(),
+                            );
+                            ui.add_space(4.);
+                            ui.label(
+                                "People in this activity can propose terms and record their own signed responses.",
+                            );
+                            if report.index["ended"] != true {
+                                ui.add_space(10.);
+                                if ui.add(theme::primary("Propose terms…")).clicked() {
+                                    action = Some(Action::Compose(Form::proposal(
+                                        &self.work,
+                                        operator,
+                                        &report.index,
+                                        None,
+                                    )));
+                                }
+                            }
+                        });
                     return;
                 }
                 if wide {
@@ -251,8 +280,14 @@ impl App {
     }
     pub(super) fn agreements(&mut self, ui: &mut Ui) {
         if self.work.is_empty() {
-            ui.heading("Agreement book");
-            ui.label("Open an activity to see its agreements.");
+            eyebrow(ui, "ACTIVITY  /  AGREEMENT BOOK");
+            ui.label(design::display("Agreement book", 28.0_f32));
+            ui.add_space(8.);
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong("No activity selected");
+                ui.weak("Open an activity to see its agreements.");
+            });
             return;
         }
         if self.agreement_book.work != self.work {
@@ -299,6 +334,39 @@ fn name(author: &Value, people: &[Value]) -> String {
         .and_then(|p| p["body"]["label"].as_str())
         .unwrap_or(id)
         .to_owned()
+}
+
+fn author_chip(
+    ui: &mut Ui,
+    author: &Value,
+    people: &[Value],
+    mark_size: f32,
+    small: bool,
+    hover_id: bool,
+) {
+    let palette = theme::palette(ui);
+    let label = name(author, people);
+    let id = s(author, "id");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0_f32;
+        let color = if author["kind"] == "operator" {
+            theme::glyph(ui, Icon::People, palette.ink(theme::ACCENT));
+            palette.ink(theme::ACCENT)
+        } else {
+            let hue = persona_color(id);
+            let (mark, _) = ui.allocate_exact_size(
+                egui::vec2(mark_size, mark_size),
+                egui::Sense::hover(),
+            );
+            design::persona_mark(ui, mark, &label, hue);
+            palette.ink(hue)
+        };
+        let text = RichText::new(&label).color(color);
+        let resp = ui.label(if small { text.small().strong() } else { text.strong() });
+        if hover_id && !id.is_empty() {
+            resp.on_hover_text(id);
+        }
+    });
 }
 fn version(reference: &str) -> &str {
     reference.rsplit_once('@').map_or("?", |(_, v)| v)
@@ -386,7 +454,8 @@ fn index(
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(label).strong().size(15.5)).wrap());
-                    ui.weak(name(&row["author"], people));
+                    ui.add_space(2.);
+                    author_chip(ui, &row["author"], people, 18.0_f32, true, false);
                 })
                 .response
                 .interact(egui::Sense::click())
@@ -424,7 +493,7 @@ fn reader(
     let palette = theme::palette(ui);
     let sheet = egui::Frame::new()
         .fill(palette.header)
-        .stroke(Stroke::new(1., palette.border))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(8)
         .inner_margin(15);
     let surface = sheet
@@ -445,7 +514,10 @@ fn reader(
             });
             ui.add_space(5.);
             ui.label(RichText::new(s(record, "title")).strong().size(23.));
-            ui.small(format!("Proposed by {}", name(&record["author"], people)));
+            ui.horizontal_wrapped(|ui| {
+                ui.small("Proposed by");
+                author_chip(ui, &record["author"], people, 20.0_f32, true, true);
+            });
             ui.add_space(10.);
             eyebrow(ui, "Scope");
             ui.label(s(record, "scope"));
@@ -500,7 +572,7 @@ fn reader(
             surface.left_top() + egui::vec2(2., 9.),
             surface.left_bottom() + egui::vec2(2., -9.),
         ],
-        Stroke::new(2., palette.ink(theme::ACCENT)),
+        Stroke::new(2.0_f32, palette.ink(theme::ACCENT)),
     );
     ui.add_space(13.);
     ui.heading("Signed responses");
@@ -564,12 +636,11 @@ fn reader(
             "dissent" => ("Dissented", PURPLE),
             _ => ("Withdrew", palette.muted),
         };
-        let author = name(&item["author"], people);
         ui.push_id(s(item, "reference"), |ui| {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, label, color);
-                ui.strong(author);
+                author_chip(ui, &item["author"], people, 22.0_f32, false, true);
                 if let Some(ts) = item["at_unix"].as_i64() {
                     ui.weak(time_label(ts));
                 }

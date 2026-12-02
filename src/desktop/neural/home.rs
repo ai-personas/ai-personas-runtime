@@ -79,12 +79,38 @@ impl App {
                 self.home_heading(ui);
                 ui.add_space(10.);
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.home.view, View::Ecosystem, "Ecosystem")
-                        .on_hover_text("Live spatial overview of persona minds, activities, and produced deliverables");
-                    ui.selectable_value(&mut self.home.view, View::Society, "Society");
-                    ui.selectable_value(&mut self.home.view, View::WorkDesk, "Work desk");
-                    ui.selectable_value(&mut self.home.view, View::MyWork, "My work")
-                        .on_hover_text("Your declared task roles and the outside steps you hold");
+                    overview_tab(
+                        ui,
+                        &mut self.home.view,
+                        View::Ecosystem,
+                        Icon::Activity,
+                        "Ecosystem",
+                        "Live spatial overview of persona minds, activities, and produced deliverables",
+                    );
+                    overview_tab(
+                        ui,
+                        &mut self.home.view,
+                        View::Society,
+                        Icon::Map,
+                        "Society",
+                        "Spatial society map and collaborative thread reader",
+                    );
+                    overview_tab(
+                        ui,
+                        &mut self.home.view,
+                        View::WorkDesk,
+                        Icon::Workspaces,
+                        "Work desk",
+                        "Live people, handoffs, recent deliveries, and activity directory",
+                    );
+                    overview_tab(
+                        ui,
+                        &mut self.home.view,
+                        View::MyWork,
+                        Icon::People,
+                        "My work",
+                        "Your declared task roles and the outside steps you hold",
+                    );
                     if self.viewing_society() && !self.home_index.activities.is_empty() {
                         ui.separator();
                         self.society_activity_picker(ui);
@@ -99,7 +125,10 @@ impl App {
                 });
                 ui.separator();
                 match self.home.view {
-                    View::Ecosystem => return self.ecosystem_view(ui),
+                    View::Ecosystem => {
+                        ui.add_space(4.0_f32);
+                        return self.ecosystem_view(ui);
+                    }
                     View::Society => return self.society_view(ui),
                     View::MyWork => return self.my_work(ui),
                     View::WorkDesk => {}
@@ -727,11 +756,99 @@ fn quiet_queue(ui: &mut Ui, icon: Icon, text: &str) {
     });
 }
 
+fn overview_tab(
+    ui: &mut Ui,
+    current: &mut View,
+    target: View,
+    icon: Icon,
+    label: &str,
+    hint: &str,
+) {
+    let p = theme::palette(ui);
+    let selected = *current == target;
+    let text_col = if selected { p.text } else { p.muted };
+    let galley = egui::WidgetText::from(if selected {
+        RichText::new(label).size(14.0_f32).strong()
+    } else {
+        RichText::new(label).size(14.0_f32)
+    })
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let pad_x = 10.0_f32;
+    let icon_w = 14.0_f32;
+    let gap = 6.0_f32;
+    let width = pad_x * 2.0_f32 + icon_w + gap + galley.size().x;
+    let height = 30.0_f32;
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let hovered = resp.hovered() || resp.has_focus();
+    if selected {
+        let fill = p.panel.lerp_to_gamma(p.selection, 0.65);
+        ui.painter().rect_filled(r, 7, fill);
+        ui.painter().rect_stroke(
+            r,
+            7,
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55)),
+            egui::StrokeKind::Inside,
+        );
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(r.left() + 9.0_f32, r.bottom() - 2.5_f32),
+            egui::pos2(r.right() - 9.0_f32, r.bottom() - 0.5_f32),
+        );
+        ui.painter().rect_filled(bar, 1, p.accent);
+    } else if hovered {
+        ui.painter().rect_filled(r, 7, p.hover);
+        ui.painter().rect_stroke(
+            r,
+            7,
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.45)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(r.left() + pad_x + icon_w * 0.5_f32, r.center().y),
+        egui::vec2(icon_w, icon_w),
+    );
+    let icon_col = if selected {
+        p.accent
+    } else if hovered {
+        p.text
+    } else {
+        p.muted
+    };
+    theme::paint_icon(ui.painter(), icon_rect, icon, icon_col);
+    ui.painter().galley(
+        egui::pos2(
+            r.left() + pad_x + icon_w + gap,
+            r.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        if hovered { p.text } else { text_col },
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    if resp.clicked() {
+        *current = target;
+    }
+}
+
 fn panel(ui: &Ui) -> egui::Frame {
     let p = theme::palette(ui);
     egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(8)
         .inner_margin(14)
 }

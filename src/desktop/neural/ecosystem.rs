@@ -8,6 +8,7 @@ use eframe::egui::{pos2, vec2, Pos2, Rect, Sense};
 pub(super) struct Ecosystem {
     selected_person: String,
     activity_filter: Option<String>,
+    selected_activity: Option<String>,
 }
 
 /// Color-coded short format tag for deliverables and artifacts.
@@ -90,6 +91,94 @@ pub(super) fn top_drives(eval: &Evaluation, count: usize) -> Vec<(String, f64)> 
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
     pairs.truncate(count);
     pairs
+}
+
+/// Strongest live contextual shifts versus baseline, falling back to top baseline drives.
+fn contextual_shifts(
+    live: &Evaluation,
+    baseline: Option<&Evaluation>,
+    count: usize,
+) -> Vec<(String, f64, Option<f64>)> {
+    if let Some(base) = baseline {
+        let mut shifts: Vec<(String, f64, f64)> = live
+            .outputs
+            .iter()
+            .filter_map(|(k, v)| {
+                let bv = base.outputs.get(k).map(|o| o.value)?;
+                let delta = v.value - bv;
+                (delta.abs() >= 0.005).then(|| (k.clone(), v.value, delta))
+            })
+            .collect();
+        if !shifts.is_empty() {
+            shifts.sort_by(|a, b| {
+                b.2.abs()
+                    .total_cmp(&a.2.abs())
+                    .then_with(|| b.1.total_cmp(&a.1))
+            });
+            shifts.truncate(count);
+            return shifts
+                .into_iter()
+                .map(|(k, v, d)| (k, v, Some(d)))
+                .collect();
+        }
+    }
+    top_drives(live, count)
+        .into_iter()
+        .map(|(k, v)| (k, v, None))
+        .collect()
+}
+
+/// Latest recorded continuation purpose or reason for a persona (optionally scoped to an activity).
+fn persona_latest_intention<'a>(
+    app: &'a App,
+    person: &str,
+    work_filter: Option<&str>,
+) -> Option<(&'static str, &'static str, &'a str, &'a str)> {
+    let parts = app.records("participation");
+    let indices = app
+        .home_index
+        .participations
+        .get(person)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    for &idx in indices {
+        let Some(part) = parts.get(idx).map(|r| &r["body"]) else {
+            continue;
+        };
+        let work = s(part, "work");
+        if work_filter.is_some_and(|w| w != work) {
+            continue;
+        }
+        let cont = &part["continuation"];
+        let purpose = cont["purpose"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let reason = cont["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let state = app.home_membership_state(part);
+        let (field_label, note) = match state {
+            "Chose to wait" | "Stopped" | "Resume requested" => match (reason, purpose) {
+                (Some(r_txt), _) => ("Recorded reason", r_txt),
+                (None, Some(p_txt)) => ("Recorded purpose", p_txt),
+                (None, None) => continue,
+            },
+            _ => match (purpose, reason) {
+                (Some(p_txt), _) => ("Recorded purpose", p_txt),
+                (None, Some(r_txt)) => ("Recorded reason", r_txt),
+                (None, None) => continue,
+            },
+        };
+        let work_title = app
+            .home_index
+            .activity(work)
+            .map(|a| a.title.as_str())
+            .unwrap_or(work);
+        return Some((state, field_label, note, work_title));
+    }
+    None
 }
 
 fn cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos2> {
@@ -288,6 +377,7 @@ pub(super) fn paint_overlay_radar(
     }
 }
 
+#[derive(Clone)]
 enum EcoAction {
     OpenDeliveries,
     OpenDelivery(String, String),
@@ -340,6 +430,10 @@ impl App {
                         .clicked()
                     {
                         self.home.ecosystem.activity_filter = Some(act.id.clone());
+                        if self.home.ecosystem.selected_activity.as_deref() != Some(act.id.as_str())
+                        {
+                            self.home.ecosystem.selected_activity = None;
+                        }
                     }
                 }
             });
@@ -479,11 +573,12 @@ impl App {
             .count();
         let open_requests = self.home_index.requests.len();
 
-        let cards: Vec<(&str, String, String, Color32, Option<EcoAction>)> = vec![
+        let live_busy = live_workers > 0 || active_calls > 0 || active_tools > 0;
+        let cards: Vec<(&str, String, String, Color32, Option<EcoAction>, &str)> = vec![
             (
                 "LIVE PULSE",
-                if live_workers > 0 || active_calls > 0 || active_tools > 0 {
-                    format!("{}", live_workers.max(active_calls))
+                if live_busy {
+                    format!("{}", live_workers.max(active_calls).max(active_tools))
                 } else {
                     "Idle".into()
                 },
@@ -492,15 +587,16 @@ impl App {
                 } else {
                     format!("{} accepted decisions", self.character_decisions.len())
                 },
-                if live_workers > 0 || active_calls > 0 {
-                    TEAL
-                } else {
-                    p.muted
-                },
+                if live_busy { TEAL } else { p.muted },
                 self.home_index
                     .activities
                     .first()
                     .map(|a| EcoAction::OpenActivity(a.id.clone())),
+                if self.home_index.activities.is_empty() {
+                    "No activities yet"
+                } else {
+                    "Click to open latest activity workspace"
+                },
             ),
             (
                 "PERSONAS & MINDS",
@@ -512,6 +608,7 @@ impl App {
                 },
                 PURPLE,
                 Some(EcoAction::OpenAtlas),
+                "Click to open Mind Atlas",
             ),
             (
                 "CONTEXTUAL MIND",
@@ -519,6 +616,7 @@ impl App {
                 ctx_sub,
                 TEAL,
                 Some(EcoAction::OpenAtlas),
+                "Click to open Mind Atlas · share of active choices using contextual appraisal",
             ),
             (
                 "ARTIFACTS",
@@ -526,6 +624,7 @@ impl App {
                 "Active library files".into(),
                 theme::BLUE,
                 Some(EcoAction::OpenArtifacts),
+                "Click to open Retained Artifact Library",
             ),
             (
                 "DELIVERIES",
@@ -537,6 +636,7 @@ impl App {
                 },
                 theme::ACCENT,
                 Some(EcoAction::OpenDeliveries),
+                "Click to open Deliveries showcase",
             ),
             (
                 "NEEDS YOU",
@@ -552,6 +652,7 @@ impl App {
                     theme::GREEN
                 },
                 Some(EcoAction::OpenInbox),
+                "Click to open Human Inbox",
             ),
         ];
 
@@ -568,22 +669,44 @@ impl App {
         for row in cards.chunks(cols) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for (eyebrow_txt, big, sub, tint, target) in row {
+                for (eyebrow_txt, big, sub, tint, target, hint) in row {
                     let ink = p.ink(*tint);
+                    let clickable = target.is_some();
+                    let tile_id = ui.id().with(("eco-kpi", *eyebrow_txt));
+                    let was_hovered = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(tile_id).unwrap_or(false));
+                    let fill = if clickable && was_hovered {
+                        p.panel.lerp_to_gamma(p.hover, 0.55)
+                    } else {
+                        p.panel
+                    };
                     let resp = egui::Frame::new()
-                        .fill(p.panel)
+                        .fill(fill)
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(11, 9))
+                        .inner_margin(egui::Margin {
+                            left: 11,
+                            right: 11,
+                            top: 10,
+                            bottom: 9,
+                        })
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width((tile_w - 24.).max(80.));
-                                ui.label(
-                                    RichText::new(*eyebrow_txt)
-                                        .monospace()
-                                        .size(10.)
-                                        .color(p.muted)
-                                        .extra_letter_spacing(0.9),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*eyebrow_txt)
+                                            .monospace()
+                                            .size(10.)
+                                            .color(if clickable && was_hovered {
+                                                ink
+                                            } else {
+                                                p.muted
+                                            })
+                                            .extra_letter_spacing(0.9),
+                                    )
+                                    .truncate(),
                                 );
                                 ui.add_space(2.);
                                 ui.label(RichText::new(big).size(22.).strong().color(ink));
@@ -594,23 +717,60 @@ impl App {
                             });
                         })
                         .response;
-                    // Colored top accent bar
+
                     let r = resp.rect;
-                    ui.painter().line_segment(
-                        [pos2(r.left() + 8., r.top() + 1.), pos2(r.right() - 8., r.top() + 1.)],
-                        Stroke::new(2.0_f32, ink),
+                    let sense = if clickable {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    };
+                    let mut click = resp.interact(sense).on_hover_text(*hint);
+                    if clickable {
+                        click = click.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    let hovered = clickable && (click.hovered() || click.has_focus());
+                    ui.ctx().data_mut(|d| d.insert_temp(tile_id, hovered));
+
+                    // Subtle hover border brightening tinted with the tile's semantic color
+                    if hovered {
+                        let hover_border = p.border.lerp_to_gamma(ink, 0.62);
+                        ui.painter().rect_stroke(
+                            r,
+                            8,
+                            Stroke::new(1.25_f32, hover_border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    // Subtle 2px colored top micro-accent bar matching the card's semantic color
+                    let bar_rect = Rect::from_min_max(
+                        pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
+                        pos2(r.right() - 8.0_f32, r.top() + 3.0_f32),
                     );
-                    let click = resp.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        1,
+                        if hovered {
+                            ink
+                        } else {
+                            ink.gamma_multiply(0.84)
+                        },
+                    );
+                    if clickable && r.width() >= 156.0_f32 {
+                        ui.painter().text(
+                            pos2(r.right() - 10.0_f32, r.top() + 15.0_f32),
+                            egui::Align2::RIGHT_CENTER,
+                            "→",
+                            FontId::proportional(11.0_f32),
+                            if hovered {
+                                ink
+                            } else {
+                                p.muted.gamma_multiply(0.45)
+                            },
+                        );
+                    }
                     if click.clicked() {
                         if let Some(t) = target {
-                            *action = match t {
-                                EcoAction::OpenDeliveries => Some(EcoAction::OpenDeliveries),
-                                EcoAction::OpenActivity(w) => Some(EcoAction::OpenActivity(w.clone())),
-                                EcoAction::OpenArtifacts => Some(EcoAction::OpenArtifacts),
-                                EcoAction::OpenAtlas => Some(EcoAction::OpenAtlas),
-                                EcoAction::OpenInbox => Some(EcoAction::OpenInbox),
-                                _ => None,
-                            };
+                            *action = Some(t.clone());
                         }
                     }
                 }
@@ -698,7 +858,15 @@ impl App {
         let right_nodes = deliveries.len() + if deliveries.len() < 4 { folders.len().min(4 - deliveries.len()) } else { 0 };
         let max_rows = personas.len().max(activities.len()).max(right_nodes).max(2);
         let canvas_h = (max_rows as f32 * 82. + 54.).clamp(290., 460.);
+        let active_selected_act_idx: Option<usize> = self
+            .home
+            .ecosystem
+            .selected_activity
+            .as_deref()
+            .and_then(|aid| activities.iter().position(|a| a.id == aid));
         let mut picked_person: Option<String> = None;
+        let mut toggled_activity: Option<Option<String>> = None;
+        let mut clear_activity_from_bg = false;
 
         egui::Frame::new()
             .fill(p.panel)
@@ -709,7 +877,32 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · ACTIVITIES · PRODUCTION");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small("Click any persona to inspect mind · Click any delivery to showcase");
+                        if let Some(ai) = active_selected_act_idx {
+                            let act = activities[ai];
+                            if ui.small_button("Clear").clicked() {
+                                toggled_activity = Some(None);
+                            }
+                            if ui
+                                .small_button("Open activity →")
+                                .on_hover_text(&act.title)
+                                .clicked()
+                            {
+                                *action = Some(EcoAction::OpenActivity(act.id.clone()));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "● {} · {}",
+                                    home::short_text(&act.title, 28),
+                                    counted(act.members.len() as u64, "member", "members")
+                                ))
+                                .small()
+                                .color(p.ink(TEAL)),
+                            );
+                        } else {
+                            ui.small(
+                                "Hover persona to trace flows · Click activity to highlight members · Double-click to open",
+                            );
+                        }
                     });
                 });
                 ui.add_space(6.);
@@ -793,73 +986,297 @@ impl App {
                     })
                     .collect();
 
-                // A) Paint Peer-to-Peer Collaboration Arcs on the left margin
-                for ((a, b), (count, preview)) in &peer_links {
-                    let ra = persona_rects[*a];
-                    let rb = persona_rects[*b];
-                    let p0 = pos2(ra.left(), ra.center().y - 6.);
-                    let p3 = pos2(rb.left(), rb.center().y + 6.);
-                    let bow = 26. + ((*a as isize - *b as isize).abs() as f32 * 8.).min(24.);
-                    let c1 = pos2((p0.x - bow).max(rect.left() + 6.), p0.y);
-                    let c2 = pos2((p3.x - bow).max(rect.left() + 6.), p3.y);
-                    let pts = cubic_bezier(p0, c1, c2, p3, 20);
-                    let id_a = s(&personas[*a]["body"], "id");
-                    let id_b = s(&personas[*b]["body"], "id");
-                    let hue = p.ink(persona_color(id_a));
-                    let w = (1.2 + (*count as f32).log2() * 0.65).min(3.5);
-                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, hue.gamma_multiply(0.7))));
-                    painter.circle_filled(p3, 3.0, hue);
-                    if let Some(&mid) = pts.get(pts.len() / 2) {
-                        let hit = Rect::from_center_size(mid, vec2(18., 18.));
-                        let tip = format!(
-                            "{} → {} · {}\n{}",
-                            self.label(id_a),
-                            self.label(id_b),
-                            counted(*count as u64, "peer exchange", "peer exchanges"),
-                            home::short_text(preview, 110)
-                        );
-                        ui.interact(hit, ui.id().with(("eco-arc", *a, *b)), Sense::hover())
-                            .on_hover_text(tip);
-                    }
-                }
+                // Register node interactions upfront so hover state drives curve highlighting with zero lag
+                let persona_resps: Vec<egui::Response> = personas
+                    .iter()
+                    .enumerate()
+                    .map(|(i, person)| {
+                        let pid = s(&person["body"], "id");
+                        ui.interact(
+                            persona_rects[i],
+                            ui.id().with(("eco-person", pid)),
+                            Sense::click(),
+                        )
+                    })
+                    .collect();
+                let activity_resps: Vec<egui::Response> = activities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, act)| {
+                        ui.interact(
+                            activity_rects[i],
+                            ui.id().with(("eco-act", &act.id)),
+                            Sense::click(),
+                        )
+                    })
+                    .collect();
+                let hovered_person_idx: Option<usize> =
+                    persona_resps.iter().position(|r| r.hovered());
+                let hovered_activity_idx: Option<usize> =
+                    activity_resps.iter().position(|r| r.hovered());
 
-                // B) Paint Persona -> Activity Flow Curves
-                for (pi, person) in personas.iter().enumerate() {
-                    let pid = s(&person["body"], "id");
-                    let hue = p.ink(persona_color(pid));
-                    let is_selected = self.home.ecosystem.selected_person == pid;
-                    for (ai, act) in activities.iter().enumerate() {
-                        if !act.members.iter().any(|m| m == pid) {
+                #[derive(Clone, Copy)]
+                enum CanvasFocus {
+                    None,
+                    HoverPerson(usize),
+                    Activity(usize),
+                }
+                let focus = if let Some(pi) = hovered_person_idx {
+                    CanvasFocus::HoverPerson(pi)
+                } else if let Some(ai) = active_selected_act_idx {
+                    CanvasFocus::Activity(ai)
+                } else if let Some(ai) = hovered_activity_idx {
+                    CanvasFocus::Activity(ai)
+                } else {
+                    CanvasFocus::None
+                };
+
+                // A) Paint Peer-to-Peer Collaboration Arcs on the left margin (faded first, highlighted on top)
+                for pass_highlighted in [false, true] {
+                    for ((a, b), (count, preview)) in &peer_links {
+                        let id_a = s(&personas[*a]["body"], "id");
+                        let id_b = s(&personas[*b]["body"], "id");
+                        let is_highlighted = match focus {
+                            CanvasFocus::HoverPerson(hp) => *a == hp || *b == hp,
+                            CanvasFocus::Activity(ai) => {
+                                let members = &activities[ai].members;
+                                members.iter().any(|m| m == id_a)
+                                    && members.iter().any(|m| m == id_b)
+                            }
+                            CanvasFocus::None => {
+                                self.home.ecosystem.selected_person == id_a
+                                    || self.home.ecosystem.selected_person == id_b
+                            }
+                        };
+                        if is_highlighted != pass_highlighted {
                             continue;
                         }
-                        let active_here = self.runner_observation.has_worker(&act.id, pid)
-                            || self.snapshot.active.iter().any(|c| c["actor"] == pid && c["work"] == act.id);
-                        let p0 = pos2(persona_rects[pi].right(), persona_rects[pi].center().y);
-                        let p3 = pos2(activity_rects[ai].left(), activity_rects[ai].center().y);
-                        let mid_x = (p0.x + p3.x) * 0.5;
-                        let pts = cubic_bezier(p0, pos2(mid_x, p0.y), pos2(mid_x, p3.y), p3, 22);
-                        let alpha = if active_here { 0.9 } else if is_selected { 0.68 } else { 0.34 };
-                        let width_line = if active_here { 2.4_f32 } else if is_selected { 1.8_f32 } else { 1.2_f32 };
-                        painter.add(egui::Shape::line(pts, Stroke::new(width_line, hue.gamma_multiply(alpha))));
-                        painter.circle_filled(p3, if active_here { 3.5 } else { 2.4 }, hue.gamma_multiply(alpha));
+                        let ra = persona_rects[*a];
+                        let rb = persona_rects[*b];
+                        let p0 = pos2(ra.left(), ra.center().y - 6.);
+                        let p3 = pos2(rb.left(), rb.center().y + 6.);
+                        let bow = 26. + ((*a as isize - *b as isize).abs() as f32 * 8.).min(24.);
+                        let c1 = pos2((p0.x - bow).max(rect.left() + 6.), p0.y);
+                        let c2 = pos2((p3.x - bow).max(rect.left() + 6.), p3.y);
+                        let pts = cubic_bezier(p0, c1, c2, p3, 20);
+                        let hue = p.ink(persona_color(id_a));
+                        let base_w = (1.2_f32 + (*count as f32).log2() * 0.65_f32).min(3.5_f32);
+                        match focus {
+                            CanvasFocus::HoverPerson(_) | CanvasFocus::Activity(_) => {
+                                if is_highlighted {
+                                    painter.add(egui::Shape::line(
+                                        pts.clone(),
+                                        Stroke::new(
+                                            (base_w + 2.8_f32).min(6.0_f32),
+                                            hue.gamma_multiply(0.18),
+                                        ),
+                                    ));
+                                    painter.add(egui::Shape::line(
+                                        pts.clone(),
+                                        Stroke::new(
+                                            (base_w + 0.8_f32).min(4.0_f32),
+                                            hue.gamma_multiply(0.95),
+                                        ),
+                                    ));
+                                    painter.circle_filled(p0, 2.4_f32, hue.gamma_multiply(0.9));
+                                    painter.circle_filled(p3, 3.8_f32, hue);
+                                } else {
+                                    painter.add(egui::Shape::line(
+                                        pts.clone(),
+                                        Stroke::new(1.0_f32, hue.gamma_multiply(0.14)),
+                                    ));
+                                    painter.circle_filled(p3, 2.0_f32, hue.gamma_multiply(0.18));
+                                }
+                            }
+                            CanvasFocus::None => {
+                                let alpha = if is_highlighted { 0.84_f32 } else { 0.62_f32 };
+                                let w = if is_highlighted {
+                                    (base_w + 0.25_f32).min(3.7_f32)
+                                } else {
+                                    base_w
+                                };
+                                painter.add(egui::Shape::line(
+                                    pts.clone(),
+                                    Stroke::new(w, hue.gamma_multiply(alpha)),
+                                ));
+                                painter.circle_filled(
+                                    p3,
+                                    if is_highlighted { 3.2_f32 } else { 2.8_f32 },
+                                    hue.gamma_multiply(alpha),
+                                );
+                            }
+                        }
+                        if let Some(&mid) = pts.get(pts.len() / 2) {
+                            let hit = Rect::from_center_size(mid, vec2(18., 18.));
+                            let tip = format!(
+                                "{} → {} · {}\n{}",
+                                self.label(id_a),
+                                self.label(id_b),
+                                counted(*count as u64, "peer exchange", "peer exchanges"),
+                                home::short_text(preview, 110)
+                            );
+                            ui.interact(hit, ui.id().with(("eco-arc", *a, *b)), Sense::hover())
+                                .on_hover_text(tip);
+                        }
                     }
                 }
 
-                // C) Paint Activity -> Delivery/Folder Flow Curves
-                for (di, (_href, deliv)) in deliveries.iter().enumerate() {
-                    let work = s(&deliv["body"], "work");
-                    let owner = s(&deliv["body"], "owner");
-                    let hue = p.ink(persona_color(owner));
-                    if let Some(ai) = activities.iter().position(|a| a.id == work) {
+                // B) Paint Persona -> Activity Flow Curves (faded first, highlighted on top)
+                for pass_highlighted in [false, true] {
+                    for (pi, person) in personas.iter().enumerate() {
+                        let pid = s(&person["body"], "id");
+                        let hue = p.ink(persona_color(pid));
+                        let is_selected = self.home.ecosystem.selected_person == pid;
+                        for (ai, act) in activities.iter().enumerate() {
+                            if !act.members.iter().any(|m| m == pid) {
+                                continue;
+                            }
+                            let is_highlighted = match focus {
+                                CanvasFocus::HoverPerson(hp) => pi == hp,
+                                CanvasFocus::Activity(fa) => ai == fa,
+                                CanvasFocus::None => is_selected,
+                            };
+                            if is_highlighted != pass_highlighted {
+                                continue;
+                            }
+                            let active_here = self.runner_observation.has_worker(&act.id, pid)
+                                || self
+                                    .snapshot
+                                    .active
+                                    .iter()
+                                    .any(|c| c["actor"] == pid && c["work"] == act.id);
+                            let p0 = pos2(persona_rects[pi].right(), persona_rects[pi].center().y);
+                            let p3 = pos2(activity_rects[ai].left(), activity_rects[ai].center().y);
+                            let mid_x = (p0.x + p3.x) * 0.5;
+                            let pts =
+                                cubic_bezier(p0, pos2(mid_x, p0.y), pos2(mid_x, p3.y), p3, 22);
+                            match focus {
+                                CanvasFocus::HoverPerson(_) | CanvasFocus::Activity(_) => {
+                                    if is_highlighted {
+                                        let glow_w = if active_here { 6.0_f32 } else { 5.0_f32 };
+                                        let line_w = if active_here { 2.8_f32 } else { 2.3_f32 };
+                                        painter.add(egui::Shape::line(
+                                            pts.clone(),
+                                            Stroke::new(glow_w, hue.gamma_multiply(0.18)),
+                                        ));
+                                        painter.add(egui::Shape::line(
+                                            pts,
+                                            Stroke::new(line_w, hue.gamma_multiply(0.95)),
+                                        ));
+                                        painter.circle_filled(
+                                            p0,
+                                            2.8_f32,
+                                            hue.gamma_multiply(0.92),
+                                        );
+                                        painter.circle_filled(
+                                            p3,
+                                            if active_here { 4.2_f32 } else { 3.5_f32 },
+                                            hue,
+                                        );
+                                    } else {
+                                        let alpha = if active_here { 0.24_f32 } else { 0.12_f32 };
+                                        painter.add(egui::Shape::line(
+                                            pts,
+                                            Stroke::new(1.0_f32, hue.gamma_multiply(alpha)),
+                                        ));
+                                        painter.circle_filled(
+                                            p3,
+                                            2.0_f32,
+                                            hue.gamma_multiply(alpha),
+                                        );
+                                    }
+                                }
+                                CanvasFocus::None => {
+                                    let alpha = if active_here {
+                                        0.90_f32
+                                    } else if is_selected {
+                                        0.72_f32
+                                    } else {
+                                        0.34_f32
+                                    };
+                                    let width_line = if active_here {
+                                        2.4_f32
+                                    } else if is_selected {
+                                        1.8_f32
+                                    } else {
+                                        1.2_f32
+                                    };
+                                    if active_here {
+                                        painter.add(egui::Shape::line(
+                                            pts.clone(),
+                                            Stroke::new(5.2_f32, hue.gamma_multiply(0.15)),
+                                        ));
+                                    }
+                                    painter.add(egui::Shape::line(
+                                        pts,
+                                        Stroke::new(width_line, hue.gamma_multiply(alpha)),
+                                    ));
+                                    painter.circle_filled(
+                                        p3,
+                                        if active_here { 3.5_f32 } else { 2.4_f32 },
+                                        hue.gamma_multiply(alpha),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // C) Paint Activity -> Delivery/Folder Flow Curves (faded first, highlighted on top)
+                for pass_highlighted in [false, true] {
+                    for (di, (_href, deliv)) in deliveries.iter().enumerate() {
+                        let work = s(&deliv["body"], "work");
+                        let owner = s(&deliv["body"], "owner");
+                        let hue = p.ink(persona_color(owner));
+                        let Some(ai) = activities.iter().position(|a| a.id == work) else {
+                            continue;
+                        };
+                        let (is_highlighted, alpha, line_w, dot_r) = match focus {
+                            CanvasFocus::HoverPerson(hp) => {
+                                let hpid = s(&personas[hp]["body"], "id");
+                                if owner == hpid {
+                                    (true, 0.94_f32, 2.2_f32, 3.6_f32)
+                                } else if activities[ai].members.iter().any(|m| m == hpid) {
+                                    (false, 0.45_f32, 1.4_f32, 2.5_f32)
+                                } else {
+                                    (false, 0.14_f32, 1.0_f32, 2.0_f32)
+                                }
+                            }
+                            CanvasFocus::Activity(fa) => {
+                                if ai == fa {
+                                    (true, 0.92_f32, 2.2_f32, 3.6_f32)
+                                } else {
+                                    (false, 0.14_f32, 1.0_f32, 2.0_f32)
+                                }
+                            }
+                            CanvasFocus::None => (false, 0.65_f32, 1.6_f32, 3.0_f32),
+                        };
+                        if is_highlighted != pass_highlighted {
+                            continue;
+                        }
                         let p0 = pos2(activity_rects[ai].right(), activity_rects[ai].center().y);
                         let p3 = pos2(output_rects[di].left(), output_rects[di].center().y);
                         let mid_x = (p0.x + p3.x) * 0.5;
                         let pts = cubic_bezier(p0, pos2(mid_x, p0.y), pos2(mid_x, p3.y), p3, 22);
-                        painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, hue.gamma_multiply(0.65))));
-                        painter.circle_filled(p3, 3.0, hue);
+                        if is_highlighted {
+                            painter.add(egui::Shape::line(
+                                pts.clone(),
+                                Stroke::new(4.8_f32, hue.gamma_multiply(0.16)),
+                            ));
+                        }
+                        painter.add(egui::Shape::line(
+                            pts,
+                            Stroke::new(line_w, hue.gamma_multiply(alpha)),
+                        ));
+                        painter.circle_filled(p3, dot_r, hue.gamma_multiply(alpha));
                     }
                 }
                 let shown_folders = output_total.saturating_sub(deliveries.len());
+                let folder_alpha = match focus {
+                    CanvasFocus::None => 0.40_f32,
+                    CanvasFocus::Activity(0) => 0.55_f32,
+                    _ => 0.16_f32,
+                };
                 for fi in 0..shown_folders {
                     let oi = deliveries.len() + fi;
                     if let Some(first_act) = activity_rects.first() {
@@ -869,7 +1286,7 @@ impl App {
                         let pts = cubic_bezier(p0, pos2(mid_x, p0.y), pos2(mid_x, p3.y), p3, 20);
                         painter.extend(egui::Shape::dashed_line(
                             &pts,
-                            Stroke::new(1.0_f32, p.muted.gamma_multiply(0.4)),
+                            Stroke::new(1.0_f32, p.muted.gamma_multiply(folder_alpha)),
                             5.,
                             4.,
                         ));
@@ -877,7 +1294,12 @@ impl App {
                 }
 
                 // D) Render Interactive Persona Mind Nodes (with embedded 12-axis mini radar!)
-                for (i, person) in personas.iter().enumerate() {
+                let scope_is_none = scope.is_none();
+                for (i, (person, resp)) in personas
+                    .iter()
+                    .zip(persona_resps.into_iter())
+                    .enumerate()
+                {
                     let body = &person["body"];
                     let pid = s(body, "id");
                     let name = body["label"].as_str().filter(|l| !l.is_empty()).unwrap_or(pid);
@@ -887,15 +1309,47 @@ impl App {
                     let r = persona_rects[i];
                     let selected = self.home.ecosystem.selected_person == pid;
                     let working = self.snapshot.active.iter().any(|c| c["actor"] == pid)
-                        || self.snapshot.active_effects.iter().any(|e| e["actor"] == pid && e["state"] == "dispatched");
-                    let (live_eval, base_eval, basis_code, basis_label) =
-                        persona_live_eval(self, pid, scope.as_deref());
+                        || self
+                            .snapshot
+                            .active_effects
+                            .iter()
+                            .any(|e| e["actor"] == pid && e["state"] == "dispatched");
+                    let is_member_of_pinned_act = active_selected_act_idx
+                        .is_some_and(|ai| activities[ai].members.iter().any(|m| m == pid));
+                    let is_member_of_hovered_act = hovered_activity_idx
+                        .is_some_and(|ai| activities[ai].members.iter().any(|m| m == pid));
+                    let is_peer_of_hovered = hovered_person_idx.is_some_and(|hp| {
+                        hp != i
+                            && (peer_links.contains_key(&(hp, i))
+                                || peer_links.contains_key(&(i, hp)))
+                    });
+                    let dimmed_by_activity = active_selected_act_idx.is_some()
+                        && !is_member_of_pinned_act
+                        && hovered_person_idx != Some(i);
 
-                    let resp = ui.interact(r, ui.id().with(("eco-person", pid)), Sense::click());
+                    let eval_scope = scope.as_deref().or_else(|| {
+                        active_selected_act_idx
+                            .filter(|&ai| activities[ai].members.iter().any(|m| m == pid))
+                            .map(|ai| activities[ai].id.as_str())
+                    });
+                    let (live_eval, base_eval, basis_code, basis_label) = {
+                        let res = persona_live_eval(self, pid, eval_scope);
+                        if res.2 == "contextual" || eval_scope == scope.as_deref() {
+                            res
+                        } else {
+                            persona_live_eval(self, pid, scope.as_deref())
+                        }
+                    };
+                    let intention = eval_scope
+                        .and_then(|w| persona_latest_intention(self, pid, Some(w)))
+                        .or_else(|| persona_latest_intention(self, pid, scope.as_deref()));
+
                     let bg = if selected {
-                        p.selection.gamma_multiply(0.75)
+                        p.panel.lerp_to_gamma(p.selection, 0.72)
                     } else if resp.hovered() {
                         p.hover
+                    } else if dimmed_by_activity {
+                        p.field.lerp_to_gamma(p.panel, 0.50)
                     } else {
                         p.panel
                     };
@@ -906,36 +1360,90 @@ impl App {
                             Stroke::new(1.5_f32, p.ink(TEAL).gamma_multiply(0.55)),
                             egui::StrokeKind::Outside,
                         );
+                    } else if is_member_of_pinned_act {
+                        painter.rect_stroke(
+                            r.expand(2.0),
+                            10,
+                            Stroke::new(1.6_f32, ink.gamma_multiply(0.40)),
+                            egui::StrokeKind::Outside,
+                        );
                     }
                     painter.rect_filled(r, 8, bg);
-                    painter.rect_stroke(
-                        r,
-                        8,
-                        Stroke::new(if selected { 1.8_f32 } else { 1.0_f32 }, if selected { ink } else { p.border }),
-                        egui::StrokeKind::Inside,
-                    );
+                    let border_stroke = if selected || is_member_of_pinned_act {
+                        Stroke::new(1.8_f32, ink)
+                    } else if resp.hovered() || is_member_of_hovered_act || is_peer_of_hovered {
+                        Stroke::new(1.4_f32, p.border.lerp_to_gamma(ink, 0.65))
+                    } else if dimmed_by_activity {
+                        Stroke::new(1.0_f32, p.border.gamma_multiply(0.55))
+                    } else {
+                        Stroke::new(1.0_f32, p.border)
+                    };
+                    painter.rect_stroke(r, 8, border_stroke, egui::StrokeKind::Inside);
                     // Left color accent bar
                     painter.rect_filled(
-                        Rect::from_min_max(pos2(r.left() + 1., r.top() + 7.), pos2(r.left() + 4.5, r.bottom() - 7.)),
+                        Rect::from_min_max(
+                            pos2(r.left() + 1., r.top() + 7.),
+                            pos2(r.left() + 4.5, r.bottom() - 7.),
+                        ),
                         2,
-                        ink,
+                        if dimmed_by_activity {
+                            ink.gamma_multiply(0.28)
+                        } else {
+                            ink
+                        },
                     );
 
                     // Mini 12-axis character compass inside the left side of the node!
                     let radar_r = (r.height() * 0.37).clamp(18., 25.);
                     let radar_c = pos2(r.left() + 14. + radar_r, r.center().y);
-                    paint_radar(&painter, radar_c, radar_r, contract, live_eval, base_eval, hue, p, false);
+                    paint_radar(
+                        &painter,
+                        radar_c,
+                        radar_r,
+                        contract,
+                        live_eval,
+                        base_eval,
+                        if dimmed_by_activity {
+                            hue.lerp_to_gamma(p.muted, 0.55)
+                        } else {
+                            hue
+                        },
+                        p,
+                        false,
+                    );
 
                     // Text block to the right of the mini radar
                     let tx = radar_c.x + radar_r + 10.;
                     let tw = (r.right() - tx - 8.).max(40.);
-                    painter.text(
-                        pos2(tx, r.top() + 10.),
-                        egui::Align2::LEFT_TOP,
-                        format!("{name}  E{epoch}"),
-                        FontId::proportional(14.5),
-                        p.text,
+                    let show_member_tag = is_member_of_pinned_act && tw >= 96.;
+                    let name_w = if show_member_tag {
+                        (tw - 46.).max(40.)
+                    } else {
+                        tw
+                    };
+                    let name_galley = egui::WidgetText::from(
+                        RichText::new(format!("{name}  E{epoch}")).size(14.5),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        name_w,
+                        egui::TextStyle::Body,
                     );
+                    painter.galley(
+                        pos2(tx, r.top() + 9.),
+                        name_galley,
+                        if dimmed_by_activity { p.muted } else { p.text },
+                    );
+                    if show_member_tag {
+                        painter.text(
+                            pos2(r.right() - 8., r.top() + 11.),
+                            egui::Align2::RIGHT_TOP,
+                            "MEMBER",
+                            FontId::monospace(9.0_f32),
+                            ink,
+                        );
+                    }
                     // Basis & working pill line
                     let status_txt = if working {
                         format!("● Active · {basis_label}")
@@ -944,7 +1452,9 @@ impl App {
                     } else {
                         basis_label.to_owned()
                     };
-                    let status_col = if working {
+                    let status_col = if dimmed_by_activity {
+                        p.muted.gamma_multiply(0.75)
+                    } else if working {
                         p.ink(TEAL)
                     } else if basis_code == "contextual" {
                         ink
@@ -963,41 +1473,164 @@ impl App {
                             .join(" · ");
                         let dg = egui::WidgetText::from(RichText::new(drives).monospace().size(10.5))
                             .into_galley(ui, Some(egui::TextWrapMode::Truncate), tw, egui::TextStyle::Small);
-                        painter.galley(pos2(tx, r.bottom() - 18.), dg, p.muted);
+                        painter.galley(
+                            pos2(tx, r.bottom() - 18.),
+                            dg,
+                            if dimmed_by_activity {
+                                p.muted.gamma_multiply(0.7)
+                            } else {
+                                p.muted
+                            },
+                        );
                     }
 
-                    if resp.clicked() {
-                        picked_person = Some(pid.to_owned());
-                    }
                     if resp.double_clicked() {
                         *action = Some(EcoAction::OpenCharacter(pid.to_owned()));
+                    } else if resp.clicked() {
+                        picked_person = Some(pid.to_owned());
                     }
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_ui(|ui| {
-                            ui.strong(format!("{name} ({pid}) · Epoch {epoch}"));
-                            ui.label(format!("Character basis: {basis_label}"));
-                            ui.small("Click to inspect mind below · Double-click for Character Lab");
+                            ui.set_max_width(305.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(name).strong().color(ink));
+                                ui.label(
+                                    RichText::new(format!("({pid}) · Epoch {epoch}"))
+                                        .small()
+                                        .color(p.muted),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(if working {
+                                    format!("● Active · {basis_label}")
+                                } else {
+                                    format!("Character basis: {basis_label}")
+                                })
+                                .small()
+                                .color(if working {
+                                    p.ink(TEAL)
+                                } else if basis_code == "contextual" {
+                                    ink
+                                } else {
+                                    p.muted
+                                }),
+                            );
+                            if let Some(ev) = live_eval {
+                                let shifts = contextual_shifts(ev, base_eval, 4);
+                                if !shifts.is_empty() {
+                                    let has_deltas = shifts.iter().any(|(_, _, d)| d.is_some());
+                                    ui.add_space(4.0_f32);
+                                    ui.label(design::caption(
+                                        if has_deltas {
+                                            "Live shifts vs baseline"
+                                        } else {
+                                            "Top baseline drives"
+                                        },
+                                        p.muted,
+                                    ));
+                                    egui::Grid::new(("eco-tip-shifts", pid))
+                                        .spacing([10.0_f32, 2.0_f32])
+                                        .show(ui, |ui| {
+                                            for (axis, val, delta) in shifts {
+                                                ui.label(
+                                                    RichText::new(title(&axis))
+                                                        .size(12.0_f32)
+                                                        .color(p.text),
+                                                );
+                                                if let Some(d) = delta {
+                                                    let d_col = if d >= 0.0 {
+                                                        p.ink(TEAL)
+                                                    } else {
+                                                        p.ink(theme::ACCENT)
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!("{:+.2}", val))
+                                                            .monospace()
+                                                            .size(11.5_f32)
+                                                            .color(p.text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!("({:+.2})", d))
+                                                            .monospace()
+                                                            .size(11.5_f32)
+                                                            .color(d_col),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(format!("{:+.2}", val))
+                                                            .monospace()
+                                                            .size(11.5_f32)
+                                                            .color(p.muted),
+                                                    );
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            }
+                            if let Some((state, field_label, note, work_title)) = intention {
+                                ui.add_space(4.0_f32);
+                                ui.separator();
+                                ui.add_space(2.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(design::caption(field_label, p.muted));
+                                    ui.label(
+                                        RichText::new(format!("· {state}"))
+                                            .small()
+                                            .color(p.ink(TEAL)),
+                                    );
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(home::short_text(note, 180))
+                                            .size(12.0_f32)
+                                            .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                if scope_is_none && !work_title.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "in {}",
+                                            home::short_text(work_title, 44)
+                                        ))
+                                        .small()
+                                        .color(p.muted),
+                                    );
+                                }
+                            }
+                            ui.add_space(3.0_f32);
+                            ui.label(
+                                RichText::new(
+                                    "Click to inspect mind below · Double-click for Character Lab",
+                                )
+                                .small()
+                                .color(p.muted),
+                            );
                         });
                 }
 
                 // E) Render Interactive Activity Hub Nodes
-                for (i, act) in activities.iter().enumerate() {
+                for (i, (act, resp)) in activities
+                    .iter()
+                    .zip(activity_resps.into_iter())
+                    .enumerate()
+                {
                     let r = activity_rects[i];
-                    let resp = ui.interact(r, ui.id().with(("eco-act", &act.id)), Sense::click());
                     let active_run = self.snapshot.active.iter().any(|c| c["work"] == act.id)
-                        || self.snapshot.active_effects.iter().any(|e| e["work"] == act.id && e["state"] == "dispatched");
-                    let bg = if resp.hovered() { p.hover } else { p.panel };
-                    painter.rect_filled(r, 8, bg);
-                    painter.rect_stroke(
-                        r,
-                        8,
-                        Stroke::new(
-                            if active_run { 1.5_f32 } else { 1.0_f32 },
-                            if active_run { p.ink(TEAL) } else { p.border },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-
+                        || self
+                            .snapshot
+                            .active_effects
+                            .iter()
+                            .any(|e| e["work"] == act.id && e["state"] == "dispatched");
+                    let is_pinned = active_selected_act_idx == Some(i);
+                    let hovered_person_ink = hovered_person_idx.and_then(|hp| {
+                        let hpid = s(&personas[hp]["body"], "id");
+                        act.members
+                            .iter()
+                            .any(|m| m == hpid)
+                            .then(|| p.ink(persona_color(hpid)))
+                    });
                     let dot_col = if active_run {
                         p.ink(TEAL)
                     } else if act.phase == "dissolved" {
@@ -1005,6 +1638,54 @@ impl App {
                     } else {
                         p.ink(theme::ACCENT)
                     };
+                    let act_accent = if active_run {
+                        p.ink(TEAL)
+                    } else {
+                        p.ink(theme::ACCENT)
+                    };
+                    let bg = if is_pinned {
+                        p.panel.lerp_to_gamma(p.selection, 0.72)
+                    } else if resp.hovered() {
+                        p.hover
+                    } else if active_selected_act_idx.is_some()
+                        && hovered_person_ink.is_none()
+                    {
+                        p.field.lerp_to_gamma(p.panel, 0.55)
+                    } else {
+                        p.panel
+                    };
+                    if is_pinned {
+                        painter.rect_stroke(
+                            r.expand(2.0),
+                            10,
+                            Stroke::new(1.5_f32, act_accent.gamma_multiply(0.42)),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    painter.rect_filled(r, 8, bg);
+                    let border_stroke = if is_pinned {
+                        Stroke::new(2.0_f32, act_accent)
+                    } else if let Some(hp_ink) = hovered_person_ink {
+                        Stroke::new(1.5_f32, p.border.lerp_to_gamma(hp_ink, 0.72))
+                    } else if resp.hovered() {
+                        Stroke::new(1.3_f32, p.border.lerp_to_gamma(act_accent, 0.60))
+                    } else if active_run {
+                        Stroke::new(1.5_f32, p.ink(TEAL))
+                    } else {
+                        Stroke::new(1.0_f32, p.border)
+                    };
+                    painter.rect_stroke(r, 8, border_stroke, egui::StrokeKind::Inside);
+                    if is_pinned {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                pos2(r.left() + 1., r.top() + 7.),
+                                pos2(r.left() + 4.5, r.bottom() - 7.),
+                            ),
+                            2,
+                            act_accent,
+                        );
+                    }
+
                     painter.circle_filled(pos2(r.left() + 14., r.top() + 15.), 4.0, dot_col);
                     let phase_txt = if active_run {
                         "LIVE"
@@ -1020,9 +1701,27 @@ impl App {
                         FontId::monospace(10.),
                         dot_col,
                     );
+                    if is_pinned && r.width() >= 145. {
+                        painter.text(
+                            pos2(r.right() - 9., r.top() + 10.),
+                            egui::Align2::RIGHT_TOP,
+                            "MEMBERS",
+                            FontId::monospace(9.0_f32),
+                            act_accent,
+                        );
+                    }
 
-                    let tg = egui::WidgetText::from(RichText::new(home::short_text(&act.title, 44)).size(12.5).strong())
-                        .into_galley(ui, Some(egui::TextWrapMode::Truncate), (r.width() - 20.).max(40.), egui::TextStyle::Body);
+                    let tg = egui::WidgetText::from(
+                        RichText::new(home::short_text(&act.title, 44))
+                            .size(12.5)
+                            .strong(),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (r.width() - 20.).max(40.),
+                        egui::TextStyle::Body,
+                    );
                     painter.galley(pos2(r.left() + 10., r.top() + 25.), tg, p.text);
 
                     let sub = format!(
@@ -1037,11 +1736,101 @@ impl App {
                         FontId::proportional(11.),
                         p.muted,
                     );
-                    if resp.clicked() {
+                    if resp.double_clicked() {
                         *action = Some(EcoAction::OpenActivity(act.id.clone()));
+                    } else if resp.clicked() {
+                        if self.home.ecosystem.selected_activity.as_deref()
+                            == Some(act.id.as_str())
+                        {
+                            toggled_activity = Some(None);
+                        } else {
+                            toggled_activity = Some(Some(act.id.clone()));
+                        }
                     }
+                    let member_chips: Vec<(String, Color32)> = act
+                        .members
+                        .iter()
+                        .take(6)
+                        .map(|m| (self.label(m).to_owned(), p.ink(persona_color(m))))
+                        .collect();
+                    let extra_members = act.members.len().saturating_sub(6);
+                    let act_title = act.title.clone();
+                    let act_kind = if act.kind == "social" {
+                        "Conversation"
+                    } else {
+                        "Task"
+                    };
+                    let act_deliveries = act.deliveries.len();
+                    let act_open_requests = act.open_requests;
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("{}\nClick to open Activity workspace", act.title));
+                        .on_hover_ui(move |ui| {
+                            ui.set_max_width(290.0_f32);
+                            ui.label(RichText::new(&act_title).strong().color(p.text));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(phase_txt)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(dot_col),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "· {act_kind} · {}",
+                                        counted(act_deliveries as u64, "delivery", "deliveries")
+                                    ))
+                                    .small()
+                                    .color(p.muted),
+                                );
+                                if act_open_requests > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}",
+                                            counted(
+                                                act_open_requests as u64,
+                                                "human request",
+                                                "human requests"
+                                            )
+                                        ))
+                                        .small()
+                                        .color(p.ink(theme::ACCENT)),
+                                    );
+                                }
+                            });
+                            if !member_chips.is_empty() {
+                                ui.add_space(3.0_f32);
+                                ui.label(design::caption("Members", p.muted));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (idx, (m_name, m_col)) in member_chips.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.label(RichText::new("·").small().color(p.muted));
+                                        }
+                                        ui.label(
+                                            RichText::new(m_name)
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(*m_col),
+                                        );
+                                    }
+                                    if extra_members > 0 {
+                                        ui.label(
+                                            RichText::new(format!("+{extra_members} more"))
+                                                .small()
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+                            }
+                            ui.add_space(3.0_f32);
+                            ui.label(
+                                RichText::new(if is_pinned {
+                                    "Click to clear member highlight · Double-click to open Activity"
+                                } else {
+                                    "Click to highlight members · Double-click to open Activity"
+                                })
+                                .small()
+                                .color(p.muted),
+                            );
+                        });
                 }
 
                 // F) Render Interactive Delivery Package & Output Folder Nodes
@@ -1053,12 +1842,28 @@ impl App {
                     let hue = p.ink(persona_color(owner));
                     let checks = self.home_index.receiving_checks(href).len();
                     let files = body["artifacts"].as_array().map_or(0, Vec::len);
+                    let is_focused_deliv = match focus {
+                        CanvasFocus::HoverPerson(hp) => owner == s(&personas[hp]["body"], "id"),
+                        CanvasFocus::Activity(fa) => work == activities[fa].id.as_str(),
+                        CanvasFocus::None => false,
+                    };
                     let resp = ui.interact(r, ui.id().with(("eco-deliv", href)), Sense::click());
                     painter.rect_filled(r, 8, if resp.hovered() { p.hover } else { p.panel });
                     painter.rect_stroke(
                         r,
                         8,
-                        Stroke::new(1.2_f32, if resp.hovered() { hue } else { p.border }),
+                        Stroke::new(
+                            if resp.hovered() || is_focused_deliv {
+                                1.5_f32
+                            } else {
+                                1.0_f32
+                            },
+                            if resp.hovered() || is_focused_deliv {
+                                hue
+                            } else {
+                                p.border
+                            },
+                        ),
                         egui::StrokeKind::Inside,
                     );
                     painter.rect_filled(
@@ -1101,7 +1906,19 @@ impl App {
                     let r = output_rects[oi];
                     let resp = ui.interact(r, ui.id().with(("eco-folder", folder)), Sense::click());
                     painter.rect_filled(r, 8, if resp.hovered() { p.hover } else { p.panel.gamma_multiply(0.85) });
-                    painter.rect_stroke(r, 8, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+                    painter.rect_stroke(
+                        r,
+                        8,
+                        Stroke::new(
+                            1.0_f32,
+                            if resp.hovered() {
+                                p.border.lerp_to_gamma(p.ink(theme::BLUE), 0.55)
+                            } else {
+                                p.border
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
                     painter.text(
                         pos2(r.left() + 12., r.top() + 10.),
                         egui::Align2::LEFT_TOP,
@@ -1119,7 +1936,18 @@ impl App {
                     if resp.clicked() {
                         *action = Some(EcoAction::OpenArtifacts);
                     }
-                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{folder} · {} active files\nClick to browse Retained Artifacts", count));
+                }
+
+                if active_selected_act_idx.is_some()
+                    && ui.rect_contains_pointer(rect)
+                    && ui.input(|i| i.pointer.primary_clicked())
+                    && picked_person.is_none()
+                    && toggled_activity.is_none()
+                    && action.is_none()
+                {
+                    clear_activity_from_bg = true;
                 }
 
                 if personas.is_empty() {
@@ -1132,8 +1960,34 @@ impl App {
                     );
                 }
             });
-        if let Some(pid) = picked_person {
+        if let Some(new_act) = toggled_activity {
+            if let Some(ref aid) = new_act {
+                if let Some(act) = self.home_index.activity(aid) {
+                    if !act.members.is_empty()
+                        && !act
+                            .members
+                            .iter()
+                            .any(|m| m == &self.home.ecosystem.selected_person)
+                    {
+                        self.home.ecosystem.selected_person = act.members[0].clone();
+                    }
+                }
+            }
+            self.home.ecosystem.selected_activity = new_act;
+        } else if let Some(pid) = picked_person {
+            let outside_pinned = self
+                .home
+                .ecosystem
+                .selected_activity
+                .as_deref()
+                .and_then(|aid| self.home_index.activity(aid))
+                .is_some_and(|a| !a.members.iter().any(|m| m == &pid));
+            if outside_pinned {
+                self.home.ecosystem.selected_activity = None;
+            }
             self.home.ecosystem.selected_person = pid;
+        } else if clear_activity_from_bg && action.is_none() {
+            self.home.ecosystem.selected_activity = None;
         }
     }
 
@@ -1161,7 +2015,28 @@ impl App {
         let hue = persona_color(pid);
         let ink = p.ink(hue);
         let scope = self.home.ecosystem.activity_filter.as_deref();
-        let (live_eval, base_eval, basis_code, basis_label) = persona_live_eval(self, pid, scope);
+        let effective_scope = scope.or_else(|| {
+            self.home
+                .ecosystem
+                .selected_activity
+                .as_deref()
+                .filter(|aid| {
+                    self.home_index
+                        .activity(aid)
+                        .is_some_and(|a| a.members.iter().any(|m| m == pid))
+                })
+        });
+        let (live_eval, base_eval, basis_code, basis_label) = {
+            let res = persona_live_eval(self, pid, effective_scope);
+            if res.2 == "contextual" || effective_scope == scope {
+                res
+            } else {
+                persona_live_eval(self, pid, scope)
+            }
+        };
+        let intention = effective_scope
+            .and_then(|w| persona_latest_intention(self, pid, Some(w)))
+            .or_else(|| persona_latest_intention(self, pid, scope));
 
         let authored_files = self
             .snapshot
@@ -1259,12 +2134,33 @@ impl App {
                                 };
                                 bp.rect_filled(fill_r, 4, if frac >= 0.0 { ink } else { p.muted });
                                 bp.vline(mid, br.y_range(), Stroke::new(1.0_f32, p.border));
-                                let txt = if delta.abs() >= 0.08 {
-                                    format!("{:+.2} ({:+.2})", val, delta)
+                                if basis_code == "contextual" && delta.abs() >= 0.01 {
+                                    let d_col = if delta >= 0.0 {
+                                        p.ink(TEAL)
+                                    } else {
+                                        p.ink(theme::ACCENT)
+                                    };
+                                    let mut job = egui::text::LayoutJob::default();
+                                    let mono = FontId::monospace(11.0_f32);
+                                    job.append(
+                                        &format!("{:+.2}", val),
+                                        0.0_f32,
+                                        egui::TextFormat::simple(mono.clone(), p.text),
+                                    );
+                                    job.append(
+                                        &format!(" ({:+.2})", delta),
+                                        0.0_f32,
+                                        egui::TextFormat::simple(mono, d_col),
+                                    );
+                                    ui.label(job);
                                 } else {
-                                    format!("{:+.2}", val)
-                                };
-                                ui.label(RichText::new(txt).monospace().size(11.).color(p.muted));
+                                    ui.label(
+                                        RichText::new(format!("{:+.2}", val))
+                                            .monospace()
+                                            .size(11.)
+                                            .color(p.muted),
+                                    );
+                                }
                             });
                         }
                     } else {
@@ -1282,6 +2178,45 @@ impl App {
                     draw_radar_widget(ui);
                     ui.add_space(6.);
                     draw_drive_bars(ui);
+                }
+
+                if let Some((state, field_label, note, work_title)) = intention {
+                    ui.add_space(6.0_f32);
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(design::caption(field_label, p.muted));
+                                ui.label(
+                                    RichText::new(format!("· {state}"))
+                                        .small()
+                                        .color(p.ink(TEAL)),
+                                );
+                                if scope.is_none() && !work_title.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}",
+                                            home::short_text(work_title, 34)
+                                        ))
+                                        .small()
+                                        .color(p.muted),
+                                    );
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(home::short_text(note, 220))
+                                        .size(12.5_f32)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(note);
+                        });
                 }
 
                 ui.add_space(8.);

@@ -123,7 +123,9 @@ impl Window {
             ui.label("No regular files with recognized Gerber or Excellon extensions in this ZIP. Its original files remain available in the delivery.");
             return;
         }
+        let p = theme::palette(ui);
         ui.label("Select files for one board. Artwork and drills keep their original coordinates. Job files and nested archives are not plotted.");
+        ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Select all").clicked() {
                 self.chosen.fill(true);
@@ -131,10 +133,64 @@ impl Window {
             if ui.small_button("Clear").clicked() {
                 self.chosen.fill(false);
             }
+            let selected_n = self.chosen.iter().filter(|on| **on).count();
+            cam_pill(
+                ui,
+                &format!("{selected_n} / {} selected", a.paths.len()),
+                if selected_n > 0 { TEAL } else { p.muted },
+                false,
+            );
         });
-        for (path, on) in a.paths.iter().zip(&mut self.chosen) {
-            ui.checkbox(on, path);
-        }
+        ui.add_space(4.);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(7)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt(("cam-layer-picker", &self.edition, &self.file))
+                    .max_height(300.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (path, on) in a.paths.iter().zip(&mut self.chosen) {
+                            let (tag, hue) = match plot::format(path) {
+                                Some("Excellon") => ("DRILL", theme::ACCENT),
+                                Some("Gerber") => ("GERBER", TEAL),
+                                _ => ("CAM", p.muted),
+                            };
+                            let hue_ink = p.ink(hue);
+                            egui::Frame::new()
+                                .fill(if *on { p.selection } else { p.panel })
+                                .stroke(Stroke::new(
+                                    if *on { 0.85_f32 } else { 0.5_f32 },
+                                    if *on {
+                                        hue_ink.gamma_multiply(0.45)
+                                    } else {
+                                        p.border.gamma_multiply(0.6)
+                                    },
+                                ))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(7, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        cam_pill(ui, tag, hue, true);
+                                        ui.checkbox(
+                                            on,
+                                            RichText::new(path)
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(if *on { p.text } else { p.muted }),
+                                        );
+                                    });
+                                });
+                            ui.add_space(3.);
+                        }
+                    });
+            });
+        ui.add_space(6.);
         let n = self.chosen.iter().filter(|on| **on).count();
         if ui
             .add_enabled(n > 0, theme::primary(&format!("Plot selected files · {n}")))
@@ -143,14 +199,45 @@ impl Window {
             self.plot(ui.ctx());
         }
     }
-    fn body(&mut self, ui: &mut Ui, issuer: &str, title: &str, height: f32) -> bool {
-        ui.horizontal_wrapped(|ui| {
-            theme::badge(ui, "Local inspection", TEAL);
-            ui.strong(&self.name).on_hover_text(&self.file);
-        });
-        ui.label(format!("Issued by {issuer} · {title}"))
-            .on_hover_text(&self.edition);
-        ui.separator();
+    fn body(
+        &mut self,
+        ui: &mut Ui,
+        issuer: &str,
+        owner_color: Color32,
+        title: &str,
+        height: f32,
+    ) -> bool {
+        let p = theme::palette(ui);
+        let issuer_ink = p.ink(owner_color);
+        egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    cam_pill(ui, "Local inspection", TEAL, false);
+                    ui.label(RichText::new(&self.name).strong().color(p.text))
+                        .on_hover_text(&self.file);
+                    if let Some(a) = &self.archive {
+                        cam_pill(
+                            ui,
+                            &counted(a.paths.len() as u64, "CAM file", "CAM files"),
+                            theme::BLUE,
+                            false,
+                        );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Issued by").small().color(p.muted));
+                    ui.label(RichText::new(issuer).small().strong().color(issuer_ink));
+                    ui.label(RichText::new("·").small().color(p.muted));
+                    ui.label(RichText::new(title).small().color(p.text))
+                        .on_hover_text(&self.edition);
+                });
+            });
+        ui.add_space(6.);
         if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
@@ -188,8 +275,14 @@ impl Window {
                 .on_hover_text("Open an unsent message about this exact edition")
                 .clicked();
             let n = self.chosen.iter().filter(|on| **on).count();
-            ui.weak(format!("{n} of {} CAM files plotted", a.paths.len()));
+            cam_pill(
+                ui,
+                &format!("{n} of {} CAM files plotted", a.paths.len()),
+                if n == a.paths.len() { theme::GREEN } else { TEAL },
+                false,
+            );
         });
+        ui.add_space(4.);
         if choose {
             self.stack = None;
         } else {
@@ -197,6 +290,28 @@ impl Window {
         }
         feedback
     }
+}
+
+fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) {
+    let ink = theme::palette(ui).ink(color);
+    let mut rt = RichText::new(text).color(ink);
+    rt = if mono {
+        rt.monospace().size(10.5)
+    } else {
+        rt.size(theme::SMALL_TEXT)
+    };
+    egui::Frame::new()
+        .fill(ink.gamma_multiply(0.10))
+        .stroke(Stroke::new(0.75_f32, ink.gamma_multiply(0.32)))
+        .inner_margin(if mono {
+            egui::Margin::symmetric(5, 1)
+        } else {
+            egui::Margin::symmetric(6, 2)
+        })
+        .corner_radius(if mono { 4 } else { 6 })
+        .show(ui, |ui| {
+            ui.label(rt);
+        });
 }
 
 impl App {
@@ -216,13 +331,14 @@ impl App {
         let rect = ctx.content_rect().shrink(6.);
         let bounds = (rect.size() - egui::vec2(32., 76.)).max(egui::vec2(1., 1.));
         let owner = s(&p.body, "owner");
+        let owner_color = persona_color(owner);
         let title = s(&p.body, "title");
         egui::Window::new("CAM layer overlay")
             .id(egui::Id::new(("issued-cam", &w.edition, &w.file)))
             .open(&mut open)
             .min_size(egui::vec2(200., 160.).min(bounds))
             .max_size(bounds)
-            .default_size(egui::vec2(940., 590.).min(bounds))
+            .default_size(egui::vec2(960., 640.).min(bounds))
             .constrain_to(rect)
             .resizable(true)
             .vscroll(true)
@@ -231,8 +347,9 @@ impl App {
                 feedback = w.body(
                     ui,
                     &self.label(owner),
+                    owner_color,
                     title,
-                    (bounds.y * 0.40).clamp(120., 335.),
+                    (bounds.y * 0.44).clamp(130.0_f32, 380.0_f32),
                 );
             });
         if feedback {

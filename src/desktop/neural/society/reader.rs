@@ -91,11 +91,21 @@ impl View {
                             .records("personas")
                             .iter()
                             .any(|r| r["body"]["id"] == id.as_str())
-                            && ui
-                                .small_button(format!("{}’s profile", app.label(id)))
-                                .clicked()
                         {
-                            *action = Some(Action::Profile(id.clone()));
+                            let label = app.label(id);
+                            if ui
+                                .small_button(format!("{label}’s profile"))
+                                .clicked()
+                            {
+                                *action = Some(Action::Profile(id.clone()));
+                            }
+                            if ui
+                                .small_button("Character Lab →")
+                                .on_hover_text(format!("Inspect {label} in Character Lab"))
+                                .clicked()
+                            {
+                                *action = Some(Action::Character(id.clone()));
+                            }
                         }
                     }
                 }
@@ -244,8 +254,13 @@ impl View {
                 } else {
                     p.border
                 };
-                ui.painter()
-                    .rect(r, 5, fill, Stroke::new(1., edge), egui::StrokeKind::Inside);
+                ui.painter().rect(
+                    r,
+                    5,
+                    fill,
+                    Stroke::new(1.0_f32, edge),
+                    egui::StrokeKind::Inside,
+                );
                 let mut x = r.left() + 7.;
                 if let Some(n) = sender.filter(|_| width >= 96.) {
                     map::mark(
@@ -306,7 +321,7 @@ impl View {
             self.record_controls(ui, h, end);
             if split {
                 let height =
-                    (ui.clip_rect().bottom() - ui.next_widget_position().y - 14.).max(145.);
+                    (ui.clip_rect().bottom() - ui.next_widget_position().y - 14.).max(320.);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("society-reader-events")
                     .max_height(height)

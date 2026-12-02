@@ -208,12 +208,17 @@ impl App {
                 return;
             }
             let palette = theme::palette(ui);
-            egui::Frame::new().fill(palette.header).corner_radius(8).inner_margin(16).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                eyebrow(ui, "Persona Studio  /  Outside work");
-                ui.label(design::display("Field desk", 28.));
-                ui.label("Take an outside step or contribute an observation. Each persona chooses what to do while a request is open.");
-            });
+            egui::Frame::new()
+                .fill(palette.header)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(8)
+                .inner_margin(16)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    eyebrow(ui, "Persona Studio  /  Outside work");
+                    ui.label(design::display("Field desk", 28.));
+                    ui.label("Take an outside step or contribute an observation. Each persona chooses what to do while a request is open.");
+                });
             ui.add_space(10.);
             let mut requests=self.records("human_requests").to_vec();
             requests.sort_by_key(|r|std::cmp::Reverse((r["body"]["updated"].as_i64(),r["reference"]["id"].as_str().unwrap_or("").to_owned())));
@@ -230,6 +235,135 @@ impl App {
                     self.snapshot.status["delivery_reviews"][&h].is_null()
                 })
                 .collect();
+            let active_count = open + in_progress;
+            let kpi_cards = [
+                (
+                    InboxTab::Active,
+                    "ACTIVE HUMAN REQUESTS",
+                    active_count.to_string(),
+                    if active_count > 0 {
+                        format!("{open} open · {in_progress} in progress")
+                    } else {
+                        "All clear".to_owned()
+                    },
+                    if active_count > 0 {
+                        theme::ACCENT
+                    } else {
+                        theme::GREEN
+                    },
+                ),
+                (
+                    InboxTab::Deliveries,
+                    "DELIVERIES TO REVIEW",
+                    unreviewed_deliveries.len().to_string(),
+                    if unreviewed_deliveries.is_empty() {
+                        "All reviewed".to_owned()
+                    } else {
+                        "Awaiting operator review".to_owned()
+                    },
+                    if unreviewed_deliveries.is_empty() {
+                        TEAL
+                    } else {
+                        PURPLE
+                    },
+                ),
+                (
+                    InboxTab::Messages,
+                    "MESSAGES TO YOU",
+                    messages.len().to_string(),
+                    if messages.is_empty() {
+                        "Inbox quiet".to_owned()
+                    } else {
+                        "Shared workspace inbox".to_owned()
+                    },
+                    if messages.is_empty() {
+                        palette.muted
+                    } else {
+                        TEAL
+                    },
+                ),
+            ];
+            let kpi_cols = if ui.available_width() >= 540.0_f32 { 3 } else { 1 };
+            let kpi_gap = 10.0_f32;
+            let avail_kpi = (ui.available_width() - 2.0_f32).max(160.0_f32);
+            let tile_w = ((avail_kpi - kpi_gap * (kpi_cols - 1) as f32) / kpi_cols as f32)
+                .max(120.0_f32)
+                .floor();
+            let dark = ui.visuals().dark_mode;
+            for (row_idx, row) in kpi_cards.chunks(kpi_cols).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = kpi_gap;
+                    for (col_idx, (target, eyebrow_txt, big, sub, tint)) in row.iter().enumerate() {
+                        let ink = palette.ink(*tint);
+                        let selected = self.inbox.tab == *target;
+                        let hover_id = ui.id().with(("inbox-kpi-hover", row_idx, col_idx));
+                        let hovered = ui.ctx().data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
+                        let fill = if selected {
+                            palette
+                                .panel
+                                .lerp_to_gamma(*tint, if dark { 0.14 } else { 0.10 })
+                        } else if hovered {
+                            palette.hover
+                        } else {
+                            palette.panel
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { ink } else { palette.border },
+                            ))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((tile_w - 24.0_f32).max(96.0_f32));
+                                    ui.label(
+                                        RichText::new(*eyebrow_txt)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(palette.muted)
+                                            .extra_letter_spacing(0.9_f32),
+                                    );
+                                    ui.add_space(2.);
+                                    ui.label(
+                                        RichText::new(big)
+                                            .size(24.0_f32)
+                                            .strong()
+                                            .color(ink),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sub)
+                                                .size(12.0_f32)
+                                                .color(palette.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            })
+                            .response;
+                        let r = resp.rect;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(r.left() + 8.0_f32, r.top() + 1.5_f32),
+                                egui::pos2(r.right() - 8.0_f32, r.top() + 1.5_f32),
+                            ],
+                            Stroke::new(if selected { 3.0_f32 } else { 2.0_f32 }, ink),
+                        );
+                        let click = resp
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Switch to {}", eyebrow_txt.to_lowercase()));
+                        ui.ctx().data_mut(|d| d.insert_temp(hover_id, click.hovered()));
+                        if click.clicked() {
+                            self.inbox.tab = *target;
+                        }
+                    }
+                });
+                ui.add_space(6.);
+            }
+            ui.add_space(4.);
             ui.horizontal_wrapped(|ui|{
                 for (tab, label, count) in [
                     (InboxTab::Active, "Active requests", open + in_progress),
@@ -417,7 +551,7 @@ impl App {
         ui.add_space(8.);
         egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1., p.border))
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
             .inner_margin(14)
             .show(ui, |ui| {

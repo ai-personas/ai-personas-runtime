@@ -16,6 +16,7 @@ impl Board {
 
 enum Action {
     Inspect(String),
+    Profile(String),
     Images,
     Preview,
     Character,
@@ -25,6 +26,84 @@ enum Action {
 }
 
 impl App {
+    fn resolve_evidence(&self, reference: &str) -> (Option<(&'static str, Color32)>, String) {
+        if reference.starts_with("asset:") {
+            if let Some(asset) = self
+                .snapshot
+                .assets
+                .iter()
+                .find(|a| a["reference"] == reference)
+            {
+                let path = s(&asset["body"], "path");
+                if !path.is_empty() {
+                    let pill = ecosystem::format_pill(path);
+                    let label = match reference.rsplit_once('@') {
+                        Some((_, rev)) => format!("{path} (v{rev})"),
+                        None => path.to_owned(),
+                    };
+                    return (Some(pill), label);
+                }
+            }
+        } else if reference.starts_with("delivery:") {
+            let title = self
+                .records("deliveries")
+                .iter()
+                .find(|d| inbox::handle(d) == reference)
+                .map(|d| s(&d["body"], "title"))
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    let seq = self.home_index.delivery_issue(reference)?;
+                    let idx = self
+                        .events
+                        .binary_search_by_key(&seq, |e| e["event"].as_i64().unwrap_or(-1))
+                        .ok()?;
+                    let body = &self.events[idx]["body"];
+                    body["title"]
+                        .as_str()
+                        .or_else(|| body["record"]["title"].as_str())
+                        .filter(|t| !t.is_empty())
+                });
+            if let Some(title) = title {
+                let label = match reference.rsplit_once('@') {
+                    Some((_, rev)) => format!("{title} (v{rev})"),
+                    None => title.to_owned(),
+                };
+                return (Some(("DELIVERY", PURPLE)), label);
+            }
+        } else if reference.starts_with("human_request:") {
+            if let Some(req) = self
+                .records("human_requests")
+                .iter()
+                .find(|r| inbox::handle(r) == reference)
+            {
+                let title = s(&req["body"], "title");
+                if !title.is_empty() {
+                    return (Some(("REQUEST", theme::ACCENT)), title.to_owned());
+                }
+            }
+        } else if reference.starts_with("outcome:") {
+            if let Some(out) = self
+                .records("outcomes")
+                .iter()
+                .find(|r| inbox::handle(r) == reference)
+            {
+                let desc = s(&out["body"], "description");
+                if !desc.is_empty() {
+                    return (Some(("OUTCOME", TEAL)), excerpt(desc, 80));
+                }
+            }
+        } else if let Some(idx) = home_navigation::event_position(&self.events, reference) {
+            let ev = &self.events[idx];
+            let seq = ev["event"].as_i64().unwrap_or(0);
+            let label = format!(
+                "#{seq} · {} {}",
+                self.event_author(ev),
+                self.event_heading(ev)
+            );
+            return (Some(("EVENT", theme::BLUE)), excerpt(&label, 86));
+        }
+        (None, reference.to_owned())
+    }
     /// Follow a receipt to the actual choice, even when sender and receiver
     /// worked in different activities. Later choices must not move this view.
     pub(in super::super) fn open_choice_or_record(&mut self, ctx: &egui::Context, reference: String) {
@@ -106,7 +185,9 @@ impl App {
                 });
                 ui.add_space(7.);
                 let id = s(selected, "actor");
-                let tint = p.ink(self.color(id));
+                let hue = self.color(id);
+                let tint = p.ink(hue);
+                let actor_name = self.label(id);
                 let assessment = &selected["judgment"];
                 let (label, color) = match s(assessment, "status") {
                     "ongoing" => ("Work in progress", tint),
@@ -116,19 +197,49 @@ impl App {
                     "shared_sufficient" => ("Judges shared work sufficient", tint),
                     _ => ("Recorded assessment", p.muted),
                 };
-                let panel = egui::Frame::new().fill(p.header).stroke(Stroke::new(1., p.border))
-                    .corner_radius(8).inner_margin(14).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(self.label(id)).size(22.).strong().color(tint));
-                        theme::badge(ui, label, color);
-                        ui.small(s(selected, "accepted_utc"));
+                let panel = egui::Frame::new()
+                    .fill(p.header)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 14,
+                        top: 14,
+                        bottom: 14,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            if avatar(ui, actor_name, hue, 30.)
+                                .on_hover_text(format!("Open {actor_name}’s profile"))
+                                .clicked()
+                            {
+                                action = Some(Action::Profile(id.to_owned()));
+                            }
+                            ui.label(RichText::new(actor_name).size(22.).strong().color(tint))
+                                .on_hover_text(id);
+                            theme::badge(ui, label, color);
+                            if let Some(basis) = selected["basis"].as_str() {
+                                let (basis_label, basis_color) = match basis {
+                                    "contextual" => ("Contextual", TEAL),
+                                    "baseline" => ("Baseline", p.muted),
+                                    other => (other, p.muted),
+                                };
+                                theme::badge(ui, basis_label, basis_color);
+                            }
+                            ui.small(s(selected, "accepted_utc"));
+                        });
+                        ui.add_space(4.);
+                        ui.label(s(assessment, "reason"));
                     });
-                    ui.add_space(4.);
-                    ui.label(s(assessment, "reason"));
-                });
-                let rect = panel.response.rect.shrink(1.);
-                ui.painter().line_segment([rect.left_top()+egui::vec2(1.,8.),rect.left_bottom()+egui::vec2(1.,-8.)],Stroke::new(3.,tint));
+                let rect = panel.response.rect.shrink(1.0_f32);
+                ui.painter().line_segment(
+                    [
+                        rect.left_top() + egui::vec2(1.5_f32, 8.0_f32),
+                        rect.left_bottom() + egui::vec2(1.5_f32, -8.0_f32),
+                    ],
+                    Stroke::new(3.0_f32, tint),
+                );
                 ui.add_space(8.);
                 let remaining = |ui: &mut Ui| {
                     eyebrow(ui, "Still needed at this decision");
@@ -182,16 +293,29 @@ impl App {
                 let evidence = assessment["evidence"].as_array().map(Vec::as_slice).unwrap_or_default();
                 if !evidence.is_empty() {
                     egui::CollapsingHeader::new(format!("Evidence cited · {}", evidence.len()))
-                        .id_salt(("journal-evidence",s(selected,"invocation")))
+                        .id_salt(("journal-evidence", s(selected, "invocation")))
                         .show(ui, |ui| {
                             for reference in evidence.iter().filter_map(Value::as_str) {
-                                if ui.link(reference).clicked() { action = Some(Action::Inspect(reference.into())); }
+                                let (pill, label) = self.resolve_evidence(reference);
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some((tag, tag_color)) = pill {
+                                        theme::badge(ui, tag, tag_color);
+                                    }
+                                    if ui
+                                        .link(&label)
+                                        .on_hover_text(reference)
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Inspect(reference.into()));
+                                    }
+                                });
                             }
                         });
                 }
                 match action {
                     Some(Action::Preview) => self.encounter.preview(ui.ctx(), &self.root, selected),
                     Some(Action::Character) => self.character_paths.open(ui.ctx(), &self.root, selected),
+                    Some(Action::Profile(person)) => self.show_person(&person),
                     Some(Action::Images) => {
                         self.profile_images.open_decision(ui.ctx(), &self.root, id, s(selected, "invocation"));
                         let person = id.to_owned();

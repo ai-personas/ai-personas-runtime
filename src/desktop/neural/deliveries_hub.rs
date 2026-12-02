@@ -7,10 +7,12 @@ use ecosystem::format_pill;
 enum FilterMode {
     #[default]
     All,
-    CompleteClaims,
-    Partial,
     Checked,
     Reviewed,
+    Unreviewed,
+    WithOpenItems,
+    CompleteClaims,
+    Partial,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -25,22 +27,133 @@ pub(super) struct Hub {
     query: String,
     activity: Option<String>,
     owner: Option<String>,
+    selected_format: String,
     filter: FilterMode,
     sort: SortMode,
     page: usize,
+}
+
+impl Hub {
+    fn has_active_filters(&self) -> bool {
+        !self.query.trim().is_empty()
+            || self.activity.is_some()
+            || self.owner.is_some()
+            || !self.selected_format.is_empty()
+            || self.filter != FilterMode::All
+    }
+
+    fn clear_filters(&mut self) {
+        self.query.clear();
+        self.activity = None;
+        self.owner = None;
+        self.selected_format.clear();
+        self.filter = FilterMode::All;
+        self.page = 0;
+    }
 }
 
 enum HubAction {
     OpenDelivery(String, String),
     OpenFile { delivery: String, work: String, file: String },
     OpenActivity(String),
+    OpenPerson(String),
     SaveHandoff(String, String, usize),
     SaveZip(String, String),
     Feedback { reference: String, work: String, owner: String, title: String },
     ExportAll,
 }
 
+fn delivery_has_format(
+    body: &Value,
+    asset_paths: &BTreeMap<String, String>,
+    selected_format: &str,
+) -> bool {
+    if selected_format.is_empty() {
+        return true;
+    }
+    body["artifacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|f| {
+            let path = asset_paths.get(f).map(String::as_str).unwrap_or(f);
+            format_pill(path).0 == selected_format
+        })
+}
+
 impl App {
+    fn delivery_is_reviewed(&self, href: &str) -> bool {
+        self.snapshot.status["delivery_reviews"][href]["decision_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn delivery_matches_base(
+        &self,
+        rec: &Value,
+        asset_paths: &BTreeMap<String, String>,
+        needle: &str,
+    ) -> bool {
+        let b = &rec["body"];
+        let href = inbox::handle(rec);
+        if self
+            .deliveries_hub
+            .activity
+            .as_deref()
+            .is_some_and(|w| s(b, "work") != w)
+        {
+            return false;
+        }
+        if self
+            .deliveries_hub
+            .owner
+            .as_deref()
+            .is_some_and(|o| s(b, "owner") != o)
+        {
+            return false;
+        }
+        if !delivery_has_format(b, asset_paths, &self.deliveries_hub.selected_format) {
+            return false;
+        }
+        if needle.is_empty() {
+            return true;
+        }
+        if s(b, "title").to_lowercase().contains(needle)
+            || s(b, "supported_use").to_lowercase().contains(needle)
+            || self.label(s(b, "owner")).to_lowercase().contains(needle)
+            || href.to_lowercase().contains(needle)
+        {
+            return true;
+        }
+        b["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|f| {
+                asset_paths
+                    .get(f)
+                    .map(|path| path.to_lowercase().contains(needle))
+                    .unwrap_or(false)
+            })
+    }
+
+    fn delivery_matches_filter(&self, rec: &Value, mode: FilterMode) -> bool {
+        let b = &rec["body"];
+        let href = inbox::handle(rec);
+        match mode {
+            FilterMode::All => true,
+            FilterMode::Checked => !self.home_index.receiving_checks(&href).is_empty(),
+            FilterMode::Reviewed => self.delivery_is_reviewed(&href),
+            FilterMode::Unreviewed => !self.delivery_is_reviewed(&href),
+            FilterMode::WithOpenItems => b["remaining"].as_array().is_some_and(|r| !r.is_empty()),
+            FilterMode::CompleteClaims => s(b, "scope") == "claimed_complete",
+            FilterMode::Partial => s(b, "scope") == "partial",
+        }
+    }
+
     pub(super) fn deliveries_hub(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui);
         let all = self.records("deliveries").to_vec();
@@ -62,14 +175,26 @@ impl App {
             .count();
         let reviewed_count = all
             .iter()
-            .filter(|d| {
-                let r = inbox::handle(d);
-                self.snapshot.status["delivery_reviews"][&r]["decision_count"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    > 0
-            })
+            .filter(|d| self.delivery_is_reviewed(&inbox::handle(d)))
             .count();
+
+        // Dynamically collect format_pill tags strictly from files present across workspace deliveries
+        let mut available_formats: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+        for rec in &all {
+            let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+            for f in rec["body"]["artifacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let path = asset_paths.get(f).map(String::as_str).unwrap_or(f);
+                let (tag, col) = format_pill(path);
+                if seen.insert(tag) {
+                    available_formats.entry(tag).or_insert((0, col)).0 += 1;
+                }
+            }
+        }
 
         let mut action: Option<HubAction> = None;
 
@@ -109,7 +234,7 @@ impl App {
                 ui.add_space(8.);
 
                 // Filter & Search bar
-                egui::Frame::new()
+                let base_indices: Vec<usize> = egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8)
@@ -193,6 +318,48 @@ impl App {
                                     }
                                 });
 
+                            // Dynamic format selector (strictly from format_pill tags present in workspace deliveries)
+                            let selected_format_color = available_formats
+                                .iter()
+                                .find_map(|(&tag, &(_, col))| {
+                                    (tag == self.deliveries_hub.selected_format.as_str()).then_some(col)
+                                });
+                            let format_label = if self.deliveries_hub.selected_format.is_empty() {
+                                RichText::new("All formats")
+                            } else if let Some(col) = selected_format_color {
+                                RichText::new(format!("Format · {}", self.deliveries_hub.selected_format))
+                                    .strong()
+                                    .color(p.ink(col))
+                            } else {
+                                RichText::new(format!("Format · {}", self.deliveries_hub.selected_format)).strong()
+                            };
+                            egui::ComboBox::from_id_salt("hub-format-filter")
+                                .selected_text(format_label)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(self.deliveries_hub.selected_format.is_empty(), "All formats")
+                                        .clicked()
+                                    {
+                                        self.deliveries_hub.selected_format.clear();
+                                        self.deliveries_hub.page = 0;
+                                    }
+                                    for (&tag, &(count, col)) in &available_formats {
+                                        let sel = self.deliveries_hub.selected_format == tag;
+                                        let text = RichText::new(format!("{tag} · {count}")).color(p.ink(col));
+                                        if ui.selectable_label(sel, text).clicked() {
+                                            self.deliveries_hub.selected_format = tag.to_owned();
+                                            self.deliveries_hub.page = 0;
+                                        }
+                                    }
+                                    if available_formats.is_empty() {
+                                        ui.label(
+                                            RichText::new("No file formats yet")
+                                                .size(theme::SMALL_TEXT)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+
                             // Sort
                             egui::ComboBox::from_id_salt("hub-sort")
                                 .selected_text(match self.deliveries_hub.sort {
@@ -200,21 +367,82 @@ impl App {
                                     SortMode::MostFiles => "Most files",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.deliveries_hub.sort, SortMode::Newest, "Newest first");
-                                    ui.selectable_value(&mut self.deliveries_hub.sort, SortMode::MostFiles, "Most files");
+                                    let newest_changed = ui
+                                        .selectable_value(&mut self.deliveries_hub.sort, SortMode::Newest, "Newest first")
+                                        .changed();
+                                    let files_changed = ui
+                                        .selectable_value(&mut self.deliveries_hub.sort, SortMode::MostFiles, "Most files")
+                                        .changed();
+                                    if newest_changed || files_changed {
+                                        self.deliveries_hub.page = 0;
+                                    }
                                 });
                         });
+
+                        let needle = self.deliveries_hub.query.trim().to_lowercase();
+                        let base_indices: Vec<usize> = self
+                            .home_index
+                            .deliveries
+                            .iter()
+                            .copied()
+                            .filter(|&i| {
+                                all.get(i).is_some_and(|rec| {
+                                    self.delivery_matches_base(rec, &asset_paths, &needle)
+                                })
+                            })
+                            .collect();
+
+                        let count_all = base_indices.len();
+                        let mut count_checked = 0usize;
+                        let mut count_reviewed = 0usize;
+                        let mut count_unreviewed = 0usize;
+                        let mut count_open_items = 0usize;
+                        let mut count_complete = 0usize;
+                        let mut count_partial = 0usize;
+                        for &i in &base_indices {
+                            let rec = &all[i];
+                            let b = &rec["body"];
+                            let href = inbox::handle(rec);
+                            if !self.home_index.receiving_checks(&href).is_empty() {
+                                count_checked += 1;
+                            }
+                            if self.delivery_is_reviewed(&href) {
+                                count_reviewed += 1;
+                            } else {
+                                count_unreviewed += 1;
+                            }
+                            if b["remaining"].as_array().is_some_and(|r| !r.is_empty()) {
+                                count_open_items += 1;
+                            }
+                            match s(b, "scope") {
+                                "claimed_complete" => count_complete += 1,
+                                "partial" => count_partial += 1,
+                                _ => {}
+                            }
+                        }
+
                         ui.add_space(6.);
                         ui.horizontal_wrapped(|ui| {
-                            for (mode, label) in [
-                                (FilterMode::All, "All"),
-                                (FilterMode::CompleteClaims, "Claimed complete"),
-                                (FilterMode::Partial, "Partial"),
-                                (FilterMode::Checked, "Has receiving check"),
-                                (FilterMode::Reviewed, "Operator reviewed"),
+                            for (mode, label, count) in [
+                                (FilterMode::All, "All", count_all),
+                                (FilterMode::Checked, "Checked", count_checked),
+                                (FilterMode::Reviewed, "Reviewed", count_reviewed),
+                                (FilterMode::Unreviewed, "Unreviewed", count_unreviewed),
+                                (FilterMode::WithOpenItems, "With open items", count_open_items),
+                                (FilterMode::CompleteClaims, "Claimed complete", count_complete),
+                                (FilterMode::Partial, "Partial", count_partial),
                             ] {
+                                let selected = self.deliveries_hub.filter == mode;
+                                let text = if selected {
+                                    RichText::new(format!("{label} · {count}")).strong()
+                                } else if count == 0 {
+                                    RichText::new(format!("{label} · {count}")).color(p.muted)
+                                } else {
+                                    RichText::new(format!("{label} · {count}")).color(p.text)
+                                };
                                 if ui
-                                    .selectable_label(self.deliveries_hub.filter == mode, label)
+                                    .selectable_label(selected, text)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     self.deliveries_hub.filter = mode;
@@ -222,62 +450,18 @@ impl App {
                                 }
                             }
                         });
-                    });
-                ui.add_space(10.);
 
-                // Filter and order indices
-                let needle = self.deliveries_hub.query.trim().to_lowercase();
-                let mut indices: Vec<usize> = self
-                    .home_index
-                    .deliveries
-                    .iter()
-                    .copied()
+                        base_indices
+                    })
+                    .inner;
+
+                // Filter by selected mode and order indices
+                let mut indices: Vec<usize> = base_indices
+                    .into_iter()
                     .filter(|&i| {
-                        let Some(rec) = all.get(i) else { return false };
-                        let b = &rec["body"];
-                        let href = inbox::handle(rec);
-                        if self.deliveries_hub.activity.as_deref().is_some_and(|w| s(b, "work") != w) {
-                            return false;
-                        }
-                        if self.deliveries_hub.owner.as_deref().is_some_and(|o| s(b, "owner") != o) {
-                            return false;
-                        }
-                        match self.deliveries_hub.filter {
-                            FilterMode::All => {}
-                            FilterMode::CompleteClaims if s(b, "scope") != "claimed_complete" => return false,
-                            FilterMode::Partial if s(b, "scope") != "partial" => return false,
-                            FilterMode::Checked if self.home_index.receiving_checks(&href).is_empty() => return false,
-                            FilterMode::Reviewed
-                                if self.snapshot.status["delivery_reviews"][&href]["decision_count"]
-                                    .as_u64()
-                                    .unwrap_or(0)
-                                    == 0 =>
-                            {
-                                return false;
-                            }
-                            _ => {}
-                        }
-                        if needle.is_empty() {
-                            return true;
-                        }
-                        if s(b, "title").to_lowercase().contains(&needle)
-                            || s(b, "supported_use").to_lowercase().contains(&needle)
-                            || self.label(s(b, "owner")).to_lowercase().contains(&needle)
-                            || href.to_lowercase().contains(&needle)
-                        {
-                            return true;
-                        }
-                        b["artifacts"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .any(|f| {
-                                asset_paths
-                                    .get(f)
-                                    .map(|p| p.to_lowercase().contains(&needle))
-                                    .unwrap_or(false)
-                            })
+                        all.get(i).is_some_and(|rec| {
+                            self.delivery_matches_filter(rec, self.deliveries_hub.filter)
+                        })
                     })
                     .collect();
 
@@ -291,16 +475,101 @@ impl App {
                     });
                 }
 
+                // Inline count & filter reset strip
+                let mut cleared = false;
+                if total_deliveries > 0 || self.deliveries_hub.has_active_filters() {
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing {} of {}",
+                                number(indices.len() as u64),
+                                counted(total_deliveries as u64, "edition", "editions")
+                            ))
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                        );
+                        if self.deliveries_hub.has_active_filters() {
+                            ui.add_space(4.);
+                            let clear_ink = p.ink(theme::ACCENT);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear filters")
+                                            .size(theme::SMALL_TEXT)
+                                            .color(clear_ink),
+                                    )
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(0.8_f32, clear_ink.gamma_multiply(0.45)))
+                                    .corner_radius(5),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.deliveries_hub.clear_filters();
+                                cleared = true;
+                            }
+                        }
+                    });
+                }
+                if cleared {
+                    indices = self
+                        .home_index
+                        .deliveries
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < all.len())
+                        .collect();
+                    if self.deliveries_hub.sort == SortMode::MostFiles {
+                        indices.sort_by_key(|&i| {
+                            std::cmp::Reverse(
+                                all[i]["body"]["artifacts"]
+                                    .as_array()
+                                    .map_or(0, Vec::len),
+                            )
+                        });
+                    }
+                }
+                ui.add_space(8.);
+
                 if indices.is_empty() {
                     card(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add_space(16.);
-                        ui.strong(if total_deliveries == 0 {
-                            "No deliveries have been issued in this workspace yet."
+                        if total_deliveries == 0 {
+                            ui.strong("No deliveries have been issued in this workspace yet.");
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new("Deliveries will appear here as personas issue completed packages.")
+                                    .color(p.muted),
+                            );
                         } else {
-                            "No deliveries match the current filters."
-                        });
-                        ui.weak("When personas publish verified assemblies with result.deliver, they appear here with instant file previews, format breakdowns, and one-click exports.");
+                            ui.strong("No deliveries match the current filters.");
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new("Adjust your search, format, or filter tab, or clear filters to see every issued edition.")
+                                    .color(p.muted),
+                            );
+                        }
+                        if self.deliveries_hub.has_active_filters() {
+                            ui.add_space(8.);
+                            let clear_ink = p.ink(theme::ACCENT);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear filters")
+                                            .color(clear_ink),
+                                    )
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.8_f32, clear_ink.gamma_multiply(0.45)))
+                                    .corner_radius(5),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.deliveries_hub.clear_filters();
+                            }
+                        }
                         ui.add_space(16.);
                     });
                     return;
@@ -360,6 +629,7 @@ impl App {
                 self.delivery_desk.select_file_reference(&delivery, &file);
             }
             Some(HubAction::OpenActivity(work)) => self.open_home_activity(&work),
+            Some(HubAction::OpenPerson(id)) => self.show_person(&id),
             Some(HubAction::SaveHandoff(reference, title, count)) => {
                 self.save_delivery_handoff(&reference, &title, count);
             }
@@ -419,9 +689,41 @@ impl App {
 
                 // Top attribution + badges row
                 ui.horizontal_wrapped(|ui| {
-                    let (av, _) = ui.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
-                    design::persona_mark(ui, av, self.label(owner), hue);
-                    ui.label(RichText::new(self.label(owner)).strong().color(ink));
+                    let owner_label = self.label(owner);
+                    let clickable_owner = !owner.is_empty();
+                    let (av, av_resp) = ui.allocate_exact_size(
+                        egui::vec2(24., 24.),
+                        if clickable_owner { egui::Sense::click() } else { egui::Sense::hover() },
+                    );
+                    design::persona_mark(ui, av, owner_label, hue);
+                    if clickable_owner {
+                        if av_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Open {owner_label} profile"))
+                            .clicked()
+                        {
+                            *action = Some(HubAction::OpenPerson(owner.to_owned()));
+                        }
+                        let name_resp = ui
+                            .add(
+                                egui::Label::new(RichText::new(owner_label).strong().color(ink))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Open {owner_label} profile"));
+                        if name_resp.hovered() {
+                            let nr = name_resp.rect;
+                            ui.painter().line_segment(
+                                [egui::pos2(nr.left(), nr.bottom() - 1.), egui::pos2(nr.right(), nr.bottom() - 1.)],
+                                Stroke::new(1.0_f32, ink.gamma_multiply(0.75)),
+                            );
+                        }
+                        if name_resp.clicked() {
+                            *action = Some(HubAction::OpenPerson(owner.to_owned()));
+                        }
+                    } else {
+                        ui.label(RichText::new(owner_label).strong().color(ink));
+                    }
                     if let Some((_, rev)) = href.rsplit_once('@') {
                         theme::badge(ui, &format!("v{rev}"), p.muted);
                     }
@@ -438,7 +740,7 @@ impl App {
                 // Prominent title
                 if ui
                     .add(
-                        egui::Label::new(RichText::new(title_txt).size(17.).strong())
+                        egui::Label::new(RichText::new(title_txt).size(17.).strong().color(p.text))
                             .wrap()
                             .sense(egui::Sense::click()),
                     )
@@ -546,10 +848,20 @@ impl App {
                     });
                 }
 
-                ui.add_space(6.);
-                edition_review::summary(ui, &self.snapshot.status["delivery_reviews"][&href]);
-                if gaps > 0 {
-                    ui.small(format!("{} open item{} noted at issue", gaps, if gaps == 1 { "" } else { "s" }));
+                let review = &self.snapshot.status["delivery_reviews"][&href];
+                let has_review = review["accepted"].as_bool().is_some();
+                if has_review || gaps > 0 {
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        edition_review::summary(ui, review);
+                        if gaps > 0 {
+                            theme::badge(
+                                ui,
+                                &format!("{} open item{}", gaps, if gaps == 1 { "" } else { "s" }),
+                                theme::ACCENT,
+                            );
+                        }
+                    });
                 }
 
                 ui.add_space(6.);
@@ -576,11 +888,16 @@ impl App {
                 });
             });
 
-        // Colored top accent bar per issuer
+        // Colored top accent bar per issuer (cleanly inset from rounded corners)
         let r = frame.response.rect;
-        ui.painter().line_segment(
-            [egui::pos2(r.left() + 10., r.top() + 1.), egui::pos2(r.right() - 10., r.top() + 1.)],
-            Stroke::new(2.5_f32, ink),
-        );
+        if r.width() > 24. {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(r.left() + 12., r.top() + 1.5),
+                    egui::pos2(r.right() - 12., r.top() + 1.5),
+                ],
+                Stroke::new(2.5_f32, ink),
+            );
+        }
     }
 }

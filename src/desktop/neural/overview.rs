@@ -17,8 +17,11 @@ pub(super) fn repeated_file_names(files: &[Value]) -> BTreeSet<&str> {
 pub(super) fn source_file_link(ui: &mut Ui, file: &Value, source: &str, repeated: &BTreeSet<&str>) -> Option<(String, String)> {
     let name = file["name"].as_str()?;
     let reference = file["reference"].as_str()?;
+    let p = theme::palette(ui);
+    let (tag, tag_color) = ecosystem::format_pill(name);
     ui.horizontal_wrapped(|ui| {
-        theme::glyph(ui, Icon::Files, theme::palette(ui).muted);
+        theme::glyph(ui, Icon::Files, p.ink(tag_color));
+        theme::badge(ui, tag, tag_color);
         let link = ui.link(name).on_hover_text(format!("{reference}\n{source}"));
         if let Some(bytes) = file["bytes"].as_u64() {
             ui.small(size(bytes)).on_hover_text(format!("{bytes} bytes"));
@@ -81,7 +84,7 @@ impl App {
         let original_files = record["body"]["materials"].as_array().is_some_and(|files| !files.is_empty());
         let hero = egui::Frame::new()
             .fill(p.header)
-            .stroke(Stroke::new(1., p.border))
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(9)
             .inner_margin(16)
             .show(ui, |ui| {
@@ -169,7 +172,7 @@ impl App {
                 for r in requests {
                     let b = &r["body"];
                     ui.horizontal_wrapped(|ui| {
-                        theme::glyph(ui, Icon::Questions, theme::ACCENT);
+                        theme::glyph(ui, Icon::Questions, p.ink(theme::ACCENT));
                         ui.strong(self.label(s(b, "requester")));
                         if ui.link(s(b, "title")).clicked() {
                             self.show_human_request(s(&r["reference"], "id"));
@@ -206,31 +209,98 @@ impl App {
                     let person = s(member, "persona");
                     let name = self.label(person).to_owned();
                     let color = self.color(person);
+                    let ink = p.ink(color);
                     let reason = member["continuation"]["purpose"]
                         .as_str()
                         .or(member["continuation"]["reason"].as_str())
                         .unwrap_or("");
-                    card(col).show(col, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            if avatar(ui, &name, color, 32.).clicked() {
-                                self.show_person(person);
-                            }
-                            ui.vertical(|ui| {
-                                if ui.link(RichText::new(&name).strong().size(17.)).clicked() {
+                    let epoch = self
+                        .records("personas")
+                        .iter()
+                        .find(|r| s(&r["body"], "id") == person)
+                        .and_then(|r| r["body"]["epoch"].as_u64())
+                        .unwrap_or(0);
+                    let (has_eval, basis_code, basis_label) = {
+                        let (live_eval, _, code, label) =
+                            ecosystem::persona_live_eval(self, person, Some(&self.work));
+                        (live_eval.is_some(), code, label)
+                    };
+                    let person_card = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 12,
+                            top: 11,
+                            bottom: 11,
+                        })
+                        .show(col, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                if avatar(ui, &name, color, 32.).clicked() {
                                     self.show_person(person);
                                 }
-                                ui.small(self.persona_state(person));
+                                ui.vertical(|ui| {
+                                    if ui
+                                        .link(RichText::new(&name).strong().size(17.).color(ink))
+                                        .clicked()
+                                    {
+                                        self.show_person(person);
+                                    }
+                                    ui.small(self.persona_state(person));
+                                });
                             });
+                            if epoch > 0 || has_eval {
+                                ui.add_space(5.);
+                                let mut open_lab = false;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.;
+                                    theme::badge(ui, &format!("E{epoch}"), color);
+                                    theme::badge(
+                                        ui,
+                                        if basis_code == "contextual" {
+                                            "Contextual"
+                                        } else {
+                                            basis_label
+                                        },
+                                        if basis_code == "contextual" {
+                                            TEAL
+                                        } else {
+                                            p.muted
+                                        },
+                                    );
+                                    if ui
+                                        .link(RichText::new("Mind →").size(11.5))
+                                        .on_hover_text(
+                                            "Inspect live character network in Character Lab",
+                                        )
+                                        .clicked()
+                                    {
+                                        open_lab = true;
+                                    }
+                                });
+                                if open_lab {
+                                    self.persona = person.to_owned();
+                                    self.layout.editor = Editor::Character;
+                                }
+                            }
+                            if !reason.is_empty() {
+                                ui.add_space(5.);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    ui.label(excerpt(reason, if columns == 1 { 260 } else { 130 }))
+                                        .on_hover_text(reason)
+                                });
+                            }
                         });
-                        if !reason.is_empty() {
-                            ui.add_space(5.);
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.label(excerpt(reason, if columns == 1 { 260 } else { 130 }))
-                                    .on_hover_text(reason)
-                            });
-                        }
-                    });
+                    let rect = person_card.response.rect.shrink(1.0_f32);
+                    col.painter().line_segment(
+                        [
+                            rect.left_top() + egui::vec2(1.25_f32, 7.0_f32),
+                            rect.left_bottom() + egui::vec2(1.25_f32, -7.0_f32),
+                        ],
+                        Stroke::new(2.5_f32, ink),
+                    );
                 }
             });
             ui.add_space(6.);
@@ -334,16 +404,37 @@ impl App {
     }
 
     pub(super) fn delivery_card(&mut self, ui: &mut Ui, d: &Value) {
+        let p = theme::palette(ui);
         let b = &d["body"];
         let from_profile = self.layout.editor == Editor::People;
         let handle = inbox::handle(d);
         let review = self.snapshot.status["delivery_reviews"][&handle].clone();
-        let n = b["artifacts"].as_array().map_or(0, Vec::len);
+        let files: Vec<&str> = b["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let n = files.len();
+        let checks = self.home_index.receiving_checks(&handle).len();
         let gaps = b["remaining"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+        for f in &files {
+            let path = self
+                .snapshot
+                .assets
+                .iter()
+                .find(|a| a["reference"] == *f)
+                .map(|a| s(&a["body"], "path"))
+                .filter(|path| !path.is_empty())
+                .unwrap_or(*f);
+            let (tag, col) = ecosystem::format_pill(path);
+            format_counts.entry(tag).or_insert((0, col)).0 += 1;
+        }
         card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                theme::glyph(ui, Icon::Files, TEAL);
+                theme::glyph(ui, Icon::Files, p.ink(TEAL));
                 ui.strong(s(b, "title"));
             });
             ui.horizontal_wrapped(|ui| {
@@ -353,8 +444,31 @@ impl App {
                     _ => ("Delivered", TEAL),
                 };
                 theme::badge(ui, label, c);
+                if checks > 0 {
+                    theme::badge(
+                        ui,
+                        &format!(
+                            "✓ {}",
+                            counted(checks as u64, "receiving check", "receiving checks")
+                        ),
+                        theme::GREEN,
+                    );
+                }
                 ui.weak(format!("by {}", self.label(s(b, "owner"))));
             });
+            if !format_counts.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    for (tag, (count, col)) in &format_counts {
+                        let label = if *count > 1 {
+                            format!("{count} {tag}")
+                        } else {
+                            (*tag).to_owned()
+                        };
+                        theme::badge(ui, &label, *col);
+                    }
+                });
+            }
             edition_review::summary(ui, &review);
             if from_profile {
                 let activity = self.work_name(s(b, "work"));
@@ -368,7 +482,7 @@ impl App {
                 if ui.button("Save handoff…").clicked() {
                     self.save_delivery_handoff(&handle, s(b, "title"), n);
                 }
-                if ui.small_button("Save files ZIP…").clicked() {
+                if n > 1 && ui.small_button("Save files ZIP…").clicked() {
                     self.export_package(&handle, s(b, "title"));
                 }
                 if ui.small_button("Open delivery ↗").clicked() {

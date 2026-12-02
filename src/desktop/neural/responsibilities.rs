@@ -172,34 +172,72 @@ impl Board {
         busy: bool,
     ) -> Option<Action> {
         let compact = App::constrained_activity_layout(ui.ctx());
-        if !compact {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Responsibility board");
-                if !work.is_empty() && ui.small_button("Refresh").clicked() {
-                    self.refresh(ui.ctx(), root, work, cursor);
-                }
-            });
-        }
         if work.is_empty() {
-            ui.weak("Select an activity in the outliner.");
+            if !compact {
+                let p = theme::palette(ui);
+                egui::Frame::new()
+                    .fill(p.header)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
+                        ui.label(design::display("Responsibility board", 28.0_f32));
+                        ui.weak("Select an activity in the outliner.");
+                    });
+            } else {
+                ui.weak("Select an activity in the outliner.");
+            }
             return None;
         }
         self.receive();
         if self.work != work || (self.cursor != cursor && self.pending.is_none()) {
             self.refresh(ui.ctx(), root, work, cursor);
         }
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if self.pending.is_some() {
-            ui.spinner();
-        }
+        let loading = self.pending.is_some();
         let Some(report) = self.report.as_ref() else {
-            if compact && self.pending.is_none() && ui.small_button("Refresh").clicked() {
-                self.refresh(ui.ctx(), root, work, cursor);
+            if !compact {
+                let p = theme::palette(ui);
+                let mut do_refresh = false;
+                egui::Frame::new()
+                    .fill(p.header)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::display("Responsibility board", 28.0_f32));
+                            if loading {
+                                ui.spinner();
+                            } else if ui.small_button("Refresh").clicked() {
+                                do_refresh = true;
+                            }
+                        });
+                        if let Some(error) = &self.error {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                    });
+                if do_refresh {
+                    self.refresh(ui.ctx(), root, work, cursor);
+                }
+            } else {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if loading {
+                    ui.spinner();
+                } else if ui.small_button("Refresh").clicked() {
+                    self.refresh(ui.ctx(), root, work, cursor);
+                }
             }
             return None;
         };
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         let mut action = None;
         let mut refresh = false;
         egui::ScrollArea::vertical()
@@ -207,29 +245,6 @@ impl Board {
             .show(ui, |ui| {
                 let members = items(report, "members");
                 let ended = report["phase"] == "dissolved";
-                let change_activity = |ui: &mut Ui| {
-                    ui.small_button(if ended { "Reopen activity…" } else { "End activity…" })
-                        .clicked()
-                        .then(|| Action::ChangeActivity { reopen: ended, brief: s(report, "brief").into() })
-                };
-                if !compact || ended {
-                    ui.horizontal_wrapped(|ui| {
-                        if ended { theme::badge(ui, "Activity ended", theme::ACCENT); }
-                        if !compact { action = change_activity(ui); }
-                    });
-                    ui.add_space(3.);
-                }
-                ui.label(format!("Brief from {}", s(report, "brief_requester")));
-                if let Some(a) = terms::show(ui, root, work, cursor, members, &mut self.terms) {
-                    action = Some(a);
-                }
-                ui.add_space(10.);
-                if report["kind"] != "social" {
-                    let saving = self.saving_role.as_ref().is_some_and(|(_, d)| d.work == work && d.operator == operator);
-                    if let Some(chosen) = humans::show(ui, report, operator, busy || self.saving_role.is_some(), saving, &mut self.role_drafts) {
-                        action = Some(chosen);
-                    }
-                }
                 let headers = [
                     ("Needs follow-through", theme::ACCENT),
                     ("With a participant", TEAL),
@@ -244,6 +259,87 @@ impl Board {
                         _ => 0,
                     };
                     lanes[index].push(outcome);
+                }
+                let change_activity = |ui: &mut Ui| {
+                    ui.small_button(if ended { "Reopen activity…" } else { "End activity…" })
+                        .clicked()
+                        .then(|| Action::ChangeActivity { reopen: ended, brief: s(report, "brief").into() })
+                };
+                let p = theme::palette(ui);
+                let (phase_label, phase_color) = match s(report, "phase") {
+                    "dissolved" => ("Activity ended".to_owned(), theme::ACCENT),
+                    "open" => ("Open".to_owned(), theme::GREEN),
+                    "" => ("Active".to_owned(), TEAL),
+                    other => (title(other), p.muted),
+                };
+                if !compact {
+                    egui::Frame::new()
+                        .fill(p.header)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(16)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(design::display("Responsibility board", 28.0_f32));
+                                theme::badge(ui, &phase_label, phase_color);
+                                if let Some(change) = change_activity(ui) {
+                                    action = Some(change);
+                                }
+                                if ui.small_button("Refresh").clicked() {
+                                    refresh = true;
+                                }
+                                if loading {
+                                    ui.spinner();
+                                }
+                            });
+                            ui.weak(format!("Brief from {}", s(report, "brief_requester")));
+                            ui.add_space(8.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                theme::badge(
+                                    ui,
+                                    &counted(members.len() as u64, "member", "members"),
+                                    theme::BLUE,
+                                );
+                                theme::badge(
+                                    ui,
+                                    &format!("{} needs follow-through", lanes[0].len()),
+                                    if lanes[0].is_empty() {
+                                        p.muted
+                                    } else {
+                                        theme::ACCENT
+                                    },
+                                );
+                                theme::badge(
+                                    ui,
+                                    &format!("{} with participant", lanes[1].len()),
+                                    TEAL,
+                                );
+                                theme::badge(
+                                    ui,
+                                    &format!("{} claimed complete", lanes[2].len()),
+                                    PURPLE,
+                                );
+                            });
+                        });
+                    ui.add_space(10.0_f32);
+                } else {
+                    if ended {
+                        theme::badge(ui, &phase_label, phase_color);
+                        ui.add_space(3.);
+                    }
+                    ui.label(format!("Brief from {}", s(report, "brief_requester")));
+                }
+                if let Some(a) = terms::show(ui, root, work, cursor, members, &mut self.terms) {
+                    action = Some(a);
+                }
+                ui.add_space(10.);
+                if report["kind"] != "social" {
+                    let saving = self.saving_role.as_ref().is_some_and(|(_, d)| d.work == work && d.operator == operator);
+                    if let Some(chosen) = humans::show(ui, report, operator, busy || self.saving_role.is_some(), saving, &mut self.role_drafts) {
+                        action = Some(chosen);
+                    }
                 }
                 let wide = ui.available_width() >= 630.;
                 let mut lane = |ui: &mut Ui, n: usize| {
@@ -386,12 +482,33 @@ impl Board {
                         &effects.len().to_string(),
                     );
                     for effect in effects {
-                        ui.label(format!(
-                            "{} · {} · {}",
-                            person(members, s(effect, "actor")),
-                            s(effect, "tool"),
-                            s(effect, "state")
-                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            let actor = s(effect, "actor");
+                            let p = theme::palette(ui);
+                            ui.label(
+                                RichText::new(person(members, actor))
+                                    .strong()
+                                    .color(p.ink(persona_color(actor))),
+                            )
+                            .on_hover_text(actor);
+                            ui.label(s(effect, "tool"));
+                            ui.small(s(effect, "state"));
+                            if let Some(reference) = effect["result"]
+                                .as_str()
+                                .or_else(|| effect["request"].as_str())
+                                .or_else(|| effect["reference"].as_str())
+                            {
+                                if ui
+                                    .small_button("Record ↗")
+                                    .on_hover_text(reference)
+                                    .clicked()
+                                {
+                                    action = Some(Action::Inspect(reference.into()));
+                                }
+                            } else if !s(effect, "invocation").is_empty() {
+                                ui.small(s(effect, "invocation"));
+                            }
+                        });
                     }
                 }
                 for (field, heading) in [("unsettled_inference","Outstanding provider calls"),("open_jobs","Open jobs")] {
@@ -482,15 +599,61 @@ fn outcome_card(ui: &mut Ui, record: &Value, report: &Value, members: &[Value]) 
                     }
                 }
                 if ownership["state"] == "unowned" && report["phase"] != "dissolved" {
-                    let volunteer = members.iter().find(|m| m["state"] == "accepted")
-                        .or_else(|| members.iter().find(|m| m["state"] == "invited"));
-                    if let Some(member) = volunteer {
-                        if ui.small_button("Ask a volunteer…").clicked() {
-                            action = Some(Action::Message {
-                                person: s(member, "actor").into(),
-                                text: format!("Would you like to take responsibility for the remaining work in {reference}?"),
-                            });
-                        }
+                    let candidates: Vec<&Value> = members
+                        .iter()
+                        .filter(|m| m["state"] == "accepted")
+                        .chain(members.iter().filter(|m| m["state"] == "invited"))
+                        .collect();
+                    if !candidates.is_empty() {
+                        ui.menu_button("Ask a volunteer…", |ui| {
+                            ui.set_min_width(180.0_f32);
+                            let p = theme::palette(ui);
+                            ui.small("Choose a participant:");
+                            ui.separator();
+                            for member in &candidates {
+                                let actor = s(member, "actor");
+                                let name = person(members, actor);
+                                let suffix = if member["state"] == "invited" {
+                                    " · invited"
+                                } else {
+                                    ""
+                                };
+                                let clicked = ui
+                                    .horizontal(|ui| {
+                                        let (mark, _) = ui.allocate_exact_size(
+                                            egui::vec2(18.0_f32, 18.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        design::persona_mark(
+                                            ui,
+                                            mark,
+                                            name,
+                                            persona_color(actor),
+                                        );
+                                        ui.button(
+                                            RichText::new(format!("{name}{suffix}"))
+                                                .color(p.ink(persona_color(actor))),
+                                        )
+                                        .on_hover_text(actor)
+                                        .clicked()
+                                    })
+                                    .inner;
+                                if clicked {
+                                    action = Some(Action::Message {
+                                        person: actor.into(),
+                                        text: format!(
+                                            "Would you like to take responsibility for the remaining work in {reference}?"
+                                        ),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Invite someone else…").clicked() {
+                                action = Some(Action::Invite(String::new()));
+                                ui.close();
+                            }
+                        });
                     } else if ui.small_button("Invite a volunteer…").clicked() {
                         action = Some(Action::Invite(String::new()));
                     }

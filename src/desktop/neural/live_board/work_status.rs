@@ -122,6 +122,9 @@ impl App {
         let deciding = waits.iter().filter(|r| self.snapshot.active.iter().any(|call|
             call["work"] == self.work && call["actor"] == r["body"]["persona"] && call["stage"] == "ordinary"
         )).count();
+        let deciding_all = self.snapshot.active.iter().filter(|call|
+            call["work"] == self.work && call["stage"] == "ordinary"
+        ).count();
         let (unfinished, claims): (Vec<_>, Vec<_>) = self
             .records("outcomes")
             .iter()
@@ -145,9 +148,11 @@ impl App {
             .collect();
         let (mut request, mut choice, mut inspect, mut receipt) = (None, None, None, None);
         let mut source = None;
+        let mut open_person: Option<String> = None;
         let mut resume_all = false;
         let now = ai_personas::neural::now();
         egui::ScrollArea::vertical().id_salt(("work-status", &self.work)).show(ui, |ui| {
+            let p = theme::palette(ui);
             eyebrow(ui, "Activity  /  Work status");
             ui.label(RichText::new(if !open { "Activity ended".into() } else if waits.len() == 1 {
                 "One persona chose to wait".into()
@@ -155,6 +160,126 @@ impl App {
             else { "No current waits".into() }).strong().size(22.));
             ui.small(format!("Choices through workspace event #{} · Waiting is not completion.", self.cursor));
             ui.add_space(8.);
+            let kpis: [(&str, String, String, Color32, &str); 5] = [
+                (
+                    "WAITING",
+                    waits.len().to_string(),
+                    if !open {
+                        "Activity ended".into()
+                    } else {
+                        format!("of {} in activity", parts.len())
+                    },
+                    if !waits.is_empty() { theme::ACCENT } else { p.muted },
+                    "Current participations whose chosen continuation is wait. Waiting is not completion.",
+                ),
+                (
+                    "MATCHED WAKES",
+                    matched.to_string(),
+                    if waits.is_empty() {
+                        "No current waits".into()
+                    } else if checked == waits.len() {
+                        format!("of {checked} checked")
+                    } else {
+                        format!("{checked} of {} checked", waits.len())
+                    },
+                    if matched > 0 { TEAL } else { p.muted },
+                    "Waiting participations with a recorded matching arrival. Permits reconsideration; does not start a runner.",
+                ),
+                (
+                    "DECIDING",
+                    deciding_all.to_string(),
+                    if deciding_all == 0 {
+                        "None in flight".into()
+                    } else if deciding > 0 {
+                        format!("{deciding} from wait")
+                    } else {
+                        "Ordinary in flight".into()
+                    },
+                    if deciding_all > 0 { TEAL } else { p.muted },
+                    "Ordinary decisions recorded as prepared, dispatched or returned, not yet accepted. This is not a worker count.",
+                ),
+                (
+                    "OPEN OUTCOMES",
+                    unfinished.len().to_string(),
+                    if !qualified.is_empty() {
+                        format!("+{} with remaining notes", qualified.len())
+                    } else if unfinished.is_empty() {
+                        "None unfinished".into()
+                    } else {
+                        "Not claimed complete".into()
+                    },
+                    if !unfinished.is_empty() { PURPLE } else { theme::GREEN },
+                    "Individual commitments not claimed complete by their owners.",
+                ),
+                (
+                    "OPEN OUTSIDE STEPS",
+                    requests.len().to_string(),
+                    if requests.is_empty() {
+                        "All clear".into()
+                    } else {
+                        "Awaiting human return".into()
+                    },
+                    if !requests.is_empty() { theme::ACCENT } else { theme::GREEN },
+                    "Open or in-progress human requests in this activity.",
+                ),
+            ];
+            let cols = if ui.available_width() >= 760. {
+                5
+            } else if ui.available_width() >= 450. {
+                3
+            } else {
+                2
+            };
+            let gap = 8.0_f32;
+            let avail = (ui.available_width() - 2.0_f32).max(200.0_f32);
+            let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
+                .max(110.0_f32)
+                .floor();
+            for row in kpis.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, value, sub, tint, tip) in row {
+                        let ink = p.ink(*tint);
+                        let resp = egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(7)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((tile_w - 22.0_f32).max(80.0_f32));
+                                    ui.label(
+                                        RichText::new(*label)
+                                            .monospace()
+                                            .size(10.)
+                                            .color(p.muted)
+                                            .extra_letter_spacing(0.8),
+                                    );
+                                    ui.add_space(2.);
+                                    ui.label(RichText::new(value).size(20.).strong().color(ink));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sub).size(11.5).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            })
+                            .response;
+                        let r = resp.rect;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(r.left() + 7.0_f32, r.top() + 1.0_f32),
+                                egui::pos2(r.right() - 7.0_f32, r.top() + 1.0_f32),
+                            ],
+                            Stroke::new(2.0_f32, ink),
+                        );
+                        resp.interact(egui::Sense::hover()).on_hover_text(*tip);
+                    }
+                });
+                ui.add_space(6.);
+            }
+            ui.add_space(4.);
             card(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -195,8 +320,22 @@ impl App {
                     let b = &r["body"]; let reference = inbox::handle(r);
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        ui.strong(b["owner"].as_str().map(|id| self.label(id)).unwrap_or("No current owner"));
-                        ui.weak(s(b, "state").replace('_', " "));
+                        if let Some(owner) = b["owner"].as_str() {
+                            if ui
+                                .link(
+                                    RichText::new(self.label(owner))
+                                        .strong()
+                                        .color(p.ink(persona_color(owner))),
+                                )
+                                .on_hover_text(format!("Open {}", self.label(owner)))
+                                .clicked()
+                            {
+                                open_person = Some(owner.to_owned());
+                            }
+                        } else {
+                            ui.strong("No current owner");
+                        }
+                        theme::badge(ui, &s(b, "state").replace('_', " "), p.muted);
                         if ui.link("Open outcome").on_hover_text(&reference).clicked() { inspect = Some(reference); }
                     });
                     ui.label(s(b, "description"));
@@ -209,8 +348,19 @@ impl App {
                     ui.small("An open request does not suspend unrelated work.");
                     for r in &requests {
                         let b=&r["body"];
+                        let requester = s(b, "requester");
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(self.label(s(b,"requester")));
+                            if ui
+                                .link(
+                                    RichText::new(self.label(requester))
+                                        .strong()
+                                        .color(p.ink(persona_color(requester))),
+                                )
+                                .on_hover_text(format!("Open {}", self.label(requester)))
+                                .clicked()
+                            {
+                                open_person = Some(requester.to_owned());
+                            }
                             if ui.link(s(b,"title")).on_hover_text(s(b,"action")).clicked() { request=Some(s(&r["reference"],"id").to_owned()); }
                             if let Some(who)=b["claimed_by"].as_str() { ui.weak(format!("Taken by {who}")); }
                         });
@@ -238,42 +388,134 @@ impl App {
             }
             eyebrow(ui, "Individual choices");
             for r in &parts {
-                let b=&r["body"]; let person=s(b,"persona"); let c=&b["continuation"];
-                ui.push_id(inbox::handle(r), |ui| card(ui).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        let (rect,_)=ui.allocate_exact_size(egui::vec2(24.,24.),egui::Sense::hover());
-                        design::persona_mark(ui,rect,self.label(person),persona_color(person));
-                        ui.strong(self.label(person)); ui.separator(); ui.label(self.persona_state_in(person,&self.work));
-                    });
-                    if let Some(reason)=c["reason"].as_str().or(c["purpose"].as_str()) { ui.label(reason); }
-                    if open && current_wait(b) {
-                        let triggers = wake_labels(c, |id| self.label(id));
-                        ui.small(format!("Wake on: {}", if triggers.is_empty() { "any new arrival".into() } else { triggers.join(" or ") }));
-                        let signal = match r["wake_check"]["matched"].as_bool() {
-                            Some(false) => "No matching arrival", Some(true) => "Matching arrival recorded", None => "Arrival check unavailable",
-                        };
-                        let timer = match c["wake_at_unix"].as_i64() {
-                            Some(t) if t <= now => format!("Time reached · {}", time_label(t)),
-                            Some(t) => format!("Wake at {}", time_label(t)), None => "No timer set".into(),
-                        };
-                        ui.small(format!("{signal}  ·  {timer}")).on_hover_text(r["wake_check"]["error"].as_str().unwrap_or("Checked against this participation’s inbox cursor and selected conditions."));
-                        if r["wake_check"]["matched"] == true {
+                let b = &r["body"];
+                let person = s(b, "persona");
+                let c = &b["continuation"];
+                let hue = persona_color(person);
+                let ink = p.ink(hue);
+                let name = self.label(person);
+                let state_text = self.persona_state_in(person, &self.work);
+                let state_color = if self.runner_observation.has_worker(&self.work, person) {
+                    TEAL
+                } else if !open
+                    || b["closed_by_activity"].is_string()
+                    || b["departure"].is_string()
+                    || b["declined"] == true
+                {
+                    p.muted
+                } else if b["pending_resume"].is_object() {
+                    PURPLE
+                } else {
+                    match s(c, "kind") {
+                        "ready" => TEAL,
+                        "wait" | "waiting" => theme::ACCENT,
+                        "stop" | "stopped" => p.muted,
+                        _ => p.muted,
+                    }
+                };
+                ui.push_id(inbox::handle(r), |ui| {
+                    let frame = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 12,
+                            top: 11,
+                            bottom: 11,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.small("One matching source:");
-                                if let Some(link) = match_source(ui, self, r) { source = Some(link); }
+                                if avatar(ui, name, hue, 26.)
+                                    .on_hover_text(format!("Open {name}"))
+                                    .clicked()
+                                {
+                                    open_person = Some(person.to_owned());
+                                }
+                                if ui
+                                    .link(RichText::new(name).strong().size(15.).color(ink))
+                                    .on_hover_text(format!("Open {name}’s profile"))
+                                    .clicked()
+                                {
+                                    open_person = Some(person.to_owned());
+                                }
+                                theme::badge(ui, &state_text, state_color);
                             });
-                        }
-                    }
-                    if let Some(state)=dialogs::RecipientState::read(r,open) {
-                        if let Some(selected)=state.show(ui,self.dialog.is_none() && !self.busy) {choice=Some(selected);}
-                    }
-                }));
+                            if let Some(reason) = c["reason"].as_str().or(c["purpose"].as_str()) {
+                                ui.add_space(3.);
+                                ui.label(reason);
+                            }
+                            if open && current_wait(b) {
+                                let triggers = wake_labels(c, |id| self.label(id));
+                                let (signal_label, signal_tint) =
+                                    match r["wake_check"]["matched"].as_bool() {
+                                        Some(true) => ("Matching arrival recorded", TEAL),
+                                        Some(false) => ("No matching arrival", p.muted),
+                                        None => ("Arrival check unavailable", theme::ACCENT),
+                                    };
+                                let (timer_label, timer_tint) = match c["wake_at_unix"].as_i64() {
+                                    Some(t) if t <= now => (
+                                        format!("Time reached · {}", time_label(t)),
+                                        theme::ACCENT,
+                                    ),
+                                    Some(t) => (format!("Wake at {}", time_label(t)), PURPLE),
+                                    None => ("No timer set".into(), p.muted),
+                                };
+                                ui.add_space(4.);
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::badge(ui, signal_label, signal_tint);
+                                    theme::badge(ui, &timer_label, timer_tint);
+                                })
+                                .response
+                                .interact(egui::Sense::hover())
+                                .on_hover_text(
+                                    r["wake_check"]["error"].as_str().unwrap_or(
+                                        "Checked against this participation’s inbox cursor and selected conditions.",
+                                    ),
+                                );
+                                ui.small(format!(
+                                    "Wake on: {}",
+                                    if triggers.is_empty() {
+                                        "any new arrival".into()
+                                    } else {
+                                        triggers.join(" or ")
+                                    }
+                                ));
+                                if r["wake_check"]["matched"] == true {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.small("One matching source:");
+                                        if let Some(link) = match_source(ui, self, r) {
+                                            source = Some(link);
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(state) = dialogs::RecipientState::read(r, open) {
+                                if let Some(selected) =
+                                    state.show(ui, self.dialog.is_none() && !self.busy)
+                                {
+                                    choice = Some(selected);
+                                }
+                            }
+                        });
+                    let rect = frame.response.rect.shrink(1.0_f32);
+                    ui.painter().line_segment(
+                        [
+                            rect.left_top() + egui::vec2(1.5_f32, 7.0_f32),
+                            rect.left_bottom() + egui::vec2(1.5_f32, -7.0_f32),
+                        ],
+                        Stroke::new(3.0_f32, ink),
+                    );
+                });
                 ui.add_space(6.);
             }
         });
         if resume_all {
             self.review_resume_all();
+        }
+        if let Some(person) = open_person {
+            self.show_person(&person);
         }
         if let Some(id) = request {
             self.show_human_request(&id);

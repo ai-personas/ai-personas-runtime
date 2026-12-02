@@ -314,10 +314,19 @@ impl App {
                     } else {
                         name.clone()
                     };
+                    let label = if is_cur {
+                        RichText::new(text).strong().color(hue)
+                    } else {
+                        RichText::new(text).color(p.text)
+                    };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(text).color(if is_cur { hue } else { p.text }))
-                                .selected(is_cur),
+                            egui::Button::new(label)
+                                .selected(is_cur)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_cur { hue } else { p.border },
+                                )),
                         )
                         .on_hover_text(id)
                         .clicked()
@@ -332,7 +341,7 @@ impl App {
         let wide_hero = ui.available_width() >= 760. && live_owned.is_some();
         egui::Frame::new()
             .fill(p.panel.lerp_to_gamma(color, 0.08))
-            .stroke(egui::Stroke::new(1., p.border.lerp_to_gamma(color, 0.36)))
+            .stroke(egui::Stroke::new(1.0_f32, p.border.lerp_to_gamma(color, 0.36)))
             .inner_margin(16)
             .corner_radius(10)
             .show(ui, |ui| {
@@ -493,18 +502,19 @@ fn signature(ui: &mut Ui, values: &BTreeMap<String, f64>, color: Color32) {
     let center = rect.center();
     let radius = (rect.width() / 2. - 75.).clamp(22., 53.);
     let p = theme::palette(ui);
+    let ink = p.ink(color);
     let painter = ui.painter_at(rect);
     let mut points = Vec::new();
     let mut hovered = None;
     for fraction in [0.5, 1.] {
-        painter.circle_stroke(center, radius * fraction, Stroke::new(1., p.border));
+        painter.circle_stroke(center, radius * fraction, Stroke::new(1.0_f32, p.border));
     }
     for (i, (name, value)) in values.iter().enumerate() {
         let angle =
             std::f32::consts::TAU * i as f32 / values.len() as f32 - std::f32::consts::FRAC_PI_2;
         let direction = egui::vec2(angle.cos(), angle.sin());
         let edge = center + direction * radius;
-        painter.line_segment([center, edge], Stroke::new(1., p.hover));
+        painter.line_segment([center, edge], Stroke::new(1.0_f32, p.hover));
         let endpoint = center + direction * (radius * ((*value as f32 + 1.) * 0.5).clamp(0., 1.));
         points.push(endpoint);
         let align = if direction.x.abs() < 0.2 {
@@ -535,8 +545,8 @@ fn signature(ui: &mut Ui, values: &BTreeMap<String, f64>, color: Color32) {
             color.gamma_multiply(0.18),
             Stroke::NONE,
         ));
-        painter.line_segment([points[i], next], Stroke::new(1.8, color));
-        painter.circle_filled(points[i], 2.5, color);
+        painter.line_segment([points[i], next], Stroke::new(1.8_f32, ink));
+        painter.circle_filled(points[i], 2.5, ink);
     }
     if let Some(text) = hovered {
         response.on_hover_text(text);

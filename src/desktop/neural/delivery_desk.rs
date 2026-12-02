@@ -37,6 +37,7 @@ pub(super) struct Desk {
     show_references: bool,
     file_page: usize,
     file_folders: crate::desktop::folder_nav::Folders,
+    explorer_folders: crate::desktop::folder_nav::Folders,
     request_page: usize,
     brief_page: usize,
     check_page: usize,
@@ -45,6 +46,7 @@ pub(super) struct Desk {
     compare: Option<compare::Window>,
     lookup_return: Option<compare::Return>,
     cam: Option<cam::Window>,
+    explorer_search: String,
     file_search: String,
     origin: Option<(String, ReturnTo)>,
 }
@@ -220,7 +222,7 @@ fn panel(ui: &Ui) -> egui::Frame {
     let p = theme::palette(ui);
     egui::Frame::new()
         .fill(p.panel)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(13)
         .corner_radius(8)
 }
@@ -303,6 +305,8 @@ impl App {
                 desk.origins = None;
                 desk.compare = None;
                 desk.cam = None;
+                desk.explorer_search.clear();
+                desk.explorer_folders.directory.clear();
                 desk.file_search.clear();
                 desk.file_folders.directory.clear();
                 desk.focus_preview = false;
@@ -422,6 +426,17 @@ impl App {
                 }
 
                 // Clean Tabbed Package Details Deck
+                let open_n = strings(&p.body["remaining"]).count();
+                let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
+                let use_label = match (open_n, slips_n) {
+                    (0, 0) => "Use & limits".into(),
+                    (o, 0) => format!("Use & limits · {o} open"),
+                    (0, s) => format!("Use & limits · {}", counted(s as u64, "slip", "slips")),
+                    (o, s) => format!(
+                        "Use & limits · {o} open · {}",
+                        counted(s as u64, "slip", "slips")
+                    ),
+                };
                 let checks_n = self.home_index.receiving_checks(&p.reference).len();
                 let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
                     .as_u64()
@@ -442,7 +457,7 @@ impl App {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::UseAndLimits, "Use & limits");
+                    ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::UseAndLimits, use_label);
                     ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::ChecksAndReviews, checks_label);
                     ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::Provenance, prov_label);
                 });
@@ -502,18 +517,43 @@ impl App {
                 });
             });
             ui.add_space(5.);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.delivery_desk.file_search)
-                    .hint_text("Filter files…")
-                    .desired_width(f32::INFINITY),
-            );
+            ui.horizontal(|ui| {
+                let has_query = !self.delivery_desk.explorer_search.is_empty();
+                let clear_w = 24.0_f32;
+                let gap = 4.0_f32;
+                ui.spacing_mut().item_spacing.x = gap;
+                let input_w = if has_query {
+                    (ui.available_width() - clear_w - gap).max(60.0)
+                } else {
+                    ui.available_width().max(60.0)
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.delivery_desk.explorer_search)
+                        .hint_text("Filter files…")
+                        .desired_width(input_w),
+                );
+                if has_query {
+                    let clicked = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
+                            ui.add_sized(
+                                egui::vec2(clear_w, 24.0),
+                                egui::Button::new(RichText::new("×").size(14.0)),
+                            )
+                            .on_hover_text("Clear filter")
+                            .clicked()
+                        })
+                        .inner;
+                    if clicked {
+                        self.delivery_desk.explorer_search.clear();
+                    }
+                }
+            });
             ui.add_space(4.);
-            let query = self.delivery_desk.file_search.trim().to_lowercase();
+            let query = self.delivery_desk.explorer_search.trim().to_lowercase();
             use ai_personas::library_folders::{self, Entry};
-            let folders = &mut self.delivery_desk.file_folders;
-            if folders.location(ui, "Root", !query.is_empty()) {
-                self.delivery_desk.file_page = 0;
-            }
+            let folders = &mut self.delivery_desk.explorer_folders;
+            folders.location(ui, "Root", !query.is_empty());
             let matching = library_folders::entries(
                 query.is_empty().then_some(&folders.directory),
                 p.files
@@ -535,9 +575,7 @@ impl App {
                     for row in &matching {
                         let index = match row {
                             Entry::Folder { name, files } => {
-                                if self.delivery_desk.file_folders.open_button(ui, name, *files) {
-                                    self.delivery_desk.file_page = 0;
-                                }
+                                self.delivery_desk.explorer_folders.open_button(ui, name, *files);
                                 continue;
                             }
                             Entry::File(i) => *i,
@@ -550,9 +588,21 @@ impl App {
                             &file.path
                         };
                         let (tag, col) = ecosystem::format_pill(&file.path);
+                        let mut hover = format!("{}\n{}", file.path, file.reference);
+                        if !file.qualifications.is_empty() {
+                            hover.push_str(if file.qualifications.len() == 1 {
+                                "\n\nQualification:"
+                            } else {
+                                "\n\nQualifications:"
+                            });
+                            for q in &file.qualifications {
+                                hover.push_str("\n• ");
+                                hover.push_str(q);
+                            }
+                        }
                         let resp = egui::Frame::new()
                             .fill(if selected {
-                                colors.selection.gamma_multiply(0.8)
+                                colors.selection
                             } else {
                                 colors.field
                             })
@@ -571,7 +621,7 @@ impl App {
                                             RichText::new(name)
                                                 .size(13.)
                                                 .strong()
-                                                .color(if selected { colors.text } else { colors.text }),
+                                                .color(colors.text),
                                         )
                                         .truncate(),
                                     );
@@ -583,14 +633,35 @@ impl App {
                                     if let Some(rev) = revision(&file.reference) {
                                         ui.weak(format!("v{rev}"));
                                     }
+                                    if !file.qualifications.is_empty() {
+                                        let qual_color = colors.ink(theme::ACCENT);
+                                        egui::Frame::new()
+                                            .fill(qual_color.gamma_multiply(0.10))
+                                            .stroke(Stroke::new(
+                                                0.75_f32,
+                                                qual_color.gamma_multiply(0.32),
+                                            ))
+                                            .inner_margin(egui::Margin::symmetric(5, 1))
+                                            .corner_radius(5)
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Qual")
+                                                        .size(10.5)
+                                                        .color(qual_color),
+                                                );
+                                            });
+                                    }
                                     if let Some(author) = &file.author {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new(self.label(author))
-                                                        .size(11.)
-                                                        .color(colors.ink(persona_color(author))),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(self.label(author))
+                                                            .size(11.)
+                                                            .color(colors.ink(persona_color(author))),
+                                                    )
+                                                    .truncate(),
                                                 );
                                             },
                                         );
@@ -600,7 +671,7 @@ impl App {
                             .response
                             .interact(egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("{}\n{}", file.path, file.reference));
+                            .on_hover_text(hover);
                         if resp.clicked() {
                             self.delivery_desk.selected = index;
                             self.delivery_desk.document_trail.clear();
@@ -624,16 +695,33 @@ impl App {
         let colors = theme::palette(ui);
         let compact = Self::constrained_activity_layout(ui.ctx());
         let (scope, tint) = scope(b);
-        egui::Frame::new()
+        let owner = s(b, "owner");
+        let owner_hue = persona_color(owner);
+        let owner_ink = colors.ink(owner_hue);
+        let hero_resp = egui::Frame::new()
             .fill(colors.header)
-            .stroke(Stroke::new(1., colors.border))
+            .stroke(Stroke::new(1.0_f32, colors.border))
             .corner_radius(9)
-            .inner_margin(if compact { 5 } else { 15 })
+            .inner_margin(if compact {
+                egui::Margin {
+                    left: 11,
+                    right: 6,
+                    top: 6,
+                    bottom: 6,
+                }
+            } else {
+                egui::Margin {
+                    left: 20,
+                    right: 15,
+                    top: 15,
+                    bottom: 15,
+                }
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if !compact {
                     ui.horizontal_wrapped(|ui| {
-                        theme::glyph(ui, Icon::Files, colors.ink(persona_color(s(b, "owner"))));
+                        theme::glyph(ui, Icon::Files, owner_ink);
                         eyebrow(ui, "Persona Studio  /  Delivery record");
                         theme::badge(ui, scope, tint);
                         if updates_link(ui) { jump = Some(Jump::Updates); }
@@ -661,12 +749,10 @@ impl App {
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let owner = s(b, "owner");
-                    let hue = persona_color(owner);
                     let (av, _) = ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::hover());
-                    design::persona_mark(ui, av, self.label(owner), hue);
+                    design::persona_mark(ui, av, self.label(owner), owner_hue);
                     if ui
-                        .link(RichText::new(self.label(owner)).strong().color(colors.ink(hue)))
+                        .link(RichText::new(self.label(owner)).strong().color(owner_ink))
                         .on_hover_text(format!("Open {}'s profile ({owner})", self.label(owner)))
                         .clicked()
                     {
@@ -759,14 +845,14 @@ impl App {
                         .button("Send feedback…")
                         .on_hover_text(format!(
                             "Write to {} about this delivery revision.",
-                            self.label(s(b, "owner"))
+                            self.label(owner)
                         ))
                         .clicked()
                     {
                         self.open_delivery_feedback(
                             &p.reference,
                             s(b, "work"),
-                            s(b, "owner"),
+                            owner,
                             title,
                         );
                     }
@@ -774,12 +860,25 @@ impl App {
                         .on_hover_text("Start a separate activity with this exact edition as its source. Choose who to invite.")
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::from_edition(&p.reference, title, s(b, "owner")));
+                        self.dialog = Some(Dialog::from_edition(&p.reference, title, owner));
                     }
                 });
-            });
-        if let Some(owner) = open_issuer {
-            self.show_person(&owner);
+            })
+            .response;
+        let r = hero_resp.rect;
+        let stripe_x = r.left() + if compact { 3.5_f32 } else { 5.0_f32 };
+        let stripe_w = if compact { 3.0_f32 } else { 3.5_f32 };
+        let inset_y = (if compact { 6.0_f32 } else { 10.0_f32 })
+            .min((r.height() - 4.0_f32).max(0.0_f32) * 0.5_f32);
+        if r.height() > 6.0_f32 {
+            let stripe = egui::Rect::from_min_max(
+                egui::pos2(stripe_x, r.top() + inset_y),
+                egui::pos2(stripe_x + stripe_w, r.bottom() - inset_y),
+            );
+            ui.painter().rect_filled(stripe, 2_u8, owner_ink);
+        }
+        if let Some(person) = open_issuer {
+            self.show_person(&person);
         }
         jump
     }

@@ -234,6 +234,9 @@ impl Panel {
             .collect();
         if overlay_series.len() >= 2 {
             let p = theme::palette(ui);
+            let mut focus = self
+                .focus
+                .min(contract.outputs.len().saturating_sub(1));
             card(ui).corner_radius(10).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -242,69 +245,230 @@ impl Panel {
                         theme::badge(ui, &format!("{name} · E{ep}"), p.ink(hue));
                     }
                 });
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
                 let radar_series: Vec<(&str, Color32, &BTreeMap<String, f64>)> = overlay_series
                     .iter()
                     .map(|&(name, hue, map, _)| (name, hue, map))
                     .collect();
-                let mut spreads: Vec<(&str, f64, &str, f64, &str, f64)> = contract
+                let mut spreads: Vec<(
+                    usize,
+                    &str,
+                    &str,
+                    f64,
+                    &str,
+                    Color32,
+                    f64,
+                    &str,
+                    Color32,
+                    f64,
+                )> = contract
                     .outputs
                     .iter()
-                    .filter_map(|axis| {
-                        let mut hi = ("", f64::NEG_INFINITY);
-                        let mut lo = ("", f64::INFINITY);
-                        for &(name, _, map, _) in &overlay_series {
+                    .enumerate()
+                    .filter_map(|(idx, axis)| {
+                        let mut hi = ("", p.muted, f64::NEG_INFINITY);
+                        let mut lo = ("", p.muted, f64::INFINITY);
+                        for &(name, hue, map, _) in &overlay_series {
                             let v = map.get(&axis.id).copied().unwrap_or(0.0);
-                            if v > hi.1 { hi = (name, v); }
-                            if v < lo.1 { lo = (name, v); }
+                            if v > hi.2 {
+                                hi = (name, hue, v);
+                            }
+                            if v < lo.2 {
+                                lo = (name, hue, v);
+                            }
                         }
-                        let spread = hi.1 - lo.1;
-                        spread.is_finite().then_some((axis.id.as_str(), spread, hi.0, hi.1, lo.0, lo.1))
+                        let spread = hi.2 - lo.2;
+                        spread.is_finite().then_some((
+                            idx,
+                            axis.id.as_str(),
+                            axis.meaning.as_str(),
+                            spread,
+                            hi.0,
+                            hi.1,
+                            hi.2,
+                            lo.0,
+                            lo.1,
+                            lo.2,
+                        ))
                     })
                     .collect();
-                spreads.sort_by(|a, b| b.1.total_cmp(&a.1));
+                spreads.sort_by(|a, b| b.3.total_cmp(&a.3));
 
-                let draw_radar = |ui: &mut Ui| {
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().min(360.), 218.),
-                        egui::Sense::hover(),
+                let draw_radar = |ui: &mut Ui, focus: &mut usize| {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().min(360.0_f32), 218.0_f32),
+                        egui::Sense::click(),
                     );
                     let painter = ui.painter_at(rect);
+                    let center = rect.center();
+                    let radius = 82.0_f32;
                     ecosystem::paint_overlay_radar(
                         &painter,
-                        rect.center(),
-                        82.,
+                        center,
+                        radius,
                         &contract,
                         &radar_series,
                         p,
                     );
-                };
-                let draw_spread = |ui: &mut Ui| {
-                    section(ui, "Widest trait separation on this situation", "Max − Min");
-                    ui.add_space(4.);
-                    for (ax, spread, hi_name, hi_v, lo_name, lo_v) in spreads.iter().take(5) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(title(ax));
-                            theme::badge(ui, &format!("Δ {spread:.2}"), TEAL);
-                            ui.small(format!("{hi_name} {hi_v:+.2}  vs  {lo_name} {lo_v:+.2}"));
-                        });
-                        ui.add_space(2.);
+                    // Spotlight spoke highlight synced with the focused axis
+                    let n = contract.outputs.len().max(1);
+                    let focus_angle = std::f32::consts::TAU * (*focus as f32) / (n as f32)
+                        - std::f32::consts::FRAC_PI_2;
+                    let tip = center
+                        + egui::vec2(focus_angle.cos() * radius, focus_angle.sin() * radius);
+                    let accent_ink = p.ink(theme::ACCENT);
+                    painter.line_segment(
+                        [center, tip],
+                        Stroke::new(1.5_f32, accent_ink.gamma_multiply(0.65)),
+                    );
+                    painter.circle_stroke(tip, 4.2_f32, Stroke::new(1.4_f32, accent_ink));
+
+                    let axis_at = |pos: egui::Pos2| -> Option<usize> {
+                        let delta = pos - center;
+                        if delta.length() < 12.0_f32 {
+                            return None;
+                        }
+                        let raw = delta.y.atan2(delta.x) + std::f32::consts::FRAC_PI_2;
+                        let norm = raw.rem_euclid(std::f32::consts::TAU);
+                        Some(((norm / std::f32::consts::TAU) * n as f32).round() as usize % n)
+                    };
+                    if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+                        if let Some(idx) = axis_at(pos) {
+                            *focus = idx;
+                        }
                     }
-                    ui.add_space(6.);
+                    if let Some(pos) = resp.hover_pos() {
+                        if let Some(idx) = axis_at(pos) {
+                            let ax = &contract.outputs[idx];
+                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{}\n{}\nClick to spotlight across every portrait below",
+                                    title(&ax.id),
+                                    ax.meaning
+                                ));
+                        }
+                    }
+                };
+                let draw_spread = |ui: &mut Ui, focus: &mut usize| {
+                    section(
+                        ui,
+                        "Widest trait separation on this situation",
+                        "Max − Min · click to spotlight",
+                    );
+                    let teal_ink = p.ink(TEAL);
+                    let dark = ui.visuals().dark_mode;
+                    for &(axis_idx, ax, meaning, spread, hi_name, hi_hue, hi_v, lo_name, lo_hue, lo_v) in
+                        spreads.iter().take(5)
+                    {
+                        ui.push_id(axis_idx, |ui| {
+                            let selected = *focus == axis_idx;
+                            let fill = if selected {
+                                p.panel.lerp_to_gamma(
+                                    teal_ink,
+                                    if dark { 0.16 } else { 0.10 },
+                                )
+                            } else {
+                                p.field
+                            };
+                            let edge = if selected {
+                                teal_ink.gamma_multiply(0.65)
+                            } else {
+                                p.border.gamma_multiply(0.6)
+                            };
+                            let row = egui::Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, edge))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(9, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(title(ax))
+                                                .strong()
+                                                .color(if selected { teal_ink } else { p.text }),
+                                        );
+                                        theme::badge(ui, &format!("Δ {spread:.2}"), TEAL);
+                                        if selected {
+                                            theme::badge(ui, "Spotlight", theme::ACCENT);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("{hi_name} {hi_v:+.2}"))
+                                                .small()
+                                                .color(p.ink(hi_hue)),
+                                        );
+                                        ui.label(RichText::new("vs").small().color(p.muted));
+                                        ui.label(
+                                            RichText::new(format!("{lo_name} {lo_v:+.2}"))
+                                                .small()
+                                                .color(p.ink(lo_hue)),
+                                        );
+                                    });
+                                })
+                                .response;
+                            let button = ui
+                                .interact(
+                                    row.rect,
+                                    ui.id().with("spread-axis"),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{meaning}\nClick to spotlight {} across every portrait below",
+                                    title(ax)
+                                ));
+                            button.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    true,
+                                    selected,
+                                    title(ax),
+                                )
+                            });
+                            if button.hovered() || button.has_focus() {
+                                ui.painter().rect_stroke(
+                                    row.rect,
+                                    6.0_f32,
+                                    Stroke::new(
+                                        1.2_f32,
+                                        if selected { teal_ink } else { p.accent },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if selected {
+                                let r = row.rect;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(r.left() + 1.0_f32, r.top() + 4.0_f32),
+                                        egui::pos2(r.left() + 3.5_f32, r.bottom() - 4.0_f32),
+                                    ),
+                                    1.5_f32,
+                                    teal_ink,
+                                );
+                            }
+                            if button.clicked() {
+                                *focus = axis_idx;
+                            }
+                        });
+                        ui.add_space(3.0_f32);
+                    }
+                    ui.add_space(4.0_f32);
                     ui.small("Each persona maintains its own distinct numerical network rather than converging to one uniform average.");
                 };
-                if ui.available_width() >= 700. {
+                if ui.available_width() >= 700.0_f32 {
                     ui.columns(2, |cols| {
-                        draw_radar(&mut cols[0]);
-                        draw_spread(&mut cols[1]);
+                        draw_radar(&mut cols[0], &mut focus);
+                        draw_spread(&mut cols[1], &mut focus);
                     });
                 } else {
-                    draw_radar(ui);
-                    ui.add_space(8.);
-                    draw_spread(ui);
+                    draw_radar(ui, &mut focus);
+                    ui.add_space(8.0_f32);
+                    draw_spread(ui, &mut focus);
                 }
             });
-            ui.add_space(12.);
+            self.focus = focus;
+            ui.add_space(12.0_f32);
         }
         ui.horizontal_wrapped(|ui| {
             eyebrow(ui, "Model signatures");

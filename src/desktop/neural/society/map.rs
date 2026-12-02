@@ -10,6 +10,7 @@ struct Sender {
     note: String,
     detail: String,
     live_worker: bool,
+    epoch: Option<u64>,
 }
 
 impl Sender {
@@ -22,6 +23,15 @@ impl Sender {
         activity: Option<&str>,
     ) -> Self {
         let identity = &history.nodes[node];
+        let epoch = match identity {
+            Identity::Persona(id) => app
+                .records("personas")
+                .iter()
+                .find(|r| s(&r["body"], "id") == id.as_str())
+                .and_then(|r| r["body"]["epoch"].as_u64())
+                .filter(|&e| e > 0),
+            _ => None,
+        };
         let last = history
             .time
             .last_by(node, end)
@@ -33,6 +43,7 @@ impl Sender {
             note: String::new(),
             detail: String::new(),
             live_worker: false,
+            epoch,
         };
         if live {
             if let Identity::Persona(id) = identity {
@@ -340,6 +351,15 @@ impl View {
                 {
                     self.toggle_from(row.node);
                 }
+                if let Some(epoch) = row.epoch {
+                    theme::badge(ui, &format!("E{epoch}"), who.color(ui));
+                }
+                if row.live_worker {
+                    let (dot, dot_response) =
+                        ui.allocate_exact_size(vec2(9., 9.), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, p.ink(TEAL));
+                    dot_response.on_hover_text("Active worker");
+                }
                 if matches!(who, Identity::Operator(_)) {
                     ui.small("Human");
                 }
@@ -450,7 +470,7 @@ impl View {
             draw.vline(
                 egui::lerp(x1..=x2, t),
                 center.y_range(),
-                Stroke::new(0.6, p.field.lerp_to_gamma(p.border, 0.7)),
+                Stroke::new(0.6_f32, p.field.lerp_to_gamma(p.border, 0.7)),
             );
         }
         let y = |i: usize, count: usize| body.top() + (i as f32 + 0.5) * height / count as f32;
@@ -496,6 +516,7 @@ impl View {
                 .map(|(i, _)| i)
         });
         let matches = |path: &Path| self.shows_route(h, path.from, path.to);
+        let mut lit_pills = Vec::new();
         for highlight in [false, true] {
             for (i, path) in paths.iter().enumerate() {
                 let lit = hovered.map_or_else(
@@ -531,7 +552,50 @@ impl View {
                     ink,
                     Stroke::NONE,
                 ));
+                if lit {
+                    if let Some(&mid) = path.points.get(path.points.len() / 2) {
+                        lit_pills.push((mid, path.count, ink));
+                    }
+                }
             }
+        }
+        for (mid, count, ink) in lit_pills {
+            let galley = egui::WidgetText::from(
+                RichText::new(count.to_string())
+                    .monospace()
+                    .size(11.)
+                    .strong(),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Small,
+            );
+            let size = vec2((galley.size().x + 12.).max(20.), galley.size().y + 4.);
+            let center_pos = if center.width() > size.x + 4. && center.height() > size.y + 4. {
+                pos2(
+                    mid.x.clamp(
+                        center.left() + size.x * 0.5 + 2.,
+                        center.right() - size.x * 0.5 - 2.,
+                    ),
+                    mid.y.clamp(
+                        center.top() + size.y * 0.5 + 2.,
+                        center.bottom() - size.y * 0.5 - 2.,
+                    ),
+                )
+            } else {
+                mid
+            };
+            let pill = Rect::from_center_size(center_pos, size);
+            draw.rect(
+                pill,
+                (size.y * 0.5).round() as u8,
+                p.panel,
+                Stroke::new(1.0_f32, ink),
+                egui::StrokeKind::Inside,
+            );
+            draw.galley(pill.center() - galley.size() * 0.5, galley, ink);
         }
         if let Some(i) = hovered {
             let path = &paths[i];
@@ -571,6 +635,7 @@ impl View {
         }
         for (i, row) in sources.iter().enumerate() {
             let node = &h.nodes[row.node];
+            let node_ink = node.color(ui);
             let mid = from_y(i);
             let half = (row_height - 2.) * 0.5;
             let r = Rect::from_min_max(pos2(body.left(), mid - half), pos2(x1 - 5., mid + half));
@@ -586,7 +651,15 @@ impl View {
                 self.toggle_from(row.node);
             }
             response.on_hover_ui(|ui| {
-                ui.strong(format!("{} · {}", h.name(row.node), node.role()));
+                if let Some(epoch) = row.epoch {
+                    ui.strong(format!(
+                        "{} · {} · Epoch {epoch}",
+                        h.name(row.node),
+                        node.role()
+                    ));
+                } else {
+                    ui.strong(format!("{} · {}", h.name(row.node), node.role()));
+                }
                 if !row.detail.is_empty() {
                     ui.label(&row.detail);
                 } else {
@@ -600,20 +673,42 @@ impl View {
             );
             let x = r.left() + 49.;
             let room = r.right() - x;
+            let epoch_tag = row.epoch.map(|e| epoch_galley(ui, e));
+            let tag_width = epoch_tag.as_ref().map_or(0., |g| g.size().x + 8.);
+            let tag_reserve = if epoch_tag.is_some() {
+                tag_width + 6.
+            } else {
+                0.
+            };
             if lean {
-                text_line(
+                let name_width = text_line(
                     ui,
                     pos2(x, mid - 23.),
-                    room,
+                    (room - tag_reserve).max(20.),
                     RichText::new(h.name(row.node)).size(15.).strong(),
                     p.text,
                 );
+                if let Some(galley) = epoch_tag {
+                    let tag_x = x + name_width + 6.;
+                    if tag_x + tag_width <= r.right() {
+                        paint_tag(&draw, pos2(tag_x, mid - 14.), galley, node_ink);
+                    }
+                }
+                let mut state_x = x;
+                if row.live_worker {
+                    draw.circle_filled(pos2(state_x + 4., mid + 2.5), 3.5, p.ink(TEAL));
+                    state_x += 11.;
+                }
                 text_line(
                     ui,
-                    pos2(x, mid - 5.),
-                    room,
+                    pos2(state_x, mid - 5.),
+                    (r.right() - state_x).max(1.),
                     RichText::new(&row.state).size(12.),
-                    node.color(ui),
+                    if row.live_worker {
+                        p.ink(TEAL)
+                    } else {
+                        node_ink
+                    },
                 );
                 let detail = if self.activity.is_some() {
                     &row.note
@@ -629,34 +724,47 @@ impl View {
                         p.muted,
                     );
                 }
-                draw.vline(x1, mid - 11. ..=mid + 11., Stroke::new(2., node.color(ui)));
+                draw.vline(x1, mid - 11. ..=mid + 11., Stroke::new(2.0_f32, node_ink));
                 continue;
             }
+            let name_budget = if row.note.is_empty() {
+                (room - tag_reserve).max(20.)
+            } else {
+                (room * 0.56 - tag_reserve).max(20.)
+            };
             let name_width = text_line(
                 ui,
                 pos2(x, mid - 27.),
-                if row.note.is_empty() {
-                    room
-                } else {
-                    room * 0.56
-                },
+                name_budget,
                 RichText::new(h.name(row.node)).size(16.).strong(),
                 p.text,
             );
-            let state = if row.note.is_empty() {
+            let mut after_name = x + name_width;
+            if let Some(galley) = epoch_tag {
+                let tag_x = after_name + 6.;
+                if tag_x + tag_width <= r.right() {
+                    let tag_rect = paint_tag(&draw, pos2(tag_x, mid - 17.), galley, node_ink);
+                    after_name = tag_rect.right();
+                }
+            }
+            let mut state = if row.note.is_empty() {
                 pos2(x, mid - 5.)
             } else {
-                pos2(x + name_width + 9., mid - 24.)
+                pos2(after_name + 9., mid - 24.)
             };
+            if row.live_worker && r.right() - state.x >= 12. {
+                draw.circle_filled(pos2(state.x + 4., state.y + 7.5), 3.5, p.ink(TEAL));
+                state.x += 11.;
+            }
             text_line(
                 ui,
                 state,
-                r.right() - state.x,
+                (r.right() - state.x).max(1.),
                 RichText::new(&row.state).size(12.),
                 if row.live_worker {
                     p.ink(TEAL)
                 } else {
-                    node.color(ui)
+                    node_ink
                 },
             );
             text_line(
@@ -673,7 +781,7 @@ impl View {
                 RichText::new(short_text(&row.work, 140)).size(12.),
                 p.muted,
             );
-            draw.vline(x1, mid - 11. ..=mid + 11., Stroke::new(2., node.color(ui)));
+            draw.vline(x1, mid - 11. ..=mid + 11., Stroke::new(2.0_f32, node_ink));
         }
         for (i, &node) in targets.iter().enumerate() {
             let identity = &h.nodes[node];
@@ -736,6 +844,11 @@ impl View {
                 r.right() - x,
                 RichText::new(summary).size(12.),
                 p.muted,
+            );
+            draw.vline(
+                x2,
+                mid - 11. ..=mid + 11.,
+                Stroke::new(2.0_f32, identity.color(ui)),
             );
         }
         picked
@@ -836,6 +949,35 @@ pub(super) fn text_line(ui: &Ui, pos: Pos2, width: f32, text: RichText, ink: Col
     let width = galley.size().x;
     ui.painter().galley(pos, galley, ink);
     width
+}
+
+fn epoch_galley(ui: &Ui, epoch: u64) -> Arc<egui::Galley> {
+    egui::WidgetText::from(RichText::new(format!("E{epoch}")).monospace().size(10.5))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        )
+}
+
+fn paint_tag(
+    painter: &egui::Painter,
+    left_center: Pos2,
+    galley: Arc<egui::Galley>,
+    color: Color32,
+) -> Rect {
+    let size = vec2(galley.size().x + 8., galley.size().y + 2.);
+    let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - size.y * 0.5), size);
+    painter.rect(
+        rect,
+        4,
+        color.gamma_multiply(0.10),
+        Stroke::new(0.75_f32, color.gamma_multiply(0.30)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    rect
 }
 
 pub(super) fn mark(ui: &Ui, rect: Rect, history: &History<'_>, index: usize) {

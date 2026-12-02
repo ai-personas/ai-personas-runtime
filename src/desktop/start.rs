@@ -69,8 +69,90 @@ fn base_directory(variable: &str, fallback: &str) -> PathBuf {
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    let p = theme::palette(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let title = ui.label(RichText::new(label).size(13.0).strong().color(p.text));
+        ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
+            .labelled_by(title.id);
+    });
+}
+
+fn path_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    button_label: &str,
+    folder: bool,
+) {
+    let p = theme::palette(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let title = ui.label(RichText::new(label).size(13.0).strong().color(p.text));
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(button_label).clicked() {
+                let picker = rfd::FileDialog::new().set_title(label);
+                if let Some(path) = if folder {
+                    picker.pick_folder()
+                } else {
+                    picker.pick_file()
+                } {
+                    *value = path.display().to_string();
+                }
+            }
+            let width = ui.available_width().max(1.0);
+            let size = egui::vec2(width, ui.spacing().interact_size.y);
+            ui.add_sized(size, egui::TextEdit::singleline(value).hint_text(hint))
+                .labelled_by(title.id);
+        });
+    });
+}
+
+fn onboarding_card(
+    ui: &mut egui::Ui,
+    step: &str,
+    title: &str,
+    subtitle: &str,
+    badge: Option<(&str, Color32)>,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let p = theme::palette(ui);
+    let accent_ink = p.ink(p.accent);
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(20, 18))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(design::caption(step, accent_ink));
+                if let Some((badge_text, badge_color)) = badge {
+                    design::action_at_right(ui, |ui| {
+                        theme::badge(ui, badge_text, badge_color);
+                    });
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(design::display(title, 28.0).color(p.text));
+            if !subtitle.is_empty() {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).size(13.5).color(p.muted)).wrap(),
+                );
+            }
+            ui.add_space(10.0);
+            let rule = ui.available_rect_before_wrap();
+            ui.painter().hline(
+                rule.x_range(),
+                rule.top(),
+                egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7)),
+            );
+            ui.add_space(12.0);
+            contents(ui);
+        });
 }
 
 fn recent_directory() -> PathBuf {
@@ -388,77 +470,187 @@ impl App {
     }
 
     fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.available_width() >= 850. {
+        if ui.available_width() >= 860.0 {
             let gap = ui.spacing().item_spacing.x;
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 22.;
+                ui.spacing_mut().item_spacing.x = 22.0;
                 ui.columns(2, |columns| {
                     columns[0].spacing_mut().item_spacing.x = gap;
                     columns[1].spacing_mut().item_spacing.x = gap;
                     self.setup_people(&mut columns[0]);
-                    let p = theme::palette(&columns[1]);
-                    egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(egui::Stroke::new(1., p.border))
-                        .corner_radius(10)
-                        .inner_margin(18)
-                        .show(&mut columns[1], |ui| {
-                            ui.set_min_width(ui.available_width());
-                            self.setup_connection(ui, ctx);
-                        });
+                    self.setup_connection(&mut columns[1], ctx);
+                    columns[1].add_space(16.0);
+                    self.setup_workspace(&mut columns[1], ctx);
                 });
             });
         } else {
             self.setup_people(ui);
-            ui.add_space(16.);
+            ui.add_space(16.0);
             self.setup_connection(ui, ctx);
+            ui.add_space(16.0);
+            self.setup_workspace(ui, ctx);
         }
     }
 
     fn setup_people(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
-        design::section_heading(
-            ui,
-            "Starting ensemble",
-            &format!(
-                "{} {}",
-                self.personas.len(),
-                if self.personas.len() == 1 {
-                    "persona"
-                } else {
-                    "personas"
-                }
-            ),
+        let count_badge = format!(
+            "{} {}",
+            self.personas.len(),
+            if self.personas.len() == 1 {
+                "persona"
+            } else {
+                "personas"
+            }
         );
+        let badge_color = if self.personas.is_empty() {
+            theme::ACCENT
+        } else {
+            p.accent
+        };
+        onboarding_card(
+            ui,
+            "01 · Ensemble",
+            "Starting ensemble",
+            "Name the author credit and seed the initial personas for this workspace.",
+            Some((count_badge.as_str(), badge_color)),
+            |ui| self.setup_people_body(ui),
+        );
+    }
+
+    fn setup_people_body(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         field(ui, "Your name on these profiles", &mut self.operator);
-        ui.add_space(6.);
+        if self.operator.trim().is_empty() {
+            ui.label(
+                RichText::new("Required to attribute starting profiles.")
+                    .size(12.0)
+                    .color(p.ink(theme::ACCENT)),
+            );
+        } else {
+            ui.label(
+                RichText::new("Recorded as the author of each starting profile.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
+        ui.add_space(10.0);
         let mut remove = None;
         for (i, persona) in self.personas.iter_mut().enumerate() {
             let color = neural::persona_color(&format!("persona-{}", i + 1));
+            let ink = p.ink(color);
             ui.push_id(i, |ui| {
-                egui::Frame::new().fill(p.panel.lerp_to_gamma(color,0.07)).stroke(egui::Stroke::new(1.,p.border))
-                    .corner_radius(9).inner_margin(14).show(ui, |ui| {
+                let card = egui::Frame::new()
+                    .fill(p.panel.lerp_to_gamma(color, if dark { 0.085 } else { 0.055 }))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        p.border.lerp_to_gamma(color, if dark { 0.34 } else { 0.28 }),
+                    ))
+                    .corner_radius(9)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 14,
+                        top: 13,
+                        bottom: 13,
+                    })
+                    .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(52.),egui::Sense::hover());
-                            design::persona_mark(ui,mark,&persona.name,color);
+                            let (mark, _) = ui
+                                .allocate_exact_size(egui::Vec2::splat(52.0), egui::Sense::hover());
+                            design::persona_mark(ui, mark, &persona.name, color);
+                            ui.add_space(4.0);
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                field(ui,"Persona name",&mut persona.name);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("PERSONA {}", i + 1))
+                                            .monospace()
+                                            .size(11.0)
+                                            .strong()
+                                            .color(ink),
+                                    );
+                                    design::action_at_right(ui, |ui| {
+                                        if ui.small_button("Remove").clicked() {
+                                            remove = Some(i);
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                                field(ui, "Persona name", &mut persona.name);
                             });
                         });
-                        ui.add_space(7.);
-                        ui.label("Starting character");
-                        ui.add(egui::TextEdit::multiline(&mut persona.profile).desired_rows(4).desired_width(f32::INFINITY)
-                            .hint_text("Describe their traits, voice and tendencies, including OCEAN or VAD if useful."));
-                        if ui.small_button("Remove persona").clicked() { remove = Some(i); }
+                        ui.add_space(8.0);
+                        let char_label = ui
+                            .horizontal(|ui| {
+                                let label = ui.label(
+                                    RichText::new("Starting character")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                design::action_at_right(ui, |ui| {
+                                    let trimmed_len = persona.profile.trim().chars().count();
+                                    if trimmed_len == 0 {
+                                        ui.label(
+                                            RichText::new("Required")
+                                                .size(11.5)
+                                                .color(p.ink(theme::ACCENT)),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!("{trimmed_len} chars"))
+                                                .size(11.5)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+                                label
+                            })
+                            .inner;
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut persona.profile)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    "Describe their traits, voice and tendencies, including OCEAN or VAD if useful.",
+                                ),
+                        )
+                        .labelled_by(char_label.id);
                     });
+                let rect = card.response.rect;
+                if rect.height() > 22.0 {
+                    let bar = egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.left() + 1.0, rect.top() + 9.0),
+                        egui::Pos2::new(rect.left() + 4.0, rect.bottom() - 9.0),
+                    );
+                    ui.painter().rect_filled(bar, 2, ink);
+                }
             });
+            ui.add_space(8.0);
         }
         if let Some(i) = remove {
             self.personas.remove(i);
         }
-        if ui.button("Add persona").clicked() {
+        if self.personas.is_empty() {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Add at least one persona to initialize this workspace.")
+                            .size(13.0)
+                            .color(p.ink(theme::ACCENT)),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+        if ui.button("+  Add persona").clicked() {
             self.personas.push(PersonaDraft {
                 name: format!("Persona {}", self.personas.len() + 1),
                 profile: String::new(),
@@ -467,30 +659,125 @@ impl App {
     }
 
     fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        design::section_heading(ui, "Model connection", "");
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.provider_route, 0, "Codex account");
-            ui.selectable_value(&mut self.provider_route, 1, "OpenAI API key");
-            ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
-        });
-        if self.provider_route == 1 {
-            field(ui, "Private key file", &mut self.platform_key);
-            if ui.button("Choose key file…").clicked() {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    self.platform_key = path.display().to_string();
-                }
+        let route_ready = match self.provider_route {
+            1 => {
+                !self.platform_key.trim().is_empty()
+                    && !self.model.trim().is_empty()
+                    && !self.effort.trim().is_empty()
             }
-            ui.weak("Use a private text file containing your key or an existing Studio credential file.");
-            field(ui, "Model", &mut self.model);
-            field(ui, "Reasoning effort", &mut self.effort);
-        } else if self.provider_route == 2 {
-            field(ui, "Provider configuration file", &mut self.provider_file);
-            ui.label("Uses that file's model, reasoning and credential references from this process's environment.");
+            2 => !self.provider_file.trim().is_empty(),
+            _ => {
+                !self.model.trim().is_empty()
+                    && !self.effort.trim().is_empty()
+                    && !self.codex.executable.trim().is_empty()
+            }
+        };
+        let badge = if self.provider_route == 0 && self.account["connected"] == true && route_ready {
+            ("Connected", theme::GREEN)
+        } else if route_ready {
+            ("Configured", theme::GREEN)
+        } else if self.provider_route == 0 && self.account["connected"] == true {
+            ("Choose model", theme::ACCENT)
         } else {
-            ui.label(
-                "Use your Codex account connection. Persona reasoning calls the provider directly.",
+            ("Setup needed", theme::ACCENT)
+        };
+        onboarding_card(
+            ui,
+            "02 · Connection",
+            "Model connection",
+            "Select how personas authenticate and reach a reasoning model.",
+            Some(badge),
+            |ui| self.setup_connection_body(ui, ctx),
+        );
+    }
+
+    fn setup_connection_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.provider_route, 0, "Codex account");
+                    ui.selectable_value(&mut self.provider_route, 1, "OpenAI API key");
+                    ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
+                });
+            });
+        ui.add_space(10.0);
+        if self.provider_route == 1 {
+            path_field(
+                ui,
+                "Private key file",
+                &mut self.platform_key,
+                "Path to private key or credential file",
+                "Choose key file…",
+                false,
             );
-            ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Use a private text file containing your key or an existing Studio credential file.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            if ui.available_width() >= 340.0 {
+                let gap = ui.spacing().item_spacing.x;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.columns(2, |cols| {
+                        cols[0].spacing_mut().item_spacing.x = gap;
+                        cols[1].spacing_mut().item_spacing.x = gap;
+                        field(&mut cols[0], "Model", &mut self.model);
+                        field(&mut cols[1], "Reasoning effort", &mut self.effort);
+                    });
+                });
+            } else {
+                field(ui, "Model", &mut self.model);
+                ui.add_space(6.0);
+                field(ui, "Reasoning effort", &mut self.effort);
+            }
+        } else if self.provider_route == 2 {
+            path_field(
+                ui,
+                "Provider configuration file",
+                &mut self.provider_file,
+                "Path to provider configuration file",
+                "Choose file…",
+                false,
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Uses that file's model, reasoning and credential references from this process's environment.",
+                    )
+                    .size(12.5)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Use your Codex account connection. Persona reasoning calls the provider directly.",
+                    )
+                    .size(13.0)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Check account").clicked() {
                     self.account_action(ctx, None);
                 }
@@ -505,95 +792,323 @@ impl App {
                 }
             });
             if !self.account.is_null() {
-                if self.account["connected"] == true {
-                    ui.label(format!(
-                        "Connected: {} {}",
-                        self.account["email"].as_str().unwrap_or("Codex account"),
-                        self.account["plan"].as_str().unwrap_or("")
-                    ));
+                ui.add_space(8.0);
+                let connected = self.account["connected"] == true;
+                let tint = if connected {
+                    theme::GREEN
                 } else {
-                    ui.label("Sign in with a ChatGPT account to use this connection.");
-                }
-            }
-            if let Some(models) = self.models["models"].as_array() {
-                egui::ComboBox::from_id_salt("new-model")
-                    .selected_text(if self.model.is_empty() {
-                        "Choose a model"
-                    } else {
-                        &self.model
-                    })
-                    .show_ui(ui, |ui| {
-                        for choice in models {
-                            if let Some(slug) = choice["slug"].as_str() {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.model,
-                                        slug.into(),
-                                        choice["display_name"].as_str().unwrap_or(slug),
-                                    )
-                                    .changed()
+                    theme::ACCENT
+                };
+                let tint_ink = p.ink(tint);
+                egui::Frame::new()
+                    .fill(p.panel.lerp_to_gamma(tint, if dark { 0.14 } else { 0.09 }))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if dark {
+                            tint.gamma_multiply(0.42)
+                        } else {
+                            tint_ink.gamma_multiply(0.28)
+                        },
+                    ))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if connected {
+                            ui.horizontal_wrapped(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(8.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot.center(), 4.0, tint_ink);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Connected: {}",
+                                        self.account["email"]
+                                            .as_str()
+                                            .unwrap_or("Codex account")
+                                    ))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.text),
+                                );
+                                if let Some(plan) = self.account["plan"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
                                 {
-                                    self.effort =
-                                        choice["default_effort"].as_str().unwrap_or("").into();
+                                    theme::badge(ui, plan, theme::GREEN);
                                 }
-                            }
+                            });
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Sign in with a ChatGPT account to use this connection.",
+                                    )
+                                    .size(13.0)
+                                    .color(tint_ink),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
-                if let Some(choice) = models.iter().find(|m| m["slug"] == self.model) {
-                    egui::ComboBox::from_id_salt("new-effort")
-                        .selected_text(&self.effort)
-                        .show_ui(ui, |ui| {
-                            for effort in choice["efforts"].as_array().into_iter().flatten() {
-                                if let Some(label) = effort["label"].as_str() {
-                                    ui.selectable_value(&mut self.effort, label.into(), label);
-                                }
-                            }
-                        });
-                }
             }
+            if let Some(models) = self.models["models"].as_array() {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Model").size(12.5).strong().color(p.text));
+                        egui::ComboBox::from_id_salt("new-model")
+                            .selected_text(if self.model.is_empty() {
+                                "Choose a model"
+                            } else {
+                                &self.model
+                            })
+                            .show_ui(ui, |ui| {
+                                for choice in models {
+                                    if let Some(slug) = choice["slug"].as_str() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.model,
+                                                slug.into(),
+                                                choice["display_name"].as_str().unwrap_or(slug),
+                                            )
+                                            .changed()
+                                        {
+                                            self.effort = choice["default_effort"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .into();
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(choice) = models.iter().find(|m| m["slug"] == self.model) {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Reasoning effort")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            egui::ComboBox::from_id_salt("new-effort")
+                                .selected_text(if self.effort.is_empty() {
+                                    "Choose effort"
+                                } else {
+                                    &self.effort
+                                })
+                                .show_ui(ui, |ui| {
+                                    for effort in choice["efforts"].as_array().into_iter().flatten()
+                                    {
+                                        if let Some(label) = effort["label"].as_str() {
+                                            ui.selectable_value(
+                                                &mut self.effort,
+                                                label.into(),
+                                                label,
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                });
+            }
+            if !self.model.is_empty() {
+                ui.add_space(8.0);
+                let effort_label = if self.effort.trim().is_empty() {
+                    "effort unset"
+                } else {
+                    self.effort.trim()
+                };
+                egui::Frame::new()
+                    .fill(p.header)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("ACTIVE MODEL")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.ink(p.accent)),
+                            );
+                            ui.label(
+                                RichText::new(format!("{}  ·  {} reasoning", self.model, effort_label))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                        });
+                    });
+            }
+            ui.add_space(6.0);
             ui.collapsing("Connection and manual model settings", |ui| {
+                ui.add_space(4.0);
                 field(ui, "Codex executable", &mut self.codex.executable);
+                ui.add_space(4.0);
                 field(ui, "Account home", &mut self.codex.host_home);
+                ui.add_space(4.0);
                 field(ui, "Codex home", &mut self.codex.codex_home);
+                ui.add_space(4.0);
                 field(ui, "Model", &mut self.model);
+                ui.add_space(4.0);
                 field(ui, "Reasoning effort", &mut self.effort);
             });
-            if !self.model.is_empty() {
-                ui.label(format!("{} · {} reasoning", self.model, self.effort));
-            }
         }
-        ui.add_space(12.0);
-        ui.heading("Workspace");
-        field(ui, "Working folder", &mut self.working_directory);
-        ui.label("Choose the folder containing the files this group can import. Deliveries can be exported from the studio.");
-        ui.collapsing("Saved progress location", |ui| {
-            field(ui, "New saved-progress folder", &mut self.state_root);
-        });
-        ui.label(
-            "Creating a workspace makes no reasoning calls. Add a task and start work when ready.",
-        );
-        let valid = !self.operator.trim().is_empty() && !self.personas.is_empty()
-            && self
+    }
+
+    fn setup_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        let mut missing: Vec<&'static str> = Vec::new();
+        if self.operator.trim().is_empty() {
+            missing.push("your author name");
+        }
+        if self.personas.is_empty() {
+            missing.push("at least one persona");
+        } else {
+            if self.personas.iter().any(|persona| persona.name.trim().is_empty()) {
+                missing.push("every persona's name");
+            }
+            if self
                 .personas
                 .iter()
-                .all(|p| !p.name.trim().is_empty() && !p.profile.trim().is_empty())
-            && !self.state_root.trim().is_empty()
-            && !self.working_directory.trim().is_empty()
-            && if self.provider_route == 1 {
-                !self.platform_key.trim().is_empty()
-                    && !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
-            } else if self.provider_route == 2 {
-                !self.provider_file.trim().is_empty()
-            } else {
-                !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
-                    && !self.codex.executable.trim().is_empty()
-            };
-        if ui
-            .add_enabled(valid, theme::primary("Create workspace"))
-            .clicked()
-        {
+                .any(|persona| persona.profile.trim().is_empty())
+            {
+                missing.push("every persona's starting character");
+            }
+        }
+        match self.provider_route {
+            1 => {
+                if self.platform_key.trim().is_empty() {
+                    missing.push("private key file");
+                }
+                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
+                    missing.push("model and reasoning effort");
+                }
+            }
+            2 => {
+                if self.provider_file.trim().is_empty() {
+                    missing.push("provider configuration file");
+                }
+            }
+            _ => {
+                if self.codex.executable.trim().is_empty() {
+                    missing.push("Codex executable");
+                }
+                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
+                    missing.push("model and reasoning effort");
+                }
+            }
+        }
+        if self.working_directory.trim().is_empty() {
+            missing.push("working folder");
+        }
+        if self.state_root.trim().is_empty() {
+            missing.push("saved-progress folder");
+        }
+        let badge = if missing.is_empty() {
+            ("Ready to create", theme::GREEN)
+        } else {
+            ("Incomplete", p.muted)
+        };
+        onboarding_card(
+            ui,
+            "03 · Workspace",
+            "Workspace locations",
+            "Choose the project folder and where saved workspace state is stored.",
+            Some(badge),
+            |ui| self.setup_workspace_body(ui, ctx, &missing),
+        );
+    }
+
+    fn setup_workspace_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        missing: &[&'static str],
+    ) {
+        let p = theme::palette(ui);
+        path_field(
+            ui,
+            "Working folder",
+            &mut self.working_directory,
+            "Folder containing project files",
+            "Browse…",
+            true,
+        );
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Choose the folder containing the files this group can import. Deliveries can be exported from the studio.",
+                )
+                .size(12.5)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        ui.collapsing("Saved progress location", |ui| {
+            ui.add_space(4.0);
+            path_field(
+                ui,
+                "New saved-progress folder",
+                &mut self.state_root,
+                "Empty folder for saved workspace state",
+                "Browse…",
+                true,
+            );
+        });
+        ui.add_space(12.0);
+        let rule = ui.available_rect_before_wrap();
+        ui.painter().hline(
+            rule.x_range(),
+            rule.top(),
+            egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7)),
+        );
+        ui.add_space(12.0);
+        let valid = missing.is_empty();
+        if !valid {
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Still needed: {}.", missing.join(", ")))
+                                .size(12.5)
+                                .color(p.ink(theme::ACCENT)),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(10.0);
+        }
+        let mut create_clicked = false;
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(16.0, 8.0);
+            create_clicked = ui
+                .add_enabled(valid, theme::primary("Create workspace"))
+                .clicked();
+        });
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Creating a workspace makes no reasoning calls. Add a task and start work when ready.",
+                )
+                .size(12.5)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        if create_clicked {
             self.create(ctx);
         }
     }
@@ -629,7 +1144,7 @@ impl eframe::App for App {
                 self.library_read=Some(read_library(ctx));
                 self.create_mode=false;
                 self.error=None;
-                theme::apply(ctx,self.library_dark,1.);
+                theme::apply(ctx, self.library_dark, 1.0);
             }
             return;
         }
@@ -639,32 +1154,77 @@ impl eframe::App for App {
 
 impl App {
     fn connection_status(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         if let Some(error) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            let err_hue = Color32::from_rgb(237, 133, 130);
+            let err_ink = p.ink(err_hue);
+            egui::Frame::new()
+                .fill(p.panel.lerp_to_gamma(err_hue, if dark { 0.14 } else { 0.09 }))
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if dark {
+                        err_hue.gamma_multiply(0.45)
+                    } else {
+                        err_ink.gamma_multiply(0.30)
+                    },
+                ))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error.as_str()).size(13.5).color(err_ink),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(8.0);
         }
-        if self.busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Working…");
-                if self.cancellable && ui.button("Cancel connection").clicked() {
-                    self.cancellation.cancel();
-                }
-            });
-        }
-        if let Some(url) = ["url", "auth_url", "verification_url"]
+        let login_url = ["url", "auth_url", "verification_url"]
             .into_iter()
             .find_map(|key| self.login_event[key].as_str())
-        {
-            if url.starts_with("https://") {
-                ui.hyperlink_to("Open sign-in", url);
-            }
-        }
-        if let Some(code) = self.login_event["user_code"]
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned);
+        let login_code = self.login_event["user_code"]
             .as_str()
             .or(self.login_event["code"].as_str())
-        {
-            ui.monospace(code);
+            .map(str::to_owned);
+        if self.busy || login_url.is_some() || login_code.is_some() {
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if self.busy {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Working…").strong().color(p.text));
+                            if self.cancellable && ui.button("Cancel connection").clicked() {
+                                self.cancellation.cancel();
+                            }
+                        });
+                    }
+                    if let Some(url) = &login_url {
+                        ui.hyperlink_to("Open sign-in", url.as_str());
+                    }
+                    if let Some(code) = &login_code {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Code:").size(13.0).color(p.muted));
+                            ui.label(
+                                RichText::new(code.as_str())
+                                    .monospace()
+                                    .strong()
+                                    .size(14.0)
+                                    .color(p.ink(p.accent)),
+                            );
+                        });
+                    }
+                });
+            ui.add_space(8.0);
         }
     }
-
 }

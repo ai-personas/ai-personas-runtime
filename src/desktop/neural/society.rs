@@ -59,6 +59,7 @@ enum RecordKind {
 enum Source {
     Activity(String),
     Profile(String),
+    Character(String),
     File(String),
     Package(String),
 }
@@ -67,6 +68,7 @@ enum Action {
     Event(usize),
     Activity(String),
     Profile(String),
+    Character(String),
     File(String),
     Package(String),
 }
@@ -102,6 +104,21 @@ impl App {
                 self.show_person(&person);
                 self.home.society.return_to = Some(Source::Profile(person));
             }
+            Some(Action::Character(person)) => {
+                self.persona = person.clone();
+                if let Some(work) = self.home.society.view.activity.as_deref() {
+                    if self
+                        .home_index
+                        .activity(work)
+                        .is_some_and(|a| a.members.contains(&self.persona))
+                    {
+                        self.work = work.to_owned();
+                    }
+                }
+                self.layout.editor = Editor::Character;
+                self.align_profile_activity();
+                self.home.society.return_to = Some(Source::Character(person));
+            }
             Some(Action::File(reference)) => {
                 self.open_resource(ui.ctx(), reference.clone());
                 self.home.society.return_to = Some(Source::File(reference));
@@ -125,6 +142,9 @@ impl App {
             }
             Some(Source::Profile(person)) => {
                 self.layout.editor == Editor::People && self.persona == *person
+            }
+            Some(Source::Character(person)) => {
+                self.layout.editor == Editor::Character && self.persona == *person
             }
             Some(Source::File(reference)) => {
                 self.layout.editor == Editor::Artifacts && self.selected_reference == *reference
@@ -315,6 +335,9 @@ impl View {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.reading, false, "Exchange map");
                 ui.selectable_value(&mut self.reading, true, "Read record");
+                if self.held.is_some() && self.reading {
+                    theme::badge(ui, "Historical snapshot", theme::ACCENT);
+                }
             });
             ui.add_space(4.);
             if self.reading {
@@ -350,11 +373,11 @@ impl View {
                     count.push_str(&format!(" · {}", counted(activities as u64, "activity", "activities")));
                 }
                 ui.small(count);
-                if self.held.is_none() {
-                    if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } = &app.runner_observation {
-                        let active = workers.values().filter(|work| self.activity.as_ref().is_none_or(|id| id == *work)).count();
-                        if active > 0 { ui.label(RichText::new(format!("{active} working now")).small().color(p.ink(TEAL))); }
-                    }
+                if self.held.is_some() {
+                    theme::badge(ui, "Historical snapshot", theme::ACCENT);
+                } else if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } = &app.runner_observation {
+                    let active = workers.values().filter(|work| self.activity.as_ref().is_none_or(|id| id == *work)).count();
+                    if active > 0 { ui.label(RichText::new(format!("{active} working now")).small().color(p.ink(TEAL))); }
                 }
             });
             if let Some(a) = members {
@@ -383,6 +406,6 @@ fn surface(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(p.panel)
         .corner_radius(8)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(12)
 }

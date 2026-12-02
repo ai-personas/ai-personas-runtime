@@ -1095,43 +1095,21 @@ impl App {
                     .take(6)
                     .cloned()
                     .collect();
-                let column_gap = ui.spacing().item_spacing.x;
-                ui.spacing_mut().item_spacing.x = 18.;
-                ui.columns(2, |cols| {
-                    section(&mut cols[0], "Recent conversations", "");
-                    for message in &messages {
-                        card(&cols[0]).show(&mut cols[0], |ui| {
-                            self.message_heading(ui, message);
-                            ui.add_space(6.);
-                            let text = s(&message["body"], "text");
-                            ui.add(egui::Label::new(document::excerpt(text, 230)).wrap());
-                            if let Some(reference) = self.message_editions(ui, text) {
-                                self.open_message_edition(ui.ctx(), reference);
-                            }
-                            if ui.small_button("Open conversation →").clicked() {
-                                self.layout.editor = Editor::Conversations;
-                                self.conversation_persona = s(message, "actor").into();
-                                self.conversation_page = 0;
-                            }
-                        });
-                        cols[0].add_space(8.);
-                    }
-                    if messages.is_empty() {
-                        cols[0]
-                            .weak("Messages will appear as personas exchange ideas and results.");
-                    }
-                    section(&mut cols[1], "Created here", "Recent files");
-                    if assets.is_empty(){cols[1].weak("Files created in this activity will appear here.");}
-                    for asset in &assets {
-                        self.artifact_row(&mut cols[1], asset, false);
-                        cols[1].add_space(5.);
-                    }
-                    if cols[1].button("Browse all artifacts →").clicked() {
-                        self.layout.editor = Editor::Artifacts;
-                        self.artifact_mode = ArtifactView::Retained;
-                    }
-                });
-                ui.spacing_mut().item_spacing.x = column_gap;
+                if ui.available_width() >= 680.0_f32 {
+                    let column_gap = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 18.0_f32;
+                    ui.columns(2, |cols| {
+                        cols[0].spacing_mut().item_spacing.x = column_gap;
+                        cols[1].spacing_mut().item_spacing.x = column_gap;
+                        self.studio_recent_conversations(&mut cols[0], &messages);
+                        self.studio_created_here(&mut cols[1], &assets);
+                    });
+                    ui.spacing_mut().item_spacing.x = column_gap;
+                } else {
+                    self.studio_recent_conversations(ui, &messages);
+                    ui.add_space(14.0_f32);
+                    self.studio_created_here(ui, &assets);
+                }
                 ui.add_space(16.);
                 section(ui, "Intended outcomes", "Authored by the personas");
                 let outcomes:Vec<_>=self.records("outcomes").iter().filter(|o|o["body"]["work"]==self.work).cloned().collect();
@@ -1174,6 +1152,43 @@ impl App {
                     }
                 }
             });
+    }
+    fn studio_recent_conversations(&mut self, ui: &mut Ui, messages: &[Value]) {
+        section(ui, "Recent conversations", "");
+        for message in messages {
+            card(ui).show(ui, |ui| {
+                self.message_heading(ui, message);
+                ui.add_space(6.);
+                let text = s(&message["body"], "text");
+                ui.add(egui::Label::new(document::excerpt(text, 230)).wrap());
+                if let Some(reference) = self.message_editions(ui, text) {
+                    self.open_message_edition(ui.ctx(), reference);
+                }
+                if ui.small_button("Open conversation →").clicked() {
+                    self.layout.editor = Editor::Conversations;
+                    self.conversation_persona = s(message, "actor").into();
+                    self.conversation_page = 0;
+                }
+            });
+            ui.add_space(8.);
+        }
+        if messages.is_empty() {
+            ui.weak("Messages will appear as personas exchange ideas and results.");
+        }
+    }
+    fn studio_created_here(&mut self, ui: &mut Ui, assets: &[Value]) {
+        section(ui, "Created here", "Recent files");
+        if assets.is_empty() {
+            ui.weak("Files created in this activity will appear here.");
+        }
+        for asset in assets {
+            self.artifact_row(ui, asset, false);
+            ui.add_space(5.);
+        }
+        if ui.button("Browse all artifacts →").clicked() {
+            self.layout.editor = Editor::Artifacts;
+            self.artifact_mode = ArtifactView::Retained;
+        }
     }
     fn collaboration_map(&mut self, ui: &mut Ui) {
         let people: Vec<Value> = self.records("personas").iter()
@@ -1618,23 +1633,66 @@ impl App {
                                     .filter_map(|v| v.as_str().map(String::from)),
                             );
                             if !refs.is_empty() {
+                                let p = theme::palette(ui);
                                 ui.add_space(7.);
                                 ui.horizontal_wrapped(|ui| {
                                     for reference in refs {
-                                        let name = self
+                                        let asset_path = self
                                             .snapshot
                                             .assets
                                             .iter()
                                             .find(|a| a["reference"] == reference)
-                                            .map(|a| {
-                                                s(&a["body"], "path")
-                                                    .rsplit('/')
+                                            .map(|a| s(&a["body"], "path").to_owned());
+                                        let name = asset_path
+                                            .as_deref()
+                                            .map(|path| {
+                                                path.rsplit('/')
                                                     .next()
                                                     .unwrap_or("Resource")
                                                     .to_owned()
                                             })
                                             .unwrap_or_else(|| excerpt(&reference, 35));
-                                        if ui.small_button(name).on_hover_text(&reference).clicked()
+                                        let (tag, col) = ecosystem::format_pill(&name);
+                                        let ink = p.ink(col);
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            tag,
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::monospace(10.5_f32),
+                                                ink,
+                                            ),
+                                        );
+                                        job.append(
+                                            " · ",
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(11.5_f32),
+                                                p.muted,
+                                            ),
+                                        );
+                                        job.append(
+                                            &name,
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(12.0_f32),
+                                                p.text,
+                                            ),
+                                        );
+                                        let hover = match asset_path {
+                                            Some(path) => format!("{path}\n{reference}"),
+                                            None => reference.clone(),
+                                        };
+                                        let chip = egui::Button::new(job)
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.8_f32, ink.gamma_multiply(0.45)))
+                                            .corner_radius(5)
+                                            .small();
+                                        if ui
+                                            .add(chip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(hover)
+                                            .clicked()
                                         {
                                             self.open_resource(ui.ctx(), reference);
                                         }
@@ -1643,12 +1701,13 @@ impl App {
                             }
                         });
                         let rect = frame.response.rect.shrink(1.);
+                        let accent_ink = theme::palette(ui).ink(accent_color);
                         ui.painter().line_segment(
                             [
                                 rect.left_top() + egui::vec2(1., 7.),
                                 rect.left_bottom() + egui::vec2(1., -7.),
                             ],
-                            Stroke::new(3., accent_color),
+                            Stroke::new(3.0_f32, accent_ink),
                         );
                     });
                     ui.add_space(12.);
@@ -1679,13 +1738,15 @@ impl App {
             .to_string_lossy()
             .to_uppercase();
         let (pill_tag, pill_color) = ecosystem::format_pill(path);
+        let palette = theme::palette(ui);
+        let pill_ink = palette.ink(pill_color);
         let show_work = compact && self.home_index.activities.len() > 1 && self.asset_work.is_empty();
         let selected = asset["reference"] == self.selected_reference;
         let response = egui::Frame::new()
             .fill(if selected {
-                theme::palette(ui).selection.gamma_multiply(0.7)
+                palette.selection.gamma_multiply(0.7)
             } else {
-                theme::palette(ui).header
+                palette.header
             })
             .inner_margin(if compact { COMPACT_ARTIFACT_PADDING } else { 10 })
             .corner_radius(4)
@@ -1693,7 +1754,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_height(line_height);
-                    theme::glyph(ui, Icon::Files, pill_color);
+                    theme::glyph(ui, Icon::Files, pill_ink);
                     ui.add(egui::Label::new(RichText::new(filename).strong()).truncate());
                 });
                 if compact && (!self.asset_filter.trim().is_empty() || show_work) {
@@ -1728,7 +1789,7 @@ impl App {
                             })
                             .size(10.)
                             .strong()
-                            .color(pill_color),
+                            .color(pill_ink),
                         )
                         .truncate(),
                     );
@@ -1860,11 +1921,7 @@ impl App {
                         }
                     });
                 } else if self.selected_reference.is_empty() {
-                    ui.add_space(50.);
-                    theme::glyph(ui, Icon::Files, theme::ACCENT);
-                    ui.heading("Select an artifact");
-                    ui.label("Preview drawings, images, documents, data, 3D models and packages.");
-                    ui.weak("The inspector shows its owner, exact version and qualifications.");
+                    self.artifact_empty_breakdown(ui);
                 } else {
                     if let Some(edition) = self.preview_metadata["package_edition"].as_str() {
                         let revision = self.selected_reference.rsplit_once('@').map_or("?", |(_, n)| n);
@@ -1939,6 +1996,282 @@ impl App {
                     self.viewer.preview_ui(ui);
                 }
             });
+    }
+    fn artifact_empty_breakdown(&mut self, ui: &mut Ui) {
+        let mut active_files = 0usize;
+        let mut retired_files = 0usize;
+        let mut folder_paths: BTreeSet<String> = BTreeSet::new();
+        let mut format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+        for asset in &self.snapshot.assets {
+            let b = &asset["body"];
+            if (!self.asset_owner.is_empty() && b["owner"] != self.asset_owner)
+                || (!self.asset_work.is_empty() && b["work"] != self.asset_work)
+            {
+                continue;
+            }
+            if b["retired"] == true {
+                retired_files += 1;
+                continue;
+            }
+            if asset["current"] == false {
+                continue;
+            }
+            active_files += 1;
+            let path = s(b, "path");
+            let (folder, _) = ai_personas::library_folders::split(path);
+            if !folder.is_empty() {
+                folder_paths.insert(folder.to_owned());
+            }
+            let (tag, col) = ecosystem::format_pill(path);
+            format_counts.entry(tag).or_insert((0, col)).0 += 1;
+        }
+        let folder_count = folder_paths.len();
+        let rank = |tag: &str| match tag {
+            "MD" => 0usize,
+            "CODE" => 1,
+            "CAM" => 2,
+            "EDA" => 3,
+            "DATA" => 4,
+            "CAD" => 5,
+            "DOC" => 6,
+            "IMG" => 7,
+            "ZIP" => 8,
+            _ => 9,
+        };
+        let mut tags: Vec<(&'static str, usize, Color32)> = format_counts
+            .into_iter()
+            .map(|(tag, (count, col))| (tag, count, col))
+            .collect();
+        tags.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), rank(tag)));
+
+        let scope_note = match (!self.asset_work.is_empty(), !self.asset_owner.is_empty()) {
+            (true, true) => Some(format!(
+                "{} · {}",
+                home::short_text(&self.work_name(&self.asset_work), 32),
+                self.label(&self.asset_owner)
+            )),
+            (true, false) => Some(home::short_text(&self.work_name(&self.asset_work), 40)),
+            (false, true) => Some(self.label(&self.asset_owner).to_owned()),
+            (false, false) => None,
+        };
+
+        let palette = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let mut toggle_tag: Option<&'static str> = None;
+        let mut clear_filter = false;
+        let mut show_active = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("artifact-empty-breakdown")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(18.0_f32);
+                ui.horizontal(|ui| {
+                    theme::glyph(ui, Icon::Files, palette.ink(theme::ACCENT));
+                    eyebrow(ui, "RETAINED ARTIFACT LIBRARY");
+                });
+                ui.label(design::display("Select an artifact", 28.0_f32));
+                ui.label("Preview drawings, images, documents, data, 3D models and packages.");
+                ui.weak("The inspector shows its owner, exact version and qualifications.");
+                ui.add_space(16.0_f32);
+
+                let card_width = ui.available_width().min(720.0_f32);
+                ui.vertical(|ui| {
+                    ui.set_max_width(card_width);
+                    egui::Frame::new()
+                        .fill(palette.panel)
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .corner_radius(8)
+                        .inner_margin(16)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                eyebrow(ui, "WORKSPACE ARTIFACT BREAKDOWN");
+                                if let Some(scope) = &scope_note {
+                                    ui.weak("·");
+                                    ui.small(scope);
+                                }
+                                if self.retired_assets {
+                                    theme::badge(ui, "Viewing retired", palette.muted);
+                                    if ui.small_button("Show active").clicked() {
+                                        show_active = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0_f32);
+
+                            let stats = [
+                                (
+                                    "ACTIVE FILES",
+                                    number(active_files as u64),
+                                    if retired_files > 0 {
+                                        format!("{} retired", number(retired_files as u64))
+                                    } else {
+                                        "Current library".to_owned()
+                                    },
+                                    theme::BLUE,
+                                ),
+                                (
+                                    "FOLDERS",
+                                    number(folder_count as u64),
+                                    if folder_count == 0 && active_files > 0 {
+                                        "Library root".to_owned()
+                                    } else {
+                                        "Retained paths".to_owned()
+                                    },
+                                    TEAL,
+                                ),
+                                (
+                                    "FORMATS",
+                                    number(tags.len() as u64),
+                                    if tags.is_empty() {
+                                        "No active files".to_owned()
+                                    } else {
+                                        "Detected types".to_owned()
+                                    },
+                                    PURPLE,
+                                ),
+                            ];
+                            let stat_cols = if ui.available_width() >= 420.0_f32 { 3 } else { 1 };
+                            let stat_gap = 8.0_f32;
+                            let tile_w = ((ui.available_width() - stat_gap * (stat_cols - 1) as f32)
+                                / stat_cols as f32)
+                                .max(100.0_f32)
+                                .floor();
+                            for row in stats.chunks(stat_cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = stat_gap;
+                                    for (label, value, sub, tint) in row {
+                                        let ink = palette.ink(*tint);
+                                        egui::Frame::new()
+                                            .fill(palette.field)
+                                            .stroke(Stroke::new(1.0_f32, palette.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(10, 8))
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width((tile_w - 22.0_f32).max(76.0_f32));
+                                                    ui.label(
+                                                        RichText::new(*label)
+                                                            .monospace()
+                                                            .size(10.0_f32)
+                                                            .color(palette.muted)
+                                                            .extra_letter_spacing(0.8_f32),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(value)
+                                                            .size(20.0_f32)
+                                                            .strong()
+                                                            .color(ink),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(sub)
+                                                                .size(11.5_f32)
+                                                                .color(palette.muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            });
+                                    }
+                                });
+                                ui.add_space(6.0_f32);
+                            }
+
+                            ui.add_space(6.0_f32);
+                            if tags.is_empty() {
+                                ui.weak("Retained files created or imported in this workspace will appear here.");
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.small("Filter library by format:");
+                                    if !self.asset_filter.trim().is_empty()
+                                        && ui.small_button("Clear filter").clicked()
+                                    {
+                                        clear_filter = true;
+                                    }
+                                });
+                                ui.add_space(6.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    for &(tag, count, color) in &tags {
+                                        let ink = palette.ink(color);
+                                        let active = self
+                                            .asset_filter
+                                            .trim()
+                                            .eq_ignore_ascii_case(&format!("type:{tag}"));
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            tag,
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::monospace(11.0_f32),
+                                                ink,
+                                            ),
+                                        );
+                                        job.append(
+                                            &format!("  {count}"),
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(12.0_f32),
+                                                palette.text,
+                                            ),
+                                        );
+                                        let fill = if active {
+                                            palette.panel.lerp_to_gamma(
+                                                color,
+                                                if dark { 0.22 } else { 0.14 },
+                                            )
+                                        } else {
+                                            palette.field
+                                        };
+                                        let stroke = Stroke::new(
+                                            if active { 1.4_f32 } else { 0.8_f32 },
+                                            ink.gamma_multiply(if active { 0.85 } else { 0.42 }),
+                                        );
+                                        let pill = egui::Button::new(job)
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(6);
+                                        let hint = if active {
+                                            format!("Click to clear {tag} filter")
+                                        } else {
+                                            format!(
+                                                "Show {} {} in the library",
+                                                counted(count as u64, "file", "files"),
+                                                tag
+                                            )
+                                        };
+                                        if ui
+                                            .add(pill)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(hint)
+                                            .clicked()
+                                        {
+                                            toggle_tag = Some(tag);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+
+        if show_active {
+            self.retired_assets = false;
+            self.artifact_folders.directory.clear();
+        }
+        if clear_filter {
+            self.asset_filter.clear();
+        } else if let Some(tag) = toggle_tag {
+            let token = format!("type:{tag}");
+            if self.asset_filter.trim().eq_ignore_ascii_case(&token) {
+                self.asset_filter.clear();
+            } else {
+                self.retired_assets = false;
+                self.artifact_folders.directory.clear();
+                self.asset_filter = token;
+            }
+        }
     }
     pub(super) fn activity_dock(&mut self, ctx: &egui::Context) {
         let panel = egui::TopBottomPanel::bottom("studio-activity-dock")

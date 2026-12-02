@@ -323,6 +323,8 @@ impl App {
         let head = current["reference"].as_str();
         let revision = authored["revision"].as_u64().unwrap_or_default();
         let p = theme::palette(ui);
+        let (fmt_tag, fmt_color) = ecosystem::format_pill(path);
+        let fmt_ink = p.ink(fmt_color);
         let (state, tint) = match s(row, "state") {
             "current" => ("Current content", TEAL),
             "superseded" => ("Superseded", theme::ACCENT),
@@ -330,15 +332,37 @@ impl App {
             _ => ("Current status unknown", p.muted),
         };
         ui.horizontal(|ui| {
-            theme::glyph(ui, Icon::Files, p.accent);
+            theme::glyph(ui, Icon::Files, fmt_ink);
+            let ext = Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let pill_resp = egui::Frame::new()
+                .fill(fmt_ink.gamma_multiply(0.12))
+                .stroke(Stroke::new(0.8_f32, fmt_ink.gamma_multiply(0.38)))
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .corner_radius(5)
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(fmt_tag)
+                            .monospace()
+                            .strong()
+                            .size(11.0)
+                            .color(fmt_ink),
+                    );
+                })
+                .response;
+            if !ext.is_empty() {
+                pill_resp.on_hover_text(format!(".{ext} · {fmt_tag}"));
+            }
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 22.),
+                egui::vec2(ui.available_width().max(1.), 24.),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     theme::badge(ui, state, tint);
                     let width = ui.available_width().max(1.);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(width, 22.),
+                        egui::vec2(width, 24.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.add(

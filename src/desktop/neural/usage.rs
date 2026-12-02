@@ -112,14 +112,14 @@ impl Panel {
             }
         }
         if let Some(reason) = &self.error {
-            ui.colored_label(theme::ACCENT, reason);
+            ui.colored_label(theme::palette(ui).ink(theme::ACCENT), reason);
         }
         let report = self.report.as_ref()?;
         let mut open = None;
         egui::ScrollArea::vertical()
             .id_salt(("neural-usage", &self.scope))
             .show(ui, |ui| {
-                ui.add_space(7.);
+                ui.add_space(7.0_f32);
                 if self.storage {
                     storage_view(ui, report)
                 } else {
@@ -137,11 +137,33 @@ fn value(v: &Value) -> String {
 }
 
 fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32) {
-    card(ui).show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 2.).max(0.));
-        ui.label(RichText::new(detail).size(23.).strong().color(color));
-        ui.small(label);
-    });
+    let p = theme::palette(ui);
+    let ink = p.ink(color);
+    let resp = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            ui.label(
+                RichText::new(label.to_uppercase())
+                    .monospace()
+                    .size(10.0_f32)
+                    .color(p.muted)
+                    .extra_letter_spacing(0.9),
+            );
+            ui.add_space(2.0_f32);
+            ui.label(RichText::new(detail).size(23.0_f32).strong().color(ink));
+        })
+        .response;
+    let r = resp.rect;
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.left() + 8.0_f32, r.top() + 1.25_f32),
+            egui::pos2(r.right() - 8.0_f32, r.top() + 1.25_f32),
+        ],
+        Stroke::new(2.5_f32, ink),
+    );
 }
 
 fn connection(call: &Value) -> &str {
@@ -189,6 +211,47 @@ fn reasoning_receipts(ui: &mut Ui, report: &Value, status: &Value) -> Option<Str
     open
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Decision,
+    Appraisal,
+    Comparison,
+}
+
+#[derive(Default, Clone, Copy)]
+struct KindStats {
+    count: u64,
+    tokens: u64,
+    reported_tokens: u64,
+}
+
+fn call_kind(call: &Value) -> CallKind {
+    let mode = s(call, "mode");
+    let id = s(call, "id");
+    if mode == "pre_decision_appraisal" || mode == "appraisal" || id.starts_with("appr-") {
+        CallKind::Appraisal
+    } else if mode == "assessment"
+        || id.starts_with("probe-")
+        || s(call, "state").starts_with("probe_")
+    {
+        CallKind::Comparison
+    } else {
+        CallKind::Decision
+    }
+}
+
+fn call_mode_label(call: &Value) -> String {
+    let mode = s(call, "mode");
+    if !mode.is_empty() {
+        return title(mode);
+    }
+    match call_kind(call) {
+        CallKind::Appraisal => "Pre-decision appraisal".into(),
+        CallKind::Comparison => "Behavioral comparison".into(),
+        CallKind::Decision => "Ordinary decision".into(),
+    }
+}
+
 fn activity_view(
     ui: &mut Ui,
     report: &Value,
@@ -202,10 +265,13 @@ fn activity_view(
         ("Reported tokens", &totals["total_tokens"]["sum"], p.text),
         ("Reported input", &totals["input_tokens"]["sum"], TEAL),
         ("Reported output", &totals["output_tokens"]["sum"], PURPLE),
-        ("Recorded calls", &report["call_count"], p.muted),
+        ("Recorded calls", &report["call_count"], theme::ACCENT),
     ];
-    let columns = if ui.available_width() < 560. { 2 } else { 4 };
-    for group in cards.chunks(columns) {
+    let columns = if ui.available_width() < 560.0_f32 { 2 } else { 4 };
+    for (row_idx, group) in cards.chunks(columns).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(6.0_f32);
+        }
         ui.columns(group.len(), |cols| {
             for (column, (label, quantity, color)) in cols.iter_mut().zip(group) {
                 fact(column, label, value(quantity), *color);
@@ -214,7 +280,7 @@ fn activity_view(
     }
     let cached = &totals["cached_input_tokens"];
     let cost = &totals["actual_cost_microusd"];
-    ui.add_space(5.);
+    ui.add_space(5.0_f32);
     ui.label(format!("Token total available for {} of {} calls. {} inputs verified against completed receipts.",
         totals["total_tokens"]["reported"], report["call_count"], report["verified_completed_inputs"]));
     if let Some(n) = cached["sum"].as_u64() {
@@ -237,44 +303,204 @@ fn activity_view(
     if !coverage.is_empty() { ui.small(coverage.join(" · ")); }
     let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
     if !calls.is_empty() {
-        let mut by_actor: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        let mut by_actor: BTreeMap<&str, (u64, u64, u64, u64)> = BTreeMap::new();
+        let mut decisions = KindStats::default();
+        let mut appraisals = KindStats::default();
+        let mut comparisons = KindStats::default();
+        let mut init_calls = 0_u64;
         for c in calls {
             let actor = s(c, "actor");
             let e = by_actor.entry(actor).or_default();
             e.0 += 1;
-            e.1 += c["usage"]["total_tokens"].as_u64().unwrap_or(0);
+            if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
+                e.1 += tok;
+                e.3 += 1;
+            }
             e.2 += c["usage"]["output_tokens"].as_u64().unwrap_or(0);
+
+            if s(c, "mode") == "initialization" {
+                init_calls += 1;
+            }
+            let bucket = match call_kind(c) {
+                CallKind::Decision => &mut decisions,
+                CallKind::Appraisal => &mut appraisals,
+                CallKind::Comparison => &mut comparisons,
+            };
+            bucket.count += 1;
+            if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
+                bucket.tokens += tok;
+                bucket.reported_tokens += 1;
+            }
         }
         if !by_actor.is_empty() {
-            ui.add_space(8.);
-            card(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                section(ui, "Per-persona breakdown", &format!("{} participants", by_actor.len()));
-                ui.add_space(4.);
-                let max_tok = by_actor.values().map(|v| v.1).max().unwrap_or(1).max(1) as f32;
-                for (actor, (n_calls, total_tok, out_tok)) in by_actor {
-                    let hue = p.ink(persona_color(actor));
-                    let name = persona_label(status, actor);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).strong().color(hue));
-                        ui.small(format!(
-                            "{} · {} tok ({} out)",
-                            counted(n_calls, "call", "calls"),
-                            number(total_tok),
-                            number(out_tok),
-                        ));
+            ui.add_space(8.0_f32);
+            let draw_personas = |ui: &mut Ui| {
+                card(ui)
+                    .corner_radius(8)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                        section(
+                            ui,
+                            "Per-persona breakdown",
+                            &format!("{} participants", by_actor.len()),
+                        );
+                        let max_tok = by_actor
+                            .values()
+                            .map(|v| v.1)
+                            .max()
+                            .unwrap_or(0);
+                        let max_calls = by_actor
+                            .values()
+                            .map(|v| v.0)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1) as f32;
+                        for (&actor, &(n_calls, total_tok, out_tok, reported_tok)) in &by_actor {
+                            let hue = p.ink(persona_color(actor));
+                            let name = persona_label(status, actor);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(name).strong().color(hue));
+                                let detail = if reported_tok > 0 {
+                                    format!(
+                                        "{} · {} tok ({} out)",
+                                        counted(n_calls, "call", "calls"),
+                                        number(total_tok),
+                                        number(out_tok),
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · tokens unreported",
+                                        counted(n_calls, "call", "calls"),
+                                    )
+                                };
+                                ui.small(RichText::new(detail).color(p.muted));
+                            });
+                            let frac = if max_tok > 0 {
+                                (total_tok as f32 / max_tok as f32).clamp(0.02, 1.0)
+                            } else {
+                                (n_calls as f32 / max_calls).clamp(0.02, 1.0)
+                            };
+                            let (bar, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 6.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(bar, 3.0_f32, p.field);
+                            let fill = egui::Rect::from_min_size(
+                                bar.min,
+                                egui::vec2(bar.width() * frac, bar.height()),
+                            );
+                            ui.painter()
+                                .rect_filled(fill, 3.0_f32, hue.gamma_multiply(0.82));
+                            ui.add_space(4.0_f32);
+                        }
                     });
-                    let frac = (total_tok as f32 / max_tok).clamp(0.02, 1.0);
-                    let (bar, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 6.),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(bar, 3., p.field);
-                    let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height()));
-                    ui.painter().rect_filled(fill, 3., hue.gamma_multiply(0.8));
-                    ui.add_space(4.);
-                }
-            });
+            };
+            let draw_kinds = |ui: &mut Ui| {
+                card(ui)
+                    .corner_radius(8)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .show(ui, |ui| {
+                        ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                        section(
+                            ui,
+                            "Call-kind breakdown",
+                            &counted(calls.len() as u64, "call", "calls"),
+                        );
+                        let kind_rows = [
+                            ("Ordinary decisions", decisions, TEAL, init_calls),
+                            ("Pre-decision appraisals", appraisals, theme::ACCENT, 0),
+                            ("Behavioral comparisons", comparisons, PURPLE, 0),
+                        ];
+                        let total_calls = calls.len().max(1) as f64;
+                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 8.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(strip_rect, 4.0_f32, p.field);
+                        let mut x = strip_rect.left();
+                        for &(_, stats, tone, _) in &kind_rows {
+                            if stats.count == 0 {
+                                continue;
+                            }
+                            let seg_w = (strip_rect.width()
+                                * (stats.count as f64 / total_calls) as f32)
+                                .max(3.0_f32);
+                            let right = (x + seg_w).min(strip_rect.right());
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x, strip_rect.top()),
+                                    egui::pos2(right, strip_rect.bottom()),
+                                ),
+                                2.0_f32,
+                                p.ink(tone).gamma_multiply(0.85),
+                            );
+                            x = (right + 1.0_f32).min(strip_rect.right());
+                        }
+                        strip_resp.on_hover_text(format!(
+                            "Ordinary decisions: {}  ·  Pre-decision appraisals: {}  ·  Behavioral comparisons: {}",
+                            decisions.count, appraisals.count, comparisons.count
+                        ));
+                        ui.add_space(7.0_f32);
+                        for (label, stats, tone, sub_init) in kind_rows {
+                            let ink = p.ink(tone);
+                            let share = 100.0 * stats.count as f64 / total_calls;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(ink, "●");
+                                ui.label(
+                                    RichText::new(label)
+                                        .strong()
+                                        .color(if stats.count > 0 { p.text } else { p.muted }),
+                                );
+                                theme::badge(ui, &number(stats.count), if stats.count > 0 { tone } else { p.muted });
+                                let detail = if stats.count == 0 {
+                                    "0%".to_owned()
+                                } else {
+                                    let tok_note = if stats.reported_tokens > 0 {
+                                        format!("{} tok", number(stats.tokens))
+                                    } else {
+                                        "tokens unreported".to_owned()
+                                    };
+                                    if sub_init > 0 {
+                                        format!("{share:.0}% · {tok_note} · incl. {sub_init} init")
+                                    } else {
+                                        format!("{share:.0}% · {tok_note}")
+                                    }
+                                };
+                                ui.small(RichText::new(detail).color(p.muted));
+                            });
+                            let (bar, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 5.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(bar, 2.5_f32, p.field);
+                            if stats.count > 0 {
+                                let frac = (stats.count as f64 / total_calls) as f32;
+                                let fill = egui::Rect::from_min_size(
+                                    bar.min,
+                                    egui::vec2(
+                                        (bar.width() * frac).max(3.0_f32).min(bar.width()),
+                                        bar.height(),
+                                    ),
+                                );
+                                ui.painter()
+                                    .rect_filled(fill, 2.5_f32, ink.gamma_multiply(0.82));
+                            }
+                            ui.add_space(4.0_f32);
+                        }
+                    });
+            };
+            if ui.available_width() >= 680.0_f32 {
+                ui.columns(2, |cols| {
+                    draw_personas(&mut cols[0]);
+                    draw_kinds(&mut cols[1]);
+                });
+            } else {
+                draw_personas(ui);
+                ui.add_space(8.0_f32);
+                draw_kinds(ui);
+            }
+            ui.add_space(4.0_f32);
         }
     }
     let gaps = calls.iter().filter(|c| reporting_gap(c)).count();
@@ -393,7 +619,7 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
                 ("Cached input", CACHED),
                 ("Output", PURPLE),
             ] {
-                ui.colored_label(color, "■");
+                ui.colored_label(p.ink(color), "■");
                 ui.small(label);
             }
         });
@@ -427,7 +653,7 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
                 ui.indent("call-details", |ui| {
                     ui.small(format!(
                         "{}  ·  {}  ·  {}",
-                        title(s(call, "mode")),
+                        call_mode_label(call),
                         time_label(call["created"].as_i64().unwrap_or_default()),
                         connection(call)
                     ));
@@ -473,11 +699,12 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
 const CACHED: Color32 = Color32::from_rgb(102, 154, 208);
 
 fn token_bar(ui: &mut Ui, usage: &Value, max: u64) -> bool {
-    let width = (ui.available_width() * 0.29).clamp(64., 190.);
-    let (bounds, response) = ui.allocate_exact_size(egui::vec2(width, 12.), egui::Sense::click());
-    let track = bounds.shrink2(egui::vec2(0., 2.));
-    ui.painter()
-        .rect_filled(track, 2., theme::palette(ui).field);
+    let p = theme::palette(ui);
+    let width = (ui.available_width() * 0.29_f32).clamp(64.0_f32, 190.0_f32);
+    let (bounds, response) =
+        ui.allocate_exact_size(egui::vec2(width, 12.0_f32), egui::Sense::click());
+    let track = bounds.shrink2(egui::vec2(0.0_f32, 2.0_f32));
+    ui.painter().rect_filled(track, 2.0_f32, p.field);
     if let (Some(input), Some(output)) = (
         usage["input_tokens"].as_u64(),
         usage["output_tokens"].as_u64(),
@@ -500,8 +727,8 @@ fn token_bar(ui: &mut Ui, usage: &Value, max: u64) -> bool {
                     egui::pos2(x, track.top()),
                     egui::pos2(right, track.bottom()),
                 ),
-                0.,
-                color,
+                0.0_f32,
+                p.ink(color),
             );
             x = right;
         }

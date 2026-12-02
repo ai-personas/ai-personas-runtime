@@ -439,16 +439,19 @@ impl Inline {
                 ui.push_id(("issued-table", reference), |ui| {
                     // Keep the inner viewport bounded inside the delivery's own
                     // scrolling page, including when this ZIP has many rows.
-                    let area = egui::vec2(ui.available_width(), 310.0_f32.min(ui.ctx().content_rect().height() * 0.46));
+                    let viewport_h = ui.ctx().content_rect().height();
+                    let height = 440.0_f32.min((viewport_h * 0.54).max(1.0_f32));
+                    let area = egui::vec2(ui.available_width(), height);
                     ui.allocate_ui(area, |ui| table.ui(ui, rows));
                 });
             }
             View::Image(texture, note, drawing, centerlines) => {
                 if let Some(drawing) = drawing.as_ref() { drawing.controls(ui, centerlines, &path); }
                 let available = ui.available_width();
+                let viewport_h = ui.ctx().content_rect().height();
                 let height = (available * 0.72)
-                    .clamp(145., 350.)
-                    .min(ui.ctx().content_rect().height() * 0.48);
+                    .clamp(160.0_f32, 440.0_f32)
+                    .min((viewport_h * 0.54).max(1.0_f32));
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 5., Color32::WHITE);
@@ -467,7 +470,7 @@ impl Inline {
                 ui.painter().rect_stroke(
                     rect,
                     5.,
-                    Stroke::new(1., p.border),
+                    Stroke::new(1.0_f32, p.border),
                     egui::StrokeKind::Inside,
                 );
                 if let Some(note) = note {
@@ -493,7 +496,7 @@ impl Inline {
                 });
                 egui::Frame::new()
                     .fill(p.canvas)
-                    .stroke(Stroke::new(1., p.border))
+                    .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(5)
                     .inner_margin(9)
                     .show(ui, |ui| {

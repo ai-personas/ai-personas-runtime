@@ -85,7 +85,7 @@ impl App {
                     .hint_text("Search all folders…")
                     .desired_width(f32::INFINITY),
             )
-            .on_hover_text("Search across folders by path, filename or discovery cue")
+            .on_hover_text("Search across folders by path, filename, format tag (e.g. type:CODE) or discovery cue")
             .changed()
         };
         let edited = if ui.available_height() < 280. {
@@ -105,6 +105,10 @@ impl App {
         }
         let query = self.asset_filter.trim().to_lowercase();
         let search = !query.is_empty();
+        let format_tag = query
+            .strip_prefix("type:")
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
         let mut navigated = self
             .artifact_folders
             .location(ui, "Library folders", search);
@@ -115,12 +119,18 @@ impl App {
                 b["retired"] != true && asset["current"] != false
             };
             let path = s(b, "path");
+            let matches_query = if let Some(tag) = format_tag {
+                ecosystem::format_pill(path).0.eq_ignore_ascii_case(tag)
+            } else {
+                !search
+                    || path.to_lowercase().contains(&query)
+                    || b["cues"].to_string().to_lowercase().contains(&query)
+                    || ecosystem::format_pill(path).0.eq_ignore_ascii_case(&query)
+            };
             if scope
                 && (self.asset_owner.is_empty() || b["owner"] == self.asset_owner)
                 && (self.asset_work.is_empty() || b["work"] == self.asset_work)
-                && (!search
-                    || path.to_lowercase().contains(&query)
-                    || b["cues"].to_string().to_lowercase().contains(&query))
+                && matches_query
             {
                 paths.push((i, path));
             }
@@ -135,7 +145,21 @@ impl App {
             .filter(|r| matches!(r, Entry::Folder { .. }))
             .count();
         if search {
-            ui.small(counted(total as u64, "matching file", "matching files"));
+            let mut clear_filter = false;
+            ui.horizontal_wrapped(|ui| {
+                if let Some(tag) = format_tag {
+                    let (canonical, col) = format_tag_pill(tag);
+                    theme::badge(ui, canonical, col);
+                }
+                ui.small(counted(total as u64, "matching file", "matching files"));
+                if ui.small_button("Clear").clicked() {
+                    clear_filter = true;
+                }
+            });
+            if clear_filter {
+                self.asset_filter.clear();
+                navigated = true;
+            }
         } else {
             ui.small(format!(
                 "{} · {} here",
@@ -194,4 +218,20 @@ impl App {
             self.clear_file_preview();
         }
     }
+}
+
+fn format_tag_pill(tag: &str) -> (&'static str, Color32) {
+    let sample = match tag.to_ascii_uppercase().as_str() {
+        "MD" => "a.md",
+        "CODE" => "a.rs",
+        "DATA" => "a.json",
+        "DOC" => "a.pdf",
+        "CAD" => "a.stl",
+        "CAM" => "a.gbr",
+        "EDA" => "a.kicad_pcb",
+        "IMG" => "a.png",
+        "ZIP" => "a.zip",
+        _ => "a.bin",
+    };
+    ecosystem::format_pill(sample)
 }

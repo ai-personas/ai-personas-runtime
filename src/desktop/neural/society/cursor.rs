@@ -86,7 +86,7 @@ impl View {
         }
         end = timeline.end(self.held);
         let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 21.),
+            egui::vec2(ui.available_width(), 28.),
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| egui::WidgetInfo::slider(true, end as f64, "History cursor"));
@@ -158,25 +158,39 @@ impl View {
             end.saturating_sub(1) as f32 / (total - 1) as f32
         };
         let x = strip.left() + fraction * strip.width();
-        paint.vline(x, rect.y_range(), Stroke::new(2., p.text));
-        paint.circle_filled(egui::pos2(x, rect.top() + 3.), 3., p.text);
-        if response.has_focus() {
-            paint.rect_stroke(rect, 4, Stroke::new(1., p.accent), egui::StrokeKind::Inside);
+        paint.rect_stroke(
+            rect,
+            4,
+            Stroke::new(1.0_f32, if response.has_focus() { p.accent } else { p.border }),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(pos) = response.hover_pos() {
+            let hx = pos.x.clamp(strip.left(), strip.right());
+            paint.vline(
+                hx,
+                strip.y_range(),
+                Stroke::new(1.0_f32, p.muted.gamma_multiply(0.55)),
+            );
         }
+        paint.vline(x, rect.y_range(), Stroke::new(2.0_f32, p.text));
+        paint.circle_filled(egui::pos2(x, rect.top() + 3.5), 3.5, p.text);
         let hover = response.hover_pos().map(|pos| at_x(pos.x));
-        response.on_hover_ui(|ui| {
-            if let Some(point) = hover {
-                let entry = timeline.entries[point - 1];
-                let event = &app.events[entry.event];
-                ui.label(format!("#{} · {}", event["event"], s(event, "created_utc")));
-                ui.label(format!(
-                    "{} {}",
-                    history.name(entry.from),
-                    app.event_heading(event)
-                ));
-            }
-            ui.small("Click or drag to inspect this point in history.");
-        });
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                if let Some(point) = hover {
+                    let entry = timeline.entries[point - 1];
+                    let event = &app.events[entry.event];
+                    ui.strong(format!("Contribution {point} of {total}"));
+                    ui.label(format!("#{} · {}", event["event"], s(event, "created_utc")));
+                    ui.label(format!(
+                        "{} {}",
+                        history.name(entry.from),
+                        app.event_heading(event)
+                    ));
+                }
+                ui.small("Click or drag to inspect this point in history.");
+            });
         if !wide {
             ui.horizontal_wrapped(legend);
         }
