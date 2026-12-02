@@ -101,6 +101,7 @@ pub(in crate::neural) fn observed(
             || chosen["id"] != command["id"]
             || chosen["tool"] != *tool
             || chosen["input"]["outputs"] != command["input"]["outputs"]
+            || chosen["input"]["outputs_optional"] != command["input"]["outputs_optional"]
             || run["intent"] != intent
             || [
                 "format",
@@ -114,9 +115,12 @@ pub(in crate::neural) fn observed(
             .any(|k| supplied["result"][k] != run[k])
             || run["outputs"] != supplied["result"]["outputs"]
             || file["bytes"].as_i64() != Some(size)
-            || !command["input"]["outputs"]
+            || (!command["input"]["outputs"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|p| p == path))
+                && !command["input"]["outputs_optional"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|p| p == path)))
         {
             return Err(failure(
                 "The observed file capture differs from its completed command receipt",

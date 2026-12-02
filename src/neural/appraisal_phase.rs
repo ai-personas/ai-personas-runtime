@@ -11,7 +11,9 @@ use super::{
     Result,
 };
 use crate::{
-    persona_model::{Appraisal, AppraisalReconsideration, FeatureContract, FeatureValue},
+    persona_model::{
+        projection, Appraisal, AppraisalReconsideration, FeatureContract, FeatureValue,
+    },
     provider,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,11 +29,13 @@ Return one JSON object conforming strictly to the output schema:
 - Set kind="appraise" to evaluate your contextual weights and modeled affect (valence/arousal/dominance) on the actual situation below.
 - Set kind="baseline" (with features=[]) ONLY if you genuinely want all situational inputs unknown.
 Rules:
-1. Only include axes in features that you can ground in the supplied observations below; omit unknown axes.
-2. Focus especially on the axes listed in your_model_sensitivities (the inputs your own network weights connect to your inclinations), plus valence/arousal/dominance when relevant.
-3. Each item in features needs: axis (exact input axis ID), value (finite number in [-1.0, 1.0]), evidence (nonempty list of exact supplied references such as work.reference, recent_observations[].experience, earlier_operator_messages[].reference, or open_outcomes[].reference), and interpretation (concise reason).
-4. Optional reconsideration can specify a condition (plus optional at_unix or event_kind) for when to reconsider this appraisal, or null.
-5. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
+1. Appraise truthfully through YOUR OWN character baseline (your_baseline_character), signed sensitivities (your_signed_sensitivities), and the supplied observations—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS situation genuinely lands for YOU given your temperament and what has happened.
+2. Use the full bipolar [-1.0, +1.0] scale. Use NEGATIVE values whenever observations ground low, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine -> negative novelty; low-stakes or easily undone choices -> negative consequence / positive reversibility; no time pressure or deadline -> negative urgency; steady forward movement -> negative repetition; absence of conflict -> negative evidence_conflict. Omit an axis ONLY when observations give you no basis to judge it, NOT merely because the condition is low or calm.
+3. Score FRESH from the current observations below. If previous_appraisal_summary is present, it only reminds you what was previously considered—never anchor to or copy prior numbers; re-evaluate what is actually true right now.
+4. Focus especially on the axes connected in your_model_sensitivities and your_signed_sensitivities, plus valence/arousal/dominance when grounded in your observations.
+5. Each item in features needs: axis (exact input axis ID), value (finite number in [-1.0, 1.0]), evidence (nonempty list of exact supplied references such as work.reference, recent_observations[].experience, earlier_operator_messages[].reference, open_outcomes[].reference, or participation.recent_activity references), and interpretation (concise reason).
+6. Optional reconsideration can specify a condition (plus optional at_unix or event_kind) for when to reconsider this appraisal, or null.
+7. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,7 +150,67 @@ fn appraisal_schema(contract: &FeatureContract) -> Value {
     })
 }
 
-fn is_consequential_event(event: &Value, actor: &str) -> bool {
+fn stored_tool_result(db: &Connection, event: &Value) -> Option<Value> {
+    let digest = event["body"]["result"].as_str()?.strip_prefix("object:")?;
+    store::object::<Value>(db, digest).ok()
+}
+
+fn result_indicates_failure(result: &Value) -> bool {
+    let failed = |obj: &Value| -> bool {
+        obj.get("success").and_then(Value::as_bool) == Some(false)
+            || obj
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+            || obj
+                .get("error")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+            || obj
+                .get("failure")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+    };
+    failed(result) || result.get("result").is_some_and(failed)
+}
+
+fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bool {
+    if event["kind"].as_str() != Some("tool_result") || event["actor"].as_str() != Some(actor) {
+        return false;
+    }
+    let tool = event["body"]["tool"].as_str().unwrap_or("");
+    if tool == "persona.assess" {
+        return true;
+    }
+    if matches!(tool, "command.local" | "command.run" | "web.fetch") {
+        return stored_tool_result(db, event).is_some_and(|r| result_indicates_failure(&r));
+    }
+    false
+}
+
+fn had_prior_peer_message(
+    db: &Connection,
+    work_id: &str,
+    actor: &str,
+    origin_through: i64,
+) -> Result<bool> {
+    if origin_through <= 0 {
+        return Ok(false);
+    }
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events e
+            WHERE e.work = ?1 AND e.actor <> ?2 AND e.kind = 'message' AND e.seq <= ?3
+              AND (e.target = ?2 OR (e.target = '*' AND EXISTS(
+                SELECT 1 FROM events j
+                WHERE j.work = e.work AND j.target = ?2 AND j.kind = 'invitation' AND j.seq <= e.seq
+              )))
+        )",
+        params![work_id, actor, origin_through],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn is_consequential_event(db: &Connection, event: &Value, actor: &str) -> bool {
     let kind = event["kind"].as_str().unwrap_or("");
     let from = event["actor"].as_str().unwrap_or("");
     if from != actor
@@ -177,15 +241,7 @@ fn is_consequential_event(event: &Value, actor: &str) -> bool {
     if kind == "model_changed" && from == actor {
         return true;
     }
-    if kind == "tool_result" && from == actor {
-        if let Some(body) = event.get("body") {
-            let tool = body["tool"].as_str().unwrap_or("");
-            if matches!(tool, "persona.assess" | "command.local" | "command.run" | "web.fetch") {
-                return true;
-            }
-        }
-    }
-    false
+    is_high_signal_tool_result(db, event, actor)
 }
 
 fn is_major_external_shift(event: &Value, actor: &str) -> bool {
@@ -196,14 +252,41 @@ fn is_major_external_shift(event: &Value, actor: &str) -> bool {
             kind,
             "user_message"
                 | "requirements_amended"
-                | "message"
                 | "package_review"
                 | "asset_feedback"
                 | "human_request_progress"
                 | "user_acceptance"
                 | "handoff_offered"
+                | "agreement_proposed"
+                | "agreement_response"
+                | "contribution_proposal"
                 | "delivery"
+                | "reply"
+                | "request_reply"
+                | "request_delivery"
+                | "request_declined"
         )
+}
+
+fn compact_tool_status(tool: &str, result: &Value) -> Option<Value> {
+    if matches!(tool, "command.local" | "command.run") {
+        let run = result.get("result").unwrap_or(result);
+        Some(json!({
+            "success": run.get("success").cloned().unwrap_or(Value::Null),
+            "exit_code": run.get("exit_code").cloned().unwrap_or(Value::Null),
+            "timed_out": run.get("timed_out").cloned().unwrap_or(Value::Null),
+            "error": run.get("error").cloned().unwrap_or(Value::Null),
+        }))
+    } else if tool == "web.fetch" {
+        Some(json!({
+            "success": result.get("success").cloned().unwrap_or(Value::Null),
+            "http_status": result.get("http_status").cloned().unwrap_or(Value::Null),
+            "failure": result.get("failure").cloned().unwrap_or(Value::Null),
+            "error": result.get("error").cloned().unwrap_or(Value::Null),
+        }))
+    } else {
+        None
+    }
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> String {
@@ -221,6 +304,11 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
     let mut body = event["body"].clone();
     if let Some(digest) = body["result"].as_str().and_then(|r| r.strip_prefix("object:")) {
         if let Ok(result) = store::object::<Value>(db, digest) {
+            if let Some(tool) = body["tool"].as_str() {
+                if let Some(status) = compact_tool_status(tool, &result) {
+                    body["result_status"] = status;
+                }
+            }
             let serialized = serde_json::to_string(&result).unwrap_or_default();
             if serialized.len() > 1000 {
                 body["result_preview"] = json!(truncate_utf8(&serialized, 1000));
@@ -229,9 +317,14 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
             }
         }
     }
+    let result_status = body.get("result_status").cloned();
     let body_str = serde_json::to_string(&body).unwrap_or_default();
     let compact_body = if body_str.len() > 1600 {
-        json!({"preview": truncate_utf8(&body_str, 1600)})
+        let mut obj = json!({"preview": truncate_utf8(&body_str, 1600)});
+        if let Some(status) = result_status {
+            obj["result_status"] = status;
+        }
+        obj
     } else {
         body
     };
@@ -244,6 +337,131 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
         "created": event["created"],
         "body": compact_body,
     })
+}
+
+fn recent_execution_stats(
+    db: &Connection,
+    work_id: &str,
+    actor: &str,
+    accepted_decisions: u64,
+) -> Result<Value> {
+    let mut cmd_stmt = db.prepare(
+        "SELECT e.seq, json_extract(CAST(eo.bytes AS TEXT), '$.tool'), json_extract(CAST(eo.bytes AS TEXT), '$.result')
+         FROM events e JOIN objects eo ON eo.digest = e.digest
+         WHERE e.work = ?1 AND e.actor = ?2 AND e.target = ?2 AND e.kind = 'tool_result'
+           AND json_extract(CAST(eo.bytes AS TEXT), '$.tool') IN ('command.local', 'command.run', 'web.fetch')
+         ORDER BY e.seq DESC LIMIT 10",
+    )?;
+    let cmd_rows = cmd_stmt
+        .query_map(params![work_id, actor], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut recent_runs = 0u64;
+    let mut recent_failures = 0u64;
+    let mut consecutive_failures = 0u64;
+    let mut streak_open = true;
+    let mut last_failure_experience: Option<String> = None;
+    let mut last_failure_tool: Option<String> = None;
+    for (seq, tool, result_ref) in cmd_rows {
+        recent_runs += 1;
+        let failed = result_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix("object:"))
+            .and_then(|digest| store::object::<Value>(db, digest).ok())
+            .is_some_and(|val| result_indicates_failure(&val));
+        if failed {
+            recent_failures += 1;
+            if last_failure_experience.is_none() {
+                last_failure_experience = Some(format!("experience:event-{seq}@1"));
+                last_failure_tool = Some(tool);
+            }
+            if streak_open {
+                consecutive_failures += 1;
+            }
+        } else {
+            streak_open = false;
+        }
+    }
+
+    let mut dec_stmt = db.prepare(
+        "SELECT id, response, snapshot FROM invocations
+         WHERE work = ?1 AND actor = ?2 AND state = 'accepted' AND response IS NOT NULL
+         ORDER BY rowid DESC LIMIT 10",
+    )?;
+    let dec_rows = dec_stmt
+        .query_map(params![work_id, actor], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut latest_tools: Option<Vec<String>> = None;
+    let mut consecutive_same_tool_decisions = 0u64;
+    let mut last_decision_experience: Option<String> = None;
+    for (call_id, resp_digest, snap_digest) in dec_rows {
+        let Ok(snap) = store::object::<Value>(db, &snap_digest) else {
+            break;
+        };
+        if snap["model"].is_null() {
+            break;
+        }
+        let Ok(dec) = store::object::<Value>(db, &resp_digest) else {
+            break;
+        };
+        let tools: Vec<String> = dec["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|op| op["tool"].as_str().map(str::to_owned))
+            .collect();
+        match &latest_tools {
+            None => {
+                latest_tools = Some(tools);
+                consecutive_same_tool_decisions = 1;
+                last_decision_experience = Some(format!("experience:{call_id}@1"));
+            }
+            Some(first) if first == &tools => {
+                consecutive_same_tool_decisions += 1;
+            }
+            Some(_) => break,
+        }
+    }
+
+    let own_asset_editions: i64 = db.query_row(
+        "SELECT count(*) FROM versions v JOIN invocations i ON i.id = v.invocation
+         WHERE v.kind = 'asset' AND i.work = ?1 AND i.actor = ?2 AND i.state = 'accepted'",
+        params![work_id, actor],
+        |r| r.get(0),
+    )?;
+
+    let mut stats = json!({
+        "accepted_decisions": accepted_decisions,
+        "own_asset_editions": own_asset_editions,
+        "recent_command_runs": recent_runs,
+        "recent_command_failures": recent_failures,
+        "consecutive_command_failures": consecutive_failures,
+        "consecutive_same_tool_decisions": consecutive_same_tool_decisions,
+    });
+    if let Some(tools) = latest_tools {
+        stats["last_decision_tools"] = json!(tools);
+    }
+    if let Some(exp) = last_decision_experience {
+        stats["last_decision_experience"] = json!(exp);
+    }
+    if let Some(exp) = last_failure_experience {
+        stats["last_failure_experience"] = json!(exp);
+        stats["last_failure_tool"] = json!(last_failure_tool);
+    }
+    Ok(stats)
 }
 
 fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
@@ -383,18 +601,51 @@ fn prepare(
         let origin_through = current_eval["provenance"]["input_through_event"]
             .as_i64()
             .unwrap_or(0);
+        let accepted_decisions_since = current_eval["provenance"]["accepted_decisions_since"]
+            .as_u64()
+            .unwrap_or(0);
+
+        let has_model_changed = events.iter().any(|e| {
+            e["event"].as_i64().unwrap_or(0) > origin_through
+                && e["kind"].as_str() == Some("model_changed")
+                && e["actor"].as_str() == Some(actor)
+        });
+        let has_high_signal_tool = events.iter().any(|e| {
+            e["event"].as_i64().unwrap_or(0) > origin_through
+                && is_high_signal_tool_result(db, e, actor)
+        });
 
         let needs_appraisal = if !has_valid_contextual {
             !part.accepted
                 || part.pending_resume.is_some()
                 || current_eval["status"] == "refresh_appraisal"
-                || events.iter().any(|e| is_consequential_event(e, actor))
+                || has_model_changed
+                || has_high_signal_tool
+                || events.iter().any(|e| is_consequential_event(db, e, actor))
         } else {
-            part.pending_resume.is_some()
-                || events.iter().any(|e| {
-                    e["event"].as_i64().unwrap_or(0) > origin_through
-                        && is_major_external_shift(e, actor)
-                })
+            let has_major_shift = events.iter().any(|e| {
+                e["event"].as_i64().unwrap_or(0) > origin_through
+                    && is_major_external_shift(e, actor)
+            });
+            let has_routine_peer_message = events.iter().any(|e| {
+                e["event"].as_i64().unwrap_or(0) > origin_through
+                    && e["actor"].as_str() != Some(actor)
+                    && e["kind"].as_str() == Some("message")
+            });
+            let routine_peer_message_trigger = if has_routine_peer_message {
+                accepted_decisions_since >= 4
+                    || origin_through == 0
+                    || !had_prior_peer_message(db, work_id, actor, origin_through)?
+            } else {
+                false
+            };
+            !part.accepted
+                || part.pending_resume.is_some()
+                || current_eval["status"] == "refresh_appraisal"
+                || has_model_changed
+                || has_major_shift
+                || has_high_signal_tool
+                || routine_peer_message_trigger
         };
 
         if !needs_appraisal {
@@ -416,6 +667,16 @@ fn prepare(
         if already_attempted(db, work_id, actor, &state_key)? {
             return Ok(None);
         }
+
+        let baseline_eval = package
+            .evaluate(&contract, &Appraisal::default())
+            .map_err(failure)?;
+        let your_baseline_character =
+            projection::character_state(&package, &contract, &baseline_eval, &baseline_eval, false)
+                .map_err(failure)?;
+        let your_signed_sensitivities =
+            projection::readable_weights(&package, &contract).map_err(failure)?;
+        let recent_activity = recent_execution_stats(db, work_id, actor, part.turn)?;
 
         let recent_observations: Vec<Value> = events
             .iter()
@@ -458,10 +719,35 @@ fn prepare(
             }
         }
 
-        let previous_appraisal = if current_eval["appraisal"]["features"].is_object() {
-            current_eval["appraisal"].clone()
-        } else {
-            Value::Null
+        let previous_appraisal_summary = {
+            let features_obj = current_eval["appraisal"]["features"]
+                .as_object()
+                .cloned()
+                .or_else(|| {
+                    current_eval["reference"]
+                        .as_str()
+                        .and_then(|r| r.strip_prefix("object:"))
+                        .and_then(|digest| store::object::<Value>(db, digest).ok())
+                        .and_then(|ev| ev["appraisal"]["features"].as_object().cloned())
+                });
+            features_obj.and_then(|map| {
+                let scored_axes: Vec<String> = map
+                    .into_iter()
+                    .filter(|(_, v)| !v["value"].is_null())
+                    .map(|(k, _)| k)
+                    .collect();
+                let reason = current_eval["selection"]["reason"]
+                    .as_str()
+                    .map(str::to_owned);
+                if scored_axes.is_empty() && reason.is_none() {
+                    None
+                } else {
+                    Some(json!({
+                        "reason": reason,
+                        "scored_axes": scored_axes,
+                    }))
+                }
+            })
         };
 
         let mut payload = json!({
@@ -471,6 +757,8 @@ fn prepare(
                 "epoch": persona.epoch,
                 "active_model": model_digest,
             },
+            "your_baseline_character": your_baseline_character,
+            "your_signed_sensitivities": your_signed_sensitivities,
             "your_model_sensitivities": sensitivities,
             "input_axes": contract.inputs,
             "work": {
@@ -485,6 +773,7 @@ fn prepare(
                 "continuation": part.continuation,
                 "pending_resume": part.pending_resume,
                 "last_judgment": part.last_judgment,
+                "recent_activity": recent_activity,
             },
             "recent_observations": recent_observations,
             "open_outcomes": open_outcomes,
@@ -492,8 +781,8 @@ fn prepare(
         if !earlier_operator.is_empty() {
             payload["earlier_operator_messages"] = json!(earlier_operator);
         }
-        if !previous_appraisal.is_null() {
-            payload["previous_appraisal"] = previous_appraisal;
+        if let Some(summary) = previous_appraisal_summary {
+            payload["previous_appraisal_summary"] = summary;
         }
 
         let mut supplied_refs = BTreeSet::new();

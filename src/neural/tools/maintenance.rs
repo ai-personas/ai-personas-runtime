@@ -47,6 +47,8 @@ fn rule(tool: &str) -> Option<(Channel, OperationId)> {
         | "work.outcome"
         | "result.deliver"
         | "human.issue_packet"
+        | "workspace.write"
+        | "workspace.edit"
         | "workspace.bundle" => (AssetMaintenance, Optional),
         _ => return None,
     })

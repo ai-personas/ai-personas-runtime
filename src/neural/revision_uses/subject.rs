@@ -67,7 +67,7 @@ fn candidate(db: &Connection, who: Option<&str>, handle: &str) -> Result<Proposa
         let (package, question) = match (op["tool"].as_str(), prior.as_ref()) {
             (Some("persona.initialize"), None) => {
                 let input: InitializeModel = serde_json::from_value(op["input"].clone())?;
-                (input.package, None)
+                (input.resolve_package(&contract).map_err(failure)?, None)
             }
             (Some("persona.patch"), Some(parent)) => {
                 let mut input: PatchModel = serde_json::from_value(op["input"].clone())?;

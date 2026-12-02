@@ -10,7 +10,7 @@ use rusqlite::{params, Connection};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) mod deliberation;
 mod observation;
@@ -149,10 +149,19 @@ pub struct FollowUp {
 pub(in crate::neural) fn observed_record<'a>(snapshot: &'a Snapshot, reference: &str) -> Option<&'a Value> {
     if !snapshot.data["context_recovery"].is_null() { return None; }
     let selected = snapshot.data["selected_resources"].as_array().into_iter().flatten();
-    let returned = snapshot.data["new_events"].as_array().into_iter().flatten().filter(|e| {
-        e["kind"] == "tool_result" && matches!(e["body"]["tool"].as_str(),
-            Some("asset.read" | "persona.read" | "development.update" | "development.close"))
-    }).map(|e| &e["supplied_result"]);
+    let returned = snapshot.data["new_events"].as_array().into_iter().flatten().filter_map(|e| {
+        if e["kind"] == "tool_result" && matches!(e["body"]["tool"].as_str(),
+            Some("asset.read" | "persona.read" | "development.update" | "development.close")) {
+            Some(&e["supplied_result"])
+        } else if e["kind"] == "personal_trial_proposed"
+            && e["actor"] == snapshot.actor
+            && e["target"] == snapshot.actor
+        {
+            Some(&e["supplied_result"]["development_record"])
+        } else {
+            None
+        }
+    });
     selected.chain(returned).chain(practice::receipt(snapshot, reference))
         .find(|b| b["reference"] == reference && b["record"].is_object())
         .map(|b| &b["record"])
@@ -322,7 +331,7 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     let (key, revision, mut body) = match base.as_deref().or(legacy_reference) {
         Some(reference) => {
             let current = owned(db, &snapshot.actor, reference)?;
-            if !observed(snapshot, reference) {
+            if !observed(snapshot, reference) && examination_source(snapshot, &current).is_none() {
                 return Err(failure(format!("The question already persists. Choose no_change to leave it pending, or read {reference} with asset.read before revising its deferral.")));
             }
             (
@@ -702,6 +711,80 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     let persona=store::required(db,"persona",actor)?;
     let applications=applications(db,Some(actor),None)?;
+    let mut assessments_by_candidate: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
+             JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
+             WHERE h.kind='assessment' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
+             ORDER BY v.rowid DESC",
+        )?;
+        for row in stmt.query_map([actor], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, rev, digest) = row?;
+            let body: Value = store::object(db, &digest)?;
+            if body["owner"] != actor || body["completed"] != true {
+                continue;
+            }
+            if let Some(candidate) = body["candidate"].as_str() {
+                assessments_by_candidate
+                    .entry(candidate.to_owned())
+                    .or_default()
+                    .push(json!({
+                        "assessment": format!("assessment:{id}@{rev}"),
+                        "completed": true,
+                    }));
+            }
+        }
+    }
+    let mut candidates_by_question: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
+             JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
+             WHERE h.kind='candidate' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1
+             ORDER BY v.rowid DESC",
+        )?;
+        for row in stmt.query_map([actor], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, rev, digest) = row?;
+            let body: Value = store::object(db, &digest)?;
+            if body["owner"] != actor || body["model"] == persona.body["model"] {
+                continue;
+            }
+            let Some(question_id) = body["development"]
+                .as_str()
+                .and_then(|d| d.strip_prefix("development:"))
+                .and_then(|rest| rest.split('@').next())
+            else {
+                continue;
+            };
+            let handle = format!("candidate:{id}@{rev}");
+            let assessments = assessments_by_candidate
+                .get(&handle)
+                .cloned()
+                .unwrap_or_default();
+            candidates_by_question
+                .entry(question_id.to_owned())
+                .or_default()
+                .push(json!({
+                    "candidate": handle,
+                    "model": body["model"],
+                    "predecessor_matches_active": body["predecessor"] == persona.body["model"],
+                    "assessments": assessments,
+                }));
+        }
+    }
     let mut statement = db.prepare("SELECT h.id FROM heads h JOIN objects o ON h.digest=o.digest
         JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
         WHERE h.kind='development' AND json_extract(CAST(o.bytes AS TEXT),'$.owner')=?1 ORDER BY v.rowid DESC")?;
@@ -749,6 +832,13 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             "due_by_time":revisit["at_unix"].as_i64().is_some_and(|t|t<=super::now()),
             "matching_experience":matching.map(|n|format!("experience:event-{n}@1")),
             "later_feedback":feedback.map(|n|format!("experience:event-{n}@1"))});
+        if !matches!(detail["disposition"].as_str(), Some("closed" | "no_change")) {
+            let candidates = candidates_by_question
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            entry["candidates"] = json!(candidates);
+        }
         if let Some(subject) = record.body.get("disposition_subject") { entry["disposition_subject"] = subject.clone(); }
         entries.push(entry);
     }

@@ -520,7 +520,7 @@ fn command(
     }
     let mut members = Vec::new();
     let local = op.tool == "command.local";
-    let (files, stdin, expected_outputs) = if local {
+    let (files, stdin, expected_outputs, optional_outputs) = if local {
         let input: commands::local::Run = serde_json::from_value(op.input.clone())?;
         if input.directory == commands::local::Directory::Workspace
             && (r["host"]["directory_mode"] != "workspace" || !r["host"]["working_directory"].is_string()
@@ -562,7 +562,7 @@ fn command(
         if let Some(subject) = &input.receiving {
             super::delivery::edition(catalog.db, &subject.delivery)?;
         }
-        (input.project_inputs(catalog.db)?, input.stdin, input.outputs)
+        (input.project_inputs(catalog.db)?, input.stdin, input.outputs, input.outputs_optional)
     } else {
         let input: commands::Run = serde_json::from_value(op.input.clone())?;
         if r["format"] != "portable-command-run-v1"
@@ -598,7 +598,7 @@ fn command(
                 json!({"installation":input.installation,"receipt":reference}),
             ));
         }
-        (input.files, input.stdin, input.outputs)
+        (input.files, input.stdin, input.outputs, Vec::new())
     };
     let mounted = r["files_supplied"]
         .as_object()
@@ -648,7 +648,10 @@ fn command(
     let outputs = r["outputs"]
         .as_object()
         .ok_or_else(|| failure("Missing command outputs"))?;
-    if outputs.keys().any(|path| !expected_outputs.contains(path)) {
+    if outputs
+        .keys()
+        .any(|path| !expected_outputs.contains(path) && !optional_outputs.contains(path))
+    {
         return Err(failure("Receipt contains an unrequested output"));
     }
     let missing: Vec<_> = expected_outputs

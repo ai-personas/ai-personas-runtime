@@ -6,17 +6,23 @@ use super::{failure, store, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
-    ffi::CString,
-    fs::File,
-    io::Read,
+    ffi::{CString, OsStr, OsString},
+    fs::{File, Permissions},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
 };
+
+const MAX_WALK_DEPTH: usize = 64;
+const MAX_LIST_ENTRIES: usize = 10_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_FIND_EXCERPT_BYTES: usize = 240;
 
 /// Walk from the open workspace directory. A rename or symlink substitution
 /// cannot redirect a later path component to an unrelated host file.
@@ -78,40 +84,632 @@ fn directory_entries(opened: &File) -> std::io::Result<std::fs::ReadDir> {
     std::fs::read_dir(descriptor_path(opened))
 }
 
-pub(super) fn list(
+fn is_hidden_name(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b".")
+}
+
+fn open_root_dir(root: &Path) -> Result<File> {
+    let dir = File::open(root)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(failure("Workspace root is not a directory"));
+    }
+    Ok(dir)
+}
+
+fn open_child_dir(parent: &File, name: &OsStr) -> Result<Option<File>> {
+    let c = CString::new(name.as_bytes())?;
+    let flags =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_DIRECTORY;
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES)
+        ) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+fn open_child_file(parent: &File, name: &OsStr) -> Result<Option<File>> {
+    let c = CString::new(name.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::EACCES | libc::EISDIR)
+        ) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+fn validate_relative_file_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.contains(['\0', '\\'])
+        || path.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
+        return Err(failure(format!(
+            "Choose a relative file path inside the workspace: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn split_parent_leaf(path: &str) -> Result<(Vec<&str>, &str)> {
+    validate_relative_file_path(path)?;
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let leaf = parts
+        .pop()
+        .ok_or_else(|| failure("Choose a relative file path inside the workspace"))?;
+    Ok((parts, leaf))
+}
+
+struct ListEntry {
+    name: String,
+    kind: &'static str,
+    utf8_name: bool,
+    bytes: Option<u64>,
+}
+
+fn walk_list(
+    dir_fd: &File,
+    prefix: &str,
+    prefix_utf8: bool,
+    depth: usize,
+    max_depth: usize,
+    include_hidden: bool,
+    out: &mut Vec<ListEntry>,
+    truncated: &mut bool,
+) -> Result<()> {
+    let mut items: Vec<(OsString, std::fs::FileType, Option<u64>)> = Vec::new();
+    for entry in directory_entries(dir_fd)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !include_hidden && is_hidden_name(&name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let bytes = if kind.is_file() {
+            match entry.metadata() {
+                Ok(meta) => Some(meta.len()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
+        items.push((name, kind, bytes));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, kind, bytes) in items {
+        if out.len() >= MAX_LIST_ENTRIES {
+            *truncated = true;
+            return Ok(());
+        }
+        let kind_label = if kind.is_dir() {
+            "directory"
+        } else if kind.is_file() {
+            "file"
+        } else if kind.is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        let utf8_name = prefix_utf8 && name.to_str().is_some();
+        let display = if prefix.is_empty() {
+            name.to_string_lossy().into_owned()
+        } else {
+            format!("{prefix}/{}", name.to_string_lossy())
+        };
+        out.push(ListEntry {
+            name: display.clone(),
+            kind: kind_label,
+            utf8_name,
+            bytes,
+        });
+        if kind.is_dir() && depth < max_depth {
+            if let Some(child) = open_child_dir(dir_fd, &name)? {
+                walk_list(
+                    &child,
+                    &display,
+                    utf8_name,
+                    depth + 1,
+                    max_depth,
+                    include_hidden,
+                    out,
+                    truncated,
+                )?;
+                if *truncated {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn list(
     directory: &Path,
-    query: &super::tools::ListDirectory,
-) -> Result<serde_json::Value> {
-    use serde_json::json;
-    let (selected, opened) = open_entry(directory, &query.directory)?;
+    subpath: &str,
+    offset: usize,
+    page_size: usize,
+    recursive: bool,
+    max_depth: Option<usize>,
+    include_hidden: bool,
+) -> Result<Value> {
+    let (selected, opened) = open_entry(directory, subpath)?;
     if !opened.metadata()?.is_dir() {
         return Err(failure("Choose a directory to list"));
     }
+    let effective_max = if recursive {
+        max_depth.unwrap_or(MAX_WALK_DEPTH).clamp(1, MAX_WALK_DEPTH)
+    } else {
+        1
+    };
     let mut entries = Vec::new();
-    for entry in directory_entries(&opened)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        entries.push((
-            name,
-            if kind.is_dir() {
-                "directory"
-            } else if kind.is_file() {
-                "file"
-            } else if kind.is_symlink() {
-                "symlink"
-            } else {
-                "other"
-            },
+    let mut truncated = false;
+    walk_list(
+        &opened,
+        "",
+        true,
+        1,
+        effective_max,
+        include_hidden,
+        &mut entries,
+        &mut truncated,
+    )?;
+    let count = entries.len();
+    let page: Vec<_> = entries
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
+        .map(|entry| {
+            let mut item = json!({
+                "name": entry.name,
+                "kind": entry.kind,
+                "utf8_name": entry.utf8_name,
+            });
+            if let Some(bytes) = entry.bytes {
+                item["bytes"] = json!(bytes);
+            }
+            item
+        })
+        .collect();
+    let mut result = json!({
+        "directory": selected.strip_prefix(directory)?,
+        "entries": page,
+        "total": count,
+        "offset": offset,
+        "recursive": recursive,
+        "include_hidden": include_hidden,
+        "contents_supplied": false,
+    });
+    if let Some(depth) = max_depth {
+        result["max_depth"] = json!(depth);
+    }
+    if truncated {
+        result["truncated"] = json!(true);
+    }
+    Ok(result)
+}
+
+/// Write UTF-8 text atomically strictly inside `root` (creating missing parent
+/// directories via anchored descriptors, refusing symlinks and path traversal).
+pub fn write_file(
+    db: &Connection,
+    root: &Path,
+    path: &str,
+    text: &str,
+    overwrite: bool,
+    expected_sha256: Option<&str>,
+) -> Result<Value> {
+    let (parents, leaf) = split_parent_leaf(path)?;
+    let root_fd = open_root_dir(root)?;
+    let (existed, existing_mode) = match open_relative(&root_fd, Path::new(path)) {
+        Ok(mut file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(failure(
+                    "The selected workspace entry is not a regular file",
+                ));
+            }
+            if !overwrite {
+                return Err(failure(format!(
+                    "File {path:?} already exists; set overwrite=true to replace it"
+                )));
+            }
+            if let Some(expected) = expected_sha256 {
+                let mut current = Vec::new();
+                file.read_to_end(&mut current)?;
+                let actual = crate::store::sha256_bytes(&current);
+                if actual != expected {
+                    return Err(failure(format!(
+                        "File {path:?} changed on disk (expected sha256 {expected}, found {actual})"
+                    )));
+                }
+            }
+            (true, Some(meta.permissions().mode() & 0o777))
+        }
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            if expected_sha256.is_some() {
+                return Err(failure(format!(
+                    "File {path:?} does not exist to match expected_sha256"
+                )));
+            }
+            (false, None)
+        }
+        Err(err) => return Err(err),
+    };
+    let mut parent = root_fd;
+    for part in parents {
+        let c = CString::new(part.as_bytes())?;
+        // A concurrent creator may win; open_relative refuses symlinks.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err.into());
+            }
+        }
+        parent = open_relative(&parent, Path::new(part))?;
+        if !parent.metadata()?.is_dir() {
+            return Err(failure(format!("Not a directory: {part:?}")));
+        }
+    }
+    let bytes = text.as_bytes();
+    let dir = descriptor_path(&parent);
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.as_file()
+        .set_permissions(Permissions::from_mode(existing_mode.unwrap_or(0o644)))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    if existed {
+        temp.persist(dir.join(leaf)).map_err(|e| e.error)?;
+    } else {
+        temp.persist_noclobber(dir.join(leaf))
+            .map_err(|e| e.error)?;
+    }
+    parent.sync_all()?;
+    let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
+    Ok(json!({
+        "path": path,
+        "bytes": bytes.len(),
+        "sha256": digest,
+        "object": format!("object:{digest}"),
+        "created_or_updated": if existed { "updated" } else { "created" },
+    }))
+}
+
+/// Replace exact UTF-8 text atomically strictly inside `root` (no symlink or
+/// traversal escape). Fails if `old_text` is empty, missing, or ambiguous when
+/// `replace_all` is false.
+pub fn edit_file(
+    db: &Connection,
+    root: &Path,
+    path: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<Value> {
+    if old_text.is_empty() {
+        return Err(failure("old_text must be non-empty"));
+    }
+    let (parents, leaf) = split_parent_leaf(path)?;
+    let mut parent = open_root_dir(root)?;
+    for part in parents {
+        parent = open_relative(&parent, Path::new(part))?;
+        if !parent.metadata()?.is_dir() {
+            return Err(failure(format!("Not a directory: {part:?}")));
+        }
+    }
+    let mut file = open_relative(&parent, Path::new(leaf))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(failure(
+            "The selected workspace entry is not a regular file",
         ));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let count = entries.len();
-    let entries:Vec<_>=entries.into_iter().skip(query.offset).take(query.page_size).map(|(name,kind)|
-        json!({"name":name.to_string_lossy(),"kind":kind,"utf8_name":name.to_str().is_some()})).collect();
-    Ok(
-        json!({"directory":selected.strip_prefix(directory)?,"entries":entries,"total":count,"offset":query.offset,"contents_supplied":false}),
-    )
+    let mode = meta.permissions().mode() & 0o777;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let content =
+        String::from_utf8(raw).map_err(|_| failure(format!("File {path:?} is not valid UTF-8")))?;
+    let count = content.matches(old_text).count();
+    if count == 0 {
+        return Err(failure(format!("old_text not found in {path:?}")));
+    }
+    if !replace_all && count > 1 {
+        return Err(failure(format!(
+            "old_text matched {count} times in {path:?}; provide more surrounding context or set replace_all=true"
+        )));
+    }
+    let (updated, replacements) = if replace_all {
+        (content.replace(old_text, new_text), count)
+    } else {
+        (content.replacen(old_text, new_text, 1), 1)
+    };
+    let bytes = updated.as_bytes();
+    let dir = descriptor_path(&parent);
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.as_file()
+        .set_permissions(Permissions::from_mode(mode))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dir.join(leaf)).map_err(|e| e.error)?;
+    parent.sync_all()?;
+    let digest = store::put_bytes(db, "text/plain; charset=utf-8", bytes)?;
+    Ok(json!({
+        "path": path,
+        "replacements": replacements,
+        "bytes": bytes.len(),
+        "sha256": digest,
+        "object": format!("object:{digest}"),
+    }))
+}
+
+fn utf8_floor_boundary(s: &str, max_index: usize) -> usize {
+    let mut i = max_index.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn utf8_ceil_boundary(s: &str, min_index: usize) -> usize {
+    let mut i = min_index.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn line_excerpt(line: &str, match_start: usize, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_owned();
+    }
+    let half = max_bytes / 2;
+    let raw_start = match_start.saturating_sub(half);
+    let raw_end = raw_start.saturating_add(max_bytes).min(line.len());
+    let raw_start = if raw_end == line.len() {
+        line.len().saturating_sub(max_bytes)
+    } else {
+        raw_start
+    };
+    let start = utf8_ceil_boundary(line, raw_start);
+    let end = utf8_floor_boundary(line, raw_end).max(start);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push_str("...");
+    }
+    excerpt.push_str(&line[start..end]);
+    if end < line.len() {
+        excerpt.push_str("...");
+    }
+    excerpt
+}
+
+fn search_open_file(
+    file: File,
+    rel_path: &str,
+    query: &str,
+    compiled: Option<&regex::Regex>,
+    limit: usize,
+    matches: &mut Vec<Value>,
+    truncated: &mut bool,
+    files_searched: &mut usize,
+) -> Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
+        return Ok(());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SEARCH_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SEARCH_FILE_BYTES || buf.contains(&0) {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else {
+        return Ok(());
+    };
+    *files_searched += 1;
+    for (idx, line) in text.lines().enumerate() {
+        let found = match compiled {
+            Some(re) => re.find(line).map(|m| m.start()),
+            None => line.find(query),
+        };
+        if let Some(match_start) = found {
+            if matches.len() >= limit {
+                *truncated = true;
+                return Ok(());
+            }
+            matches.push(json!({
+                "path": rel_path,
+                "line": idx + 1,
+                "excerpt": line_excerpt(line, match_start, MAX_FIND_EXCERPT_BYTES),
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_find(
+    dir_fd: &File,
+    prefix: &str,
+    depth: usize,
+    query: &str,
+    compiled: Option<&regex::Regex>,
+    include_hidden: bool,
+    limit: usize,
+    matches: &mut Vec<Value>,
+    truncated: &mut bool,
+    files_searched: &mut usize,
+) -> Result<()> {
+    let mut items: Vec<(OsString, std::fs::FileType)> = Vec::new();
+    for entry in directory_entries(dir_fd)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !include_hidden && is_hidden_name(&name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        items.push((name, kind));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, kind) in items {
+        if *truncated {
+            return Ok(());
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string_lossy().into_owned()
+        } else {
+            format!("{prefix}/{}", name.to_string_lossy())
+        };
+        if kind.is_dir() {
+            if depth < MAX_WALK_DEPTH {
+                if let Some(child) = open_child_dir(dir_fd, &name)? {
+                    walk_find(
+                        &child,
+                        &rel,
+                        depth + 1,
+                        query,
+                        compiled,
+                        include_hidden,
+                        limit,
+                        matches,
+                        truncated,
+                        files_searched,
+                    )?;
+                }
+            }
+        } else if kind.is_file() {
+            if let Some(file) = open_child_file(dir_fd, &name)? {
+                search_open_file(
+                    file,
+                    &rel,
+                    query,
+                    compiled,
+                    limit,
+                    matches,
+                    truncated,
+                    files_searched,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Walk `root` (or `path_prefix` inside `root`) skipping symlinks, hidden
+/// entries by default, binary files, and files > 2 MiB. Returns bounded line
+/// matches capped at `max_matches.clamp(1, 100)`.
+pub fn find_text(
+    root: &Path,
+    query: &str,
+    regex: bool,
+    path_prefix: Option<&str>,
+    include_hidden: bool,
+    max_matches: usize,
+) -> Result<Value> {
+    if query.is_empty() {
+        return Err(failure("Provide a non-empty search query"));
+    }
+    let compiled = regex
+        .then(|| regex::RegexBuilder::new(query).size_limit(1 << 20).build())
+        .transpose()
+        .map_err(|e| failure(format!("Invalid regular expression: {e}")))?;
+    let limit = max_matches.clamp(1, 100);
+    let root_fd = open_root_dir(root)?;
+    let prefix_clean = match path_prefix {
+        None | Some("") | Some(".") => String::new(),
+        Some(raw) => {
+            if raw.contains(['\0', '\\']) || Path::new(raw).is_absolute() {
+                return Err(failure(format!(
+                    "Choose a relative path_prefix inside the workspace: {raw:?}"
+                )));
+            }
+            let mut parts = Vec::new();
+            for component in Path::new(raw).components() {
+                match component {
+                    Component::Normal(part) => {
+                        let part = part.to_str().ok_or_else(|| {
+                            failure("path_prefix must be valid UTF-8")
+                        })?;
+                        parts.push(part);
+                    }
+                    Component::CurDir => {}
+                    _ => {
+                        return Err(failure(format!(
+                            "Choose a relative path_prefix inside the workspace: {raw:?}"
+                        )));
+                    }
+                }
+            }
+            parts.join("/")
+        }
+    };
+    let start_fd = if prefix_clean.is_empty() {
+        root_fd
+    } else {
+        open_relative(&root_fd, Path::new(&prefix_clean))?
+    };
+    let start_meta = start_fd.metadata()?;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut files_searched = 0usize;
+    if start_meta.is_file() {
+        search_open_file(
+            start_fd,
+            &prefix_clean,
+            query,
+            compiled.as_ref(),
+            limit,
+            &mut matches,
+            &mut truncated,
+            &mut files_searched,
+        )?;
+    } else if start_meta.is_dir() {
+        walk_find(
+            &start_fd,
+            &prefix_clean,
+            0,
+            query,
+            compiled.as_ref(),
+            include_hidden,
+            limit,
+            &mut matches,
+            &mut truncated,
+            &mut files_searched,
+        )?;
+    } else {
+        return Err(failure(
+            "path_prefix must name a directory or regular file inside the workspace",
+        ));
+    }
+    Ok(json!({
+        "query": query,
+        "regex": regex,
+        "path_prefix": if prefix_clean.is_empty() { Value::Null } else { json!(prefix_clean) },
+        "include_hidden": include_hidden,
+        "max_matches": limit,
+        "matches": matches,
+        "match_count": matches.len(),
+        "truncated": truncated,
+        "files_searched": files_searched,
+    }))
 }
 
 pub(super) struct Program {
@@ -267,7 +865,6 @@ pub(super) async fn controlled<T>(
 }
 
 pub(super) fn node_executable() -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join("node"))

@@ -78,13 +78,25 @@ pub(super) fn personal_trial(
             .ok_or_else(|| failure("Missing originating personal question"))?,
     )?;
     let q = &question.body;
+    let base_ok = if let Some(base) = &trial.base {
+        let base_rec = store::exact(db, base)?;
+        base_rec.reference.kind == "development"
+            && base_rec.reference.handle() == *base
+            && base_rec.body["owner"] == source.snapshot.actor
+            && question.reference.id == base_rec.reference.id
+            && question.reference.revision == base_rec.reference.revision + 1
+            && q["interpretation"]["base"] == json!(base)
+            && q["interpretation"]["evidence"] == json!(proposed.evidence)
+    } else {
+        question.reference.revision == 1
+            && q["origin_work"] == source.snapshot.work
+            && q["origin_decision"] == source.snapshot.invocation
+            && q["origin_experiences"] == json!(proposed.evidence)
+    };
     Ok(question.reference.kind == "development"
-        && question.reference.revision == 1
+        && base_ok
         && store::written_by(db, &question, &source.snapshot.invocation)?
         && q["owner"] == source.snapshot.actor
-        && q["origin_work"] == source.snapshot.work
-        && q["origin_decision"] == source.snapshot.invocation
-        && q["origin_experiences"] == json!(proposed.evidence)
         && q["interpretation"]["question"] == trial.question
         && q["interpretation"]["interpretation"] == trial.reason
         && q["interpretation"]["prediction"] == trial.prediction

@@ -64,8 +64,8 @@ fn supplies(
             _ => {}
         }
     }
-    // A personal_practice receipt can carry the full question independently
-    // of a revisit cue in the same input. Do not report just the cue.
+    // A personal_practice or personal_trial_proposed receipt can carry the full
+    // question independently of a revisit cue in the same input. Do not report just the cue.
     for event in data["new_events"]
         .as_array()
         .into_iter()
@@ -84,6 +84,29 @@ fn supplies(
             }
         }
     }
+    for event in data["new_events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["kind"] == "personal_trial_proposed")
+    {
+        let handle = &event["body"]["development"];
+        let Some(r) = handle.as_str().filter(|r| r.starts_with(prefix)) else {
+            continue;
+        };
+        let receipt = &event["supplied_result"]["development_record"];
+        if event["actor"] == snapshot.actor
+            && event["target"] == snapshot.actor
+            && receipt["reference"] == r
+            && receipt["record"].is_object()
+        {
+            records.push((
+                receipt,
+                "trial_receipt",
+                Some(event["invocation"].as_str().unwrap_or("")),
+            ));
+        }
+    }
     let mut full = false;
     if data["context_recovery"].is_null() {
         for (item, source, writer) in records {
@@ -99,7 +122,7 @@ fn supplies(
             }
             if let Some(call) = writer {
                 if !store::written_by(db, &actual, call)? {
-                    return Err(failure("Supplied practice differs from its issued question"));
+                    return Err(failure("Supplied question receipt differs from its issued question"));
                 }
             }
             add(&item["reference"], source);

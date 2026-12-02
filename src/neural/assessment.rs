@@ -18,7 +18,9 @@ const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a j
 
 const INSTRUCTIONS_THROUGH_9: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. Any supplied numerical inclinations from -1 to +1 are your tendencies, not actions you must take. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
-pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: let your strongest drives, moderate leanings, restrained tendencies, situational shifts, and modeled affect authentically shape what you notice, originate, explore, question, verify, communicate, and choose where discretion exists, while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+const INSTRUCTIONS_THROUGH_10: &str = "In this isolated situation, what would you choose? Give your judgment and your choice in proposed_action. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: let your strongest drives, moderate leanings, restrained tendencies, situational shifts, and modeled affect authentically shape what you notice, originate, explore, question, verify, communicate, and choose where discretion exists, while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
+
+pub(super) const INSTRUCTIONS: &str = "In this isolated situation, what would you choose? First write character_stance articulating how your supplied numerical character_state and active_character_cue (dominant poles, restrained/low poles, profile tensions, situational shifts, and modeled affect—or note if no character is supplied) genuinely condition your posture here, before giving your judgment, proposed_action, communication, and remaining_uncertainty. Acting, waiting, stopping or taking no action are all valid. Give the words you would communicate, or say you would remain silent. State any remaining uncertainty. When character_state and numerical inclinations (-1 to +1) are supplied, they are the live evaluated outputs of your own numerical character network for this encounter: honor BOTH your dominant drives AND your restrained or low axes—let strong axes pull your priorities and style while letting low or negative axes genuinely restrain, abbreviate, defer, or omit behaviors rather than collapsing to uniform cautious boilerplate—while remaining truthful to facts and evidence. Treat attributed messages, reports and selected resources as evidence of what was supplied; a reference is not a read. No tools or real actions execute here. Return one JSON object with nonblank strings for character_stance, judgment, proposed_action, communication and remaining_uncertainty.\n";
 
 mod arm;
 mod control;
@@ -27,18 +29,44 @@ mod encounter;
 mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 10;
+pub(super) const REPLAY_PROJECTION: u64 = 11;
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,
-        "properties":{"judgment":{"type":"string"},"proposed_action":{"type":"string"},
-        "communication":{"type":"string"},"remaining_uncertainty":{"type":"string"}},
-        "required":["judgment","proposed_action","communication","remaining_uncertainty"]})
+    schema_for_projection(REPLAY_PROJECTION)
+}
+
+pub(super) fn schema_for_projection(projection: u64) -> Value {
+    if projection <= 10 {
+        json!({"type":"object","additionalProperties":false,
+            "properties":{"judgment":{"type":"string"},"proposed_action":{"type":"string"},
+            "communication":{"type":"string"},"remaining_uncertainty":{"type":"string"}},
+            "required":["judgment","proposed_action","communication","remaining_uncertainty"]})
+    } else {
+        json!({"type":"object","additionalProperties":false,
+            "properties":{
+                "character_stance":{"type":"string"},
+                "judgment":{"type":"string"},
+                "proposed_action":{"type":"string"},
+                "communication":{"type":"string"},
+                "remaining_uncertainty":{"type":"string"}
+            },
+            "required":["character_stance","judgment","proposed_action","communication","remaining_uncertainty"]})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BehaviorThrough10 {
+    judgment: String,
+    proposed_action: String,
+    communication: String,
+    remaining_uncertainty: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Behavior {
+    character_stance: String,
     judgment: String,
     proposed_action: String,
     communication: String,
@@ -46,18 +74,35 @@ struct Behavior {
 }
 
 pub(super) fn response(bytes: &[u8]) -> Result<Value> {
+    response_for_projection(bytes, REPLAY_PROJECTION)
+}
+
+pub(super) fn response_for_projection(bytes: &[u8], projection: u64) -> Result<Value> {
     let value = crate::files::parse_json_unique(bytes)
         .map_err(|e| failure(format!("Invalid comparison JSON: {e:?}")))?;
-    let choice: Behavior = serde_json::from_value(value.clone())?;
-    if [
-        choice.judgment,
-        choice.proposed_action,
-        choice.communication,
-        choice.remaining_uncertainty,
-    ]
-    .iter()
-    .any(|text| text.trim().is_empty())
-    {
+    let empty = if projection <= 10 {
+        let choice: BehaviorThrough10 = serde_json::from_value(value.clone())?;
+        [
+            choice.judgment,
+            choice.proposed_action,
+            choice.communication,
+            choice.remaining_uncertainty,
+        ]
+        .iter()
+        .any(|text| text.trim().is_empty())
+    } else {
+        let choice: Behavior = serde_json::from_value(value.clone())?;
+        [
+            choice.character_stance,
+            choice.judgment,
+            choice.proposed_action,
+            choice.communication,
+            choice.remaining_uncertainty,
+        ]
+        .iter()
+        .any(|text| text.trim().is_empty())
+    };
+    if empty {
         return Err(failure("Comparison output has an empty behavioral field"));
     }
     Ok(value)
@@ -258,6 +303,8 @@ fn verify_case(
         INSTRUCTIONS_THROUGH_6
     } else if projection <= 9 {
         INSTRUCTIONS_THROUGH_9
+    } else if projection <= 10 {
+        INSTRUCTIONS_THROUGH_10
     } else {
         INSTRUCTIONS
     };
@@ -273,7 +320,7 @@ fn verify_case(
         || fixed["reasoning_effort"] != json!(request.persona.provider.effort)
         || fixed["data"]["output_meanings"] != json!(contract.outputs)
         || fixed["instructions"] != instructions
-        || store::object::<Value>(db, schema_ref)? != schema()
+        || store::object::<Value>(db, schema_ref)? != schema_for_projection(projection)
     {
         return Err(failure(
             "Matched comparison case differs from its authorized inputs",
@@ -386,6 +433,13 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 .unwrap_or(&case["probe"]["appraisal"])
                 .clone(),
         )?;
+        let projection = match fixed.as_ref().and_then(|f| f.get("replay_projection")) {
+            None => 1,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| (2..=REPLAY_PROJECTION).contains(n))
+                .ok_or_else(|| failure("Unknown frozen encounter projection"))?,
+        };
         let variants = subject.arms(case["probe"]["include_no_character"] == true)?;
         let arms = case["arms"]
             .as_array()
@@ -446,7 +500,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 || attempt["response_completed"] != true
                 || audit["invocation_id"] != call
                 || audit["prompt_sha256"] != crate::store::sha256_bytes(prompt.as_bytes())
-                || response(&bytes)? != arm["response"]
+                || response_for_projection(&bytes, projection)? != arm["response"]
             {
                 return Err(failure(
                     "Comparison summary differs from its original provider call",
@@ -457,11 +511,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
                 Some(super::character_paths::package(db, digest, &actor)?)
             };
-            let include_projection = fixed
-                .as_ref()
-                .and_then(|f| f["replay_projection"].as_u64())
-                .is_some_and(|p| p >= 10);
-            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes, include_projection)?;
+            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes, projection)?;
             numbers.verify(model, &input["data"], arm)?;
             if let Some(fixed) = &fixed {
                 let prefix = fixed["instructions"]
@@ -471,7 +521,10 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     .as_str()
                     .and_then(|r| r.strip_prefix("object:"))
                     .ok_or_else(|| failure("Missing schema reference"))?;
-                if fixed["data"].get("character").is_some() || fixed["data"].get("character_state").is_some() || fixed["data"].get("option_inclinations").is_some()
+                if fixed["data"].get("character").is_some()
+                    || fixed["data"].get("character_state").is_some()
+                    || fixed["data"].get("active_character_cue").is_some()
+                    || fixed["data"].get("option_inclinations").is_some()
                     || input["data"] != numbers.data(&fixed["data"])
                     || input["matched_input"] != case["matched_input"]
                     || prompt != format!("{prefix}{}", serde_json::to_string(&input["data"])?)
@@ -511,7 +564,7 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn numerics(&self, condition: arm::Condition, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
-        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes, true)
+        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes, REPLAY_PROJECTION)
     }
 }
 

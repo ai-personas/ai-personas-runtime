@@ -544,19 +544,75 @@ fn internal(
         }
         "persona.initialize" => {
             let x: InitializeModel = decode(input)?;
+            let package = x.resolve_package(&contract).map_err(failure)?;
             if persona.model.is_some()
-                || x.package.persona != *actor
-                || x.package.predecessor.is_some()
+                || package.persona != *actor
+                || package.predecessor.is_some()
             {
                 return Err(failure("initial model must belong to your uninitialized identity and have no predecessor"));
             }
-            x.package.validate(&contract).map_err(failure)?;
-            check_references(db, &x.package.evidence)?;
-            let baseline = x
-                .package
+            check_references(db, &package.evidence)?;
+            let baseline = package
                 .evaluate(&contract, &Appraisal::default())
                 .map_err(failure)?;
-            candidate(db, actor, call, x.package, json!({"baseline":baseline}), None)
+            let make_probe = |pairs: &[(&str, f64)]| -> Appraisal {
+                let mut features = BTreeMap::new();
+                for &(axis, val) in pairs {
+                    features.insert(
+                        axis.to_owned(),
+                        crate::persona_model::FeatureValue {
+                            value: Some(val),
+                            evidence: vec![],
+                            interpretation: format!("diagnostic probe: {axis}={val}"),
+                        },
+                    );
+                }
+                Appraisal { features, reconsideration: None }
+            };
+            let diagnostic_cases: &[(&str, &[(&str, f64)])] = &[
+                ("high_ambiguity_high_consequence", &[("ambiguity", 0.8), ("consequence", 0.8), ("uncertainty", 0.6), ("reversibility", -0.5), ("arousal", 0.4)]),
+                ("peer_collaboration_opportunity", &[("peer_relevance", 0.8), ("social_opportunity", 0.7), ("integration_gap", 0.6), ("valence", 0.4)]),
+                ("criticism_and_conflict", &[("evidence_conflict", 0.8), ("criticism", 0.7), ("consequence", 0.5), ("valence", -0.5), ("dominance", 0.3)]),
+                ("stalled_repetition", &[("repetition", 0.8), ("progress", -0.6), ("feasible_work", 0.6), ("arousal", -0.3)]),
+            ];
+            let mut diagnostic_probes = serde_json::Map::new();
+            let mut max_saturated_axes = 0usize;
+            for (name, pairs) in diagnostic_cases {
+                let ev = package.evaluate(&contract, &make_probe(pairs)).map_err(failure)?;
+                let sat = ev.outputs.values().filter(|o| o.value.abs() >= 0.90).count();
+                max_saturated_axes = max_saturated_axes.max(sat);
+                let rounded: BTreeMap<String, f64> = ev
+                    .outputs
+                    .iter()
+                    .map(|(k, o)| (k.clone(), (o.value * 1000.0).round() / 1000.0))
+                    .collect();
+                diagnostic_probes.insert((*name).to_owned(), json!(rounded));
+            }
+            let connections = package.appraisal_connections(&contract).map_err(failure)?;
+            let vad_connected: Vec<&str> = ["valence", "arousal", "dominance"]
+                .into_iter()
+                .filter(|axis| connections.get(*axis).is_some_and(|s| !s.is_empty()))
+                .collect();
+            let pos_direct = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Direct && p.value > 0.0).count();
+            let neg_direct = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Direct && p.value < 0.0).count();
+            let base_sat = baseline.outputs.values().filter(|o| o.value.abs() >= 0.90).count();
+            let diagnostics = json!({
+                "hidden_units": package.hidden_units,
+                "parameter_count": package.parameters.len(),
+                "positive_direct_weights": pos_direct,
+                "negative_direct_weights": neg_direct,
+                "vad_connected_inputs": vad_connected,
+                "baseline_axes_at_or_above_0_9": base_sat,
+                "max_probe_axes_at_or_above_0_9": max_saturated_axes,
+            });
+            candidate(
+                db,
+                actor,
+                call,
+                package,
+                json!({"baseline": baseline, "diagnostic_probes": diagnostic_probes, "diagnostics": diagnostics}),
+                None,
+            )
         }
         "persona.evaluate" => {
             let x: EvaluateModel = decode(input)?;
@@ -661,6 +717,31 @@ fn internal(
         "peer.message" => {
             let x: tools::Message = decode(input)?;
             check_references(db, &x.references)?;
+            if x.to == "*" {
+                if x.references.iter().any(|r| r.starts_with("relationship:")) {
+                    return Err(failure("Relationship notes are private to a named counterpart and cannot be attached to a room broadcast (to=\"*\")"));
+                }
+                if x.reply_to.is_some() {
+                    return Err(failure("Room broadcasts (to=\"*\") cannot set reply_to; omit reply_to or address a specific peer"));
+                }
+                let others = store::list(db, "participation")?.into_iter().any(|r| {
+                    r.body["work"] == *work
+                        && r.body["persona"] != *actor
+                        && r.body["declined"] != true
+                        && r.body["departure"].is_null()
+                        && r.body["closed_by_activity"].is_null()
+                });
+                if !others {
+                    return Err(failure("Room broadcast (to=\"*\") requires at least one other invited or accepted participant in this activity"));
+                }
+                let event = store::event(db, work, actor, "*", "message", &x, Some(call))?;
+                let mut receipt = json!({"event":event,"broadcast":true,"delivered_to_room":true,"read_or_accepted":false});
+                if let Some(cue) = super::peer_timing::before_send(db, work, actor, "*",
+                    snapshot.observation_through, snapshot.cursor, event)?.and_then(|w| w.cue()) {
+                    receipt["from_peers_after_your_input"] = cue;
+                }
+                return Ok(receipt);
+            }
             for reference in x.references.iter().filter(|r|r.starts_with("relationship:")) {
                 super::relationships::attachment(db,actor,&x.to,reference)?;
             }
@@ -1000,7 +1081,8 @@ fn switch_model(
                 }
                 if current_development.as_ref().is_some_and(|r|r!=&current.reference.handle()) ||
                     (origin.reference!=current.reference && (current_development.as_deref()!=Some(current.reference.handle().as_str())
-                    || !super::development::observed(snapshot,&current.reference.handle()))) {
+                    || (!super::development::observed(snapshot,&current.reference.handle())
+                        && super::character::observed_input(db,snapshot,&current.reference.handle(),"development")?.is_none()))) {
                     return Err(failure("Read the changed development question, reconsider the assessment and name the current_development revision when activating"));
                 }
                 current.body["adoptions"].as_array_mut().ok_or_else(||failure("Invalid development history"))?.push(
@@ -1148,11 +1230,23 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if p.reference.revision!=snapshot.persona_revision||part_record.reference.revision!=snapshot.participation_revision||persona.epoch!=snapshot.epoch||persona.model!=snapshot.model {return Err(failure("stale decision authority"));}
         if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
+        if snapshot.model.is_some() {
+            let Some(stance) = &decision.character_stance else {
+                return Err(failure("Active-character decisions require character_stance ({leading_drives, restrained_axes, discretionary_effect}) reflecting character_state"));
+            };
+            if stance.leading_drives.is_empty()
+                || stance.leading_drives.iter().any(|s| s.trim().is_empty())
+                || stance.restrained_axes.iter().any(|s| s.trim().is_empty())
+                || stance.discretionary_effect.trim().is_empty()
+            {
+                return Err(failure("character_stance needs at least one nonblank leading_drives item, nonblank restrained_axes items, and a nonblank discretionary_effect"));
+            }
+        }
         check_references(db,&decision.work.evidence)?;
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
         if let Continuation::Wait{on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
-            super::peer_wait::validate(snapshot, on_peer_settled, on_peer_publication)?;
+            super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
         }
         let switching=!matches!(decision.next_model,NextModel::Preserve);
@@ -1188,6 +1282,7 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 .map_err(|error| failure(format!("operations[{ordinal}] ({}): {error}", op.tool)))?;
         }
         let mut aliases=BTreeMap::new();
+        let mut described_tools: Vec<String> = Vec::new();
         for (ordinal,raw) in decision.operations.iter().enumerate() {
             let mut op=raw.clone();
             resolve_operation(&mut op,&aliases)?;
@@ -1195,6 +1290,11 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if persona.model.is_none()&&!matches!(op.tool.as_str(),"persona.initialize"|"persona.read"|"tools.search"|"tools.describe"|"asset.read") {return Err(failure("initialize and activate your character before accepting or doing work"));}
             if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"work.outcomes"|"work.deliveries"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
+            if op.tool == "tools.describe" {
+                if let Ok(desc) = decode::<tools::Describe>(&op.input) {
+                    described_tools.extend(desc.names);
+                }
+            }
             if tools::is_external(&op.tool) {
                 validate_external(db,&persona,&op,snapshot.development_version)?;
                 let operation=store::put(db,&op)?;
@@ -1224,6 +1324,12 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         }
         for name in &decision.next_context.tools{tools::describe(name)?;}
         part.tools=decision.next_context.tools.clone();
+        // Preserve any tools explicitly described in this decision so tools.describe is never wiped out.
+        for name in described_tools {
+            if !part.tools.contains(&name) {
+                part.tools.push(name);
+            }
+        }
         if part.departure.is_some()&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("Formally leaving requires an explicit stop for this participation"));}
         if part.declined&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("declining requires an explicit stop for this participation"));}
         let origin = if snapshot.model.is_some() && decision.reply.is_some() {
@@ -1329,6 +1435,32 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, ver
             let _ = super::workspace::program(db,&query.program)?;
         }
         "workspace.list" => {let _:tools::ListDirectory=decode(&op.input)?;}
+        "workspace.write" => {
+            let w: tools::WorkspaceWrite = decode(&op.input)?;
+            if w.path.trim().is_empty() {
+                return Err(failure("workspace.write requires a relative path"));
+            }
+            if let Some(sha) = &w.expected_sha256 {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(failure("expected_sha256 must be a 64-character hex SHA-256 digest"));
+                }
+            }
+        }
+        "workspace.edit" => {
+            let e: tools::WorkspaceEdit = decode(&op.input)?;
+            if e.path.trim().is_empty() || e.old_text.is_empty() {
+                return Err(failure("workspace.edit requires a relative path and non-empty old_text"));
+            }
+        }
+        "workspace.find" => {
+            let f: tools::WorkspaceFind = decode(&op.input)?;
+            if f.query.is_empty() {
+                return Err(failure("workspace.find requires a non-empty query"));
+            }
+            if f.regex {
+                regex::RegexBuilder::new(&f.query).size_limit(1 << 20).build()?;
+            }
+        }
         "workspace.bundle" => decode::<super::workspace::bundle::Bundle>(&op.input)?.validate()?,
         "workspace.open" => {let _:super::workspace::open::Open=decode(&op.input)?;}
         "compute.run" => {

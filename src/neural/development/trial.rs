@@ -78,6 +78,12 @@ pub struct Trial {
     /// Optional grounded retrospective appraisal for the auto-queued comparison on trial.decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_appraisal: Option<Appraisal>,
+    /// Optional exact current development:id@rev to attach this trial to an existing open question instead of opening a duplicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Optional additional owned experience:call-ID@1 handles to include as replay probes when auto-assessing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_decisions: Vec<String>,
 }
 
 /// Deterministic matched assessment request derived from a trial with assess=true.
@@ -86,22 +92,40 @@ pub(in crate::neural) fn auto_assess_input(
     trial: &Trial,
 ) -> crate::neural::tools::AssessModel {
     use crate::neural::tools::{AssessModel, Probe};
+    let reappraisal = trial.probe_appraisal.clone().map(|mut a| {
+        a.reconsideration = None;
+        a
+    });
+    let mut seen = BTreeSet::new();
+    seen.insert(trial.decision.clone());
     let mut probes = vec![Probe {
         situation: String::new(),
         appraisal: None,
-        reappraisal: trial.probe_appraisal.clone(),
+        reappraisal,
         references: vec![],
         replay_decision: Some(trial.decision.clone()),
         include_no_character: false,
     }];
     if let Some(guard) = &trial.protect {
-        if guard.decision != trial.decision {
+        if seen.insert(guard.decision.clone()) {
             probes.push(Probe {
                 situation: String::new(),
                 appraisal: None,
                 reappraisal: None,
                 references: vec![],
                 replay_decision: Some(guard.decision.clone()),
+                include_no_character: false,
+            });
+        }
+    }
+    for decision in &trial.extra_decisions {
+        if seen.insert(decision.clone()) {
+            probes.push(Probe {
+                situation: String::new(),
+                appraisal: None,
+                reappraisal: None,
+                references: vec![],
+                replay_decision: Some(decision.clone()),
                 include_no_character: false,
             });
         }
@@ -181,6 +205,7 @@ fn replay(
     after: &ModelPackage,
     contract: &FeatureContract,
     choice_only: bool,
+    include_position: bool,
 ) -> Result<Value> {
     observed_experience(db, snapshot, reference)?;
     let meta = experience::metadata(db, Some(&snapshot.actor), reference)?;
@@ -240,6 +265,16 @@ fn replay(
     let mut report = json!({"decision":reference,"character_use":usage.reference.handle(),"work":source.work,
         "historical_package":digest,"original_basis":basis,"original_evaluation":supplied["reference"],
         "source_outputs":historical,"before":old,"after":proposed,"changed_outputs":changed});
+    if include_position {
+        report["decision_turn"] = source.data["decision_continuity"]["accepted_decisions"].clone();
+        report["sent_reply_in_decision"] = json!(earlier.response["reply"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()));
+        report["had_prior_user_message"] =
+            json!(source.data["latest_user_communication"].is_object());
+        report["had_prior_commitment"] =
+            json!(source.data["participation"]["commitment"].is_object());
+    }
     if choice_only {
         if !store::written_by(db, &usage, call)? {
             return Err(failure(
@@ -312,7 +347,7 @@ pub(in crate::neural) fn material(
     {
         return Err(failure("This trial changes no numerical parameter; keep the current model or propose a literal difference"));
     }
-    let trigger = replay(
+    let mut trigger = replay(
         db,
         snapshot,
         &trial.decision,
@@ -320,7 +355,42 @@ pub(in crate::neural) fn material(
         &after,
         &contract,
         outcome.is_none(),
+        true,
     )?;
+    let effective_changed = if let Some(reapp) = &trial.probe_appraisal {
+        let mut reapp = reapp.clone();
+        reapp.reconsideration = None;
+        operations::check_appraisal(db, &reapp)?;
+        let reapp_before = before
+            .evaluate(&contract, &reapp)
+            .map(|v| v.inclinations())
+            .map_err(failure)?;
+        let reapp_after = after
+            .evaluate(&contract, &reapp)
+            .map(|v| v.inclinations())
+            .map_err(failure)?;
+        let reapp_changed: Vec<String> = reapp_before
+            .keys()
+            .filter(|axis| reapp_before[*axis] != reapp_after[*axis])
+            .cloned()
+            .collect();
+        trigger["reappraisal_before"] = json!(reapp_before);
+        trigger["reappraisal_after"] = json!(reapp_after);
+        trigger["reappraisal_changed_outputs"] = json!(reapp_changed);
+        reapp_changed
+    } else {
+        trigger["changed_outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    if trial.assess && effective_changed.is_empty() {
+        return Err(failure(
+            "Your literal edits change no numerical inclination on trial.decision under its effective appraisal, so a matched active-vs-candidate comparison would test identical inclinations. Pick a decision whose appraisal exercises the edited inputs, or pass a grounded probe_appraisal that exercises them.",
+        ));
+    }
     // An invalid claimed outcome must fail. Never fall back to choice-only.
     let consequence = outcome
         .map(|r| consequence(db, snapshot, &trial.decision, r))
@@ -336,6 +406,7 @@ pub(in crate::neural) fn material(
                 before,
                 &after,
                 &contract,
+                false,
                 false,
             )?
         };
@@ -360,8 +431,30 @@ pub(in crate::neural) fn material(
     } else {
         None
     };
+    let mut extra_cases = Vec::new();
+    let mut seen_extra = BTreeSet::new();
+    seen_extra.insert(trial.decision.as_str());
+    for decision in &trial.extra_decisions {
+        if !seen_extra.insert(decision.as_str()) {
+            continue;
+        }
+        let case = replay(
+            db,
+            snapshot,
+            decision,
+            before,
+            &after,
+            &contract,
+            false,
+            false,
+        )?;
+        extra_cases.push(case);
+    }
     let mut probes = json!({"trigger":trigger,"outcome":outcome,"preserve":trial.preserve,"protection":protection,
         "scope":"Forward arithmetic on recorded inputs, not a behavioral assessment or proof of improvement."});
+    if !extra_cases.is_empty() {
+        probes["extra_decisions"] = json!(extra_cases);
+    }
     if let Some((relation, boundary)) = consequence {
         probes["relation"] = json!(relation);
         probes["decision_effects"] = json!(boundary);
@@ -389,7 +482,7 @@ fn create(
         db,
         snapshot,
         Update {
-            base: None,
+            base: trial.base.clone(),
             question: trial.question.clone(),
             interpretation: trial.reason.clone(),
             evidence: after.evidence.clone(),
@@ -405,16 +498,18 @@ fn create(
     )?;
     let reference = question["reference"]
         .as_str()
-        .ok_or_else(|| failure("Missing retained trial question"))?;
+        .ok_or_else(|| failure("Missing retained trial question"))?
+        .to_owned();
     let mut result = operations::candidate(
         db,
         &snapshot.actor,
         &snapshot.invocation,
         after,
         probes,
-        Some(reference),
+        Some(&reference),
     )?;
     result["development"] = json!(reference);
+    result["development_record"] = question;
     Ok(result)
 }
 

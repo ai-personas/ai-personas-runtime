@@ -56,7 +56,7 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
         selected["input"]["receiving"]["delivery"] = json!(edition);
     }
     if seq <= issued.issue.sequence || selected != op || op["tool"] != "command.local"
-        || input.directory != local::Directory::Scratch || !input.files.is_empty() || input.stdin.is_some()
+        || input.directory != local::Directory::Scratch || !input.files.is_empty() || input.stdin.is_some() || input.stdin_text.is_some()
         || subject.delivery != edition || run["intent"] != json!(input) || run["receiving"] != json!(subject)
         || receipt.reference.kind != "command_run" || receipt.reference.handle() != text("receipt")?
         || !store::written_by(db, &receipt, check_call)? || receipt.body != *run

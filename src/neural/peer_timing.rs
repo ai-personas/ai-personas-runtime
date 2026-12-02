@@ -17,7 +17,10 @@ impl Window {
     pub fn cue(&self) -> Option<Value> {
         self.arrivals.last().map(|latest| {
             json!({
-                "count":self.arrivals.len(),"latest":format!("experience:event-{latest}@1")
+                "count": self.arrivals.len(),
+                "latest": format!("experience:event-{latest}@1"),
+                "crossed_in_flight": true,
+                "note": "Sender wrote before seeing newer messages or coordination events; reconcile against current state before reversing ownership or plans."
             })
         })
     }
@@ -35,7 +38,7 @@ pub(super) fn before_send(
     let Some(input_through) = through else {
         return Ok(None);
     };
-    if sender == recipient || matches!(recipient, "user" | "*") {
+    if sender == recipient || recipient == "user" {
         return Ok(None);
     }
     // The participation cursor is filtered and is NOT a station-wide clock.
@@ -44,15 +47,31 @@ pub(super) fn before_send(
             "Peer message has an inconsistent sending input boundary",
         ));
     }
-    let mut q = db.prepare(
-        "SELECT seq FROM events WHERE work=?1 AND target=?2 AND actor=?3
-        AND seq>?4 AND seq<?5 AND kind='message' AND invocation IS NOT NULL ORDER BY seq",
-    )?;
-    let arrivals = q
-        .query_map(params![work, sender, recipient, input_through, sent], |r| {
-            r.get(0)
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let arrivals = if recipient == "*" {
+        let mut q = db.prepare(
+            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor<>?2
+            AND seq>?3 AND seq<?4
+            AND kind IN ('message','agreement_proposed','agreement_response','handoff_offered')
+            AND invocation IS NOT NULL ORDER BY seq",
+        )?;
+        let rows = q
+            .query_map(params![work, sender, input_through, sent], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        rows
+    } else {
+        let mut q = db.prepare(
+            "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor=?3
+            AND seq>?4 AND seq<?5
+            AND kind IN ('message','agreement_proposed','agreement_response','handoff_offered')
+            AND invocation IS NOT NULL ORDER BY seq",
+        )?;
+        let rows = q
+            .query_map(params![work, sender, recipient, input_through, sent], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        rows
+    };
     Ok(Some(Window {
         input_through,
         arrivals,
@@ -76,7 +95,14 @@ pub(super) fn annotate_incoming(
     reader: &str,
     event: &mut Value,
 ) -> Result<()> {
-    if event["kind"] != "message" || event["target"] != reader || event["actor"] == reader {
+    let kind = event["kind"].as_str().unwrap_or("");
+    let target = event["target"].as_str().unwrap_or("");
+    if !matches!(
+        kind,
+        "message" | "agreement_proposed" | "agreement_response" | "handoff_offered"
+    ) || (target != reader && target != "*")
+        || event["actor"] == reader
+    {
         return Ok(());
     }
     let (Some(call), Some(sender), Some(sent)) = (

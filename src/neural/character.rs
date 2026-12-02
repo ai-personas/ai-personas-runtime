@@ -26,11 +26,21 @@ pub(super) fn saw_record(snapshot: &Snapshot, reference: &str, kind: &str) -> bo
             .into_iter()
             .flatten()
             .any(|event| {
-                if event["kind"] == "personal_trial_proposed" && kind == "candidate" {
+                if event["kind"] == "personal_trial_proposed" {
                     let result = &event["supplied_result"];
-                    return event["actor"] == snapshot.actor && event["target"] == snapshot.actor
-                        && result["candidate"] == reference && result["model_object"].is_string()
-                        && result["probes"]["trigger"].is_object();
+                    if event["actor"] != snapshot.actor || event["target"] != snapshot.actor {
+                        return false;
+                    }
+                    if kind == "candidate" {
+                        return result["candidate"] == reference
+                            && result["model_object"].is_string()
+                            && result["probes"]["trigger"].is_object();
+                    }
+                    if kind == "development" {
+                        return result["development"] == reference
+                            && result["development_record"].is_object();
+                    }
+                    return false;
                 }
                 if event["kind"] != "tool_result" || event["actor"] != snapshot.actor {
                     return false;
@@ -38,6 +48,7 @@ pub(super) fn saw_record(snapshot: &Snapshot, reference: &str, kind: &str) -> bo
                 let body = &event["supplied_result"];
                 match event["body"]["tool"].as_str() {
                     Some("asset.read" | "persona.read") => whole(body),
+                    Some("development.update") if kind == "development" => whole(body),
                     Some("persona.initialize" | "persona.patch") if kind == "candidate" => {
                         body["candidate"] == reference
                             && body["model_object"].is_string()
@@ -313,6 +324,14 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
                 || !data[source]["outputs"].is_object() {
                 return Err(failure("Current inclination source differs from the supplied model evaluation"));
             }
+            if let (Some(state), Some(cue)) = (
+                data.get("character_state").filter(|v| v.is_object()),
+                data.get("active_character_cue").filter(|v| !v.is_null()),
+            ) {
+                if *cue != crate::persona_model::projection::recency_cue(state) {
+                    return Err(failure("Supplied active_character_cue differs from character_state"));
+                }
+            }
         }
     }
     let images: Vec<_> = context::image_inputs(db, snapshot)?.iter().map(crate::provider::ImageInput::audit).collect();
@@ -364,10 +383,11 @@ pub(super) fn supply_body(snapshot: &Snapshot, source: &str, receipt: &str, resp
     if let Some(routes) = data["decision_continuity"]["before_action"].get("route_responses") {
         body["route_responses"] = routes.clone();
     }
-    if snapshot.development_version >= 19 {
-        if let Some(state) = data.get("character_state").filter(|v| v.is_object()) {
-            body["character_state"] = state.clone();
-        }
+    if let Some(state) = data.get("character_state").filter(|v| v.is_object()) {
+        body["character_state"] = state.clone();
+    }
+    if let Some(cue) = data.get("active_character_cue").filter(|v| v.is_object()) {
+        body["active_character_cue"] = cue.clone();
     }
     body
 }

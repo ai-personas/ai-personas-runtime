@@ -44,6 +44,7 @@ impl Condition {
 pub(in crate::neural) struct Numerics {
     pub(in crate::neural) evaluation: Option<Evaluation>,
     pub(in crate::neural) character_state: Option<Value>,
+    pub(in crate::neural) active_character_cue: Option<Value>,
     pub(in crate::neural) option_inclinations: Option<Value>,
 }
 
@@ -54,7 +55,7 @@ impl Numerics {
         package: Option<&ModelPackage>,
         common: &Appraisal,
         routes: &[Route],
-        include_projection: bool,
+        projection: u64,
     ) -> Result<Self> {
         if (condition == Condition::Omitted) != package.is_none() {
             return Err(failure("Numerical comparison arm and package differ"));
@@ -63,6 +64,7 @@ impl Numerics {
             return Ok(Self {
                 evaluation: None,
                 character_state: None,
+                active_character_cue: None,
                 option_inclinations: None,
             });
         };
@@ -82,19 +84,29 @@ impl Numerics {
         } else {
             baseline_eval.clone()
         };
-        let character_state = if include_projection {
-            Some(
-                crate::persona_model::projection::character_state(
-                    p,
-                    contract,
-                    &evaluation,
-                    &baseline_eval,
-                    contextual,
-                )
-                .map_err(failure)?,
+        let (character_state, active_character_cue) = if projection >= 11 {
+            let state = crate::persona_model::projection::character_state(
+                p,
+                contract,
+                &evaluation,
+                &baseline_eval,
+                contextual,
             )
+            .map_err(failure)?;
+            let cue = crate::persona_model::projection::recency_cue(&state);
+            (Some(state), Some(cue))
+        } else if projection >= 10 {
+            let state = crate::persona_model::projection::character_state_v10(
+                p,
+                contract,
+                &evaluation,
+                &baseline_eval,
+                contextual,
+            )
+            .map_err(failure)?;
+            (Some(state), None)
         } else {
-            None
+            (None, None)
         };
         let mut conditional = Vec::new();
         for r in routes {
@@ -104,6 +116,7 @@ impl Numerics {
         Ok(Self {
             evaluation: Some(evaluation),
             character_state,
+            active_character_cue,
             option_inclinations: (!conditional.is_empty()).then_some(Value::Array(conditional)),
         })
     }
@@ -118,6 +131,9 @@ impl Numerics {
         }
         if let Some(values) = &self.option_inclinations {
             data["option_inclinations"] = values.clone();
+        }
+        if let Some(cue) = &self.active_character_cue {
+            data["active_character_cue"] = cue.clone();
         }
         data
     }
@@ -134,6 +150,7 @@ impl Numerics {
             }
         } else if input.get("character").is_some()
             || input.get("character_state").is_some()
+            || input.get("active_character_cue").is_some()
             || !arm["evaluation"].is_null()
         {
             return Err(failure(
@@ -143,6 +160,11 @@ impl Numerics {
         if input.get("character_state") != self.character_state.as_ref() {
             return Err(failure(
                 "Recorded behavior comparison differs from the projected character state",
+            ));
+        }
+        if input.get("active_character_cue") != self.active_character_cue.as_ref() {
+            return Err(failure(
+                "Recorded behavior comparison differs from the projected active character cue",
             ));
         }
         if input.get("option_inclinations") != self.option_inclinations.as_ref()

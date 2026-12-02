@@ -440,6 +440,13 @@ pub enum WaitSignal {
     PeerChoice { reference: String },
 }
 
+const HIGH_PRIORITY_WAIT_EVENTS: &[&str] = &[
+    "requirements_amended",
+    "user_message",
+    "explicit_resume",
+    "room_quiescent_wake",
+];
+
 /// Both the scheduler and the local inspector use this read. Do not consume an
 /// event, lift a hold, or include a deadline in the arrival check.
 pub fn wait_signal(db: &Connection, part: &super::protocol::Participation) -> Result<Option<WaitSignal>> {
@@ -451,11 +458,23 @@ pub fn wait_signal(db: &Connection, part: &super::protocol::Participation) -> Re
             return Ok(Some(WaitSignal::Inbox { event }));
         }
     }
+    // Always honor high-priority operator/user/quiescence wakes even when waiting
+    // on narrow event filters, peer settlement, or peer publication.
+    if !check_inbox || !on_events.is_empty() {
+        if let Some(event) = matching_event(db, &part.work, &part.persona, part.cursor, HIGH_PRIORITY_WAIT_EVENTS)? {
+            return Ok(Some(WaitSignal::Inbox { event }));
+        }
+    }
     if let Some(reference) = super::human_requests::following::new_edition(db, part)? {
         return Ok(Some(WaitSignal::OutsideStep { reference }));
     }
     if let Some(event) = super::peer_wait::publication_event(db, part, on_peer_publication)? {
         return Ok(Some(WaitSignal::PeerPublication { event }));
+    }
+    if !on_peer_publication.is_empty() && super::peer_wait::publication_peer_stopped(db, part)? {
+        let reference = super::peer_wait::publication_peer_stopped_ref(db, part)?
+            .unwrap_or_else(|| format!("participation:{}/{}@0", part.work, part.persona));
+        return Ok(Some(WaitSignal::PeerChoice { reference }));
     }
     match super::peer_wait::changes(db, part)?.first() {
         Some(choice) => {
@@ -474,11 +493,24 @@ pub fn has_arrival(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[Str
     Ok(matching_event(db, work, actor, after, kinds)?.is_some())
 }
 
-fn matching_event(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[String])->Result<Option<i64>> {
-    let specific = kinds.iter().any(|k| k.starts_with("human_request:"));
+fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[S])->Result<Option<i64>> {
+    let specific = kinds.iter().any(|k| k.as_ref().starts_with("human_request:"));
+    let part_id = format!("{work}/{actor}");
+    let current_part_invocation: Option<String> = db
+        .query_row(
+            "SELECT invocation FROM versions WHERE kind='participation' AND id=?1 ORDER BY revision DESC LIMIT 1",
+            [&part_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
     // Keep the eligibility scan lazy. Sorting all candidates could evaluate
     // an unrelated malformed report after we already have a matching event.
-    let mut query=db.prepare("SELECT e.kind, e.invocation IS NOT NULL AND e.target=?3 AND e.actor<>?3,
+    let mut query=db.prepare("SELECT e.kind, e.actor, e.target, e.invocation,
+        CASE WHEN e.kind='tool_result' AND e.invocation IS NOT NULL AND e.actor=?3
+        THEN EXISTS(SELECT 1 FROM outbox o WHERE o.invocation=e.invocation AND o.state IN ('completed','superseded')
+            AND o.id=(SELECT json_extract(CAST(bytes AS TEXT),'$.effect') FROM objects WHERE digest=e.digest))
+        ELSE 0 END,
         CASE WHEN ?4 AND e.invocation IS NULL AND e.target=?3 AND e.kind IN ('user_message','human_request_progress')
         THEN (SELECT json_extract(CAST(bytes AS TEXT),'$.human_request') FROM objects WHERE digest=e.digest) END, e.seq
         FROM events e WHERE work=?1 AND seq>?2 AND
@@ -486,20 +518,61 @@ fn matching_event(db:&Connection, work:&str, actor:&str, after:i64, kinds:&[Stri
     let mut rows=query.query(params![work,after,actor,specific])?;
     while let Some(row)=rows.next()? {
         let kind: String = row.get(0)?;
-        let report: Option<String> = row.get(2)?;
-        if report.is_some_and(|handle| kinds.iter().any(|k| super::human_requests::newer_report(k, &handle))) {
-            return Ok(Some(row.get(3)?));
+        let event_actor: String = row.get(1)?;
+        let target: String = row.get(2)?;
+        let event_invocation: Option<String> = row.get(3)?;
+        let async_outbox_result: bool = row.get(4)?;
+        // Prevent internal ops from the decision that chose Wait from immediately
+        // self-waking, while still waking on asynchronous outbox completions and external events.
+        if current_part_invocation.is_some()
+            && event_invocation == current_part_invocation
+            && event_actor == actor
+            && !(kind == "tool_result" && async_outbox_result)
+        {
+            continue;
+        }
+        let report: Option<String> = row.get(5)?;
+        if report.is_some_and(|handle| kinds.iter().any(|k| super::human_requests::newer_report(k.as_ref(), &handle))) {
+            return Ok(Some(row.get(6)?));
         }
         // Recording one's own next-context selection introduces no new observation.
         let status = matches!(kind.as_str(),"request_joined"|"request_declined"|"request_left");
         let returned = matches!(kind.as_str(), "request_reply" | "request_delivery" | "request_declined" | "request_left");
-        let incoming_peer_message = matches!(kind.as_str(), "message" | "request_reply" | "request_delivery" | "requester_message" | "requester_review" | "request_declined" | "request_left") && row.get::<_,bool>(1)?;
-        if (kinds.is_empty() && kind != "appraisal_selected") || kinds.iter().any(|requested|
-            requested == &kind || (requested == "peer_message" && incoming_peer_message)
-            || (requested == "result_review" && kind == "package_review")
-            || (matches!(requested.as_str(), "delivery" | "result_delivery") && matches!(kind.as_str(), "delivery" | "request_delivery"))
-            || (requested == "request_status" && status) || (requested == "request_return" && returned)) {
-            return Ok(Some(row.get(3)?));
+        let target_matches_peer = target == actor
+            || (target == "*"
+                && matches!(
+                    kind.as_str(),
+                    "message" | "handoff_resolved" | "agreement_proposed" | "agreement_response"
+                ));
+        let incoming_peer_message = event_actor != actor
+            && target_matches_peer
+            && matches!(
+                kind.as_str(),
+                "message"
+                    | "reply"
+                    | "handoff_offered"
+                    | "handoff_resolved"
+                    | "contribution_proposal"
+                    | "agreement_proposed"
+                    | "agreement_response"
+                    | "asset_feedback"
+                    | "request_reply"
+                    | "request_delivery"
+                    | "requester_message"
+                    | "requester_review"
+                    | "request_declined"
+                    | "request_left"
+            );
+        if (kinds.is_empty() && kind != "appraisal_selected") || kinds.iter().any(|requested| {
+            let requested = requested.as_ref();
+            requested == kind.as_str()
+                || (requested == "peer_message" && incoming_peer_message)
+                || (requested == "result_review" && kind == "package_review")
+                || (matches!(requested, "delivery" | "result_delivery") && matches!(kind.as_str(), "delivery" | "request_delivery"))
+                || (requested == "request_status" && status)
+                || (requested == "request_return" && returned)
+        }) {
+            return Ok(Some(row.get(6)?));
         }
     }
     Ok(None)

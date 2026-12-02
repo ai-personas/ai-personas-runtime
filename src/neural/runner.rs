@@ -576,8 +576,76 @@ async fn external(
             super::geometry::inspect(root,input).await
         }
         "workspace.list" => {
-            let page:tools::ListDirectory=serde_json::from_value(op.input.clone())?;
-            super::workspace::list(&cfg.working_directory,&page)
+            let page: tools::ListDirectory = serde_json::from_value(op.input.clone())?;
+            let source = source_snapshot(&store.db, invocation)?;
+            let directory = source.data["host_working_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(cfg.working_directory);
+            super::workspace::list(
+                &directory,
+                &page.directory,
+                page.offset,
+                page.page_size,
+                page.recursive,
+                page.max_depth,
+                page.include_hidden,
+            )
+        }
+        "workspace.write" => {
+            let input: tools::WorkspaceWrite = serde_json::from_value(op.input.clone())?;
+            let source = source_snapshot(&store.db, invocation)?;
+            let directory = source.data["host_working_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(cfg.working_directory);
+            store.transaction(|db| {
+                super::workspace::write_file(
+                    db,
+                    &directory,
+                    &input.path,
+                    &input.text,
+                    input.overwrite,
+                    input.expected_sha256.as_deref(),
+                )
+            })
+        }
+        "workspace.edit" => {
+            let input: tools::WorkspaceEdit = serde_json::from_value(op.input.clone())?;
+            let source = source_snapshot(&store.db, invocation)?;
+            let directory = source.data["host_working_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(cfg.working_directory);
+            store.transaction(|db| {
+                super::workspace::edit_file(
+                    db,
+                    &directory,
+                    &input.path,
+                    &input.old_text,
+                    &input.new_text,
+                    input.replace_all,
+                )
+            })
+        }
+        "workspace.find" => {
+            let input: tools::WorkspaceFind = serde_json::from_value(op.input.clone())?;
+            let source = source_snapshot(&store.db, invocation)?;
+            let directory = source.data["host_working_directory"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(cfg.working_directory);
+            tokio::task::spawn_blocking(move || {
+                super::workspace::find_text(
+                    &directory,
+                    &input.query,
+                    input.regex,
+                    input.path_prefix.as_deref(),
+                    input.include_hidden,
+                    input.max_matches,
+                )
+            })
+            .await?
         }
         "workspace.open" => {
             let source = source_snapshot(&store.db, invocation)?;
@@ -825,6 +893,142 @@ fn data_version(db: &rusqlite::Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
+/// Detect a room-wide mutual-wait deadlock in an open task activity where every
+/// accepted non-stopped participant is sitting in `Wait` (with no timer and no
+/// open human_request wait) while unfinished outcomes remain, and emit at most
+/// one deduplicated `room_quiescent_wake` event so peers can act or honestly Stop.
+fn detect_and_break_mutual_wait(
+    store: &mut Store,
+    work_filter: Option<&str>,
+    tree: Option<&super::activity_tree::Tree>,
+    actor_filter: Option<&str>,
+) -> Result<bool> {
+    if actor_filter.is_some() {
+        return Ok(false);
+    }
+    let mut woke_any = false;
+    let works = store::list(&store.db, "work")?;
+    let all_parts = store::list(&store.db, "participation")?;
+    for w_rec in works {
+        let wid = w_rec.reference.id.as_str();
+        if work_filter.is_some_and(|w| w != wid)
+            || tree.is_some_and(|t| !t.contains(wid))
+            || w_rec.body["phase"] != "open"
+            || w_rec.body["kind"] == "social"
+        {
+            continue;
+        }
+        let mut waiting_parts = Vec::new();
+        let mut has_active_or_stopped_blocker = false;
+        for p_rec in &all_parts {
+            if p_rec.body["work"] != wid {
+                continue;
+            }
+            let part: Participation = serde_json::from_value(p_rec.body.clone())?;
+            if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
+                continue;
+            }
+            if !part.accepted {
+                // An invited-but-not-yet-accepted peer is still pending unless stopped.
+                has_active_or_stopped_blocker = true;
+                break;
+            }
+            if store::stopped(&store.db, wid, &part.persona)?.is_some() {
+                continue;
+            }
+            match &part.continuation {
+                Continuation::Ready { .. } => {
+                    has_active_or_stopped_blocker = true;
+                    break;
+                }
+                Continuation::Stop { .. } => {}
+                Continuation::Wait {
+                    wake_at_unix,
+                    on_events,
+                    ..
+                } => {
+                    if wake_at_unix.is_some()
+                        || on_events.iter().any(|e| e.starts_with("human_request:"))
+                        || part.pending_resume.is_some()
+                    {
+                        has_active_or_stopped_blocker = true;
+                        break;
+                    }
+                    let pending_ops: i64 = store.db.query_row(
+                        "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched','uncertain')",
+                        params![wid, part.persona],
+                        |r| r.get(0),
+                    )?;
+                    if pending_ops > 0 {
+                        has_active_or_stopped_blocker = true;
+                        break;
+                    }
+                    waiting_parts.push((part.persona, p_rec.reference.revision));
+                }
+            }
+        }
+        if has_active_or_stopped_blocker || waiting_parts.is_empty() {
+            continue;
+        }
+        let unfinished_outcomes = store::in_work(&store.db, "outcome", wid)?
+            .into_iter()
+            .filter(|o| o.body["state"] != "claimed_complete")
+            .count();
+        if unfinished_outcomes == 0 {
+            continue;
+        }
+        // Prevent infinite wake loops: if a room_quiescent_wake already fired and
+        // no substantive progress (asset/outcome/delivery/message/agreement) happened since, stop breaking.
+        let last_wake: Option<i64> = store
+            .db
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE work=?1 AND kind='room_quiescent_wake'",
+                [wid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(wake_seq) = last_wake {
+            let progress_since: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM events WHERE work=?1 AND seq>?2 AND kind IN ('message','delivery','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','user_message','requirements_amended','tool_result')",
+                params![wid, wake_seq],
+                |r| r.get(0),
+            )?;
+            if progress_since == 0 {
+                continue;
+            }
+        }
+        let waiting_names: Vec<String> = waiting_parts.iter().map(|(p, _)| p.clone()).collect();
+        store.transaction(|db| {
+            store::event(
+                db,
+                wid,
+                "runtime",
+                "*",
+                "room_quiescent_wake",
+                &json!({
+                    "reason": "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain.",
+                    "waiting_participants": waiting_names,
+                    "unfinished_outcomes_count": unfinished_outcomes,
+                }),
+                None,
+            )?;
+            Ok(())
+        })?;
+        eprintln!(
+            "{}",
+            json!({
+                "event": "room_quiescent_wake",
+                "work": wid,
+                "waiting_participants": waiting_names,
+                "unfinished_outcomes_count": unfinished_outcomes
+            })
+        );
+        woke_any = true;
+    }
+    Ok(woke_any)
+}
+
 async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>,finish:Option<&std::sync::atomic::AtomicBool>)->Result<Value> {
     let mut store = Store::open(root)?;
     let _lock = RunnerLock::acquire(&store.root)?;
@@ -952,6 +1156,11 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
             });
         }
         if let Some(owner) = &mut owner { owner.update_workers(&busy); }
+        if tasks.is_empty() && !draining && !shutting_down && next_wake.is_none() {
+            if detect_and_break_mutual_wait(&mut store, work, tree.as_ref(), actor)? {
+                continue;
+            }
+        }
         if tasks.is_empty()
             && (draining || !watch && next_wake.is_none() || shutting_down)
         {

@@ -259,9 +259,13 @@ pub(super) fn exchange(db: &Connection, event: &Event) -> Result<Value> {
         let mut arrivals = Vec::new();
         for seq in window.arrivals {
             let earlier =
-                Event::get(db, seq)?.ok_or_else(|| failure("Missing reciprocal peer message"))?;
-            let (_, proof) = published(db, &earlier)?;
-            arrivals.push(json!({"event":seq,"message":earlier.reference(),"sent":proof}));
+                Event::get(db, seq)?.ok_or_else(|| failure("Missing reciprocal peer event"))?;
+            if earlier.kind == "message" {
+                let (_, proof) = published(db, &earlier)?;
+                arrivals.push(json!({"event":seq,"message":earlier.reference(),"sent":proof}));
+            } else {
+                arrivals.push(json!({"event":seq,"kind":earlier.kind,"actor":earlier.actor,"experience":earlier.reference()}));
+            }
         }
         Ok(json!({"input_through":window.input_through,"from_recipient_before_send":arrivals}))
     })

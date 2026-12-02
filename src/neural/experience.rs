@@ -139,7 +139,8 @@ pub(super) fn linked_history(
 }
 
 pub(super) fn incoming_links(db: &Connection, reader: &str, event: &Value) -> Result<Option<Value>> {
-    if event["target"] == reader
+    let addressed = event["target"] == reader || (event["target"] == "*" && event["kind"] == "message");
+    if addressed
         && event["actor"] != reader
         && event["invocation"].is_string()
         && matches!(event["kind"].as_str(), Some("message" | "request_reply" | "requester_message" | "requester_review"))
@@ -158,7 +159,8 @@ fn reply_recipient<'a>(exchange: &'a Experience, actor: &str) -> Option<&'a str>
     match exchange.kind.as_str() {
         "user_message" | "user_acceptance" | "requirements_amended" if addressed || exchange.target == "*" => Some("user"),
         "invitation" if addressed && exchange.invocation.is_none() => Some("user"),
-        "message" | "request_reply" | "request_delivery" | "requester_message" | "requester_review" | "request_joined" | "request_declined" | "request_left"
+        "message" if (addressed || exchange.target == "*") && exchange.actor != actor && exchange.invocation.is_some() => Some(&exchange.actor),
+        "request_reply" | "request_delivery" | "requester_message" | "requester_review" | "request_joined" | "request_declined" | "request_left"
             if addressed && exchange.invocation.is_some() => Some(&exchange.actor),
         "invitation" | "contribution_proposal" if addressed && exchange.actor != "user" && exchange.invocation.is_some() => Some(&exchange.actor),
         _ => None,

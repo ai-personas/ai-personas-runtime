@@ -6,10 +6,18 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
-    d.stage == "event" && d.event_type == Some("error")
+    d.stage == "event"
+        && d.event_type == Some("error")
         && matches!(d.rule, "provider_error" | "remote_or_unsupported_output")
-        && d.remote_error_type == Some("service_unavailable_error")
-        && d.remote_error_code == Some("server_is_overloaded")
+        && d.remote_error_code != Some("insufficient_quota")
+        && d.remote_error_type != Some("insufficient_quota")
+        && (matches!(
+            d.remote_error_code,
+            Some("server_is_overloaded" | "server_error" | "rate_limit_exceeded")
+        ) || matches!(
+            d.remote_error_type,
+            Some("service_unavailable_error" | "server_error" | "rate_limit_error")
+        ))
 }
 
 
@@ -56,16 +64,47 @@ pub fn schedule(
     let cause = match (kind, receipt.http_status) {
         (Failure::Network, None | Some(200)) => "network",
         // An established SSE stream can explicitly reject a request because
-        // the service is overloaded. Only the observed temporary service
-        // diagnostic is eligible; other error events keep their disposition.
-        (Failure::RemoteFailure, Some(200)) if receipt.stream_diagnostic.as_ref()
-            .is_some_and(temporary_overload) => "provider_overload",
-        // A proxy can return a complete error page rather than an SSE stream.
-        // A structured provider diagnostic (including quota, authentication
-        // and request errors) is not classified from its status code alone.
-        (Failure::HttpStatus, Some(502..=504 | 520..=524))
-            if receipt.event_count == 0 && receipt.http_diagnostic.as_ref()
-                .is_some_and(|d| d.body_complete && !d.json_observed) => "gateway_http",
+        // the service is overloaded, rate-limited, or encountering a transient
+        // server error. Quota, authentication, and request errors keep their disposition.
+        (Failure::RemoteFailure, Some(200))
+            if receipt
+                .stream_diagnostic
+                .as_ref()
+                .is_some_and(temporary_overload) =>
+        {
+            "provider_overload"
+        }
+        // Transient HTTP 429 rate limits before any stream event, excluding
+        // quota exhaustion, authentication, permission, and invalid-request errors.
+        (Failure::HttpStatus, Some(429))
+            if receipt.event_count == 0
+                && receipt.http_diagnostic.as_ref().is_none_or(|d| {
+                    d.body_complete
+                        && d.error_type != Some("insufficient_quota")
+                        && d.error_code != Some("insufficient_quota")
+                        && !matches!(
+                            d.error_type,
+                            Some("authentication_error" | "permission_error" | "invalid_request_error")
+                        )
+                }) =>
+        {
+            "rate_limit"
+        }
+        // A proxy or upstream can return a non-JSON error page or a structured
+        // temporary server/unavailable JSON error before any SSE event arrives.
+        (Failure::HttpStatus, Some(500 | 502..=504 | 520..=524))
+            if receipt.event_count == 0
+                && receipt.http_diagnostic.as_ref().is_some_and(|d| {
+                    d.body_complete
+                        && (!d.json_observed
+                            || matches!(
+                                d.error_type,
+                                Some("server_error" | "service_unavailable_error")
+                            ))
+                }) =>
+        {
+            "gateway_http"
+        }
         _ => return Ok(false),
     };
     let digest = receipt_reference.strip_prefix("object:").ok_or_else(||failure("Expected exact failed receipt"))?;

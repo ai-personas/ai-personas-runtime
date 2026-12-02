@@ -80,9 +80,12 @@ pub struct Save {
     /// Your chosen relative library path, including the folder structure appropriate to this work.
     pub path: String,
     pub text: String,
-    /// Exact asset handle for a revision; null creates a new resource.
+    /// Exact asset handle for a revision; null/omitted creates a new resource.
+    #[serde(default)]
     pub base: Option<String>,
+    #[serde(default)]
     pub cues: Vec<String>,
+    #[serde(default)]
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
@@ -93,6 +96,7 @@ pub struct Resource {
     /// Free-form resource type, such as skill, guide, data, or program.
     pub kind: String,
     /// Exact retained resources you used or adapted.
+    #[serde(default)]
     pub sources: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -102,9 +106,12 @@ pub struct Register {
     pub reference: String,
     /// Your chosen relative library path; folders use / and need not be created first.
     pub path: String,
-    /// An exact asset revision to update, or null to create a new library entry.
+    /// An exact asset revision to update, or null/omitted to create a new library entry.
+    #[serde(default)]
     pub base: Option<String>,
+    #[serde(default)]
     pub cues: Vec<String>,
+    #[serde(default)]
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
@@ -115,11 +122,21 @@ pub struct Import {
     pub host_path: String,
     /// Destination in the retained library, distinct from the host file path.
     pub path: String,
+    #[serde(default)]
     pub base: Option<String>,
+    #[serde(default)]
     pub cues: Vec<String>,
+    #[serde(default)]
     pub qualifications: Vec<String>,
     #[serde(default)]
     pub resource: Option<Resource>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_max_matches() -> usize {
+    50
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -131,6 +148,59 @@ pub struct ListDirectory {
     pub offset: usize,
     #[serde(default="page_size")]
     pub page_size:usize,
+    /// Walk subdirectories recursively (default false).
+    #[serde(default)]
+    pub recursive: bool,
+    /// Optional recursion depth limit when recursive=true.
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    /// Include hidden dotfiles/directories such as .git (default false).
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceWrite {
+    /// Relative path inside the shared workspace (parent directories are created automatically).
+    pub path: String,
+    /// Complete UTF-8 file contents to write atomically.
+    pub text: String,
+    /// Allow overwriting an existing file (default true).
+    #[serde(default = "default_true")]
+    pub overwrite: bool,
+    /// Optional exact lowercase SHA-256 of the current file on disk for optimistic concurrency.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceEdit {
+    /// Relative path inside the shared workspace.
+    pub path: String,
+    /// Exact non-empty text to locate and replace.
+    pub old_text: String,
+    /// Replacement text.
+    pub new_text: String,
+    /// Replace every occurrence (true) or require exactly one unique match (false, default).
+    #[serde(default)]
+    pub replace_all: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFind {
+    /// Literal substring or regular expression to search for in UTF-8 workspace files.
+    pub query: String,
+    #[serde(default)]
+    pub regex: bool,
+    /// Optional relative file or directory prefix to narrow the search.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Include hidden dotfiles/directories (default false).
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Maximum matched lines to return (1..=100, default 50).
+    #[serde(default = "default_max_matches")]
+    pub max_matches: usize,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +244,7 @@ pub struct InspectProgram {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
+    /// Exact persona ID, "user", or "*" to broadcast once to all invited/accepted peers in this activity.
     pub to: String,
     pub text: String,
     /// Optional exact references. Omit for text alone. Linking an experience does not give the recipient your history; attaching your own relationship note shares that exact edition.
@@ -403,7 +474,10 @@ pub const NAMES: &[(&str,&str)] = &[
     ("command.local","Run a foreground program with literal arguments. Your next decision waits for it to return; other personas can continue. Choose timeout_seconds for a process deadline or omit it to wait without one. Use directory:\"workspace\" for continuing work: relative paths start in the shared project, edits stay there and peers can use them. The files map can bring exact retained objects or asset revisions into that project: missing names are created, identical files reused and differing files never replaced. On a staging conflict the program does not start; the receipt lists already staged inputs. Name files in outputs to capture their exact bytes, including existing sources for your next decision. Scratch (default) stages exact files in a fresh directory. For a receiving check, select receiving:{delivery,purpose,dispatch?} to stage the entire issued edition or a one-based recipient slip exactly as exported. The issuer receives the receipt. return_text:[\"stdout\"] and/or \"stderr\" supplies complete UTF-8 streams; otherwise read the exact stream object for more. Register exact outputs with asset.register for delivery."),
     ("command.history","Page through current portable installations and retained local or portable runs across activities. Filter by exact reference to see which receipt fields named it or recorded the same content address. A staged file is not proof it was read. Only an exact command_run lookup includes full arguments and receipt details."),
     ("workspace.bundle","Freeze your selected project-relative paths (files or named directory trees) into one reviewable ZIP. Optionally exclude exact paths/subtrees. Returns an immutable ZIP object and a separate manifest with member paths, sizes and SHA-256 hashes. Stages nothing on the host, publishes no asset and issues no delivery. Use the returned reference in asset.register or in a scratch command.local file map to check the exact archive."),
-    ("workspace.list","List names and file types in one chosen shared-workspace directory. Import selected file contents separately."),
+    ("workspace.list","List names, sizes, and file types in one chosen shared-workspace directory (optional recursive walk, skips hidden dotfiles by default). Import selected file contents separately."),
+    ("workspace.write","Atomically create or overwrite a UTF-8 file in the shared project workspace (creating parent directories as needed). Returns the retained byte object:<sha256> usable directly in asset.register without spawning a shell script."),
+    ("workspace.edit","Apply an exact string replacement (unique by default, or replace_all) to an existing UTF-8 file in the shared project workspace. Returns the updated retained byte object:<sha256>."),
+    ("workspace.find","Search UTF-8 files in the shared project workspace by literal substring or regex, returning relative paths, line numbers, and compact excerpts."),
     ("web.fetch","Retrieve an HTTP(S) source and retain its exact response bytes. Reports final URL, status, declared media type and observed file header. Optionally expect a PDF, HTML, ZIP or image header. Even an error page or unexpected format has its own byte reference when fully received. Read or render the returned object to inspect its contents."),
     ("workspace.open","Keep the actual text of chosen shared project files in your decisions while you work. paths accepts filenames or {path,start,end} UTF-8 byte ranges. One successful call replaces your open set with exact frozen editions; no automatic refresh or reread. Use paths:[] to close it. Failed opens preserve the prior set. This does not publish assets."),
     ("tools.search","Find tool names and purposes using literal or regex search; no execution."),
@@ -453,7 +527,7 @@ pub const NAMES: &[(&str,&str)] = &[
     ("document.render_pdf","View a page of an exact retained PDF document or attachment. Choose a one-based page to receive its PNG pixels and the total page count."),
     ("compute.inspect","Read the declared imports, exports and function signatures of an exact WebAssembly asset without running it. Execution produces a separate result receipt."),
     ("compute.run","Execute an exact retained compiled WebAssembly (.wasm) or WebAssembly text (.wat) asset with the compute.wasm.v1 ABI. Supply UTF-8 input. The module returns text using its exported memory and run(i32,i32) -> i64. High 32 bits give the output offset and low 32 bits its length."),
-    ("peer.message","Deliver an attributed text message with optional exact references; does not invent attention, assent or resume a stopped participation."),
+    ("peer.message","Deliver an attributed text message to one peer, user, or \"*\" (room broadcast to all invited/accepted peers in this activity) with optional exact references; wakes waiting peers, never stopped ones."),
     ("peer.invite","Invite an existing persona to choose a contribution to this work."),
     ("peer.respond","Accept or decline your actual invitation, recording your own commitment only."),
     ("work.commitment","Revise your own accepted contribution as the work develops, retaining the earlier commitment and explaining unfinished obligations. Does not change the original need, assign peers or resume anyone."),
@@ -483,7 +557,12 @@ pub const NAMES: &[(&str,&str)] = &[
 ];
 
 fn schema<T: JsonSchema>() -> Result<Value> {
-    Ok(serde_json::to_value(schema_for!(T))?)
+    let mut value = serde_json::to_value(schema_for!(T))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
+    Ok(value)
 }
 pub(super) fn summary(name: &str, purpose: &str) -> Value {
     let mut tool = json!({"name":name,"purpose":purpose});
@@ -551,6 +630,9 @@ pub fn describe(name: &str) -> Result<Value> {
         "compute.inspect" => schema::<InspectProgram>()?,
         "compute.run" => schema::<Compute>()?,
         "workspace.list" => schema::<ListDirectory>()?,
+        "workspace.write" => schema::<WorkspaceWrite>()?,
+        "workspace.edit" => schema::<WorkspaceEdit>()?,
+        "workspace.find" => schema::<WorkspaceFind>()?,
         "peer.message" => schema::<Message>()?,
         "peer.invite" => schema::<Invite>()?,
         "peer.respond" => schema::<Respond>()?,
@@ -683,6 +765,30 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
             if page.page_size==0 || page.directory.trim().is_empty() {return Err(failure("Choose a directory and positive page size"));}
             Ok(())
         }
+        "workspace.write" => {
+            let w: WorkspaceWrite = serde_json::from_value(value.clone())?;
+            if w.path.trim().is_empty() {
+                return Err(failure("workspace.write requires a relative file path"));
+            }
+            Ok(())
+        }
+        "workspace.edit" => {
+            let e: WorkspaceEdit = serde_json::from_value(value.clone())?;
+            if e.path.trim().is_empty() || e.old_text.is_empty() {
+                return Err(failure("workspace.edit requires a relative file path and non-empty old_text"));
+            }
+            Ok(())
+        }
+        "workspace.find" => {
+            let f: WorkspaceFind = serde_json::from_value(value.clone())?;
+            if f.query.is_empty() {
+                return Err(failure("workspace.find requires a non-empty query"));
+            }
+            if f.regex {
+                regex::RegexBuilder::new(&f.query).size_limit(1 << 20).build()?;
+            }
+            Ok(())
+        }
         "peer.message" => parse::<Message>(value),
         "peer.invite" => parse::<Invite>(value),
         "peer.respond" => parse::<Respond>(value),
@@ -715,7 +821,7 @@ fn validate_input(name: &str, value: &Value) -> Result<()> {
 pub fn is_external(name: &str) -> bool {
     matches!(
         name,
-        "command.install" | "command.run" | "command.local" | "web.fetch" | "compute.inspect" | "compute.run" | "geometry.install" | "geometry.render" | "geometry.inspect_stl" | "geometry.profile_stl" | "workspace.list" | "workspace.open" | "workspace.bundle" | "asset.import" | "image.read" | "image.render_svg" | "document.print_html" | "document.render_pdf" | "persona.assess"
+        "command.install" | "command.run" | "command.local" | "web.fetch" | "compute.inspect" | "compute.run" | "geometry.install" | "geometry.render" | "geometry.inspect_stl" | "geometry.profile_stl" | "workspace.list" | "workspace.write" | "workspace.edit" | "workspace.find" | "workspace.open" | "workspace.bundle" | "asset.import" | "image.read" | "image.render_svg" | "document.print_html" | "document.render_pdf" | "persona.assess"
     )
 }
 

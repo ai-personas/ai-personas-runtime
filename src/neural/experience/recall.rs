@@ -146,13 +146,42 @@ pub(in crate::neural) fn cues(
         card(db, owner, work, pair).unwrap_or_else(|_| json!({
         "status":"unavailable","reason":"The historical choice and observation could not be verified. No facts from that pair are supplied."}))
     };
+    let is_routine_own_tool_card = |c: &Value| {
+        c["maintenance"] == "no_change"
+            && c["process_observed_then"]["exit_code"].as_i64() == Some(0)
+            && c["process_observed_then"]["timed_out"] != true
+            && c["process_observed_then"]["cancelled"] != true
+    };
     let mut cues = Vec::new();
     for (channel, group) in matches {
         let Some(first) = group.first else { continue };
-        let mut cue = json!({"match":channel,"arrivals":group.arrivals.iter().map(|n|format!("experience:event-{n}@1")).collect::<Vec<_>>(),
-            "prior_decision_event_pairs":group.count,"first":first,"first_choice":offered(&first)});
-        if let Some(latest) = group.latest.filter(|_| group.count > 1) {
-            cue["latest_choice"] = offered(&latest);
+        let arrivals: Vec<_> = group
+            .arrivals
+            .iter()
+            .map(|n| format!("experience:event-{n}@1"))
+            .collect();
+        let first_choice = offered(&first);
+        let latest = group.latest.filter(|_| group.count > 1);
+        let latest_choice = latest.as_ref().map(|p| offered(p));
+        let compact = matches!(channel, Channel::OwnTool { .. })
+            && is_routine_own_tool_card(&first_choice)
+            && latest_choice
+                .as_ref()
+                .is_none_or(|c| is_routine_own_tool_card(c));
+        if compact {
+            let latest_pair = latest.as_ref().unwrap_or(&first);
+            cues.push(json!({
+                "match": channel,
+                "arrivals": arrivals,
+                "prior_decision_event_pairs": group.count,
+                "latest": latest_pair,
+            }));
+            continue;
+        }
+        let mut cue = json!({"match":channel,"arrivals":arrivals,
+            "prior_decision_event_pairs":group.count,"first":first,"first_choice":first_choice});
+        if let (Some(latest), Some(latest_choice)) = (latest, latest_choice) {
+            cue["latest_choice"] = latest_choice;
             cue["latest"] = json!(latest);
         }
         cues.push(cue);

@@ -3,20 +3,53 @@
 use super::{
     context::Snapshot,
     failure,
-    protocol::{Continuation, Participation, PeerPublication, PublicationKind},
+    protocol::{Continuation, Operation, Participation, PeerPublication, PublicationKind},
     store, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+fn has_active_execution(exec: &Value) -> bool {
+    exec["inference"].as_array().is_some_and(|a| !a.is_empty())
+        || exec["unfinished_effects"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        || exec["background_jobs"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+}
+
+fn wakes_peer(ops: &[Operation], peer: &str) -> bool {
+    ops.iter().any(|op| match op.tool.as_str() {
+        "peer.message" => {
+            matches!(op.input["to"].as_str(), Some(to) if to == peer || to == "*")
+        }
+        "work.handoff" => {
+            op.input["kind"] == "offer" && op.input["to"].as_str() == Some(peer)
+        }
+        "work.propose_agreement" => true,
+        _ => false,
+    })
+}
+
 /// Bind choices to the roster in the input, not the roster at adoption.
-/// A settlement follows a specific ready or explicitly resumed edition. A publication
-/// follows an issuer, whose next public notice need not come from that edition.
+/// A settlement follows a specific ready, explicitly resumed, or actively
+/// executing / same-turn woken waiting edition. A publication follows an issuer,
+/// whose next public notice need not come from that edition.
 pub(super) fn validate(
     snapshot: &Snapshot,
     triggers: &[String],
     publications: &[PeerPublication],
+) -> Result<()> {
+    validate_with_ops(snapshot, triggers, publications, &[])
+}
+
+pub(super) fn validate_with_ops(
+    snapshot: &Snapshot,
+    triggers: &[String],
+    publications: &[PeerPublication],
+    ops: &[Operation],
 ) -> Result<()> {
     let peers = || {
         snapshot.data["participants"]
@@ -35,9 +68,17 @@ pub(super) fn validate(
             })
     };
     for basis in triggers {
-        if !peers().any(|p| p["reference"] == *basis
-            && (p["continuation"]["kind"] == "ready" || p["resume_requested"] == true)) {
-            return Err(failure("Use the exact participation reference of an accepted peer who is ready or has resume_requested=true in this input. An unresumed waiting or stopped peer has not undertaken another decision."));
+        if !peers().any(|p| {
+            let Some(peer) = p["persona"].as_str() else {
+                return false;
+            };
+            p["reference"] == *basis
+                && (p["continuation"]["kind"] == "ready"
+                    || p["resume_requested"] == true
+                    || (p["continuation"]["kind"] == "wait"
+                        && (has_active_execution(&p["execution"]) || wakes_peer(ops, peer))))
+        }) {
+            return Err(failure("Use the exact participation reference of an accepted peer who is ready, has resume_requested=true, or is waiting with active execution or a waking operation sent in this decision. An unresumed stopped or idle waiting peer has not undertaken another decision."));
         }
     }
     for publication in publications {
@@ -138,6 +179,101 @@ pub(super) fn publication_event(
     Ok(None)
 }
 
+/// Wake a peer-publication wait cleanly if any watched peer has moved to stop,
+/// departed, declined, or been closed at a participation revision strictly newer
+/// than this wait's basis.
+pub(super) fn publication_peer_stopped(db: &Connection, part: &Participation) -> Result<bool> {
+    Ok(publication_peer_stopped_ref(db, part)?.is_some())
+}
+
+pub(super) fn publication_peer_stopped_ref(
+    db: &Connection,
+    part: &Participation,
+) -> Result<Option<String>> {
+    let Continuation::Wait {
+        on_peer_publication, ..
+    } = &part.continuation
+    else {
+        return Ok(None);
+    };
+    if on_peer_publication.is_empty() {
+        return Ok(None);
+    }
+    let self_id = format!("{}/{}", part.work, part.persona);
+    let wait_origin: Option<(i64, String)> = db
+        .query_row(
+            "SELECT v.rowid, i.snapshot FROM versions v JOIN invocations i ON i.id = v.invocation
+             WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
+             ORDER BY v.revision DESC LIMIT 1",
+            params![self_id, part.work, part.persona],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (wait_rowid, snapshot_participants) = match wait_origin {
+        Some((rowid, digest)) => {
+            let participants = store::object::<Value>(db, &digest)
+                .ok()
+                .map(|snap| snap["data"]["participants"].clone());
+            (Some(rowid), participants)
+        }
+        None => {
+            let rowid: Option<i64> = db
+                .query_row(
+                    "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 ORDER BY revision DESC LIMIT 1",
+                    [&self_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (rowid, None)
+        }
+    };
+    let mut watched_peers = BTreeSet::new();
+    for watch in on_peer_publication {
+        if watch.peer != part.persona {
+            watched_peers.insert(watch.peer.as_str());
+        }
+    }
+    for peer in watched_peers {
+        let peer_id = format!("{}/{peer}", part.work);
+        let Some(head) = store::head(db, "participation", &peer_id)? else {
+            continue;
+        };
+        let stopped = (head.body["continuation"]["kind"] == "stop"
+            && head.body["pending_resume"].is_null())
+            || !head.body["departure"].is_null()
+            || head.body["declined"] == true
+            || !head.body["closed_by_activity"].is_null();
+        if !stopped {
+            continue;
+        }
+        let basis_rev: Option<i64> = snapshot_participants
+            .as_ref()
+            .and_then(|arr| arr.as_array())
+            .and_then(|arr| arr.iter().find(|p| p["persona"] == peer))
+            .and_then(|p| p["reference"].as_str())
+            .and_then(|r| r.rsplit_once('@'))
+            .and_then(|(_, rev)| rev.parse::<i64>().ok());
+        let newer = if let Some(basis) = basis_rev {
+            head.reference.revision > basis
+        } else if let Some(w_rowid) = wait_rowid {
+            let peer_rowid: Option<i64> = db
+                .query_row(
+                    "SELECT rowid FROM versions WHERE kind = 'participation' AND id = ?1 AND revision = ?2",
+                    params![peer_id, head.reference.revision],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            peer_rowid.is_some_and(|r| r > w_rowid)
+        } else {
+            false
+        };
+        if newer {
+            return Ok(Some(head.reference.handle()));
+        }
+    }
+    Ok(None)
+}
+
 /// Read the first subsequent wait/stop that this peer actually chose. The
 /// history matters: it may have woken again before the follower's next call.
 /// Expose no private inbox, working note, tool result or pending resume reason.
@@ -163,10 +299,13 @@ pub(super) fn changes(db: &Connection, part: &Participation) -> Result<Vec<Value
             || basis.body["declined"] != false
             || !basis.body["departure"].is_null()
             || !basis.body["closed_by_activity"].is_null()
-            || (basis.body["continuation"]["kind"] != "ready" && !basis.body["pending_resume"].is_object())
+            || (!matches!(
+                basis.body["continuation"]["kind"].as_str(),
+                Some("ready" | "wait")
+            ) && !basis.body["pending_resume"].is_object())
         {
             return Err(failure(
-                "Invalid ready or explicitly resumed participation for the selected peer wake",
+                "Invalid ready, waiting, or explicitly resumed participation for the selected peer wake",
             ));
         }
         let next: Option<(i64, String)> = db.query_row(

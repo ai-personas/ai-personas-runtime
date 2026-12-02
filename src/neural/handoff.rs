@@ -81,6 +81,14 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
                 "Choose another invited participant who has not declined or departed",
             ));
         }
+        if member.body["closed_by_activity"].is_string()
+            || (member.body["continuation"]["kind"] == "stop"
+                && member.body["pending_resume"].is_null())
+        {
+            return Err(failure(
+                "Cannot offer a handoff to a stopped or closed participant who will not wake to accept it; wait for an explicit resume or choose an active participant",
+            ));
+        }
         let body = json!({"work":work,"brief":brief,"state":"offered","outcome":outcome,"outcome_id":record.reference.id,
             "from":actor,"to":to,"reason":reason,"offered_by_decision":call});
         let offer = store::write(db, "handoff", &id("offer")?, 0, &body, Some(call))?;

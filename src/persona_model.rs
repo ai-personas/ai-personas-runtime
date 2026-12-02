@@ -206,6 +206,7 @@ pub struct ModelPackage {
     pub contract: String,
     pub predecessor: Option<String>,
     pub hidden_units: usize,
+    #[serde(default)]
     pub parameters: Vec<Parameter>,
     pub intent: String,
     pub evidence: Vec<String>,

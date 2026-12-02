@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::File,
-    io::{Read, Seek, Write},
+    io::{ErrorKind, Read, Seek, Write},
     os::unix::{
         fs::{OpenOptionsExt, PermissionsExt},
         process::{CommandExt, ExitStatusExt},
@@ -27,41 +28,51 @@ use std::{
     time::{Duration, Instant},
 };
 
+const DEFAULT_EXCERPT_BYTES: usize = 2048;
+pub const MAX_INLINE_STREAM_BYTES: usize = 24_576;
+
+fn utf8_prefix_end(text: &str, max_bytes: usize) -> usize {
+    if text.len() <= max_bytes {
+        return text.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
-    /// Local executable name on PATH or path. Arguments are literal, not shell syntax.
+    /// Executable name on PATH or path; arguments are literal (not shell syntax).
     pub program: String,
-    /// workspace starts in the configured shared project, where edits persist and
-    /// outputs name real project files. The default scratch tree stages exact files.
+    /// `workspace` runs in the shared project (edits persist); `scratch` (default) stages exact files.
     #[serde(default, skip_serializing_if = "Directory::is_scratch")]
     pub directory: Directory,
-    /// Run a receiving check in fresh scratch with only the exact exported file selection.
-    /// Do not combine with files, stdin or directory:workspace. For additional retained
-    /// inputs, omit receiving and use an ordinary scratch run, or include the needed
-    /// files in the issued assembly. Receiving does not implicitly load dependencies.
-    /// A configured receiving toolchain resolves the selected program there.
-    /// Otherwise this uses the local toolchain. The issuer receives the check receipt.
+    /// Receiving check in fresh scratch with exact issued files only; do not combine with files, stdin, stdin_text, or directory:workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiving: Option<Receiving>,
     #[serde(default)]
     pub arguments: Vec<String>,
-    /// Relative filenames mapped to exact asset revisions or byte objects. In workspace mode publish missing inputs or reuse byte-identical regular files; never overwrite differing content. Each completed input remains if a later one fails; no program starts on a staging error.
+    /// Relative paths mapped to exact asset revisions or byte objects (workspace mode never overwrites differing files).
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// Relative regular files to capture after exit, even after a nonzero exit.
-    /// In workspace mode these may already exist; capture does not prove authorship.
+    /// Required relative regular files to capture after exit; missing files set success=false.
     #[serde(default)]
     pub outputs: Vec<String>,
-    /// Exact asset revision or byte object for standard input. Empty if omitted.
+    /// Optional relative regular files to capture if present after exit without failing success if absent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs_optional: Vec<String>,
+    /// Exact asset revision or byte object for stdin.
     pub stdin: Option<String>,
-    /// Supply complete UTF-8 text from these streams to your following decision.
-    /// Omitted streams provide an excerpt and an exact object address for selective reads.
+    /// Inline UTF-8 text for stdin when `stdin` is omitted (e.g. scripts via `python3 -`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_text: Option<String>,
+    /// Streams to include inline as UTF-8 text (capped; full stream is always retained as an object).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub return_text: BTreeSet<Stream>,
-    /// Your optional deadline, in seconds after this process starts. A timeout
-    /// ends its local process group and returns available diagnostics and files.
-    /// Omit for no deadline.
+    /// Optional process deadline in seconds; omit for no deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
 }
@@ -92,12 +103,17 @@ pub enum Stream {
 impl Run {
     pub(in crate::neural) fn project_inputs(&self, db: &Connection) -> Result<BTreeMap<String, String>> {
         if let Some(subject) = &self.receiving {
-            if self.directory != Directory::Scratch || !self.files.is_empty() || self.stdin.is_some() {
+            if self.directory != Directory::Scratch
+                || !self.files.is_empty()
+                || self.stdin.is_some()
+                || self.stdin_text.is_some()
+            {
                 let mut conflicts = Vec::new();
                 if self.directory != Directory::Scratch { conflicts.push("directory:workspace"); }
                 if !self.files.is_empty() { conflicts.push("files"); }
                 if self.stdin.is_some() { conflicts.push("stdin"); }
-                return Err(failure(format!("A receiving check starts in scratch with only the issued files. Conflicting inputs: {}. Omit files and stdin and use directory:scratch. For additional retained inputs, omit receiving and use an ordinary scratch run, or include the needed files in the issued assembly. Dependencies are not loaded implicitly.", conflicts.join(", "))));
+                if self.stdin_text.is_some() { conflicts.push("stdin_text"); }
+                return Err(failure(format!("A receiving check starts in scratch with only the issued files. Conflicting inputs: {}. Omit files, stdin, and stdin_text and use directory:scratch. For additional retained inputs, omit receiving and use an ordinary scratch run, or include the needed files in the issued assembly. Dependencies are not loaded implicitly.", conflicts.join(", "))));
             }
             subject.files(db)
         } else {
@@ -114,8 +130,17 @@ impl Run {
                 "Choose a positive timeout_seconds or omit the deadline",
             ));
         }
+        if self.stdin.is_some() && self.stdin_text.is_some() {
+            return Err(failure("Specify either stdin or stdin_text, not both"));
+        }
         let files = self.project_inputs(db)?;
-        check_run_paths(&self.arguments, &files, &self.outputs)?;
+        let all_outputs: Vec<String> = self
+            .outputs
+            .iter()
+            .chain(&self.outputs_optional)
+            .cloned()
+            .collect();
+        check_run_paths(&self.arguments, &files, &all_outputs)?;
         for reference in files.values().chain(&self.stdin) {
             workspace::byte_digest(db, reference)?;
         }
@@ -137,7 +162,7 @@ fn read_stream(mut file: File) -> Result<Vec<u8>> {
 fn stream(db: &Connection, bytes: &[u8]) -> Result<Value> {
     let mut v = store_output_bytes(db, bytes)?;
     if let Ok(text) = std::str::from_utf8(bytes) {
-        let end = text.char_indices().nth(480).map_or(text.len(), |(i, _)| i);
+        let end = utf8_prefix_end(text, DEFAULT_EXCERPT_BYTES);
         v["excerpt"] = json!(&text[..end]);
         v["excerpt_complete"] = json!(end == bytes.len());
     }
@@ -163,9 +188,12 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
             Stream::Stderr => "stderr",
         };
         let observed = &mut run[name];
-        let reference = observed["object"]
+        let object_ref = observed["object"]
             .as_str()
-            .and_then(|r| r.strip_prefix("object:"))
+            .ok_or_else(|| failure("Missing local stream reference"))?
+            .to_owned();
+        let reference = object_ref
+            .strip_prefix("object:")
             .ok_or_else(|| failure("Missing local stream reference"))?;
         let bytes = store::bytes(db, reference)?;
         let length = bytes.len();
@@ -176,8 +204,27 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
         }
         match String::from_utf8(bytes) {
             Ok(text) => {
-                *observed = json!({"object":observed["object"],"reference":observed["object"],
-                    "bytes":length,"range":[0,length],"text":text});
+                let end = utf8_prefix_end(&text, MAX_INLINE_STREAM_BYTES);
+                if end < length {
+                    *observed = json!({
+                        "object": object_ref,
+                        "reference": object_ref,
+                        "bytes": length,
+                        "range": [0, end],
+                        "text": &text[..end],
+                        "truncated": true,
+                        "omitted_bytes": length - end,
+                        "note": format!("Complete stream retained at {object_ref}; use asset.read with {{start, end}} for later ranges."),
+                    });
+                } else {
+                    *observed = json!({
+                        "object": object_ref,
+                        "reference": object_ref,
+                        "bytes": length,
+                        "range": [0, length],
+                        "text": text,
+                    });
+                }
             }
             Err(_) => {
                 observed["text_unavailable"] = json!("Stream is not UTF-8; exact bytes retained")
@@ -229,13 +276,41 @@ pub(crate) fn run(
         stdin.write_all(&bytes)?;
         stdin.rewind()?;
         json!({"reference":reference,"object":format!("object:{digest}"),"bytes":bytes.len()})
+    } else if let Some(text) = &input.stdin_text {
+        stdin.write_all(text.as_bytes())?;
+        stdin.rewind()?;
+        Value::Null
     } else {
         Value::Null
     };
     let stdout = tempfile::tempfile()?;
     let stderr = tempfile::tempfile()?;
     let started = now();
-    let environment = crate::host_command::command_environment();
+    let mut environment = crate::host_command::command_environment();
+    let workspace_bin = (input.directory == Directory::Workspace)
+        .then(|| project.join(".bin"))
+        .filter(|bin| bin.is_dir());
+    if let Some(bin) = &workspace_bin {
+        let bin = bin.canonicalize().unwrap_or_else(|_| bin.clone());
+        let existing_path = environment
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.clone());
+        let joined = match existing_path {
+            Some(ref current) if !current.is_empty() => std::env::join_paths(
+                std::iter::once(bin.clone()).chain(std::env::split_paths(current)),
+            ),
+            _ => std::env::join_paths(std::iter::once(bin.clone())),
+        };
+        if let Ok(new_path) = joined {
+            if let Some((_, value)) = environment.iter_mut().find(|(k, _)| k == "PATH") {
+                *value = new_path;
+            } else {
+                environment.push((OsString::from("PATH"), new_path));
+                environment.sort();
+            }
+        }
+    }
     let mut host = json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "effective_uid":unsafe { libc::geteuid() },"working_directory":project,"directory_mode":input.directory,
         "inherited_environment_sha256":crate::host_command::environment_sha256(&environment)});
@@ -279,7 +354,17 @@ pub(crate) fn run(
     let mut timed_out = false;
     let terminal = (|| -> Result<_> {
         staged?;
-        let mut command = launch::prepare(&input.program, project, launcher.as_deref(), receiver.as_deref(), &mut host)?;
+        let local_bin_program = workspace_bin
+            .as_ref()
+            .filter(|_| !input.program.contains('/') && receiver.is_none())
+            .filter(|bin| {
+                bin.join(&input.program)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .map(|_| format!(".bin/{}", input.program));
+        let launch_program = local_bin_program.as_deref().unwrap_or(&input.program);
+        let mut command = launch::prepare(launch_program, project, launcher.as_deref(), receiver.as_deref(), &mut host)?;
         if stop() {
             cancelled = true;
             return Err(failure("Stopped before launch"));
@@ -353,6 +438,23 @@ pub(crate) fn run(
                 }
             }
         }
+        for name in &input.outputs_optional {
+            if outputs.contains_key(name) || file_errors.contains_key(name) {
+                continue;
+            }
+            match workspace::read_file(project, name) {
+                Ok((_, data)) => {
+                    outputs.insert(name, data);
+                }
+                Err(e) => {
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_none_or(|io| io.kind() != ErrorKind::NotFound)
+                    {
+                        file_errors.insert(name, e.to_string());
+                    }
+                }
+            }
+        }
     }
     let missing: Vec<_> = input
         .outputs
@@ -371,6 +473,11 @@ pub(crate) fn run(
             "error":error,"outputs":outputs,"missing_outputs":missing,"file_errors":file_errors,
             "stdout":stream(db,&stdout)?,"stderr":stream(db,&stderr)?,"started":started,"finished":now(),
             "outputs_complete":missing.is_empty(),"success":ok && missing.is_empty()});
+        if let Some(text) = &input.stdin_text {
+            if input.stdin.is_none() {
+                body["stdin_text"] = store_output_bytes(db, text.as_bytes())?;
+            }
+        }
         if let Some(subject) = &input.receiving {
             body["receiving"] = json!(subject);
         }

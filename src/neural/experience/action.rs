@@ -5,6 +5,36 @@ use crate::neural::{context::Snapshot, failure, provider_evidence, store, Result
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+const MAX_PREVIEW_BYTES: usize = 240;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn is_routine_in_transaction_receipt(view: &Value) -> bool {
+    view["return_kind"] == "in_transaction_receipt"
+        && view.get("forecasts_before_action").is_none()
+        && matches!(
+            view["performed"]["endpoint"]["tool"].as_str(),
+            Some(
+                "asset.read"
+                    | "asset.search"
+                    | "asset.list"
+                    | "tools.search"
+                    | "tools.describe"
+                    | "asset.save"
+                    | "asset.register"
+            )
+        )
+}
+
 /// Recover the owner's performed operation, reviewed issue or communication
 /// that received a reply. Never infer origin from sequence, wording or names.
 /// A reported outcome is not proof of an external effect or a causal verdict.
@@ -158,10 +188,17 @@ pub(in crate::neural) fn origin(
             }
             json!({"kind":"operation","id":op["id"],"tool":op["tool"]})
         };
-        (
-            "direct_reply",
-            json!({"endpoint":endpoint,"sent":p["reference"],"recipient":p["target"],"words":text}),
-        )
+        let (words_preview, words_truncated) = truncate_utf8(text, MAX_PREVIEW_BYTES);
+        let mut details = json!({
+            "endpoint": endpoint,
+            "sent": p["reference"],
+            "recipient": p["target"],
+            "words": words_preview,
+        });
+        if words_truncated {
+            details["truncated"] = json!(true);
+        }
+        ("direct_reply", details)
     } else {
         let Some(op) = ops
             .clone()
@@ -204,9 +241,20 @@ pub(in crate::neural) fn origin(
         )
     };
     let ctx = &s.data["last_contextual_evaluation"];
+    let (judgment_before, judgment_truncated) = match r["work"]["reason"].as_str() {
+        Some(reason) => {
+            let (preview, truncated) = truncate_utf8(reason, MAX_PREVIEW_BYTES);
+            (json!(preview), truncated)
+        }
+        None => (r["work"]["reason"].clone(), false),
+    };
+    let words_truncated = performed.get("truncated") == Some(&json!(true));
     let mut view = json!({"decision":choice,"outcome":event,"relation":relation,"owner":owner,"work":work,"performed":performed,
-        "judgment_before":r["work"]["reason"],"character_then":{"model":s.model,"epoch":s.epoch,"basis":if ctx["outputs"].is_object(){"contextual"}else{"baseline"}},
+        "judgment_before":judgment_before,"character_then":{"model":s.model,"epoch":s.epoch,"basis":if ctx["outputs"].is_object(){"contextual"}else{"baseline"}},
         "source_response":boundary.body["response"],"response_binding":accepted.binding});
+    if judgment_truncated || words_truncated {
+        view["truncated"] = json!(true);
+    }
     view["return_kind"] = json!(if relation == "outside_report" {
         "request_reported"
     } else if relation == "operator_package_review" {
@@ -260,7 +308,10 @@ pub(in crate::neural) fn arrivals(
             }
             // This is an optional addition. If historical evidence is unavailable,
             // present the real arrival, never a guessed source or invented judgment.
-            origin(db, owner, work, addr).ok().flatten()
+            origin(db, owner, work, addr)
+                .ok()
+                .flatten()
+                .filter(|v| !is_routine_in_transaction_receipt(v))
         })
         .collect()
 }

@@ -69,6 +69,19 @@ fn page_size() -> usize {
     20
 }
 
+const MAX_INLINE_TERMS_BYTES: usize = 4000;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(super) enum Author<'a> {
     Operator(&'a str),
     Participant(&'a context::Snapshot),
@@ -95,11 +108,23 @@ impl Author<'_> {
     fn check_read(&self, record: &store::Record) -> Result<()> {
         if let Self::Participant(s) = self {
             let reference = record.reference.handle();
-            if !s.data["context_recovery"].is_null()
-                || !context::supplied_resources(&s.data).iter().any(|supply| {
-                    supply.value["reference"] == reference && supply.value["record"] == record.body
-                })
-            {
+            let supplied_resource = context::supplied_resources(&s.data).iter().any(|supply| {
+                supply.value["reference"] == reference && supply.value["record"] == record.body
+            });
+            let supplied_by_event = s.data["new_events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|event| {
+                    event["kind"] == "agreement_proposed"
+                        && event["body"]["reference"] == reference
+                        && event["body"]["full_terms_supplied"] != json!(false)
+                        && event["body"]["work"] == record.body["work"]
+                        && event["body"]["title"] == record.body["title"]
+                        && event["body"]["scope"] == record.body["scope"]
+                        && event["body"]["terms"] == record.body["terms"]
+                });
+            if !s.data["context_recovery"].is_null() || (!supplied_resource && !supplied_by_event) {
                 return Err(failure(format!("Read the complete terms of {reference} with work.agreements or asset.read before acting on them")));
             }
         }
@@ -153,7 +178,14 @@ pub(super) fn propose(
         "title":proposal.title, "scope":proposal.scope, "terms":proposal.terms});
     let reference =
         store::write(db, "agreement", &thread, expected, &body, author.call())?.handle();
-    let notice = json!({"work":work,"reference":reference,"title":proposal.title,"author":contact});
+    let mut notice = json!({"work":work,"reference":reference,"title":proposal.title,"scope":proposal.scope,"author":contact});
+    if proposal.terms.len() <= MAX_INLINE_TERMS_BYTES {
+        notice["terms"] = json!(proposal.terms);
+        notice["full_terms_supplied"] = json!(true);
+    } else {
+        notice["terms"] = json!(truncate_utf8(&proposal.terms, MAX_INLINE_TERMS_BYTES));
+        notice["full_terms_supplied"] = json!(false);
+    }
     store::event(
         db,
         work,

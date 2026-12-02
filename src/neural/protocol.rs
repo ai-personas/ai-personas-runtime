@@ -3,6 +3,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// Explicit brief articulation of how your active numerical character_state and
+/// active_character_cue steer discretionary choices in this decision, authored
+/// BEFORE reply and operations.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterStance {
+    /// 1-3 active dominant or shifted axes from character_state currently pulling your priorities.
+    pub leading_drives: Vec<String>,
+    /// 0-3 low/restrained axes from character_state currently restraining, abbreviating, or deferring behavior.
+    #[serde(default)]
+    pub restrained_axes: Vec<String>,
+    /// One concise sentence naming the concrete discretionary effect on this turn's actions or communication.
+    pub discretionary_effect: String,
+}
+
 /// Short names belong to a single complete response. Persistent handles and
 /// revisions are resolved by the runtime, never invented by the language model.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -14,6 +29,10 @@ pub struct DecisionV4 {
     /// Copy the current snapshot's top-level invocation, never an older event id.
     pub invocation: String,
     pub work: WorkJudgment,
+    /// Required for every active-character decision (null during initialization): state your
+    /// leading drives, restrained axes, and concrete discretionary effect BEFORE operations and reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_stance: Option<CharacterStance>,
     /// Optional when offered: your disposition of independent work. Neither an appraisal nor a wake condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_choice: Option<WorkChoice>,
@@ -45,13 +64,23 @@ pub struct DecisionV4 {
 
 /// An initial character has no earlier experience or active appraisal. Once
 /// active, publish the same field obligations that adoption actually checks.
-pub(super) fn decision_schema(active: bool, work_choice_available: bool) -> super::Result<Value> {
+/// Keep the active schema invariant across turns so the developer prefix caches cleanly.
+pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> super::Result<Value> {
     let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
+    if let Some(obj) = schema.as_object_mut() {
+        obj.remove("$schema");
+        obj.remove("title");
+    }
     if active {
-        schema["required"]
+        let required = schema["required"]
             .as_array_mut()
-            .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?
-            .push(json!("considered_experience"));
+            .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
+        required.push(json!("character_stance"));
+        required.push(json!("considered_experience"));
+        schema["properties"]["character_stance"] = json!({
+            "$ref": "#/definitions/CharacterStance",
+            "description": "Required for every active-character decision: state leading drives, restrained axes, and concrete discretionary effect before operations and reply."
+        });
         schema["properties"]["considered_experience"]["type"] = json!("array");
         // persona.evaluate is itself an explicit appraisal choice. It can
         // replace next_context.appraisal, but never considered_experience.
@@ -62,16 +91,14 @@ pub(super) fn decision_schema(active: bool, work_choice_available: bool) -> supe
             "required":["appraisal"],"properties":{"appraisal":{"type":"object"}}
         }}});
     }
-    if work_choice_available {
-        schema["allOf"] = json!([{
-            "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
-                "independent":{"properties":{"kind":{"const":"pursue"}}}
-            }}}},
-            "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
-        }]);
-    } else {
-        schema["properties"]["work_choice"] = json!({"type":"null"});
-    }
+    // Always include the pursue->ready constraint and allow nullable work_choice so the
+    // developer prefix does not mutate between turn 1 and later turns; adoption enforces eligibility.
+    schema["allOf"] = json!([{
+        "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
+            "independent":{"properties":{"kind":{"const":"pursue"}}}
+        }}}},
+        "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
+    }]);
     Ok(schema)
 }
 
@@ -369,6 +396,48 @@ pub struct Operation {
 #[serde(deny_unknown_fields)]
 pub struct InitializeModel {
     pub package: ModelPackage,
+    /// Preferred readable named-axis parameters (same Edit form as persona.patch/trial:
+    /// {"bias":...,"value":...}, {"output":...,"input":...,"value":...},
+    /// {"hidden_unit":0,"input":...,"value":...}, {"hidden_bias":0,"value":...},
+    /// {"output":...,"hidden_unit":0,"value":...}). Resolved and merged into package.parameters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_parameters: Vec<crate::persona_model::Edit>,
+}
+impl InitializeModel {
+    /// Resolve any readable `named_parameters` alongside raw `package.parameters`
+    /// into one canonical, validated `ModelPackage`.
+    pub fn resolve_package(
+        &self,
+        contract: &crate::persona_model::FeatureContract,
+    ) -> crate::persona_model::Result<ModelPackage> {
+        let mut package = self.package.clone();
+        if !self.named_parameters.is_empty() {
+            let mut seen: std::collections::BTreeSet<_> = package
+                .parameters
+                .iter()
+                .map(|p| (p.tensor, p.row, p.column))
+                .collect();
+            for edit in &self.named_parameters {
+                let resolved = edit.resolve(contract)?;
+                if !resolved.value.is_finite() {
+                    return Err("nonfinite value in named_parameters".into());
+                }
+                let key = (resolved.tensor, resolved.row, resolved.column);
+                if !seen.insert(key) {
+                    return Err(format!("duplicate parameter coordinate {key:?} in persona.initialize"));
+                }
+                package.parameters.push(crate::persona_model::Parameter {
+                    tensor: resolved.tensor,
+                    row: resolved.row,
+                    column: resolved.column,
+                    value: resolved.value,
+                });
+            }
+        }
+        package.canonicalize();
+        package.validate(contract)?;
+        Ok(package)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
