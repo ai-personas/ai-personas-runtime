@@ -69,7 +69,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route { label: "STEP / IGES / FreeCAD · Open CASCADE", extensions: &["step","stp","iges","igs","fcstd"], kind: Kind::Cad, tools: &["python3"] },
     Route { label: "HDF5 datasets · h5py", extensions: &["h5","hdf5","hdf"], kind: Kind::Hdf5, tools: &["python3"] },
     Route { label: "Blender scene · background GLB export", extensions: &["blend"], kind: Kind::Blender, tools: &["blender"] },
-    Route { label: "Gerber / Excellon layer · Gerbonara / gerbv", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gml","gm1","drl","xln","exc"], kind: Kind::Gerber, tools: &["python3"] },
+    Route { label: "Gerber / Excellon layer · gerbv or Gerbonara", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gml","gm1","drl","xln","exc"], kind: Kind::Gerber, tools: &[] },
     Route { label: "DWG drawing · LibreDWG + ezdxf", extensions: &["dwg"], kind: Kind::Dwg, tools: &["dwg2dxf","python3"] },
     Route {
         label: "Video frame inspection · FFmpeg",
@@ -125,6 +125,14 @@ pub(super) fn executable(name: &str) -> Option<PathBuf> {
 
 impl Route {
     pub fn availability(&self) -> Result<(), String> {
+        // Standalone CAM files have two renderer paths. Archive overlays use a separate route.
+        if matches!(self.kind, Kind::Gerber) {
+            return if executable("gerbv").is_some() || executable("python3").is_some() {
+                Ok(())
+            } else {
+                Err("Missing renderer: gerbv or Python 3 with Gerbonara. Install either on this computer and reload the preview.".into())
+            };
+        }
         let missing: Vec<_> = self
             .tools
             .iter()
