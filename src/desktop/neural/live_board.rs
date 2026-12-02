@@ -842,28 +842,221 @@ fn timeline_timestamp(
     }
 }
 
+fn is_display_safe(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(
+                c,
+                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·'
+                    | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
+            )
+    })
+}
+
+fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
+    if is_display_safe(text) {
+        design::display(text, size).color(color)
+    } else {
+        RichText::new(text)
+            .size((size * 0.88_f32).max(13.0_f32))
+            .strong()
+            .color(color)
+    }
+}
+
+fn draw_causal_swimlane(ui: &mut Ui, events: &[Value], work: &str, has_live_stream: bool) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let width = ui.available_width().clamp(112.0_f32, 224.0_f32);
+    let height = 24.0_f32;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        6,
+        p.plinth,
+        Stroke::new(0.8_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let mut dialogue_n = 0_u64;
+    let mut tool_n = 0_u64;
+    let mut challenge_n = 0_u64;
+    let mut agreement_n = 0_u64;
+    let mut recent: Vec<&Value> = Vec::with_capacity(42);
+    for ev in events.iter().rev() {
+        if ev["work"] != work {
+            continue;
+        }
+        match TurnVoice::classify(ev) {
+            TurnVoice::Dialogue => dialogue_n += 1,
+            TurnVoice::ToolAction => tool_n += 1,
+            TurnVoice::Challenge => challenge_n += 1,
+            TurnVoice::Agreement => agreement_n += 1,
+            TurnVoice::System => {}
+        }
+        if recent.len() < 40 {
+            recent.push(ev);
+        }
+    }
+    recent.reverse();
+
+    let inner = rect.shrink2(egui::vec2(6.0_f32, 4.0_f32));
+    let mid_y = inner.center().y;
+    painter.hline(
+        inner.x_range(),
+        mid_y,
+        Stroke::new(0.6_f32, p.hairline),
+    );
+    if !recent.is_empty() {
+        let count = recent.len();
+        let slot_w = (inner.width() / count.max(1) as f32).clamp(2.5_f32, 6.0_f32);
+        let used_w = slot_w * count as f32;
+        let start_x = inner.right() - used_w - if has_live_stream { 7.0_f32 } else { 0.0_f32 };
+        for (idx, ev) in recent.iter().enumerate() {
+            let x = start_x + idx as f32 * slot_w + slot_w * 0.5_f32;
+            let voice = TurnVoice::classify(ev);
+            let problem = is_problem_event(ev);
+            let bar_w = (slot_w - 1.2_f32).clamp(1.6_f32, 3.6_f32);
+            let (col, top, bottom) = match voice {
+                TurnVoice::Dialogue => {
+                    let actor = s(ev, "actor");
+                    let hue = if ev["invocation"].is_string() {
+                        p.ink(persona_color(actor))
+                    } else {
+                        p.accent
+                    };
+                    (hue, inner.top(), inner.bottom())
+                }
+                TurnVoice::ToolAction => {
+                    let col = if problem {
+                        p.ink(PEER_CONCERN_COLOR)
+                    } else {
+                        p.ink(TEAL).gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 })
+                    };
+                    (col, inner.top() + 3.0_f32, inner.bottom() - 3.0_f32)
+                }
+                TurnVoice::Challenge => (
+                    p.ink(PEER_CONCERN_COLOR),
+                    inner.top() + 0.5_f32,
+                    inner.bottom() - 0.5_f32,
+                ),
+                TurnVoice::Agreement => (
+                    p.ink(PURPLE),
+                    inner.top() + 1.0_f32,
+                    inner.bottom() - 1.0_f32,
+                ),
+                TurnVoice::System => (
+                    timeline_accent(ev, p).unwrap_or(p.muted.gamma_multiply(0.55_f32)),
+                    mid_y - 3.0_f32,
+                    mid_y + 3.0_f32,
+                ),
+            };
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(x - bar_w * 0.5_f32, top),
+                egui::pos2(x + bar_w * 0.5_f32, bottom),
+            );
+            painter.rect_filled(bar, 1.0_f32, col);
+        }
+    }
+    if has_live_stream {
+        painter.circle_filled(
+            egui::pos2(inner.right() - 2.0_f32, mid_y),
+            3.0_f32,
+            p.ink(TEAL),
+        );
+    }
+    let latest_seq = recent
+        .last()
+        .and_then(|e| e["event"].as_i64())
+        .map(|s| format!(" · latest #{s}"))
+        .unwrap_or_default();
+    response.on_hover_text(format!(
+        "Causal activity cadence (last {} recorded events{})\n{} dialogue · {} tools · {} challenges · {} agreements",
+        recent.len(),
+        latest_seq,
+        dialogue_n,
+        tool_n,
+        challenge_n,
+        agreement_n,
+    ));
+}
+
+fn stance_whisper_drives(decisions: &[Value], invocation: &str) -> Vec<String> {
+    if invocation.is_empty() {
+        return Vec::new();
+    }
+    decisions
+        .iter()
+        .rev()
+        .find(|d| d["invocation"].as_str() == Some(invocation))
+        .and_then(|d| d.get("character_stance"))
+        .and_then(|st| st.get("leading_drives"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|raw| {
+            raw.trim()
+                .trim_start_matches(['↑', '↓'])
+                .trim()
+                .replace('_', " ")
+        })
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect()
+}
+
 impl App {
     pub(super) fn show_activity_view(&mut self, ui: &mut Ui) -> bool {
         self.live_board.select_scope(&self.work);
         let available = ui.available_width();
+        let p = theme::palette(ui);
+        let mut open_responsibilities = false;
+        let mut open_agreements = false;
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.live_board.view, View::Live, "Live activity");
-            ui.selectable_value(&mut self.live_board.view, View::Work, "Work & deliveries");
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+            ui.selectable_value(&mut self.live_board.view, View::Live, "Live stream");
+            ui.selectable_value(&mut self.live_board.view, View::Work, "Brief & files");
             ui.selectable_value(&mut self.live_board.view, View::Journal, "Decision journal")
                 .on_hover_text("Follow each persona’s assessment, remaining work and chosen next step.");
             if !self.work.is_empty() {
                 let open = self.home_index.activity(&self.work).is_some_and(|a| a.phase == "open");
                 let n = self.records("participation").iter().filter(|r| open && r["body"]["work"] == self.work
                     && work_status::current_wait(&r["body"])).count();
-                let label = if n > 0 && available >= 670.0_f32 {
-                    format!("Work status · {}", counted(n as u64, "wait choice", "wait choices"))
+                let label = if n > 0 && available >= 760.0_f32 {
+                    format!("Work status · {}", counted(n as u64, "waiting", "waiting"))
                 } else { "Work status".into() };
                 ui.selectable_value(&mut self.live_board.view, View::Status, label)
                     .on_hover_text("See chosen waits, actual wake conditions and unfinished outcomes for this activity.");
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Responsibilities").size(12.5_f32).color(p.text))
+                            .small()
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open the Responsibility board for this activity")
+                    .clicked()
+                {
+                    open_responsibilities = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Agreements").size(12.5_f32).color(p.text))
+                            .small()
+                            .frame(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open the Agreement book for this activity")
+                    .clicked()
+                {
+                    open_agreements = true;
+                }
             }
             let mut earlier = |ui: &mut Ui| {
                 if ui
-                    .add_enabled(!self.work.is_empty(), egui::Button::new("Earlier work…"))
+                    .add_enabled(!self.work.is_empty(), egui::Button::new("Earlier work…").small())
                     .on_hover_text("Inspect files and deliveries from earlier activities")
                     .clicked()
                 {
@@ -871,13 +1064,21 @@ impl App {
                     self.open_sources(ui.ctx(), &work, None);
                 }
             };
-            if available >= 700.0_f32 {
+            if available >= 760.0_f32 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), earlier);
             } else {
                 earlier(ui);
             }
         });
-        ui.add_space(7.0_f32);
+        if open_responsibilities {
+            self.layout.editor = Editor::Responsibilities;
+            return true;
+        }
+        if open_agreements {
+            self.show_agreements(None);
+            return true;
+        }
+        ui.add_space(6.0_f32);
         match self.live_board.view {
             View::Work => false,
             View::Live => { self.studio_live(ui); true }
@@ -897,12 +1098,12 @@ impl App {
         }
         let now = ai_personas::neural::now();
         self.live_board.observe(&self.snapshot.active, &self.runner_observation);
-        self.live_heading(ui, now);
         let people = self.live_people();
+        self.live_heading(ui, &people, now);
 
         // A pinned, wrapping composer can consume the entire timeline on a
         // short desk. Give the same addressed drafts their own pane there.
-        let short = ui.available_height() < 270.0_f32;
+        let short = ui.available_height() < 260.0_f32;
         let wide = !short && ui.available_width() >= WIDE;
         if std::mem::take(&mut self.live_board.message_requested) && short {
             self.live_board.pane = Pane::Message;
@@ -913,10 +1114,10 @@ impl App {
             }
             egui::TopBottomPanel::bottom("live-message-composer")
                 .frame(egui::Frame::new().inner_margin(egui::Margin {
-                    top: 8,
+                    top: 6,
                     ..Default::default()
                 }))
-                .default_height(103.0_f32)
+                .default_height(98.0_f32)
                 .resizable(false)
                 .show_separator_line(false)
                 .show_inside(ui, |ui| self.live_composer(ui));
@@ -924,23 +1125,23 @@ impl App {
         // Clip the reading panes even when a reply grows between frames.
         ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
         if wide {
-            let width = (ui.available_width() * 0.30_f32).clamp(231.0_f32, 326.0_f32);
+            let width = (ui.available_width() * 0.27_f32).clamp(256.0_f32, 322.0_f32);
             egui::SidePanel::right("live-people-panel")
                 .exact_width(width)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().inner_margin(egui::Margin {
-                    left: 12,
+                    left: 10,
                     ..Default::default()
                 }))
                 .show_inside(ui, |ui| self.live_roster(ui, &people, now));
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.live_board.pane, Pane::Timeline, "Timeline");
+                ui.selectable_value(&mut self.live_board.pane, Pane::Timeline, "Live stream");
                 ui.selectable_value(
                     &mut self.live_board.pane,
                     Pane::People,
-                    format!("People & tools  {}", people.len()),
+                    format!("Ensemble & tools  {}", people.len()),
                 );
                 if short {
                     let label = self
@@ -963,12 +1164,18 @@ impl App {
         }
     }
 
-    fn live_heading(&mut self, ui: &mut Ui, now: i64) {
+    fn live_heading(&mut self, ui: &mut Ui, people: &[String], now: i64) {
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let ended = self
             .records("work")
             .iter()
             .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "dissolved");
+        let open_activity = !ended
+            && self
+                .records("work")
+                .iter()
+                .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "open");
         let following = self
             .following
             .as_ref()
@@ -1000,19 +1207,35 @@ impl App {
             let scope = s(control, "scope");
             control["state"] != "running"
                 && (matches!(scope, "admission" | "global") || scope.strip_prefix("work:") == Some(self.work.as_str()))
-        }).map(|c| (s(c,"state").to_owned(),s(c,"reason").to_owned()));
+        }).map(|c| (s(c,"scope").to_owned(), s(c,"state").to_owned(), s(c,"reason").to_owned()));
+        let waiting_count = self
+            .records("participation")
+            .iter()
+            .filter(|r| open_activity && r["body"]["work"] == self.work && work_status::current_wait(&r["body"]))
+            .count();
+        let paused_personas: Vec<String> = people
+            .iter()
+            .filter(|id| {
+                self.records("controls").iter().any(|c| {
+                    c["state"] != "running"
+                        && s(c, "scope").strip_prefix("persona:") == Some(id.as_str())
+                })
+            })
+            .cloned()
+            .collect();
         let stream = calls
             .iter()
             .filter(|c| has_recent_bytes(c, now))
             .max_by_key(|c| c["observed_at"].as_i64());
-        let (state, color) = if let Some(call) = stream {
+        let has_live_stream = stream.is_some() || !calls.is_empty() || !working.is_empty();
+        let (state, state_tint) = if let Some(call) = stream {
             (
                 format!(
-                    "{} · {} received",
+                    "Streaming · {} · {}",
                     self.label(s(call, "actor")),
                     size(call["stream_bytes"].as_u64().unwrap_or(0))
                 ),
-                p.ink(TEAL),
+                TEAL,
             )
         } else if !calls.is_empty() {
             let call = calls[0];
@@ -1024,72 +1247,408 @@ impl App {
                         call_stage(call, now, true)
                     )
                 } else {
-                    format!("{} model calls", calls.len())
+                    format!("{} active model calls", calls.len())
                 },
-                p.ink(TEAL),
+                TEAL,
             )
         } else if let Some(effect) = working.first() {
             (
-                if working.len() == 1 { effect_stage(effect, true).to_owned() }
-                else { format!("{} tools dispatched", working.len()) },
-                p.ink(TEAL),
+                if working.len() == 1 {
+                    format!("{} · {}", self.label(s(effect, "actor")), effect_stage(effect, true))
+                } else {
+                    format!("{} tools dispatched", working.len())
+                },
+                TEAL,
             )
         } else if uncertain {
-            ("Unresolved outcome".into(), p.ink(theme::ACCENT))
-        } else if !retained.is_empty() {
-            (if retained.len() == 1 { call_stage(retained[0], now, false).into() }
-                else { format!("{} recorded model calls", retained.len()) }, p.muted)
-        } else if recorded_tools > 0 {
-            (counted(recorded_tools as u64, "recorded tool dispatch", "recorded tool dispatches"), p.muted)
-        } else if queued > 0 {
+            ("Unresolved outcome".into(), theme::ACCENT)
+        } else if let Some((_, control, _)) = &blocked {
+            (format!("Scheduling {control}"), PEER_CONCERN_COLOR)
+        } else if !paused_personas.is_empty() {
+            (
+                counted(paused_personas.len() as u64, "persona paused", "personas paused"),
+                PEER_CONCERN_COLOR,
+            )
+        } else if waiting_count > 0 {
             (
                 format!(
-                    "{queued} {} queued",
-                    if queued == 1 { "tool" } else { "tools" }
+                    "{} waiting",
+                    counted(waiting_count as u64, "persona", "personas")
                 ),
+                theme::ACCENT,
+            )
+        } else if !retained.is_empty() {
+            (
+                if retained.len() == 1 {
+                    call_stage(retained[0], now, false).into()
+                } else {
+                    format!("{} recorded model calls", retained.len())
+                },
+                p.muted,
+            )
+        } else if recorded_tools > 0 {
+            (
+                counted(recorded_tools as u64, "recorded tool dispatch", "recorded tool dispatches"),
+                p.muted,
+            )
+        } else if queued > 0 {
+            (
+                format!("{queued} {} queued", if queued == 1 { "tool" } else { "tools" }),
                 p.muted,
             )
         } else if ended {
             ("Activity ended".into(), p.muted)
-        } else if let Some((control, _)) = &blocked {
-            (format!("Scheduling {control}"), p.ink(theme::ACCENT))
         } else if runner_seen {
             // A different Studio window may own the listener. Report its scope,
             // not whether this particular window started it.
-            (self.runner_status_text(), p.ink(TEAL))
+            (self.runner_status_text(), TEAL)
         } else {
-            ("No calls in progress".into(), p.muted)
+            ("Ready · quiet".into(), p.muted)
         };
-        // The workspace context bar already names this activity on short windows.
-        if ui.available_height() >= 410.0_f32 {
-            ui.add(egui::Label::new(RichText::new(self.task_title()).size(23.0_f32).strong()).truncate())
-                .on_hover_text(self.task_title());
+        let state_ink = p.ink(state_tint);
+
+        let mut filter_person: Option<String> = None;
+        let mut enable_scope: Option<String> = None;
+        let mut review_choice = None;
+        let can_review = self.dialog.is_none() && !self.busy;
+
+        let ribbon = egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 12,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    dot(ui, state_ink);
+                    let status_resp = ui.label(
+                        RichText::new(&state)
+                            .size(12.5_f32)
+                            .strong()
+                            .color(state_ink),
+                    );
+                    if let Some((_, _, reason)) = &blocked {
+                        status_resp.on_hover_text(reason);
+                    }
+                    ui.separator();
+                    let title_max_w = (ui.available_width() * 0.44_f32).clamp(120.0_f32, 460.0_f32);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(title_max_w, 20.0_f32),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.task_title())
+                                        .size(14.5_f32)
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(self.task_title());
+                        },
+                    );
+                    ui.separator();
+                    self.live_shortcuts(ui);
+                    if let Some((scope, _, _)) = &blocked {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("Resume scheduling")
+                                        .size(12.0_f32)
+                                        .color(p.ink(PEER_CONCERN_COLOR)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text(format!("Set {scope} scheduling back to running"))
+                            .clicked()
+                        {
+                            enable_scope = Some(scope.clone());
+                        }
+                    } else if let Some(first_paused) = paused_personas.first() {
+                        let label = if paused_personas.len() == 1 {
+                            format!("Enable {}", self.label(first_paused))
+                        } else {
+                            format!(
+                                "Enable {} (+{})",
+                                self.label(first_paused),
+                                paused_personas.len() - 1
+                            )
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.0_f32)
+                                        .color(p.ink(PEER_CONCERN_COLOR)),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Re-enable scheduling for paused persona")
+                            .clicked()
+                        {
+                            enable_scope = Some(format!("persona:{first_paused}"));
+                        }
+                    }
+                    if self.resume_all_button(ui) {
+                        self.review_resume_all();
+                    }
+                    if following {
+                        if ui
+                            .small_button(if whole_workspace {
+                                "Finish workspace run"
+                            } else {
+                                "Finish run"
+                            })
+                            .on_hover_text(
+                                "Finish admitted work and release the current listener",
+                            )
+                            .clicked()
+                        {
+                            self.finish_following();
+                        }
+                    } else if !ended && blocked.is_none() && !self.running && !runner_seen {
+                        if ui
+                            .add_enabled(
+                                self.can_start_run(),
+                                theme::primary("Run activity"),
+                            )
+                            .on_hover_text(
+                                "Run eligible turns in this activity and listen for live updates",
+                            )
+                            .clicked()
+                        {
+                            self.follow_activity(ui.ctx());
+                        }
+                    }
+                });
+
+                if !people.is_empty() {
+                    ui.add_space(6.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        ui.label(
+                            RichText::new("ENSEMBLE")
+                                .monospace()
+                                .size(10.0_f32)
+                                .extra_letter_spacing(0.9_f32)
+                                .color(p.muted),
+                        );
+                        for person in people {
+                            let name = self.label(person).to_owned();
+                            let hue = self.color(person);
+                            let ink = p.ink(hue);
+                            let filtered = self.live_board.person == *person;
+                            let is_active = self.runner_observation.has_worker(&self.work, person)
+                                || self.snapshot.active.iter().any(|c| {
+                                    c["work"] == self.work && c["actor"] == *person
+                                })
+                                || self.snapshot.active_effects.iter().any(|e| {
+                                    e["work"] == self.work
+                                        && e["actor"] == *person
+                                        && e["state"] == "dispatched"
+                                });
+                            let is_paused = paused_personas.iter().any(|id| id == person);
+                            let part_rec = self.records("participation").iter().find(|r| {
+                                r["body"]["work"] == self.work && r["body"]["persona"] == *person
+                            });
+                            let continuation_kind = part_rec
+                                .map(|r| s(&r["body"]["continuation"], "kind"))
+                                .unwrap_or("");
+                            let is_waiting = open_activity
+                                && part_rec.is_some_and(|r| work_status::current_wait(&r["body"]));
+                            let beacon = if is_active {
+                                p.ink(TEAL)
+                            } else if is_paused {
+                                p.ink(PEER_CONCERN_COLOR)
+                            } else if is_waiting {
+                                p.ink(theme::ACCENT)
+                            } else {
+                                p.muted.gamma_multiply(0.7_f32)
+                            };
+                            let epoch = self
+                                .records("personas")
+                                .iter()
+                                .find(|r| s(&r["body"], "id") == *person)
+                                .and_then(|r| r["body"]["epoch"].as_u64())
+                                .filter(|&e| e > 0);
+                            let rev_state = part_rec
+                                .and_then(|r| dialogs::RecipientState::read(r, open_activity));
+                            let chip_fill = if filtered {
+                                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
+                            } else {
+                                p.panel
+                            };
+                            let chip_stroke = if filtered {
+                                Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32))
+                            } else {
+                                Stroke::new(0.8_f32, p.border)
+                            };
+                            egui::Frame::new()
+                                .fill(chip_fill)
+                                .stroke(chip_stroke)
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                        let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(20.0_f32),
+                                            egui::Sense::click(),
+                                        );
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            sig_rect,
+                                            person,
+                                            Some(self.work.as_str()),
+                                        );
+                                        let state_tip = self.persona_state(person);
+                                        let name_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(&name)
+                                                        .size(12.5_f32)
+                                                        .strong()
+                                                        .color(if filtered { ink } else { p.text }),
+                                                )
+                                                .selectable(false)
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "{name} · {state_tip}\nClick to filter live stream"
+                                            ));
+                                        if sig_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "{name} · {state_tip}\nClick to filter live stream"
+                                            ))
+                                            .clicked()
+                                            || name_resp.clicked()
+                                        {
+                                            filter_person = Some(person.clone());
+                                        }
+                                        if let Some(ep) = epoch {
+                                            ui.label(
+                                                RichText::new(format!("E{ep}"))
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(ink),
+                                            );
+                                        }
+                                        let (dot_r, dot_resp) = ui.allocate_exact_size(
+                                            egui::vec2(7.0_f32, 12.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot_r.center(), 3.0_f32, beacon);
+                                        dot_resp.on_hover_text(&state_tip);
+
+                                        if is_paused {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new(
+                                                        RichText::new("Enable")
+                                                            .size(11.0_f32)
+                                                            .color(p.ink(PEER_CONCERN_COLOR)),
+                                                    )
+                                                    .small(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Re-enable paused scheduling for {name}"
+                                                ))
+                                                .clicked()
+                                            {
+                                                enable_scope = Some(format!("persona:{person}"));
+                                            }
+                                        } else if let Some(dialogs::RecipientState::Review(choice)) =
+                                            rev_state
+                                        {
+                                            let action_lbl = if continuation_kind == "wait" {
+                                                "Wake…"
+                                            } else {
+                                                "Resume…"
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    can_review,
+                                                    egui::Button::new(
+                                                        RichText::new(action_lbl)
+                                                            .size(11.0_f32)
+                                                            .color(p.ink(theme::ACCENT)),
+                                                    )
+                                                    .small(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Review {name}’s chosen continuation and wake/resume"
+                                                ))
+                                                .clicked()
+                                            {
+                                                review_choice = Some(choice);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                        if ui.available_width() >= 136.0_f32 {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    draw_causal_swimlane(
+                                        ui,
+                                        &self.events,
+                                        &self.work,
+                                        has_live_stream,
+                                    );
+                                },
+                            );
+                        }
+                    });
+                }
+            });
+        let r = ribbon.response.rect.shrink(1.0_f32);
+        if r.height() > 14.0_f32 {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 1.5_f32, r.top() + 6.0_f32),
+                    egui::pos2(r.left() + 4.0_f32, r.bottom() - 6.0_f32),
+                ),
+                1.5_f32,
+                state_ink,
+            );
         }
-        ui.horizontal_wrapped(|ui| {
-            dot(ui, color);
-            let status = ui.label(RichText::new(state).size(13.0_f32).color(color));
-            if let Some((_, reason)) = &blocked { status.on_hover_text(reason); }
-            ui.separator();
-            self.live_shortcuts(ui);
-            if self.resume_all_button(ui) { self.review_resume_all(); }
-            if following {
-                if ui
-                    .small_button(if whole_workspace { "Finish workspace run" } else { "Finish run" })
-                    .on_hover_text("Finish admitted work and release the current listener")
-                    .clicked()
-                {
-                    self.finish_following();
-                }
-            } else if !ended && blocked.is_none() && !self.running && !runner_seen {
-                if ui
-                    .add_enabled(self.can_start_run(), egui::Button::new("Run activity").small())
-                    .clicked()
-                {
-                    self.follow_activity(ui.ctx());
-                }
+
+        if let Some(pid) = filter_person {
+            if self.live_board.person == pid {
+                self.live_board.person.clear();
+            } else {
+                self.live_board.person = pid;
+                self.live_board.pane = Pane::Timeline;
             }
-        });
-        ui.add_space(7.0_f32);
+            self.live_board.reset_filter();
+        }
+        if let Some(scope) = enable_scope {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    scope: scope.clone(),
+                    state: "running".into(),
+                    reason: format!("Operator enabled scheduling for {scope} in Live Command Room"),
+                },
+            );
+        }
+        if let Some(choice) = review_choice {
+            self.review_continuation(choice);
+        }
+        ui.add_space(6.0_f32);
     }
 
     fn live_shortcuts(&mut self, ui: &mut Ui) {
@@ -1210,6 +1769,7 @@ impl App {
 
     fn live_roster(&mut self, ui: &mut Ui, people: &[String], now: i64) {
         let p = theme::palette(ui);
+        let avail_h = ui.available_height().max(80.0_f32);
         egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -1217,10 +1777,11 @@ impl App {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
                 ui.horizontal_wrapped(|ui| {
                     theme::glyph(ui, Icon::People, p.muted);
                     ui.add(
-                        egui::Label::new(RichText::new("People & tools").size(16.0_f32).strong())
+                        egui::Label::new(RichText::new("Ensemble & tools").size(15.5_f32).strong())
                             .wrap_mode(egui::TextWrapMode::Extend),
                     );
                     let count_text = if self.toolchain.total_tools > 0 {
@@ -1258,8 +1819,15 @@ impl App {
                             ui.push_id(person, |ui| {
                                 let working =
                                     self.runner_observation.has_worker(&self.work, person);
+                                let paused = self.records("controls").iter().any(|c| {
+                                    c["state"] != "running"
+                                        && s(c, "scope").strip_prefix("persona:")
+                                            == Some(person.as_str())
+                                });
                                 let stripe = if working {
                                     p.ink(TEAL)
+                                } else if paused {
+                                    p.ink(PEER_CONCERN_COLOR)
                                 } else {
                                     p.ink(self.color(person))
                                 };
@@ -1288,6 +1856,7 @@ impl App {
                                 ui.add_space(6.0_f32);
                             });
                         }
+                        ui.add_space(14.0_f32);
                     });
             });
     }
@@ -1296,33 +1865,48 @@ impl App {
         let p = theme::palette(ui);
         let name = self.label(person).to_owned();
         let color = p.ink(self.color(person));
-        let can_message = self
+        let open_activity = self
+            .records("work")
+            .iter()
+            .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "open");
+        let part_rec = self
             .records("participation")
             .iter()
-            .any(|r| r["body"]["work"] == self.work && r["body"]["persona"] == person);
+            .find(|r| r["body"]["work"] == self.work && r["body"]["persona"] == person)
+            .cloned();
+        let can_message = part_rec.is_some();
+        let is_paused = self.records("controls").iter().any(|c| {
+            c["state"] != "running" && s(c, "scope").strip_prefix("persona:") == Some(person)
+        });
+        let mut open_profile = false;
         ui.horizontal(|ui| {
-            if avatar(ui, &name, color, 26.0_f32)
-                .on_hover_text("Open persona")
+            let (sig_rect, sig_resp) =
+                ui.allocate_exact_size(egui::Vec2::splat(30.0_f32), egui::Sense::click());
+            self.paint_persona_sigil(ui, sig_rect, person, Some(self.work.as_str()));
+            if sig_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("Open {name}"))
                 .clicked()
             {
-                self.show_person(person);
+                open_profile = true;
             }
             let width = (ui.available_width() - 34.0_f32).max(35.0_f32);
             ui.allocate_ui_with_layout(
-                egui::vec2(width, 24.0_f32),
+                egui::vec2(width, 28.0_f32),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(width);
                     if ui
                         .add(
-                            egui::Label::new(RichText::new(&name).strong())
+                            egui::Label::new(RichText::new(&name).strong().color(p.text))
                                 .truncate()
                                 .sense(egui::Sense::click()),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(format!("{name} · open persona"))
                         .clicked()
                     {
-                        self.show_person(person);
+                        open_profile = true;
                     }
                 },
             );
@@ -1332,6 +1916,9 @@ impl App {
                 self.address_in_live(person);
             }
         });
+        if open_profile {
+            self.show_person(person);
+        }
         // Compact timeline filter toggle + live Mind Strip (Epoch + Appraisal Basis + top 3 live character drives)
         let filtered = self.live_board.person == person;
         let epoch = self
@@ -1344,6 +1931,16 @@ impl App {
             ecosystem::persona_live_eval(self, person, Some(&self.work));
         let mut toggle_filter = false;
         let mut open_lab = false;
+        let mut enable_paused = false;
+        let mut review_choice = None;
+        let can_review = self.dialog.is_none() && !self.busy;
+        let rev_state = part_rec
+            .as_ref()
+            .and_then(|r| dialogs::RecipientState::read(r, open_activity));
+        let cont_kind = part_rec
+            .as_ref()
+            .map(|r| s(&r["body"]["continuation"], "kind"))
+            .unwrap_or("");
         ui.add_space(3.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -1390,6 +1987,44 @@ impl App {
                     open_lab = true;
                 }
             }
+            if is_paused {
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(
+                            RichText::new("Enable")
+                                .size(11.0_f32)
+                                .color(p.ink(PEER_CONCERN_COLOR)),
+                        )
+                        .small(),
+                    )
+                    .on_hover_text(format!("Re-enable scheduling for {name}"))
+                    .clicked()
+                {
+                    enable_paused = true;
+                }
+            } else if let Some(dialogs::RecipientState::Review(choice)) = rev_state {
+                let lbl = if cont_kind == "wait" {
+                    "Wake…"
+                } else {
+                    "Resume…"
+                };
+                if ui
+                    .add_enabled(
+                        can_review,
+                        egui::Button::new(
+                            RichText::new(lbl)
+                                .size(11.0_f32)
+                                .color(p.ink(theme::ACCENT)),
+                        )
+                        .small(),
+                    )
+                    .on_hover_text(format!("Review {name}’s chosen continuation and wake/resume"))
+                    .clicked()
+                {
+                    review_choice = Some(choice);
+                }
+            }
         });
         if let Some(ev) = live_eval {
             let drives = ecosystem::top_drives(ev, 3)
@@ -1424,6 +2059,19 @@ impl App {
         if open_lab {
             self.persona = person.to_owned();
             self.layout.editor = Editor::Character;
+        }
+        if enable_paused {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    scope: format!("persona:{person}"),
+                    state: "running".into(),
+                    reason: format!("Operator enabled persona:{person} in Live Command Room"),
+                },
+            );
+        }
+        if let Some(choice) = review_choice {
+            self.review_continuation(choice);
         }
         let calls = self
             .snapshot
@@ -1818,6 +2466,7 @@ impl App {
 
     fn live_timeline(&mut self, ui: &mut Ui, people: &[String], wide: bool) {
         let p = theme::palette(ui);
+        let avail_h = ui.available_height().max(80.0_f32);
         self.sync_search_labels();
         self.live_board.index(&self.events);
         let broadcast_count = self.live_board.broadcast_count;
@@ -1828,17 +2477,37 @@ impl App {
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
-            .inner_margin(11)
+            .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
                 if wide {
                     ui.horizontal_wrapped(|ui| {
                         theme::glyph(ui, Icon::Activity, p.ink(theme::ACCENT));
-                        ui.label(RichText::new("Timeline").size(17.0_f32).strong());
+                        ui.label(RichText::new("Live stream").size(15.5_f32).strong());
                         small_text(
                             ui,
                             counted(self.live_board.matches.len() as u64, "event", "events"),
                         );
+                        if !self.live_board.person.is_empty() {
+                            let focus_name = self.label(&self.live_board.person).to_owned();
+                            let focus_col = self.color(&self.live_board.person);
+                            compact_pill(
+                                ui,
+                                &format!("Focus · {focus_name}"),
+                                focus_col,
+                                false,
+                                "Filtered to one persona",
+                            );
+                            if ui
+                                .small_button("× Clear")
+                                .on_hover_text("Show all personas in live stream")
+                                .clicked()
+                            {
+                                self.live_board.person.clear();
+                                self.live_board.reset_filter();
+                            }
+                        }
                     });
                     ui.add_space(4.0_f32);
                 } else if !self.live_board.matches.is_empty() {
@@ -2056,6 +2725,7 @@ impl App {
                     {
                         self.live_board.limit = self.live_board.limit.saturating_add(PAGE);
                     }
+                    ui.add_space(16.0_f32);
                 });
                 if self.live_board.hold.is_none() && result.state.offset.y > 32.0_f32 {
                     self.live_board.hold = Some(Hold::new(self.cursor, self.cursor));
@@ -2360,6 +3030,25 @@ impl App {
                                             .color(p.muted),
                                     );
                                 }
+                                if persona {
+                                    let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(18.0_f32),
+                                        egui::Sense::click(),
+                                    );
+                                    self.paint_persona_sigil(
+                                        ui,
+                                        sig_rect,
+                                        actor,
+                                        Some(self.work.as_str()),
+                                    );
+                                    if sig_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Open {who}"))
+                                        .clicked()
+                                    {
+                                        action = Some(EventAction::Profile(actor.into()));
+                                    }
+                                }
                                 let actor_resp = ui
                                     .add(
                                         egui::Label::new(
@@ -2399,13 +3088,19 @@ impl App {
                 return;
             }
             let avatar_size = match voice {
-                TurnVoice::Dialogue => 28.0_f32,
-                TurnVoice::Challenge | TurnVoice::Agreement => 24.0_f32,
+                TurnVoice::Dialogue => 30.0_f32,
+                TurnVoice::Challenge | TurnVoice::Agreement => 26.0_f32,
                 TurnVoice::System | TurnVoice::ToolAction => 26.0_f32,
             };
             ui.horizontal_top(|ui| {
                 if persona {
-                    if avatar(ui, &who, tint, avatar_size)
+                    let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                        egui::Vec2::splat(avatar_size),
+                        egui::Sense::click(),
+                    );
+                    self.paint_persona_sigil(ui, sig_rect, actor, Some(self.work.as_str()));
+                    if sig_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(format!("Open {who}"))
                         .clicked()
                     {
@@ -2448,7 +3143,7 @@ impl App {
                                         if self.live_board.hold.is_some_and(|h| h.at == seq) {
                                             theme::badge(ui, &format!("#{seq}"), p.accent);
                                         }
-                                        ui.label(design::display(&who, 17.0_f32).color(tint))
+                                        ui.label(safe_display(&who, 17.5_f32, tint))
                                             .on_hover_text(actor);
                                         let to = recipient(event);
                                         if broadcast {
@@ -2492,6 +3187,33 @@ impl App {
                                 );
                                 timeline_timestamp(ui, event, seq, p, &mut action);
                             });
+                            if persona {
+                                let inv = s(event, "invocation");
+                                let drives = stance_whisper_drives(&self.character_decisions, inv);
+                                if !drives.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        ui.label(
+                                            RichText::new("↳")
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                        );
+                                        let whisper = drives
+                                            .iter()
+                                            .map(|d| format!("↑ {d}"))
+                                            .collect::<Vec<_>>()
+                                            .join("  ·  ");
+                                        ui.label(
+                                            RichText::new(whisper)
+                                                .size(11.0_f32)
+                                                .color(p.ink(TEAL)),
+                                        )
+                                        .on_hover_text(
+                                            "Recorded leading character drives steering this turn",
+                                        );
+                                    });
+                                }
+                            }
                         }
                         TurnVoice::Challenge => {
                             let eyebrow_text = match kind {

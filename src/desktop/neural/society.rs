@@ -33,8 +33,6 @@ struct View {
     kind: RecordKind,
     reading: bool,
     expanded: Option<usize>,
-    sender_page: usize,
-    recipient_page: usize,
     record_page: usize,
     reset_record_scroll: bool,
 }
@@ -164,10 +162,9 @@ impl App {
 
     pub(super) fn society_activity_picker(&mut self, ui: &mut Ui) {
         ui.add_space(2.0_f32);
-        let society = &mut self.home.society;
-        society
-            .view
-            .activity_picker(ui, &society.history, &self.home_index);
+        let mut view = std::mem::take(&mut self.home.society.view);
+        view.activity_picker(ui, self, &self.home.society.history);
+        self.home.society.view = view;
         ui.add_space(2.0_f32);
     }
 
@@ -296,8 +293,6 @@ impl View {
     fn focus_activity(&mut self, work: Option<String>) {
         self.activity = work;
         self.query.clear();
-        self.sender_page = 0;
-        self.recipient_page = 0;
         self.restart_reader();
     }
     fn select(&mut self, scope: Scope) {
@@ -309,27 +304,27 @@ impl View {
     fn show(&mut self, ui: &mut Ui, app: &App, archive: &Archive) -> Option<Action> {
         let mut action = None;
         let history = archive.history(self.activity.as_deref());
-        ui.add_space(4.0_f32);
         let previous = self.held;
         let end = self.time_cursor(ui, app, &history);
         if self.held != previous {
             self.restart_reader();
         }
-        ui.add_space(10.0_f32);
+        ui.add_space(8.0_f32);
         let width = ui.available_width();
+        let avail_h = ui.available_height().max(420.0_f32);
         let split = width >= 930.0_f32;
         if split {
-            let gap = 12.0_f32;
-            let left = ((width - gap) * 0.60_f32)
-                .min(width - 360.0_f32)
-                .max(540.0_f32);
+            let gap = 10.0_f32;
+            let left = ((width - gap) * 0.57_f32)
+                .min(width - 370.0_f32)
+                .max(510.0_f32);
             let item_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
                     ui.set_width(left);
                     ui.spacing_mut().item_spacing.x = item_x;
-                    self.map_panel(ui, app, archive, &history, end, true);
+                    self.map_panel(ui, app, archive, &history, end, true, Some(avail_h));
                 });
                 ui.vertical(|ui| {
                     ui.set_width(width - left - gap);
@@ -340,7 +335,7 @@ impl View {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
-                ui.selectable_value(&mut self.reading, false, "Exchange map");
+                ui.selectable_value(&mut self.reading, false, "Harmonic map");
                 ui.selectable_value(&mut self.reading, true, "Read record");
                 if self.held.is_some() && self.reading {
                     theme::badge(ui, "Historical snapshot", theme::ACCENT);
@@ -349,13 +344,14 @@ impl View {
             ui.add_space(6.0_f32);
             if self.reading {
                 self.reader(ui, app, &history, end, false, &mut action);
-            } else if self.map_panel(ui, app, archive, &history, end, false) {
+            } else if self.map_panel(ui, app, archive, &history, end, false, None) {
                 self.reading = true;
             }
         }
         action
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn map_panel(
         &mut self,
         ui: &mut Ui,
@@ -364,6 +360,7 @@ impl View {
         h: &History,
         end: usize,
         split: bool,
+        budget_h: Option<f32>,
     ) -> bool {
         let p = theme::palette(ui);
         surface(ui)
@@ -385,9 +382,9 @@ impl View {
                         )
                     })
                     .count();
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    ui.label(design::display("Exchange map", 28.0_f32));
+                    ui.label(design::display("Harmonic society", 22.0_f32));
                     let mut count = counted(people as u64, "persona", "personas");
                     if members.is_none() {
                         let activities = if self.held.is_some() {
@@ -413,13 +410,20 @@ impl View {
                             .filter(|work| self.activity.as_ref().is_none_or(|id| id == *work))
                             .count();
                         if active > 0 {
-                            theme::badge(ui, &format!("{active} working now"), TEAL);
+                            theme::badge(ui, &format!("{active} active"), TEAL);
                         }
+                    }
+                    if self.scope != Scope::default() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear filter").clicked() {
+                                self.select(Scope::default());
+                            }
+                        });
                     }
                 });
                 let mut clear_activity = false;
                 if let Some(a) = members {
-                    ui.add_space(3.0_f32);
+                    ui.add_space(2.0_f32);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
                         if ui
@@ -436,8 +440,8 @@ impl View {
                         .on_hover_text(&a.title);
                     });
                 }
-                ui.add_space(6.0_f32);
-                let read = self.map(ui, app, h, end, split);
+                ui.add_space(5.0_f32);
+                let read = self.map(ui, app, h, end, split, budget_h);
                 if clear_activity {
                     self.focus_activity(None);
                 }

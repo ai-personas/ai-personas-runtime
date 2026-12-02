@@ -1337,28 +1337,70 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, p: theme::Palette) {
     }
 }
 
-fn show_modeled_affect_card(
+#[derive(Clone, Default)]
+struct WhatIfSynthState {
+    values: BTreeMap<String, f64>,
+    single_axis_mode: bool,
+}
+
+fn build_what_if_appraisal(values: &BTreeMap<String, f64>) -> Appraisal {
+    Appraisal {
+        features: values
+            .iter()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(axis, v)| {
+                (
+                    axis.clone(),
+                    ai_personas::persona_model::FeatureValue {
+                        value: Some((*v).clamp(-1.0_f64, 1.0_f64)),
+                        evidence: Vec::new(),
+                        interpretation: "Live What-If Synth input".into(),
+                    },
+                )
+            })
+            .collect(),
+        reconsideration: None,
+    }
+}
+
+/// Compact 3-dial VAD Tri-Meter for the Persistent Left Mind Stage.
+/// Renders bipolar chronometer dials strictly from real finite values (from recorded
+/// evaluation / modeled_affect or explicit live What-If VAD inputs) — ZERO fake `0.0` defaults!
+fn show_mind_stage_vad_meter(
     ui: &mut Ui,
-    state: &Value,
+    evaluation: &Evaluation,
+    character_state: Option<&Value>,
     contract: &FeatureContract,
+    is_what_if: bool,
     p: theme::Palette,
-) -> bool {
+) {
     const VAD_AXES: [(&str, &str, &str, &str); 3] = [
         ("valence", "Valence", "Unpleasant", "Pleasant"),
         ("arousal", "Arousal", "Low activation", "High activation"),
         ("dominance", "Dominance", "Low control", "High control"),
     ];
-    let Some(affect) = state.get("modeled_affect").and_then(Value::as_object) else {
-        return false;
-    };
+    let affect = character_state
+        .and_then(|st| st.get("modeled_affect"))
+        .and_then(Value::as_object);
     let slots: Vec<VadSlot<'_>> = VAD_AXES
         .iter()
         .map(|&(key, label, low, high)| {
-            let entry = affect.get(key);
-            let value = entry
+            let entry = affect.and_then(|obj| obj.get(key));
+            let eval_val = evaluation
+                .appraisal
+                .features
+                .get(key)
+                .and_then(|f| f.value)
+                .filter(|v| v.is_finite());
+            let state_val = entry
                 .and_then(|e| e.get("value"))
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite());
+            let value = if is_what_if {
+                eval_val
+            } else {
+                state_val.or(eval_val)
+            };
             let coupled_flag = entry
                 .and_then(|e| e.get("network_coupled"))
                 .and_then(Value::as_bool);
@@ -1369,11 +1411,15 @@ fn show_modeled_affect_card(
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            let interpretation = entry
-                .and_then(|e| e.get("interpretation"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let interpretation = if is_what_if {
+                None
+            } else {
+                entry
+                    .and_then(|e| e.get("interpretation"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
             VadSlot {
                 key,
                 label,
@@ -1386,44 +1432,100 @@ fn show_modeled_affect_card(
             }
         })
         .collect();
+
     if slots.iter().all(|s| s.value.is_none()) {
-        return false;
-    }
-
-    card(ui).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        section(ui, "Modeled affect (VAD)", "Valence · Arousal · Dominance");
-
-        if ui.available_width() >= 320.0_f32 {
-            // 3-Dial Bipolar Chronometer Triptych
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0_f32;
-                ui.columns(3, |cols| {
-                    for (idx, slot) in slots.iter().enumerate() {
-                        paint_vad_dial_tile(&mut cols[idx], slot, p);
-                    }
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    eyebrow(ui, "Affect (VAD)");
+                    ui.label(
+                        RichText::new(if is_what_if {
+                            "No What-If VAD channels enabled"
+                        } else {
+                            "Unrecorded at baseline"
+                        })
+                        .size(11.5_f32)
+                        .color(p.muted),
+                    );
                 });
             });
-            // Compact Couples → strip & left-accented interpretation rows underneath
-            let coupled_slots: Vec<(&VadSlot<'_>, f64)> = slots
-                .iter()
-                .filter_map(|s| (!s.coupled_outputs.is_empty()).then_some(s.value).flatten().map(|v| (s, v)))
-                .collect();
-            if !coupled_slots.is_empty() {
-                ui.add_space(8.0_f32);
-                for (i, &(slot, value)) in coupled_slots.iter().enumerate() {
-                    if i > 0 {
-                        ui.add_space(3.0_f32);
-                    }
-                    let axis_hue = vad_semantic_hue(slot.key, value);
-                    ui.horizontal_wrapped(|ui| {
+        return;
+    }
+
+    card(ui)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                eyebrow(
+                    ui,
+                    if is_what_if {
+                        "What-If affect (VAD)"
+                    } else {
+                        "Recorded affect (VAD)"
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let count = slots.iter().filter(|s| s.value.is_some()).count();
+                    ui.label(
+                        RichText::new(format!("{count}/3 active"))
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                    );
+                });
+            });
+            ui.add_space(5.0_f32);
+            if ui.available_width() >= 260.0_f32 {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.columns(3, |cols| {
+                        for (idx, slot) in slots.iter().enumerate() {
+                            paint_vad_dial_tile(&mut cols[idx], slot, p);
+                        }
+                    });
+                });
+            } else {
+                for slot in &slots {
+                    let Some(value) = slot.value else {
+                        continue;
+                    };
+                    let val_ink = p.ink(vad_semantic_hue(slot.key, value));
+                    ui.horizontal(|ui| {
+                        ui.small(RichText::new(slot.label).strong());
                         ui.label(
-                            RichText::new(format!("{} couples →", slot.label))
-                                .small()
+                            RichText::new(format!("{value:+.2}"))
+                                .monospace()
+                                .size(11.5_f32)
                                 .strong()
-                                .color(p.ink(axis_hue)),
+                                .color(val_ink),
                         );
-                        for out_axis in &slot.coupled_outputs {
+                        ui.small(vad_micro_label(slot.key, value));
+                    });
+                }
+            }
+            let coupled: Vec<&str> = slots
+                .iter()
+                .filter(|s| s.value.is_some())
+                .flat_map(|s| s.coupled_outputs.iter().copied())
+                .collect();
+            if !coupled.is_empty() {
+                let mut seen = BTreeSet::new();
+                ui.add_space(5.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                    ui.label(
+                        RichText::new("Couples →")
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    );
+                    for out_axis in coupled {
+                        if seen.insert(out_axis) {
                             tip_badge(
                                 ui,
                                 &title(out_axis),
@@ -1431,167 +1533,417 @@ fn show_modeled_affect_card(
                                 output_meaning(contract, out_axis),
                             );
                         }
-                    });
-                }
-            }
-            let interp_slots: Vec<(&VadSlot<'_>, f64, &str)> = slots
-                .iter()
-                .filter_map(|s| Some((s, s.value?, s.interpretation?)))
-                .collect();
-            if !interp_slots.is_empty() {
-                ui.add_space(7.0_f32);
-                for (i, &(slot, value, interp)) in interp_slots.iter().enumerate() {
-                    if i > 0 {
-                        ui.add_space(4.0_f32);
-                    }
-                    let accent = p.ink(vad_semantic_hue(slot.key, value));
-                    let row = egui::Frame::NONE
-                        .inner_margin(egui::Margin {
-                            left: 9,
-                            right: 2,
-                            top: 1,
-                            bottom: 1,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                ui.label(
-                                    RichText::new(slot.label)
-                                        .small()
-                                        .strong()
-                                        .color(accent),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(interp).small().color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    let r = row.response.rect;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(r.left() + 2.0_f32, r.top() + 2.0_f32),
-                            egui::pos2(r.left() + 2.0_f32, r.bottom() - 2.0_f32),
-                        ],
-                        Stroke::new(2.0_f32, accent.gamma_multiply(0.85_f32)),
-                    );
-                }
-            }
-        } else {
-            // Graceful compact horizontal fallback for narrow viewports (< 320px)
-            let mut shown = 0usize;
-            for slot in &slots {
-                let Some(value) = slot.value else {
-                    continue;
-                };
-                if shown > 0 {
-                    ui.add_space(9.0_f32);
-                }
-                shown += 1;
-                let val_ink = p.ink(vad_semantic_hue(slot.key, value));
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(slot.label);
-                    ui.label(
-                        RichText::new(format!("{value:+.2}"))
-                            .monospace()
-                            .size(12.5_f32)
-                            .strong()
-                            .color(val_ink),
-                    );
-                    ui.small(vad_micro_label(slot.key, value));
-                    match slot.coupled_flag {
-                        Some(true) => tip_badge(
-                            ui,
-                            &if slot.coupled_outputs.is_empty() {
-                                "● Coupled".to_owned()
-                            } else {
-                                format!("● {}", slot.coupled_outputs.len())
-                            },
-                            TEAL,
-                            Some("Nonzero parameter paths connect this affect input to output inclinations"),
-                        ),
-                        Some(false) => tip_badge(
-                            ui,
-                            "○ Uncoupled",
-                            p.muted,
-                            Some("No nonzero weights connect this affect input to output inclinations in the active model"),
-                        ),
-                        None => {}
                     }
                 });
-                let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 6.0_f32),
-                    egui::Sense::hover(),
+            }
+        });
+}
+
+/// Interactive 4-stage Causal Evolution Arc header for Lens 3 (`Evolution & Maturation`).
+/// Returns an optional sub-tab target (`3`, `4`, `7`, or `10`) when a stage node is clicked.
+#[allow(clippy::too_many_arguments)]
+fn paint_causal_evolution_arc(
+    ui: &mut Ui,
+    epoch: u64,
+    questions: usize,
+    comparisons: usize,
+    revisions: usize,
+    active_tab: usize,
+    hue: Color32,
+    p: theme::Palette,
+) -> Option<usize> {
+    let dark = palette_is_dark(p);
+    let stages: [(&str, &str, String, usize, Color32); 4] = [
+        (
+            "01",
+            "Origin Seed",
+            if epoch > 0 { "E1 baseline".into() } else { "Pending".into() },
+            3,
+            p.muted,
+        ),
+        (
+            "02",
+            "Investigation",
+            counted(questions as u64, "question", "questions"),
+            4,
+            AMBER,
+        ),
+        (
+            "03",
+            "Matched Trials",
+            counted(comparisons as u64, "comparison", "comparisons"),
+            7,
+            PURPLE,
+        ),
+        (
+            "04",
+            if epoch > 1 { "Adopted Epoch" } else { "Active Epoch" },
+            if epoch > 1 {
+                format!("E1 → E{epoch} · {}", counted(revisions as u64, "rev", "revs"))
+            } else if epoch == 1 {
+                "Epoch 1 active".into()
+            } else {
+                "Unactivated".into()
+            },
+            10,
+            if epoch > 1 { TEAL } else { hue },
+        ),
+    ];
+
+    let avail_w = ui.available_width().max(320.0_f32);
+    let height = 56.0_f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        8,
+        if dark { p.plinth } else { p.field },
+        Stroke::new(1.0_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_x = 10.0_f32;
+    let gap = 22.0_f32;
+    let node_w = ((avail_w - pad_x * 2.0_f32 - gap * 3.0_f32) / 4.0_f32).max(60.0_f32);
+    let node_h = height - 14.0_f32;
+    let y0 = rect.top() + 7.0_f32;
+    let mut clicked_tab = None;
+
+    for (idx, (step, title_text, detail, tab_target, accent)) in stages.iter().enumerate() {
+        let x0 = rect.left() + pad_x + idx as f32 * (node_w + gap);
+        let node_rect = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(node_w, node_h));
+        let resp = ui
+            .interact(
+                node_rect,
+                ui.id().with(("causal-arc-stage", idx)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("{title_text}: {detail}\nClick to inspect"));
+        if resp.clicked() {
+            clicked_tab = Some(*tab_target);
+        }
+        let is_selected = active_tab == *tab_target;
+        let ink = p.ink(*accent);
+        let fill = if is_selected {
+            p.panel.lerp_to_gamma(ink, if dark { 0.14_f32 } else { 0.10_f32 })
+        } else if resp.hovered() {
+            p.hover
+        } else {
+            p.panel
+        };
+        let stroke_col = if is_selected {
+            ink.gamma_multiply(0.75_f32)
+        } else if resp.hovered() {
+            ink.gamma_multiply(0.45_f32)
+        } else {
+            p.border
+        };
+        painter.rect(
+            node_rect,
+            6,
+            fill,
+            Stroke::new(if is_selected { 1.3_f32 } else { 0.9_f32 }, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        // Left jewel accent bar
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(node_rect.left() + 1.0_f32, node_rect.top() + 5.0_f32),
+                egui::pos2(node_rect.left() + 3.5_f32, node_rect.bottom() - 5.0_f32),
+            ),
+            2,
+            ink,
+        );
+        painter.text(
+            egui::pos2(node_rect.left() + 9.0_f32, node_rect.top() + 12.0_f32),
+            egui::Align2::LEFT_CENTER,
+            format!("{step} · {title_text}"),
+            FontId::proportional(11.5_f32),
+            if is_selected { p.text } else { ink },
+        );
+        painter.text(
+            egui::pos2(node_rect.left() + 9.0_f32, node_rect.bottom() - 12.0_f32),
+            egui::Align2::LEFT_CENTER,
+            excerpt(detail, 22),
+            FontId::monospace(10.0_f32),
+            p.muted,
+        );
+
+        // Directional causal connector arrow to next stage
+        if idx < 3 {
+            let ax0 = node_rect.right() + 3.0_f32;
+            let ax1 = node_rect.right() + gap - 4.0_f32;
+            let cy = node_rect.center().y;
+            let wire_col = if epoch > 1 {
+                p.ink(TEAL).gamma_multiply(0.55_f32)
+            } else {
+                p.muted.gamma_multiply(0.55_f32)
+            };
+            painter.line_segment(
+                [egui::pos2(ax0, cy), egui::pos2(ax1 - 4.0_f32, cy)],
+                Stroke::new(1.3_f32, wire_col),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(ax1, cy),
+                    egui::pos2(ax1 - 5.5_f32, cy - 3.5_f32),
+                    egui::pos2(ax1 - 5.5_f32, cy + 3.5_f32),
+                ],
+                wire_col,
+                Stroke::NONE,
+            ));
+        }
+    }
+    clicked_tab
+}
+
+/// Interactive Signed Weight Matrix Heatmap (`12 outputs + H hidden` × `Bias + 18 inputs`)
+/// painted with `egui::Painter`. Clicking any cell returns a filter string to focus the ledger.
+fn paint_parameter_heatmap(
+    ui: &mut Ui,
+    character: &data::Character,
+    contract: &FeatureContract,
+    max_abs: f64,
+    p: theme::Palette,
+) -> Option<String> {
+    let dark = palette_is_dark(p);
+    let pos_ink = p.ink(TEAL);
+    let neg_ink = p.ink(theme::ACCENT);
+    let scale = max_abs.max(1e-6_f64);
+    let n_in = contract.inputs.len();
+    let n_out = contract.outputs.len();
+    let n_hid = character.model.hidden_units;
+
+    // Aggregate signed weights by (row, col) where col 0 = bias, col 1..=n_in = input (strongest val/known)
+    let mut direct_grid = vec![vec![0.0_f64; n_in + 1]; n_out];
+    let mut hidden_in_grid = vec![vec![0.0_f64; n_in + 1]; n_hid];
+    let mut hidden_out_grid = vec![vec![0.0_f64; n_hid]; n_out];
+    for param in &character.model.parameters {
+        match param.tensor {
+            Tensor::Bias if param.row < n_out => direct_grid[param.row][0] = param.value,
+            Tensor::Direct if param.row < n_out && param.column / 2 < n_in => {
+                let col = 1 + param.column / 2;
+                if param.value.abs() > direct_grid[param.row][col].abs() {
+                    direct_grid[param.row][col] = param.value;
+                }
+            }
+            Tensor::HiddenBias if param.row < n_hid => hidden_in_grid[param.row][0] = param.value,
+            Tensor::Hidden if param.row < n_hid && param.column / 2 < n_in => {
+                let col = 1 + param.column / 2;
+                if param.value.abs() > hidden_in_grid[param.row][col].abs() {
+                    hidden_in_grid[param.row][col] = param.value;
+                }
+            }
+            Tensor::Output if param.row < n_out && param.column < n_hid => {
+                hidden_out_grid[param.row][param.column] = param.value;
+            }
+            _ => {}
+        }
+    }
+
+    let mut picked_filter: Option<String> = None;
+    card(ui).inner_margin(10).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            eyebrow(ui, "Signed weight matrix");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Click cell to filter")
+                        .size(10.0_f32)
+                        .color(p.muted),
                 );
-                let mid = bar_rect.center().x;
-                let end =
-                    mid + (value.clamp(-1.0_f64, 1.0_f64) as f32) * (bar_rect.width() * 0.5_f32);
-                let painter = ui.painter();
-                painter.rect_filled(bar_rect, 2, p.field);
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(mid.min(end), bar_rect.top()),
-                        egui::pos2(mid.max(end), bar_rect.bottom()),
-                    ),
-                    2,
-                    val_ink,
+            });
+        });
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("■ Positive").size(10.5_f32).color(pos_ink));
+            ui.label(RichText::new("■ Negative").size(10.5_f32).color(neg_ink));
+            ui.label(RichText::new("□ Zero").size(10.5_f32).color(p.muted));
+        });
+        ui.add_space(6.0_f32);
+
+        let cols = n_in + 1 + n_hid;
+        let label_w = 44.0_f32;
+        let avail_w = ui.available_width().max(220.0_f32);
+        let cell = ((avail_w - label_w - 8.0_f32) / cols.max(1) as f32).clamp(10.0_f32, 20.0_f32);
+        let header_h = 22.0_f32;
+        let section_gap = if n_hid > 0 { 16.0_f32 } else { 0.0_f32 };
+        let total_h =
+            header_h + (n_out as f32) * cell + section_gap + (n_hid as f32) * cell + 10.0_f32;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(avail_w, total_h), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect(
+            rect,
+            7,
+            if dark { p.plinth } else { p.field },
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let grid_x0 = rect.left() + label_w;
+        let grid_y0 = rect.top() + header_h;
+
+        // Column header markers (B, Sit, VAD, Hid)
+        painter.text(
+            egui::pos2(grid_x0 + cell * 0.5_f32, rect.top() + 11.0_f32),
+            egui::Align2::CENTER_CENTER,
+            "B",
+            FontId::monospace(9.0_f32),
+            p.muted,
+        );
+        painter.text(
+            egui::pos2(grid_x0 + cell * 8.0_f32, rect.top() + 11.0_f32),
+            egui::Align2::CENTER_CENTER,
+            "15 SITUATIONAL",
+            FontId::monospace(8.5_f32),
+            p.muted,
+        );
+        if n_in >= 18 {
+            painter.text(
+                egui::pos2(grid_x0 + cell * 17.5_f32, rect.top() + 11.0_f32),
+                egui::Align2::CENTER_CENTER,
+                "VAD",
+                FontId::monospace(8.5_f32),
+                p.ink(VAD_WARM_ROSE),
+            );
+        }
+        if n_hid > 0 {
+            let hx = grid_x0 + (n_in + 1) as f32 * cell + (n_hid as f32 * cell) * 0.5_f32;
+            painter.text(
+                egui::pos2(hx, rect.top() + 11.0_f32),
+                egui::Align2::CENTER_CENTER,
+                "H",
+                FontId::monospace(9.0_f32),
+                p.ink(PURPLE),
+            );
+        }
+
+        let cell_color = |val: f64| -> Color32 {
+            if val.abs() < 1e-9_f64 {
+                if dark {
+                    p.canvas.lerp_to_gamma(p.panel, 0.35_f32)
+                } else {
+                    p.panel
+                }
+            } else {
+                let frac = (val.abs() / scale).clamp(0.16_f64, 1.0_f64) as f32;
+                let base = if val >= 0.0_f64 { pos_ink } else { neg_ink };
+                base.gamma_multiply(0.22_f32 + 0.72_f32 * frac)
+            }
+        };
+
+        // Direct + Bias + Hidden->Output rows (12 outputs)
+        for (r, out_axis) in contract.outputs.iter().enumerate() {
+            let y = grid_y0 + r as f32 * cell;
+            painter.text(
+                egui::pos2(grid_x0 - 4.0_f32, y + cell * 0.5_f32),
+                egui::Align2::RIGHT_CENTER,
+                compass_axis_label(&out_axis.id),
+                FontId::monospace(9.0_f32),
+                p.muted,
+            );
+            for c in 0..cols {
+                let x = grid_x0 + c as f32 * cell;
+                let cr = egui::Rect::from_min_size(
+                    egui::pos2(x + 1.0_f32, y + 1.0_f32),
+                    egui::vec2((cell - 2.0_f32).max(2.0_f32), (cell - 2.0_f32).max(2.0_f32)),
                 );
-                painter.line_segment(
-                    [
-                        egui::pos2(mid, bar_rect.top() - 1.0_f32),
-                        egui::pos2(mid, bar_rect.bottom() + 1.0_f32),
-                    ],
-                    Stroke::new(1.0_f32, p.muted),
+                let (val, src_name, filter_token) = if c == 0 {
+                    (direct_grid[r][0], "Bias".to_owned(), out_axis.id.clone())
+                } else if c <= n_in {
+                    let inp = &contract.inputs[c - 1];
+                    (direct_grid[r][c], title(&inp.id), inp.id.clone())
+                } else {
+                    let h = c - n_in - 1;
+                    (
+                        hidden_out_grid[r][h],
+                        format!("Hidden h{}", h + 1),
+                        format!("h{}", h + 1),
+                    )
+                };
+                painter.rect_filled(cr, 2, cell_color(val));
+                if val.abs() >= 1e-9_f64 {
+                    let resp = ui
+                        .interact(cr, ui.id().with(("hm-out", r, c)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{src_name} → {}\nWeight: {val:+.5}\nClick to filter table",
+                            title(&out_axis.id)
+                        ));
+                    if resp.hovered() {
+                        painter.rect_stroke(
+                            cr,
+                            2,
+                            Stroke::new(1.2_f32, p.text),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.clicked() {
+                        picked_filter = Some(filter_token);
+                    }
+                }
+            }
+        }
+
+        // Hidden unit rows (Input -> Hidden + HiddenBias)
+        if n_hid > 0 {
+            let hy0 = grid_y0 + n_out as f32 * cell + section_gap;
+            painter.text(
+                egui::pos2(grid_x0, hy0 - 7.0_f32),
+                egui::Align2::LEFT_CENTER,
+                "INPUT → HIDDEN ReLU",
+                FontId::monospace(8.5_f32),
+                p.ink(PURPLE),
+            );
+            for h in 0..n_hid {
+                let y = hy0 + h as f32 * cell;
+                let h_label = format!("h{}", h + 1);
+                painter.text(
+                    egui::pos2(grid_x0 - 4.0_f32, y + cell * 0.5_f32),
+                    egui::Align2::RIGHT_CENTER,
+                    &h_label,
+                    FontId::monospace(9.5_f32),
+                    p.ink(PURPLE),
                 );
-                bar_resp.on_hover_text(format!(
-                    "{}: {:+.3} ({} −1 … +1 {})",
-                    slot.label, value, slot.low, slot.high
-                ));
-                if !slot.coupled_outputs.is_empty() {
-                    ui.add_space(3.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Couples →").small().color(p.muted));
-                        for out_axis in &slot.coupled_outputs {
-                            tip_badge(
-                                ui,
-                                &title(out_axis),
-                                PURPLE,
-                                output_meaning(contract, out_axis),
+                for c in 0..=n_in {
+                    let x = grid_x0 + c as f32 * cell;
+                    let cr = egui::Rect::from_min_size(
+                        egui::pos2(x + 1.0_f32, y + 1.0_f32),
+                        egui::vec2((cell - 2.0_f32).max(2.0_f32), (cell - 2.0_f32).max(2.0_f32)),
+                    );
+                    let val = hidden_in_grid[h][c];
+                    let src_name = if c == 0 {
+                        "Bias".to_owned()
+                    } else {
+                        title(&contract.inputs[c - 1].id)
+                    };
+                    painter.rect_filled(cr, 2, cell_color(val));
+                    if val.abs() >= 1e-9_f64 {
+                        let resp = ui
+                            .interact(cr, ui.id().with(("hm-hid", h, c)), egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{src_name} → Hidden {h_label}\nWeight: {val:+.5}\nClick to filter table"
+                            ));
+                        if resp.hovered() {
+                            painter.rect_stroke(
+                                cr,
+                                2,
+                                Stroke::new(1.2_f32, p.text),
+                                egui::StrokeKind::Inside,
                             );
                         }
-                    });
-                }
-                if let Some(interp) = slot.interpretation {
-                    ui.add_space(3.0_f32);
-                    let row = egui::Frame::NONE
-                        .inner_margin(egui::Margin {
-                            left: 8,
-                            right: 2,
-                            top: 1,
-                            bottom: 1,
-                        })
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(interp).small().color(p.muted))
-                                    .wrap(),
-                            );
-                        });
-                    let r = row.response.rect;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(r.left() + 2.0_f32, r.top() + 2.0_f32),
-                            egui::pos2(r.left() + 2.0_f32, r.bottom() - 2.0_f32),
-                        ],
-                        Stroke::new(2.0_f32, val_ink.gamma_multiply(0.85_f32)),
-                    );
+                        if resp.clicked() {
+                            picked_filter = Some(h_label.clone());
+                        }
+                    }
                 }
             }
         }
     });
-    true
+    picked_filter
 }
 
 fn humanize_driver(raw: &str, contract: &FeatureContract) -> String {
@@ -2172,18 +2524,30 @@ impl App {
             &self.work,
         ));
         let mut manual_click = false;
-        ui.horizontal_wrapped(|ui| {
-            for (view, label) in [
-                (InputView::Next, "Next input"),
-                (InputView::Recorded, "Recorded appraisal"),
-                (InputView::Baseline, "Baseline"),
-            ] {
-                let resp = ui.selectable_value(&mut self.character_input, view, label);
-                if resp.clicked() || resp.changed() {
-                    manual_click = true;
-                }
+        for (view, label, tip) in [
+            (
+                InputView::Next,
+                "Next",
+                "Evaluate using the next scheduled decision input for this activity",
+            ),
+            (
+                InputView::Recorded,
+                "Recorded",
+                "Evaluate using the latest saved contextual appraisal for this activity",
+            ),
+            (
+                InputView::Baseline,
+                "Baseline",
+                "Evaluate the active model with all appraisal inputs unknown",
+            ),
+        ] {
+            let resp = ui
+                .selectable_value(&mut self.character_input, view, label)
+                .on_hover_text(tip);
+            if resp.clicked() || resp.changed() {
+                manual_click = true;
             }
-        });
+        }
         if manual_click {
             ui.data_mut(|data| data.insert_temp(manual_id, self.character_input));
         }
@@ -2674,65 +3038,198 @@ impl App {
         }
     }
     pub(super) fn character(&mut self, ui: &mut Ui) {
-        eyebrow(ui, "Character Lab");
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Character models");
-            if ui.button("Character Atlas →").on_hover_text("Compare people and generations on the same input").clicked() {
-                self.layout.editor = Editor::Atlas;
-            }
-        });
         let p = theme::palette(ui);
-        ui.add_space(10.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            for person_rec in self.records("personas").to_vec() {
-                let b = &person_rec["body"];
-                let id = s(b, "id");
-                let ep = b["epoch"].as_u64().unwrap_or(0);
-                let label = if ep > 0 {
-                    format!("{}  E{ep}", s(b, "label"))
-                } else {
-                    s(b, "label").to_owned()
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(label).color(p.ink(self.color(id))))
-                            .selected(self.persona == id),
-                    )
-                    .clicked()
-                {
-                    self.persona = id.into();
-                }
-            }
-            if self.home_index.activities.len() > 1 {
-                ui.add_space(12.0_f32);
-                ui.small("Activity context");
-                let cur_title = home::short_text(self.task_title(), 38);
-                let mut picked_work = None;
-                egui::ComboBox::from_id_salt("character-lab-activity")
-                    .selected_text(cur_title)
-                    .width(240.0_f32)
-                    .show_ui(ui, |ui| {
-                        for act in &self.home_index.activities {
-                            if ui
-                                .selectable_label(act.id == self.work, home::short_text(&act.title, 48))
-                                .on_hover_text(&act.title)
-                                .clicked()
-                            {
-                                picked_work = Some(act.id.clone());
-                            }
+        let dark = palette_is_dark(p);
+        let work_filter_owned = (!self.work.is_empty()).then(|| self.work.clone());
+
+        // --- ROW 1: Compact 40px Blender Studio Mind Control Ribbon ---
+        let mut jump_atlas = false;
+        let mut toggle_appraisal_drawer = false;
+        let appraisal_drawer_id = egui::Id::new((
+            "mind-studio-appraisal-drawer",
+            &self.root,
+            &self.persona,
+            &self.work,
+        ));
+        let drawer_open = ui
+            .data(|d| d.get_temp::<bool>(appraisal_drawer_id))
+            .unwrap_or(false);
+
+        let key = (self.work.clone(), self.persona.clone());
+        let part = self.participation(&self.persona);
+        let provenance = self.snapshot.appraisal_provenance.get(&key);
+        let observed_basis = Basis::observed(&part, provenance);
+        let reconsider_due = provenance.is_some_and(|v| v["reconsideration"]["due"] == true);
+
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    // Persona switcher pills with live 18px Optical Astrolabes
+                    for person_rec in self.records("personas").to_vec() {
+                        let b = &person_rec["body"];
+                        let id = s(b, "id");
+                        let ep = b["epoch"].as_u64().unwrap_or(0);
+                        let is_sel = self.persona == id;
+                        let hue = p.ink(self.color(id));
+                        let chip_fill = if is_sel {
+                            p.selection
+                        } else {
+                            p.field
+                        };
+                        let chip_stroke = if is_sel {
+                            Stroke::new(1.1_f32, hue.gamma_multiply(0.75_f32))
+                        } else {
+                            Stroke::new(0.85_f32, p.border)
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(chip_fill)
+                            .stroke(chip_stroke)
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    let (s_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(18.0_f32, 18.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    self.paint_persona_sigil(
+                                        ui,
+                                        s_rect,
+                                        id,
+                                        work_filter_owned.as_deref(),
+                                    );
+                                    ui.label(
+                                        RichText::new(s(b, "label"))
+                                            .size(12.5_f32)
+                                            .strong()
+                                            .color(if is_sel { p.text } else { hue }),
+                                    );
+                                    if ep > 0 {
+                                        ui.label(
+                                            RichText::new(format!("E{ep}"))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(if ep > 1 { p.ink(TEAL) } else { p.muted }),
+                                        );
+                                    }
+                                });
+                            })
+                            .response;
+                        let click = ui
+                            .interact(
+                                resp.rect,
+                                ui.id().with(("mind-persona-pill", id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if click.clicked() {
+                            self.persona = id.into();
                         }
-                    });
-                if let Some(work) = picked_work {
-                    self.select_activity(&work);
-                }
-            }
-        });
+                    }
+
+                    if self.home_index.activities.len() > 1 {
+                        ui.separator();
+                        let cur_title = home::short_text(self.task_title(), 32);
+                        let mut picked_work = None;
+                        egui::ComboBox::from_id_salt("character-lab-activity")
+                            .selected_text(cur_title)
+                            .width(205.0_f32)
+                            .show_ui(ui, |ui| {
+                                for act in &self.home_index.activities {
+                                    if ui
+                                        .selectable_label(
+                                            act.id == self.work,
+                                            home::short_text(&act.title, 48),
+                                        )
+                                        .on_hover_text(&act.title)
+                                        .clicked()
+                                    {
+                                        picked_work = Some(act.id.clone());
+                                    }
+                                }
+                            });
+                        if let Some(work) = picked_work {
+                            self.select_activity(&work);
+                        }
+                    }
+
+                    ui.separator();
+                    self.character_view_options(ui);
+
+                    // Collapsible Appraisal Provenance Drawer Chip (replaces the 175px dead wall!)
+                    let (basis_tag, basis_col) = match observed_basis {
+                        Basis::Contextual => ("Contextual", TEAL),
+                        Basis::Baseline => ("Baseline", p.accent),
+                        Basis::Pending => ("Pending", p.muted),
+                        Basis::NoParticipation => ("Inactive", p.muted),
+                        Basis::Unknown => ("Appraisal", p.muted),
+                    };
+                    let chevron = if drawer_open { "▴" } else { "▾" };
+                    let chip_text = if reconsider_due {
+                        format!("● {basis_tag} · Due {chevron}")
+                    } else {
+                        format!("Appraisal · {basis_tag} {chevron}")
+                    };
+                    let chip_ink = if reconsider_due {
+                        p.ink(theme::ACCENT)
+                    } else {
+                        p.ink(basis_col)
+                    };
+                    let drawer_btn = egui::Button::new(
+                        RichText::new(chip_text)
+                            .size(11.5_f32)
+                            .color(if drawer_open { p.text } else { chip_ink }),
+                    )
+                    .small()
+                    .fill(if drawer_open {
+                        p.selection
+                    } else {
+                        chip_ink.gamma_multiply(if dark { 0.11_f32 } else { 0.09_f32 })
+                    })
+                    .stroke(Stroke::new(
+                        0.85_f32,
+                        chip_ink.gamma_multiply(if drawer_open { 0.65_f32 } else { 0.35_f32 }),
+                    ));
+                    if ui
+                        .add(drawer_btn)
+                        .on_hover_text("Toggle next decision appraisal inputs, conditions, and provenance history")
+                        .clicked()
+                    {
+                        toggle_appraisal_drawer = true;
+                    }
+
+                    if ui
+                        .small_button("Character Atlas →")
+                        .on_hover_text("Compare people and generations on the same input")
+                        .clicked()
+                    {
+                        jump_atlas = true;
+                    }
+                });
+            });
+
+        if toggle_appraisal_drawer {
+            ui.data_mut(|d| d.insert_temp(appraisal_drawer_id, !drawer_open));
+        }
+        if jump_atlas {
+            self.layout.editor = Editor::Atlas;
+            return;
+        }
+
         let person = self.selected_person();
         let Some(character) = self.snapshot.characters.get(&self.persona).cloned() else {
             ui.add_space(20.0_f32);
             ui.weak("The selected persona has no active numerical character model yet.");
             return;
         };
+
         let epoch = person["epoch"].as_u64().unwrap_or(0);
         let revision_activations = self
             .events
@@ -2755,6 +3252,11 @@ impl App {
             .iter()
             .filter(|q| q["body"]["owner"] == self.persona)
             .count();
+
+        // Smart default: if evolved persona has 0 switches/proposals on selected task while
+        // workspace-wide history has switches/proposals, default Development to Across all tasks.
+        self.sync_development_scope(ui, epoch);
+
         let dev_decisions = self
             .character_decisions
             .iter()
@@ -2774,255 +3276,558 @@ impl App {
             .iter()
             .filter(|r| r["owner"] == self.persona)
             .count();
-        ui.add_space(12.0_f32);
-        let person_label = s(&person, "label");
+
+        // Optional expandable Appraisal Provenance Drawer (0px tall when collapsed!)
+        if drawer_open {
+            ui.add_space(6.0_f32);
+            self.appraisal_origin(ui, true);
+        }
+
+        ui.add_space(6.0_f32);
+
+        // --- ROW 2: 5 Unified Sculptural Inspection Lenses ---
+        let active_lens: usize = match self.character_tab {
+            0 => 0,
+            1 | 2 | 9 => 1,
+            3 | 4 | 7 | 10 => 2,
+            5 => 3,
+            6 | 8 => 4,
+            _ => 0,
+        };
+        let evolution_badge_count = comparison_count + revision_count;
+        let lenses: [(&str, usize, usize, &str); 5] = [
+            (
+                "Stance & Voice",
+                0,
+                0,
+                "Behavioral stance pull-quote, active drives/restraints, shifts, and inline pathway decomposition",
+            ),
+            (
+                "Synaptic Cathedral",
+                1,
+                character.model.parameters.len(),
+                "Full 18 → Hidden ReLU → 12 bipolar graph and aligned signed parameter matrix",
+            ),
+            (
+                "Evolution & Maturation",
+                if comparison_count > 0 || epoch > 1 { 10 } else { 4 },
+                evolution_badge_count,
+                "Causal arc from E1 origin seed through development questions, matched trials, and adopted epochs",
+            ),
+            (
+                "What-If Synth",
+                5,
+                0,
+                "Interactive 18-channel situational & VAD synth console live-driving the 12-axis compass",
+            ),
+            (
+                "Life & Bonds",
+                6,
+                0,
+                "Recorded life chronicle and bilateral peer relationships",
+            ),
+        ];
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+            for (lens_idx, (label, default_tab, count, tip)) in lenses.iter().enumerate() {
+                let selected = active_lens == lens_idx;
+                let text = tab_text(ui, label, *count, selected, p);
+                let resp = ui
+                    .selectable_label(selected, text)
+                    .on_hover_text(*tip);
+                if resp.clicked() && !selected {
+                    self.character_tab = *default_tab;
+                }
+            }
+            if epoch > 1 {
+                ui.add_space(6.0_f32);
+                let teal_ink = p.ink(TEAL);
+                let pill = egui::Button::new(
+                    RichText::new(format!("E1 → E{epoch}"))
+                        .size(11.5_f32)
+                        .strong()
+                        .color(teal_ink),
+                )
+                .small()
+                .fill(teal_ink.gamma_multiply(0.12_f32))
+                .stroke(Stroke::new(0.85_f32, teal_ink.gamma_multiply(0.42_f32)));
+                if ui
+                    .add(pill)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Inspect E1 → E{epoch} causal evolution & matched comparisons"))
+                    .clicked()
+                {
+                    self.character_tab = 10;
+                }
+            }
+        });
+        ui.separator();
+
+        // Lens 2 (Synaptic Cathedral) gets 100% full width so all 18 inputs + VAD + H + 12 outputs
+        // and the 2-pane Parameter Matrix + Heatmap shine unclipped above the fold!
+        if matches!(self.character_tab, 1 | 2 | 9) {
+            self.character_cathedral_lens(ui, &person, &character, epoch);
+            return;
+        }
+
+        // Compute canonical evaluation + live What-If override for the Persistent Left Mind Stage
+        let contract = FeatureContract::standard();
+        let synth_id = egui::Id::new(("what-if-synth-state", &self.root, &self.persona));
+        let synth_state = ui
+            .data(|d| d.get_temp::<WhatIfSynthState>(synth_id))
+            .unwrap_or_default();
+        let live_what_if = self.character_tab == 5 && !synth_state.single_axis_mode;
+        let what_if_eval: Option<(Evaluation, bool)> = if live_what_if {
+            let appraisal = build_what_if_appraisal(&synth_state.values);
+            let is_ctx = !synth_state.values.is_empty();
+            character
+                .model
+                .evaluate(&contract, &appraisal)
+                .ok()
+                .map(|ev| (ev, is_ctx))
+        } else {
+            None
+        };
+
+        let base_eval_pair = self.evaluation(self.character_input);
+        let stage_eval_pair = what_if_eval.as_ref().or(base_eval_pair.as_ref());
+
+        // --- PERSISTENT SPLIT-STAGE LIVING MIND STUDIO ---
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height().max(420.0_f32);
+        let split = avail_w >= 860.0_f32;
+
+        if split {
+            let left_w = (avail_w * 0.305_f32).clamp(328.0_f32, 372.0_f32);
+            let right_w = (avail_w - left_w - 18.0_f32).max(360.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0_f32;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(left_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("mind-stage-left", &self.persona))
+                            .max_height(avail_h)
+                            .show(ui, |ui| {
+                                self.paint_left_mind_stage(
+                                    ui,
+                                    &person,
+                                    &character,
+                                    &contract,
+                                    epoch,
+                                    stage_eval_pair,
+                                    live_what_if,
+                                    synth_state.values.len(),
+                                );
+                            });
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(right_w);
+                        self.character_right_lens(
+                            ui,
+                            &person,
+                            &character,
+                            &contract,
+                            epoch,
+                            revision_count,
+                            dev_questions,
+                            development_count,
+                            comparison_count,
+                            synth_id,
+                            avail_h,
+                        );
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(("mind-stage-stacked", &self.persona, self.character_tab))
+                .show(ui, |ui| {
+                    self.paint_left_mind_stage(
+                        ui,
+                        &person,
+                        &character,
+                        &contract,
+                        epoch,
+                        stage_eval_pair,
+                        live_what_if,
+                        synth_state.values.len(),
+                    );
+                    ui.add_space(10.0_f32);
+                    ui.separator();
+                    ui.add_space(6.0_f32);
+                    self.character_right_lens(
+                        ui,
+                        &person,
+                        &character,
+                        &contract,
+                        epoch,
+                        revision_count,
+                        dev_questions,
+                        development_count,
+                        comparison_count,
+                        synth_id,
+                        avail_h,
+                    );
+                });
+        }
+    }
+
+    fn sync_development_scope(&mut self, ui: &Ui, epoch: u64) {
+        let manual_id = egui::Id::new((
+            "dev-scope-manual",
+            &self.root,
+            &self.persona,
+            &self.work,
+        ));
+        if ui
+            .data(|d| d.get_temp::<bool>(manual_id))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let task_has_evolution = self.character_decisions.iter().any(|d| {
+            d["actor"] == self.persona
+                && d["work"] == self.work
+                && (matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback"))
+                    || d["maintenance"]["kind"] == "trial"
+                    || d["operations"]
+                        .as_array()
+                        .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "persona.patch")))
+        });
+        if task_has_evolution {
+            return;
+        }
+        let any_task_has_evolution = epoch > 1
+            || self.character_decisions.iter().any(|d| {
+                d["actor"] == self.persona
+                    && (matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback"))
+                        || d["maintenance"]["kind"] == "trial"
+                        || d["operations"]
+                            .as_array()
+                            .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "persona.patch")))
+            });
+        if any_task_has_evolution {
+            self.development_all_work = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_left_mind_stage(
+        &mut self,
+        ui: &mut Ui,
+        person: &Value,
+        character: &data::Character,
+        contract: &FeatureContract,
+        epoch: u64,
+        eval_pair: Option<&(Evaluation, bool)>,
+        is_what_if: bool,
+        what_if_known_count: usize,
+    ) {
+        let p = theme::palette(ui);
+        let dark = palette_is_dark(p);
+        let person_label = s(person, "label");
         let display_name = if person_label.is_empty() {
             self.label(&self.persona).to_owned()
         } else {
             person_label.to_owned()
         };
-        let person_color = self.color(&self.persona);
+        let hue = self.color(&self.persona);
+        let hue_ink = p.ink(hue);
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
-        let mut jump_to_tab: Option<usize> = None;
-        ui.horizontal(|ui| {
-            let (av_rect, av_resp) =
-                ui.allocate_exact_size(egui::vec2(42.0_f32, 42.0_f32), egui::Sense::hover());
-            self.paint_persona_sigil(ui, av_rect, &self.persona, work_filter);
-            av_resp.on_hover_text(format!("{display_name} · live character sigil"));
-            ui.add_space(4.0_f32);
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(&display_name)
-                            .size(18.0_f32)
-                            .strong()
-                            .color(p.ink(person_color)),
+
+        // 1. Hero Sculptural Identity Plate
+        card(ui)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (av_rect, av_resp) = ui.allocate_exact_size(
+                        egui::vec2(50.0_f32, 50.0_f32),
+                        egui::Sense::hover(),
                     );
-                    if epoch > 0 {
-                        theme::badge(ui, &format!("Epoch {epoch}"), person_color);
-                    } else {
-                        theme::badge(ui, "Not yet activated", p.muted);
-                    }
-                    if epoch > 1 {
-                        let teal_ink = p.ink(TEAL);
-                        let (target_tab, jump_tip) =
-                            if comparison_count > 0 && self.character_tab != 7 {
-                                (
-                                    7usize,
-                                    format!(
-                                        "Jump to Comparisons ({}) · inspect E1 → E{epoch} behavioral proof",
-                                        counted(
-                                            comparison_count as u64,
-                                            "recorded comparison",
-                                            "recorded comparisons",
-                                        )
-                                    ),
-                                )
-                            } else {
-                                (
-                                    3usize,
-                                    format!(
-                                        "Jump to Revisions · inspect E1 → E{epoch} activation history"
-                                    ),
-                                )
+                    if is_what_if {
+                        if let Some((ev, ctx_active)) = eval_pair {
+                            let mut spec = design::PersonaSigilSpec::seeded(&self.persona);
+                            spec.epoch = epoch;
+                            spec.contextual = *ctx_active;
+                            let mut inc = [0.0_f32; 12];
+                            let mut base = [0.0_f32; 12];
+                            for (i, ax) in contract.outputs.iter().take(12).enumerate() {
+                                inc[i] = ev
+                                    .outputs
+                                    .get(&ax.id)
+                                    .map(|o| o.value as f32)
+                                    .unwrap_or(0.0_f32);
+                                base[i] = character
+                                    .baseline
+                                    .outputs
+                                    .get(&ax.id)
+                                    .map(|o| o.value as f32)
+                                    .unwrap_or(0.0_f32);
+                            }
+                            spec.inclinations = Some(inc);
+                            spec.baseline = Some(base);
+                            let read_vad = |k: &str| {
+                                ev.appraisal
+                                    .features
+                                    .get(k)
+                                    .and_then(|f| f.value)
+                                    .filter(|v| v.is_finite())
+                                    .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
                             };
-                        let pill = egui::Button::new(
-                            RichText::new(format!("E1 → E{epoch}"))
-                                .size(theme::SMALL_TEXT)
+                            if let (Some(v), Some(a), Some(d)) =
+                                (read_vad("valence"), read_vad("arousal"), read_vad("dominance"))
+                            {
+                                spec.vad = Some([v, a, d]);
+                            }
+                            design::persona_sigil(ui, av_rect, &display_name, hue, &spec);
+                        } else {
+                            self.paint_persona_sigil(ui, av_rect, &self.persona, work_filter);
+                        }
+                    } else {
+                        self.paint_persona_sigil(ui, av_rect, &self.persona, work_filter);
+                    }
+                    av_resp.on_hover_text(format!("{display_name} · live Optical Astrolabe sigil"));
+                    ui.add_space(6.0_f32);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            // Pure persona name only inside design::display (never arrows!)
+                            ui.label(design::display(&display_name, 22.0_f32).color(hue_ink));
+                            if epoch > 0 {
+                                theme::badge(ui, &format!("Epoch {epoch}"), hue);
+                            } else {
+                                theme::badge(ui, "Unactivated", p.muted);
+                            }
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} in · {} hid · {} out · {} coeff",
+                                contract.inputs.len(),
+                                character.model.hidden_units,
+                                contract.outputs.len(),
+                                character.model.parameters.len(),
+                            ))
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
+                        );
+                    });
+                });
+            });
+
+        ui.add_space(7.0_f32);
+
+        let Some((evaluation, contextual)) = eval_pair else {
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.weak("No numerical evaluation available for the selected basis.");
+            });
+            return;
+        };
+
+        let view = self.character_input;
+        let provenance_age = if *contextual && !is_what_if {
+            let key = (self.work.clone(), self.persona.clone());
+            self.snapshot
+                .appraisal_provenance
+                .get(&key)
+                .and_then(|v| v["accepted_decisions_since"].as_u64())
+        } else {
+            None
+        };
+        let history = self.character_history(ui);
+        let same_model = evaluation.model == character.baseline.model;
+        let previous_eval = if is_what_if || view == InputView::Baseline {
+            None
+        } else if let Some(hist) = &history {
+            if hist.latest_eval.as_ref() == Some(evaluation) {
+                hist.prior_eval.as_ref()
+            } else {
+                hist.latest_eval.as_ref()
+            }
+        } else {
+            None
+        };
+        let character_state: Option<Value> = if same_model {
+            projection::character_state_with_history(
+                &character.model,
+                contract,
+                evaluation,
+                &character.baseline,
+                *contextual,
+                previous_eval,
+                if is_what_if || view == InputView::Baseline {
+                    None
+                } else {
+                    provenance_age
+                },
+            )
+            .ok()
+        } else {
+            history.as_ref().and_then(|h| {
+                (h.latest_eval.as_ref() == Some(evaluation))
+                    .then(|| h.latest_state.clone())
+                    .flatten()
+            })
+        };
+
+        let e1_available = epoch > 1 && character.epoch1.is_some();
+        let ghost_toggle_id = egui::Id::new((
+            "hero-compass-e1-ghost",
+            &self.root,
+            &self.persona,
+            &self.work,
+        ));
+        let e1_cache_id = egui::Id::new((
+            "hero-compass-e1-eval",
+            &self.root,
+            &self.persona,
+            &self.work,
+        ));
+        let state_summary = character_state
+            .as_ref()
+            .and_then(|st| st.get("summary"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        // 2. Unclipped 12-Axis Character Compass Card
+        card(ui)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut show_e1_ghost = e1_available
+                    && ui.data(|d| {
+                        d.get_temp::<bool>(ghost_toggle_id)
+                            .unwrap_or(is_what_if && e1_available)
+                    });
+                ui.horizontal_wrapped(|ui| {
+                    eyebrow(ui, "12-axis compass");
+                    if is_what_if {
+                        theme::badge(
+                            ui,
+                            &format!("Synth · {what_if_known_count}/18"),
+                            PURPLE,
+                        );
+                    }
+                    if e1_available {
+                        let ghost_ink = p.ink(GHOST_BRONZE);
+                        let chip = egui::Button::new(
+                            RichText::new("┄ E1 ghost")
+                                .size(11.0_f32)
                                 .strong()
-                                .color(teal_ink),
+                                .color(if show_e1_ghost { ghost_ink } else { p.muted }),
                         )
                         .small()
-                        .fill(teal_ink.gamma_multiply(0.12_f32))
-                        .stroke(Stroke::new(0.85_f32, teal_ink.gamma_multiply(0.42_f32)))
+                        .fill(if show_e1_ghost {
+                            ghost_ink.gamma_multiply(if dark { 0.18_f32 } else { 0.13_f32 })
+                        } else {
+                            p.field
+                        })
+                        .stroke(Stroke::new(
+                            if show_e1_ghost { 1.0_f32 } else { 0.85_f32 },
+                            if show_e1_ghost {
+                                ghost_ink.gamma_multiply(0.65_f32)
+                            } else {
+                                p.border
+                            },
+                        ))
                         .wrap_mode(egui::TextWrapMode::Extend);
                         if ui
-                            .add(pill)
+                            .add(chip)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(jump_tip)
+                            .on_hover_text(if show_e1_ghost {
+                                "Hide Epoch 1 genesis dashed overlay and radial drift stems"
+                            } else {
+                                "Overlay Epoch 1 genesis dashed silhouette and radial drift stems"
+                            })
                             .clicked()
                         {
-                            jump_to_tab = Some(target_tab);
+                            show_e1_ghost = !show_e1_ghost;
+                            ui.data_mut(|d| d.insert_temp(ghost_toggle_id, show_e1_ghost));
                         }
                     }
                 });
-                ui.small(format!(
-                    "{} inputs · {} · {} outputs · {}",
-                    FeatureContract::standard().inputs.len(),
-                    counted(
-                        character.model.hidden_units as u64,
-                        "hidden unit",
-                        "hidden units"
-                    ),
-                    FeatureContract::standard().outputs.len(),
-                    counted(
-                        character.model.parameters.len() as u64,
-                        "stored coefficient",
-                        "stored coefficients"
+                let e1_resolved = if show_e1_ghost {
+                    resolve_hero_e1_eval(
+                        ui,
+                        e1_cache_id,
+                        character,
+                        contract,
+                        evaluation,
+                        *contextual,
                     )
-                ));
-            });
-        });
-        if let Some(tab) = jump_to_tab {
-            self.character_tab = tab;
-        }
-        ui.add_space(12.0_f32);
-        let revision_tip = match (revision_activations, revision_candidates) {
-            (0, 0) => None,
-            (a, 0) => Some(counted(a as u64, "recorded activation", "recorded activations")),
-            (0, c) => Some(counted(c as u64, "authored candidate", "authored candidates")),
-            (a, c) => Some(format!(
-                "{} · {}",
-                counted(a as u64, "recorded activation", "recorded activations"),
-                counted(c as u64, "authored candidate", "authored candidates")
-            )),
-        };
-        let dev_scope = if self.development_all_work {
-            "across all tasks"
-        } else {
-            "in selected task"
-        };
-        let development_tip = match (dev_questions, dev_decisions) {
-            (0, 0) => None,
-            (q, 0) => Some(counted(
-                q as u64,
-                "development question",
-                "development questions",
-            )),
-            (0, d) => Some(format!(
-                "{} {dev_scope}",
-                counted(d as u64, "accepted decision", "accepted decisions")
-            )),
-            (q, d) => Some(format!(
-                "{} · {} {dev_scope}",
-                counted(q as u64, "development question", "development questions"),
-                counted(d as u64, "accepted decision", "accepted decisions")
-            )),
-        };
-        let comparison_tip = (comparison_count > 0).then(|| {
-            counted(
-                comparison_count as u64,
-                "recorded behavioral comparison",
-                "recorded behavioral comparisons",
-            )
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (i, label) in [
-                "Characteristics",
-                "Network",
-                "Parameters",
-                "Revisions",
-                "Development",
-                "What if…",
-                "Life history",
-                "Comparisons",
-                "Relationships",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let (count, tip) = match i {
-                    3 => (revision_count, revision_tip.as_deref()),
-                    4 => (development_count, development_tip.as_deref()),
-                    7 => (comparison_count, comparison_tip.as_deref()),
-                    _ => (0, None),
+                } else {
+                    None
                 };
-                let text = tab_text(ui, label, count, self.character_tab == i, p);
-                let resp = ui.selectable_value(&mut self.character_tab, i, text);
-                if let Some(tip) = tip {
-                    resp.on_hover_text(tip);
-                }
-            }
-        });
-        ui.separator();
-        match self.character_tab {
-            0 => self.character_profile(ui, &person, &character),
-            1 => self.character_network(ui, &character),
-            2 => self.parameter_table(ui, &character),
-            4 => self.character_development(ui),
-            6 => self.life_history(ui),
-            7 => self.comparisons(ui),
-            8 => self.show_relationships(ui),
-            5 => egui::ScrollArea::vertical().id_salt("character-explorer").show(ui,|ui| {
-                self.explorer.show(ui,&character);
-            }).inner,
-            _ => self.character_revisions(ui, &character),
-        }
-    }
-    fn character_profile(&mut self, ui: &mut Ui, person: &Value, character: &data::Character) {
-        egui::ScrollArea::vertical().id_salt("character-profile").show(ui, |ui| {
-            self.appraisal_origin(ui, false);
-            ui.add_space(10.0_f32);
-            self.character_view_options(ui);
-            let Some((evaluation, contextual)) = self.evaluation(self.character_input) else {
-                ui.weak(if self.character_input == InputView::Recorded {
-                    "A recorded evaluation is unavailable for this persona in this activity."
-                } else {
-                    "The next numerical input is unavailable for this activity."
-                });
-                return;
-            };
-            let view = self.character_input;
-            let contract = FeatureContract::standard();
-            let provenance_age = if contextual {
-                let key = (self.work.clone(), self.persona.clone());
-                self.snapshot
-                    .appraisal_provenance
-                    .get(&key)
-                    .and_then(|v| v["accepted_decisions_since"].as_u64())
-            } else {
-                None
-            };
-            let history = self.character_history(ui);
-            let same_model = evaluation.model == character.baseline.model;
-            let previous_eval = if view == InputView::Baseline {
-                None
-            } else if let Some(hist) = &history {
-                if hist.latest_eval.as_ref() == Some(&evaluation) {
-                    hist.prior_eval.as_ref()
-                } else {
-                    hist.latest_eval.as_ref()
-                }
-            } else {
-                None
-            };
-            let mut character_state: Option<Value> = if same_model {
-                projection::character_state_with_history(
-                    &character.model,
-                    &contract,
-                    &evaluation,
-                    &character.baseline,
-                    contextual,
-                    previous_eval,
-                    if view == InputView::Baseline {
-                        None
-                    } else {
-                        provenance_age
-                    },
-                )
-                .ok()
-            } else {
-                history.as_ref().and_then(|h| {
-                    (h.latest_eval.as_ref() == Some(&evaluation))
-                        .then(|| h.latest_state.clone())
-                        .flatten()
-                })
-            };
-            if let (Some(state), Some(hist)) = (&mut character_state, &history) {
-                if view != InputView::Baseline
-                    && state.get("recent_shifts").is_none()
-                    && hist.latest_eval.as_ref() == Some(&evaluation)
-                {
-                    if let Some(saved_recent) = hist
-                        .latest_state
-                        .as_ref()
-                        .and_then(|s| s.get("recent_shifts"))
-                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-                    {
-                        state["recent_shifts"] = saved_recent.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    ui.label(
+                        RichText::new(if is_what_if {
+                            if *contextual {
+                                "● What-If live"
+                            } else {
+                                "● Baseline preview"
+                            }
+                        } else if *contextual {
+                            "● Live contextual"
+                        } else {
+                            "● Active baseline"
+                        })
+                        .size(10.5_f32)
+                        .color(hue_ink),
+                    );
+                    if *contextual {
+                        ui.label(RichText::new("○ Baseline").size(10.5_f32).color(p.muted));
                     }
+                    if let Some((_, same_app)) = &e1_resolved {
+                        ui.label(
+                            RichText::new(if *same_app { "┄ E1 (same)" } else { "┄ E1 (base)" })
+                                .size(10.5_f32)
+                                .color(p.ink(GHOST_BRONZE)),
+                        );
+                    }
+                });
+                ui.add_space(4.0_f32);
+                paint_hero_compass(
+                    ui,
+                    contract,
+                    evaluation,
+                    &character.baseline,
+                    *contextual,
+                    e1_resolved.as_ref().map(|(ev, same)| (ev, *same)),
+                    state_summary,
+                    hue,
+                    p,
+                );
+                if let Some(state) = &character_state {
+                    show_poles_strip(ui, state, contract, hue, p);
                 }
-            }
+            });
+
+        ui.add_space(7.0_f32);
+
+        // 3. Recorded / Live-What-If VAD 3-Dial Tri-Meter (real finite data ONLY!)
+        show_mind_stage_vad_meter(
+            ui,
+            evaluation,
+            character_state.as_ref(),
+            contract,
+            is_what_if,
+            p,
+        );
+
+        // 4. Compact Freshness Footer
+        if !is_what_if {
             let freshness_age = if view == InputView::Baseline {
                 None
             } else {
@@ -3032,240 +3837,295 @@ impl App {
                     .and_then(Value::as_u64)
                     .or(provenance_age)
             };
-            let subtitle = if view == InputView::Recorded {
-                Some(if same_model {
-                    "Showing the saved numerical evaluation for this activity."
-                } else {
-                    "Showing the saved numerical evaluation from an earlier model."
-                })
-            } else if view == InputView::Baseline {
-                Some("Showing the active model with all appraisal inputs unknown.")
-            } else {
-                None
-            };
-            if freshness_age.is_some() || subtitle.is_some() {
-                ui.add_space(4.0_f32);
+            if freshness_age.is_some() || view == InputView::Baseline || view == InputView::Recorded {
+                ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(age) = freshness_age {
                         freshness_pill(ui, age);
                     }
-                    if let Some(text) = subtitle {
-                        ui.small(text);
-                    }
+                    let note = if view == InputView::Recorded {
+                        if same_model {
+                            "Saved numerical evaluation"
+                        } else {
+                            "Saved evaluation (earlier model)"
+                        }
+                    } else if view == InputView::Baseline {
+                        "All appraisal inputs unknown"
+                    } else {
+                        "Next decision input"
+                    };
+                    ui.label(RichText::new(note).size(11.0_f32).color(p.muted));
                 });
             }
-            ui.add_space(12.0_f32);
-            let p = theme::palette(ui);
-            let hue = self.color(&self.persona);
-            let recent_shifts: Vec<ShiftEntry> = character_state
-                .as_ref()
-                .map(|st| parse_shifts(st, "recent_shifts", "previous", "reversed_from_previous"))
-                .unwrap_or_default();
-            let situational_shifts: Vec<ShiftEntry> = if let Some(st) = &character_state {
-                parse_shifts(
-                    st,
-                    "situational_shifts",
-                    "baseline",
-                    "reversed_from_baseline",
-                )
-            } else if contextual {
-                let mut shifts: Vec<ShiftEntry> = contract
-                    .outputs
-                    .iter()
-                    .filter_map(|axis| {
-                        let cur = evaluation.outputs.get(&axis.id)?.value;
-                        let base = character.baseline.outputs.get(&axis.id)?.value;
-                        let delta = cur - base;
-                        (delta.abs() >= 0.01).then(|| ShiftEntry {
-                            axis: axis.id.clone(),
-                            from: base,
-                            current: cur,
-                            delta,
-                            reversed: (base * cur) < 0.0,
-                            driven_by: Vec::new(),
-                        })
-                    })
-                    .collect();
-                shifts.sort_by(|a, b| {
-                    b.delta
-                        .abs()
-                        .total_cmp(&a.delta.abs())
-                        .then_with(|| a.axis.cmp(&b.axis))
-                });
-                shifts
-            } else {
-                Vec::new()
-            };
-            let latest_stance: Option<LatestStance> = self
-                .character_decisions
-                .iter()
-                .rev()
-                .filter(|d| d["actor"] == self.persona && d["work"] == self.work)
-                .find_map(|d| {
-                    let stance = parse_behavioral_stance(d.get("character_stance")?)?;
-                    Some(LatestStance {
-                        stance,
-                        accepted_utc: s(d, "accepted_utc").to_owned(),
-                        judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
-                        response_ref: s(d, "response").to_owned(),
-                        has_character_use: d["character_use"].is_string(),
-                        decision: (*d).clone(),
-                    })
-                });
-            let epoch = person["epoch"].as_u64().unwrap_or(0);
-            let e1_available = epoch > 1 && character.epoch1.is_some();
-            let ghost_toggle_id = egui::Id::new((
-                "hero-compass-e1-ghost",
-                &self.root,
-                &self.persona,
-                &self.work,
-            ));
-            let e1_cache_id = egui::Id::new((
-                "hero-compass-e1-eval",
-                &self.root,
-                &self.persona,
-                &self.work,
-            ));
-            let state_summary = character_state
-                .as_ref()
-                .and_then(|st| st.get("summary"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty());
-            let radar_and_bars = |ui: &mut Ui| {
-                card(ui).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let dark = palette_is_dark(p);
-                    let mut show_e1_ghost = e1_available
-                        && ui.data(|d| d.get_temp::<bool>(ghost_toggle_id).unwrap_or(false));
-                    let header_resp = ui
-                        .horizontal_wrapped(|ui| {
-                            eyebrow(ui, "12-axis character compass");
-                            if e1_available {
-                                let ghost_ink = p.ink(GHOST_BRONZE);
-                                let chip = egui::Button::new(
-                                    RichText::new("┄ E1 ghost")
-                                        .size(theme::SMALL_TEXT - 0.5_f32)
-                                        .strong()
-                                        .color(if show_e1_ghost { ghost_ink } else { p.muted }),
-                                )
-                                .small()
-                                .fill(if show_e1_ghost {
-                                    ghost_ink.gamma_multiply(if dark {
-                                        0.18_f32
-                                    } else {
-                                        0.13_f32
-                                    })
-                                } else {
-                                    p.field
-                                })
-                                .stroke(Stroke::new(
-                                    if show_e1_ghost { 1.0_f32 } else { 0.85_f32 },
-                                    if show_e1_ghost {
-                                        ghost_ink.gamma_multiply(0.65_f32)
-                                    } else {
-                                        p.border
-                                    },
-                                ))
-                                .wrap_mode(egui::TextWrapMode::Extend);
-                                if ui
-                                    .add(chip)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(if show_e1_ghost {
-                                        "Hide Epoch 1 genesis dashed overlay and radial drift stems"
-                                    } else {
-                                        "Overlay Epoch 1 genesis dashed silhouette and radial drift stems"
-                                    })
-                                    .clicked()
-                                {
-                                    show_e1_ghost = !show_e1_ghost;
-                                    ui.data_mut(|d| {
-                                        d.insert_temp(ghost_toggle_id, show_e1_ghost);
-                                    });
-                                }
-                            }
-                        })
-                        .response;
-                    if let Some(summary) = state_summary {
-                        header_resp.on_hover_text(summary);
-                    }
-                    let e1_resolved = if show_e1_ghost {
-                        resolve_hero_e1_eval(
-                            ui,
-                            e1_cache_id,
-                            character,
-                            &contract,
-                            &evaluation,
-                            contextual,
-                        )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn character_right_lens(
+        &mut self,
+        ui: &mut Ui,
+        person: &Value,
+        character: &data::Character,
+        contract: &FeatureContract,
+        epoch: u64,
+        revision_count: usize,
+        dev_questions: usize,
+        development_count: usize,
+        comparison_count: usize,
+        synth_id: egui::Id,
+        avail_h: f32,
+    ) {
+        match self.character_tab {
+            0 => self.character_stance_lens(ui, person, character, contract, avail_h),
+            3 | 4 | 7 | 10 => self.character_evolution_lens(
+                ui,
+                character,
+                epoch,
+                revision_count,
+                dev_questions,
+                development_count,
+                comparison_count,
+                avail_h,
+            ),
+            5 => self.character_what_if_lens(ui, character, contract, synth_id, avail_h),
+            6 | 8 => self.character_life_bonds_lens(ui),
+            _ => self.character_stance_lens(ui, person, character, contract, avail_h),
+        }
+    }
+
+    /// Lens 1: `Stance & Voice` — Causal Voice Ribbon + inline auto-selected decision path
+    /// decomposition + live situational & recent shifts + tensions + compact 2-col inclinations.
+    fn character_stance_lens(
+        &mut self,
+        ui: &mut Ui,
+        person: &Value,
+        character: &data::Character,
+        contract: &FeatureContract,
+        avail_h: f32,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt(("mind-lens-stance", &self.persona, &self.work))
+            .max_height(avail_h)
+            .show(ui, |ui| {
+                let Some((evaluation, contextual)) = self.evaluation(self.character_input) else {
+                    ui.weak(if self.character_input == InputView::Recorded {
+                        "A recorded evaluation is unavailable for this persona in this activity."
                     } else {
-                        None
-                    };
-                    ui.add_space(2.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        ui.label(
-                            RichText::new(if contextual {
-                                "● Live contextual"
-                            } else {
-                                "● Active baseline"
-                            })
-                            .size(11.0_f32)
-                            .color(p.ink(hue)),
-                        );
-                        if contextual {
-                            ui.label(
-                                RichText::new("○ Baseline")
-                                    .size(11.0_f32)
-                                    .color(p.muted),
-                            );
-                        }
-                        if let Some((_, same_app)) = &e1_resolved {
-                            ui.label(
-                                RichText::new(if *same_app {
-                                    "┄ E1 (same appraisal)"
-                                } else {
-                                    "┄ E1 (baseline)"
-                                })
-                                .size(11.0_f32)
-                                .color(p.ink(GHOST_BRONZE)),
-                            );
-                        }
+                        "The next numerical input is unavailable for this activity."
                     });
-                    ui.add_space(6.0_f32);
-                    paint_hero_compass(
-                        ui,
-                        &contract,
+                    return;
+                };
+                let p = theme::palette(ui);
+                let hue = self.color(&self.persona);
+                let view = self.character_input;
+                let provenance_age = if contextual {
+                    let key = (self.work.clone(), self.persona.clone());
+                    self.snapshot
+                        .appraisal_provenance
+                        .get(&key)
+                        .and_then(|v| v["accepted_decisions_since"].as_u64())
+                } else {
+                    None
+                };
+                let history = self.character_history(ui);
+                let same_model = evaluation.model == character.baseline.model;
+                let previous_eval = if view == InputView::Baseline {
+                    None
+                } else if let Some(hist) = &history {
+                    if hist.latest_eval.as_ref() == Some(&evaluation) {
+                        hist.prior_eval.as_ref()
+                    } else {
+                        hist.latest_eval.as_ref()
+                    }
+                } else {
+                    None
+                };
+                let mut character_state: Option<Value> = if same_model {
+                    projection::character_state_with_history(
+                        &character.model,
+                        contract,
                         &evaluation,
                         &character.baseline,
                         contextual,
-                        e1_resolved.as_ref().map(|(ev, same)| (ev, *same)),
-                        state_summary,
-                        hue,
-                        p,
-                    );
-                    if let Some(state) = &character_state {
-                        show_poles_strip(ui, state, &contract, hue, p);
+                        previous_eval,
+                        if view == InputView::Baseline {
+                            None
+                        } else {
+                            provenance_age
+                        },
+                    )
+                    .ok()
+                } else {
+                    history.as_ref().and_then(|h| {
+                        (h.latest_eval.as_ref() == Some(&evaluation))
+                            .then(|| h.latest_state.clone())
+                            .flatten()
+                    })
+                };
+                if let (Some(state), Some(hist)) = (&mut character_state, &history) {
+                    if view != InputView::Baseline
+                        && state.get("recent_shifts").is_none()
+                        && hist.latest_eval.as_ref() == Some(&evaluation)
+                    {
+                        if let Some(saved_recent) = hist
+                            .latest_state
+                            .as_ref()
+                            .and_then(|s| s.get("recent_shifts"))
+                            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        {
+                            state["recent_shifts"] = saved_recent.clone();
+                        }
                     }
-                });
-                ui.add_space(10.0_f32);
-                section(ui, "Forward inclinations", "−1 … +1");
-                self.output_bars(ui, &evaluation, false);
-            };
-            let mut stance_action = None;
-            let mut intent = |ui: &mut Ui| {
-                if let Some(latest) = &latest_stance {
-                    if let Some(action) = show_latest_stance_card(ui, latest, &contract, hue, p) {
-                        stance_action = Some(action);
-                    }
-                    ui.add_space(12.0_f32);
                 }
-                if let Some(state) = &character_state {
-                    if show_profile_tensions_card(ui, state, &contract, hue, p) {
-                        ui.add_space(12.0_f32);
+
+                let recent_shifts: Vec<ShiftEntry> = character_state
+                    .as_ref()
+                    .map(|st| parse_shifts(st, "recent_shifts", "previous", "reversed_from_previous"))
+                    .unwrap_or_default();
+                let situational_shifts: Vec<ShiftEntry> = if let Some(st) = &character_state {
+                    parse_shifts(
+                        st,
+                        "situational_shifts",
+                        "baseline",
+                        "reversed_from_baseline",
+                    )
+                } else if contextual {
+                    let mut shifts: Vec<ShiftEntry> = contract
+                        .outputs
+                        .iter()
+                        .filter_map(|axis| {
+                            let cur = evaluation.outputs.get(&axis.id)?.value;
+                            let base = character.baseline.outputs.get(&axis.id)?.value;
+                            let delta = cur - base;
+                            (delta.abs() >= 0.01_f64).then(|| ShiftEntry {
+                                axis: axis.id.clone(),
+                                from: base,
+                                current: cur,
+                                delta,
+                                reversed: (base * cur) < 0.0_f64,
+                                driven_by: Vec::new(),
+                            })
+                        })
+                        .collect();
+                    shifts.sort_by(|a, b| {
+                        b.delta
+                            .abs()
+                            .total_cmp(&a.delta.abs())
+                            .then_with(|| a.axis.cmp(&b.axis))
+                    });
+                    shifts
+                } else {
+                    Vec::new()
+                };
+
+                let latest_stance: Option<LatestStance> = self
+                    .character_decisions
+                    .iter()
+                    .rev()
+                    .filter(|d| d["actor"] == self.persona && d["work"] == self.work)
+                    .find_map(|d| {
+                        let stance = parse_behavioral_stance(d.get("character_stance")?)?;
+                        Some(LatestStance {
+                            stance,
+                            accepted_utc: s(d, "accepted_utc").to_owned(),
+                            judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
+                            response_ref: s(d, "response").to_owned(),
+                            has_character_use: d["character_use"].is_string(),
+                            decision: (*d).clone(),
+                        })
+                    });
+
+                // 1. Causal Voice Ribbon (Latest behavioral stance pull-quote)
+                let mut stance_action = None;
+                if let Some(latest) = &latest_stance {
+                    stance_action = show_latest_stance_card(ui, latest, contract, hue, p);
+                    ui.add_space(10.0_f32);
+                }
+
+                // 2. Inline Auto-Selected Pathway Decomposition (via character_paths.rs!)
+                let mut ranked_axes: Vec<(&str, f64)> = contract
+                    .outputs
+                    .iter()
+                    .filter_map(|ax| {
+                        let v = evaluation.outputs.get(&ax.id)?.value;
+                        v.is_finite().then_some((ax.id.as_str(), v))
+                    })
+                    .collect();
+                ranked_axes.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+                let focus_id = egui::Id::new((
+                    "stance-inline-path-axis",
+                    &self.root,
+                    &self.persona,
+                    &self.work,
+                ));
+                let default_axis = latest_stance
+                    .as_ref()
+                    .and_then(|ls| ls.stance.leading_drives.first())
+                    .map(|raw| stance_axis_id(raw))
+                    .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
+                    .or_else(|| ranked_axes.first().map(|(id, _)| (*id).to_owned()));
+                let mut selected_axis = ui
+                    .data(|d| d.get_temp::<String>(focus_id))
+                    .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
+                    .or(default_axis);
+
+                if same_model {
+                    if let Some(active_axis) = selected_axis.clone() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            ui.label(
+                                RichText::new("Pathway focus:")
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            );
+                            for &(ax_id, val) in ranked_axes.iter().take(6) {
+                                let sel = active_axis == ax_id;
+                                let ax_col = if val >= 0.0_f64 {
+                                    p.ink(TEAL)
+                                } else {
+                                    p.ink(theme::ACCENT)
+                                };
+                                let label = format!("{} {val:+.2}", compass_axis_label(ax_id));
+                                let resp = ui.selectable_label(
+                                    sel,
+                                    RichText::new(label)
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(if sel { p.text } else { ax_col }),
+                                );
+                                if resp.clicked() {
+                                    selected_axis = Some(ax_id.to_owned());
+                                    ui.data_mut(|d| d.insert_temp(focus_id, ax_id.to_owned()));
+                                }
+                            }
+                        });
+                        ui.add_space(4.0_f32);
+                        if let Some(axis_now) = selected_axis.as_deref() {
+                            character_paths::inline_axis_decomposition(
+                                ui,
+                                &character.model,
+                                contract,
+                                &evaluation.appraisal,
+                                axis_now,
+                                hue,
+                            );
+                        }
+                        ui.add_space(10.0_f32);
                     }
-                    if show_modeled_affect_card(ui, state, &contract, p) {
-                        ui.add_space(12.0_f32);
-                    }
+                }
+
+                // 3. Shifts & Profile Tensions
+                if show_shifts_card(
+                    ui,
+                    "Live situational shifts",
+                    "Baseline → Current",
+                    &situational_shifts,
+                    "↔ Reversed from baseline",
+                    "Sign flipped relative to the unknown-input baseline (reversed_from_baseline)",
+                    contract,
+                    p,
+                ) {
+                    ui.add_space(10.0_f32);
                 }
                 if show_shifts_card(
                     ui,
@@ -3274,108 +4134,994 @@ impl App {
                     &recent_shifts,
                     "↔ Reversed",
                     "Sign flipped compared to the prior evaluation (reversed_from_previous)",
-                    &contract,
+                    contract,
                     p,
                 ) {
-                    ui.add_space(12.0_f32);
+                    ui.add_space(10.0_f32);
                 }
-                if show_shifts_card(
-                    ui,
-                    "Live situational shifts",
-                    "Baseline → Current",
-                    &situational_shifts,
-                    "↔ Reversed from baseline",
-                    "Sign flipped relative to the unknown-input baseline (reversed_from_baseline)",
-                    &contract,
-                    p,
-                ) {
-                    ui.add_space(12.0_f32);
+                if let Some(state) = &character_state {
+                    if show_profile_tensions_card(ui, state, contract, hue, p) {
+                        ui.add_space(10.0_f32);
+                    }
                 }
+
+                // 4. Compact 2-Column 12-Axis Forward Inclinations
+                card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    section(ui, "Forward inclinations", "−1 … +1");
+                    self.output_bars_grid(ui, &evaluation, contract);
+                });
+                ui.add_space(10.0_f32);
+
+                // 5. Authored Intent & Starting Profile + Collapsible 18 Appraisal Inputs
                 card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     section(ui, "Authored intent", "Active model");
                     ui.add(egui::Label::new(&character.model.intent).wrap());
-                    ui.add_space(12.0_f32);
+                    ui.add_space(8.0_f32);
                     ui.collapsing("Starting profile & attribution", |ui| {
                         ui.small(format!("From {}", s(person, "seed_author")));
                         ui.label(s(person, "seed"));
                     });
-                    ui.add_space(8.0_f32);
-                    ui.small("The persona authors numerical edits. Activation and rollback have separate records.");
-                });
-            };
-            if ui.available_width() >= 680.0_f32 {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0_f32;
-                    ui.columns(2, |cols| { radar_and_bars(&mut cols[0]); intent(&mut cols[1]); });
-                });
-            } else {
-                radar_and_bars(ui);
-                ui.add_space(14.0_f32);
-                intent(ui);
-            }
-            if let (Some(action), Some(latest)) = (stance_action, &latest_stance) {
-                match action {
-                    StanceAction::TracePaths => {
-                        self.character_paths
-                            .open(ui.ctx(), &self.root, &latest.decision);
-                    }
-                    StanceAction::InspectDecision => {
-                        self.open_resource(ui.ctx(), latest.response_ref.clone());
-                    }
-                }
-            }
-            ui.add_space(20.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Appraisal inputs");
-                ui.small(if contextual { "Recorded values & evidence" } else { "Unknown at baseline" });
-            });
-            ui.add_space(7.0_f32);
-            for axis in FeatureContract::standard().inputs {
-                let feature = evaluation.appraisal.features.get(&axis.id);
-                let value = feature.and_then(|f| f.value).map_or_else(|| "unknown".into(), |v| format!("{v:+.3}"));
-                ui.collapsing(format!("{}   {value}", title(&axis.id)), |ui| {
-                    ui.weak(&axis.meaning);
-                    if let Some(feature) = feature {
-                        ui.label(&feature.interpretation);
-                        for reference in &feature.evidence {
-                            if ui.small_button(excerpt(reference, 55)).on_hover_text(reference).clicked() {
-                                self.open_resource(ui.ctx(), reference.clone());
+                    ui.add_space(4.0_f32);
+                    let known_count = evaluation
+                        .appraisal
+                        .features
+                        .values()
+                        .filter(|f| f.value.is_some())
+                        .count();
+                    ui.collapsing(
+                        format!(
+                            "Appraisal inputs ({known_count}/{} known)",
+                            contract.inputs.len()
+                        ),
+                        |ui| {
+                            for axis in &contract.inputs {
+                                let feature = evaluation.appraisal.features.get(&axis.id);
+                                let value = feature
+                                    .and_then(|f| f.value)
+                                    .map_or_else(|| "unknown".into(), |v| format!("{v:+.3}"));
+                                ui.collapsing(format!("{}   {value}", title(&axis.id)), |ui| {
+                                    ui.weak(&axis.meaning);
+                                    if let Some(feature) = feature {
+                                        ui.label(&feature.interpretation);
+                                        for reference in &feature.evidence {
+                                            if ui
+                                                .small_button(excerpt(reference, 55))
+                                                .on_hover_text(reference)
+                                                .clicked()
+                                            {
+                                                self.open_resource(ui.ctx(), reference.clone());
+                                            }
+                                        }
+                                    }
+                                });
                             }
+                        },
+                    );
+                });
+
+                if let (Some(action), Some(latest)) = (stance_action, &latest_stance) {
+                    match action {
+                        StanceAction::TracePaths => {
+                            self.character_paths
+                                .open(ui.ctx(), &self.root, &latest.decision);
+                        }
+                        StanceAction::InspectDecision => {
+                            self.open_resource(ui.ctx(), latest.response_ref.clone());
                         }
                     }
-                });
-            }
-        });
+                }
+            });
     }
 
-    fn character_network(&mut self, ui: &mut Ui, character: &data::Character) {
-        egui::ScrollArea::vertical().id_salt("character-network-tab").show(ui, |ui| {
-            if let Some(decision) = self.character_decisions.iter().rev().find(|d|
-                d["actor"] == self.persona && d["work"] == self.work && d["character_use"].is_string()) {
-                if ui.button("Trace the latest decision…")
-                    .on_hover_text("Inspect the numerical input supplied to the latest accepted choice in this activity").clicked() {
-                    self.character_paths.open(ui.ctx(), &self.root, decision);
+    /// Lens 2: Full-Stage `Synaptic Cathedral` (Live Graph | Split Graph + Weights | Parameter Matrix)
+    fn character_cathedral_lens(
+        &mut self,
+        ui: &mut Ui,
+        person: &Value,
+        character: &data::Character,
+        epoch: u64,
+    ) {
+        let p = theme::palette(ui);
+        let hue = self.color(&self.persona);
+        let work_filter_owned = (!self.work.is_empty()).then(|| self.work.clone());
+        let person_label = s(person, "label");
+        let display_name = if person_label.is_empty() {
+            self.label(&self.persona).to_owned()
+        } else {
+            person_label.to_owned()
+        };
+
+        // Compact single-row Cathedral sub-header (30px)
+        ui.horizontal_wrapped(|ui| {
+            let (av_rect, _) =
+                ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
+            self.paint_persona_sigil(ui, av_rect, &self.persona, work_filter_owned.as_deref());
+            ui.label(
+                RichText::new(&display_name)
+                    .size(14.0_f32)
+                    .strong()
+                    .color(p.ink(hue)),
+            );
+            if epoch > 0 {
+                theme::badge(ui, &format!("Epoch {epoch}"), hue);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} → {} ReLU → {} · {} coeff",
+                    FeatureContract::standard().inputs.len(),
+                    character.model.hidden_units,
+                    FeatureContract::standard().outputs.len(),
+                    character.model.parameters.len(),
+                ))
+                .monospace()
+                .size(11.0_f32)
+                .color(p.muted),
+            );
+            ui.separator();
+            ui.selectable_value(&mut self.character_tab, 1, "Live Graph");
+            ui.selectable_value(&mut self.character_tab, 9, "Split Graph + Weights");
+            ui.selectable_value(&mut self.character_tab, 2, "Parameter Matrix");
+            if let Some(decision) = self
+                .character_decisions
+                .iter()
+                .rev()
+                .find(|d| {
+                    d["actor"] == self.persona
+                        && d["work"] == self.work
+                        && d["character_use"].is_string()
+                })
+                .cloned()
+            {
+                ui.separator();
+                if ui
+                    .small_button("Trace latest decision…")
+                    .on_hover_text(
+                        "Open the 2-pane Decision Paths modal for the latest accepted choice",
+                    )
+                    .clicked()
+                {
+                    self.character_paths.open(ui.ctx(), &self.root, &decision);
                 }
             }
-            self.appraisal_origin(ui, false);
-            ui.add_space(10.0_f32);
-            self.character_view_options(ui);
-            let Some((evaluation, _)) = self.evaluation(self.character_input) else {
-                ui.weak("The selected numerical input is unavailable for this activity.");
+        });
+        ui.add_space(6.0_f32);
+
+        if self.character_tab == 2 {
+            self.parameter_table(ui, character);
+            return;
+        }
+
+        let Some((evaluation, _)) = self.evaluation(self.character_input) else {
+            ui.weak("The selected numerical input is unavailable for this activity.");
+            return;
+        };
+        if evaluation.model != character.baseline.model {
+            if ui
+                .link("Open the earlier model used by this appraisal")
+                .clicked()
+            {
+                self.open_resource(ui.ctx(), format!("object:{}", evaluation.model));
+            }
+            return;
+        }
+
+        if self.character_tab == 9 && ui.available_width() >= 960.0_f32 {
+            let avail_w = ui.available_width();
+            let avail_h = ui.available_height().max(420.0_f32);
+            let left_w = (avail_w * 0.61_f32).max(580.0_f32);
+            let right_w = (avail_w - left_w - 14.0_f32).max(320.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(left_w);
+                        egui::ScrollArea::both()
+                            .id_salt("character-network-split")
+                            .max_height(avail_h)
+                            .show(ui, |ui| self.network(ui, character, &evaluation));
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(right_w);
+                        self.parameter_table_compact(ui, character);
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("character-network")
+                .show(ui, |ui| self.network(ui, character, &evaluation));
+        }
+    }
+
+    /// Lens 3: `Evolution & Maturation` — Unified causal arc (Origin Seed -> Investigation
+    /// Questions -> Matched Behavioral Comparisons -> Adopted Epoch) + Revisions & Development.
+    #[allow(clippy::too_many_arguments)]
+    fn character_evolution_lens(
+        &mut self,
+        ui: &mut Ui,
+        character: &data::Character,
+        epoch: u64,
+        revision_count: usize,
+        dev_questions: usize,
+        development_count: usize,
+        comparison_count: usize,
+        avail_h: f32,
+    ) {
+        let p = theme::palette(ui);
+        let hue = self.color(&self.persona);
+
+        if let Some(target) = paint_causal_evolution_arc(
+            ui,
+            epoch,
+            dev_questions,
+            comparison_count,
+            revision_count,
+            self.character_tab,
+            hue,
+            p,
+        ) {
+            self.character_tab = target;
+        }
+        ui.add_space(6.0_f32);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.selectable_value(&mut self.character_tab, 10, "Causal Overview");
+            let cmp_text = tab_text(
+                ui,
+                "Behavioral Comparisons",
+                comparison_count,
+                self.character_tab == 7,
+                p,
+            );
+            ui.selectable_value(&mut self.character_tab, 7, cmp_text);
+            let rev_text = tab_text(
+                ui,
+                "Epoch Revisions",
+                revision_count,
+                self.character_tab == 3,
+                p,
+            );
+            ui.selectable_value(&mut self.character_tab, 3, rev_text);
+            let dev_text = tab_text(
+                ui,
+                "Development Choices",
+                development_count,
+                self.character_tab == 4,
+                p,
+            );
+            ui.selectable_value(&mut self.character_tab, 4, dev_text);
+        });
+        ui.separator();
+
+        match self.character_tab {
+            7 => self.comparisons(ui),
+            3 => self.character_revisions(ui, character),
+            4 => self.character_development(ui),
+            _ => {
+                // Unified Causal Overview
+                let mut open_ref: Option<String> = None;
+                let mut jump_tab: Option<usize> = None;
+                let mut open_gen_ref: Option<String> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt(("mind-evolution-overview", &self.persona))
+                    .max_height((avail_h - 102.0_f32).max(200.0_f32))
+                    .show(ui, |ui| {
+                        // 1. Active Development Question Highlight
+                        let questions: Vec<Value> = self
+                            .records("development")
+                            .iter()
+                            .filter(|q| q["body"]["owner"] == self.persona)
+                            .cloned()
+                            .collect();
+                        if let Some(q) = questions.first() {
+                            let body = &q["body"];
+                            let detail = &body["interpretation"];
+                            let q_text = s(detail, "question");
+                            let disp = detail["disposition"].as_str().unwrap_or("investigating");
+                            let disp_hue = disposition_color(disp, p);
+                            let q_id = s(&q["reference"], "id");
+                            let q_ref = format!("development:{q_id}@{}", q["reference"]["revision"]);
+                            card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    eyebrow(ui, "Active investigation question");
+                                    theme::badge(ui, &title(disp), p.ink(disp_hue));
+                                    if questions.len() > 1 {
+                                        ui.small(format!("+{} more", questions.len() - 1));
+                                    }
+                                });
+                                ui.add_space(4.0_f32);
+                                ui.add(
+                                    egui::Label::new(RichText::new(q_text).strong().size(13.5_f32))
+                                        .wrap(),
+                                );
+                                ui.add_space(5.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Question history…").clicked() {
+                                        self.question_history.open(
+                                            ui.ctx(),
+                                            &self.root,
+                                            q_ref,
+                                            q_text.to_owned(),
+                                        );
+                                    }
+                                    if ui.small_button("All development choices →").clicked() {
+                                        jump_tab = Some(4);
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0_f32);
+                        }
+
+                        // 2. Featured Matched Behavioral Comparison (Comparison Compass + Reversal Beams!)
+                        ui.horizontal(|ui| {
+                            eyebrow(ui, "Latest matched behavioral proof");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if comparison_count > 1
+                                        && ui
+                                            .link(format!("All {comparison_count} comparisons →"))
+                                            .clicked()
+                                    {
+                                        jump_tab = Some(7);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0_f32);
+                        self.comparisons_featured(ui, 1);
+                        ui.add_space(8.0_f32);
+
+                        // 3. Epoch Activation Trail Summary
+                        let activations: Vec<Value> = self
+                            .events
+                            .iter()
+                            .rev()
+                            .filter(|e| e["kind"] == "model_changed" && e["actor"] == self.persona)
+                            .take(3)
+                            .cloned()
+                            .collect();
+                        if !activations.is_empty() {
+                            ui.horizontal(|ui| {
+                                eyebrow(ui, "Epoch activation trail");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.link("Full revision history →").clicked() {
+                                            jump_tab = Some(3);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0_f32);
+                            for ev in activations {
+                                let b = &ev["body"];
+                                let reference = format!("experience:event-{}@1", ev["event"]);
+                                let kind_lbl = if b["choice"]["kind"] == "rollback" {
+                                    "Rollback"
+                                } else if b["epoch"] == 1 {
+                                    "Initial activation"
+                                } else {
+                                    "Adopted activation"
+                                };
+                                card(ui)
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            theme::badge(
+                                                ui,
+                                                &format!("Epoch {}", b["epoch"]),
+                                                if kind_lbl == "Rollback" { PURPLE } else { TEAL },
+                                            );
+                                            ui.strong(kind_lbl);
+                                            ui.small(time_label(
+                                                ev["created"].as_i64().unwrap_or(0),
+                                            ));
+                                        });
+                                        if let Some(reason) = b["choice"]["reason"].as_str() {
+                                            ui.add(egui::Label::new(reason).wrap());
+                                        }
+                                        ui.add_space(3.0_f32);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.small_button("Inspect later decisions").clicked()
+                                            {
+                                                open_gen_ref = Some(reference.clone());
+                                            }
+                                            if ui.small_button("Open event ↗").clicked() {
+                                                open_ref = Some(reference);
+                                            }
+                                        });
+                                    });
+                                ui.add_space(5.0_f32);
+                            }
+                        }
+                    });
+                if let Some(reference) = open_gen_ref {
+                    self.open_generation(ui.ctx(), self.persona.clone(), reference, None);
+                } else if let Some(reference) = open_ref {
+                    self.open_resource(ui.ctx(), reference);
+                } else if let Some(tab) = jump_tab {
+                    self.character_tab = tab;
+                }
+            }
+        }
+    }
+
+    /// Lens 4: `What-If Synth` — Interactive 18-channel compact slider console live-driving
+    /// the Persistent Left 12-Axis Compass & E1-vs-E2 delta readout, with zero bottom clipping.
+    fn character_what_if_lens(
+        &mut self,
+        ui: &mut Ui,
+        character: &data::Character,
+        contract: &FeatureContract,
+        synth_id: egui::Id,
+        avail_h: f32,
+    ) {
+        let p = theme::palette(ui);
+        let hue = self.color(&self.persona);
+        let mut synth = ui
+            .data(|d| d.get_temp::<WhatIfSynthState>(synth_id))
+            .unwrap_or_default();
+        let mut dirty = false;
+
+        // Top Preset & Mode Ribbon
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+            if ui
+                .selectable_label(!synth.single_axis_mode, "18-Channel Synth")
+                .clicked()
+            {
+                synth.single_axis_mode = false;
+                dirty = true;
+            }
+            if ui
+                .selectable_label(synth.single_axis_mode, "Single-Axis Focus")
+                .clicked()
+            {
+                synth.single_axis_mode = true;
+                dirty = true;
+            }
+            if !synth.single_axis_mode {
+                ui.separator();
+                if ui.small_button("High ambiguity + consequence").clicked() {
+                    synth.values.clear();
+                    synth.values.insert("ambiguity".into(), 0.85_f64);
+                    synth.values.insert("uncertainty".into(), 0.80_f64);
+                    synth.values.insert("consequence".into(), 0.90_f64);
+                    synth.values.insert("reversibility".into(), -0.75_f64);
+                    dirty = true;
+                }
+                if ui.small_button("Conflict + criticism").clicked() {
+                    synth.values.clear();
+                    synth.values.insert("evidence_conflict".into(), 0.85_f64);
+                    synth.values.insert("criticism".into(), 0.75_f64);
+                    synth.values.insert("uncertainty".into(), 0.60_f64);
+                    synth.values.insert("arousal".into(), 0.55_f64);
+                    dirty = true;
+                }
+                if ui.small_button("Peer collab").clicked() {
+                    synth.values.clear();
+                    synth.values.insert("peer_relevance".into(), 0.85_f64);
+                    synth.values.insert("social_opportunity".into(), 0.75_f64);
+                    synth.values.insert("integration_gap".into(), 0.65_f64);
+                    synth.values.insert("valence".into(), 0.50_f64);
+                    dirty = true;
+                }
+                if let Some((rec_eval, true)) = self.evaluation(InputView::Recorded) {
+                    if ui
+                        .small_button("Load recorded")
+                        .on_hover_text("Copy the persona's latest recorded appraisal values into the synth")
+                        .clicked()
+                    {
+                        synth.values.clear();
+                        for (k, feat) in &rec_eval.appraisal.features {
+                            if let Some(v) = feat.value.filter(|v| v.is_finite()) {
+                                synth.values.insert(k.clone(), v);
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                if ui
+                    .add_enabled(!synth.values.is_empty(), egui::Button::new("Reset").small())
+                    .clicked()
+                {
+                    synth.values.clear();
+                    dirty = true;
+                }
+            }
+        });
+        ui.add_space(6.0_f32);
+
+        if synth.single_axis_mode {
+            if dirty {
+                ui.data_mut(|d| d.insert_temp(synth_id, synth));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("character-explorer")
+                .max_height((avail_h - 42.0_f32).max(200.0_f32))
+                .show(ui, |ui| {
+                    self.explorer.show(ui, character);
+                });
+            return;
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt(("mind-what-if-synth", &self.persona))
+            .max_height((avail_h - 42.0_f32).max(200.0_f32))
+            .show(ui, |ui| {
+                // Partition 18 inputs cleanly from contract: 6 Epistemic/Risk, 9 Work/Social, 3 VAD
+                let mut epistemic = Vec::new();
+                let mut work_social = Vec::new();
+                let mut vad_axes = Vec::new();
+                for axis in &contract.inputs {
+                    if matches!(axis.id.as_str(), "valence" | "arousal" | "dominance") {
+                        vad_axes.push(axis);
+                    } else if matches!(
+                        axis.id.as_str(),
+                        "uncertainty"
+                            | "ambiguity"
+                            | "novelty"
+                            | "evidence_conflict"
+                            | "consequence"
+                            | "reversibility"
+                    ) {
+                        epistemic.push(axis);
+                    } else {
+                        work_social.push(axis);
+                    }
+                }
+
+                let render_rack = |ui: &mut Ui,
+                                   rack_title: &str,
+                                   rack_accent: Color32,
+                                   axes: &[&ai_personas::persona_model::Axis],
+                                   values: &mut BTreeMap<String, f64>,
+                                   changed_flag: &mut bool| {
+                    card(ui)
+                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let active_cnt = axes
+                                .iter()
+                                .filter(|a| values.contains_key(&a.id))
+                                .count();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(rack_title.to_uppercase())
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .strong()
+                                        .color(p.ink(rack_accent)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{active_cnt}/{}", axes.len()))
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0_f32);
+                            for axis in axes {
+                                let mut known = values.contains_key(&axis.id);
+                                let mut val = values.get(&axis.id).copied().unwrap_or(0.0_f64);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                    if ui
+                                        .checkbox(&mut known, "")
+                                        .on_hover_text(if known {
+                                            "Set channel unknown"
+                                        } else {
+                                            "Enable channel in live appraisal"
+                                        })
+                                        .changed()
+                                    {
+                                        if known {
+                                            values.insert(axis.id.clone(), val);
+                                        } else {
+                                            values.remove(&axis.id);
+                                        }
+                                        *changed_flag = true;
+                                    }
+                                    let lbl_w = 96.0_f32;
+                                    ui.add_sized(
+                                        [lbl_w, 18.0_f32],
+                                        egui::Label::new(
+                                            RichText::new(title(&axis.id))
+                                                .size(11.5_f32)
+                                                .color(if known { p.text } else { p.muted }),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&axis.meaning);
+                                    let slider_w = (ui.available_width() - 46.0_f32).max(48.0_f32);
+                                    ui.spacing_mut().slider_width = slider_w;
+                                    let slider = egui::Slider::new(&mut val, -1.0_f64..=1.0_f64)
+                                        .step_by(0.05_f64)
+                                        .show_value(false);
+                                    if ui.add(slider).changed() {
+                                        values.insert(axis.id.clone(), val);
+                                        known = true;
+                                        *changed_flag = true;
+                                    }
+                                    let readout = if known {
+                                        format!("{val:+.2}")
+                                    } else {
+                                        "  —  ".to_owned()
+                                    };
+                                    let r_col = if !known {
+                                        p.muted
+                                    } else if val >= 0.0_f64 {
+                                        p.ink(TEAL)
+                                    } else {
+                                        p.ink(theme::ACCENT)
+                                    };
+                                    ui.label(
+                                        RichText::new(readout)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(r_col),
+                                    );
+                                });
+                            }
+                        });
+                };
+
+                // Two-column balanced rack layout so all 18 channels sit tightly above the fold:
+                // Left column: Epistemic & Risk (6) + Affective VAD (3) = 9 rows
+                // Right column: Work & Social (9) = 9 rows!
+                if ui.available_width() >= 560.0_f32 {
+                    ui.columns(2, |cols| {
+                        render_rack(
+                            &mut cols[0],
+                            "Epistemic & Risk",
+                            TEAL,
+                            &epistemic,
+                            &mut synth.values,
+                            &mut dirty,
+                        );
+                        cols[0].add_space(6.0_f32);
+                        render_rack(
+                            &mut cols[0],
+                            "Affective (VAD)",
+                            VAD_WARM_ROSE,
+                            &vad_axes,
+                            &mut synth.values,
+                            &mut dirty,
+                        );
+                        render_rack(
+                            &mut cols[1],
+                            "Work & Social",
+                            PURPLE,
+                            &work_social,
+                            &mut synth.values,
+                            &mut dirty,
+                        );
+                    });
+                } else {
+                    render_rack(
+                        ui,
+                        "Epistemic & Risk",
+                        TEAL,
+                        &epistemic,
+                        &mut synth.values,
+                        &mut dirty,
+                    );
+                    ui.add_space(6.0_f32);
+                    render_rack(
+                        ui,
+                        "Work & Social",
+                        PURPLE,
+                        &work_social,
+                        &mut synth.values,
+                        &mut dirty,
+                    );
+                    ui.add_space(6.0_f32);
+                    render_rack(
+                        ui,
+                        "Affective (VAD)",
+                        VAD_WARM_ROSE,
+                        &vad_axes,
+                        &mut synth.values,
+                        &mut dirty,
+                    );
+                }
+
+                ui.add_space(8.0_f32);
+
+                // Live 12-Axis Forward Response (2-Column × 6-Row Bipolar Grid — ALL 12 unclipped!)
+                let appraisal = build_what_if_appraisal(&synth.values);
+                let current = match character.model.evaluate(contract, &appraisal) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui.colored_label(p.ink(theme::ACCENT), e);
+                        return;
+                    }
+                };
+                let (comparison_eval, cmp_label) = match &character.previous {
+                    Some(prev_model) => match prev_model.evaluate(contract, &appraisal) {
+                        Ok(v) => (v, "○ Prior epoch (same inputs)"),
+                        Err(_) => (character.baseline.clone(), "○ Baseline"),
+                    },
+                    None => (character.baseline.clone(), "○ All-unknown baseline"),
+                };
+                let reversals = contract
+                    .outputs
+                    .iter()
+                    .filter(|ax| {
+                        let a = current.outputs.get(&ax.id).map(|o| o.value).unwrap_or(0.0_f64);
+                        let b = comparison_eval
+                            .outputs
+                            .get(&ax.id)
+                            .map(|o| o.value)
+                            .unwrap_or(0.0_f64);
+                        a * b < 0.0_f64 && (a - b).abs() > 1e-4_f64
+                    })
+                    .count();
+
+                card(ui)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            eyebrow(ui, "Forward inclination response");
+                            ui.label(
+                                RichText::new("● Active model")
+                                    .size(11.0_f32)
+                                    .color(p.ink(hue)),
+                            );
+                            ui.label(
+                                RichText::new(cmp_label)
+                                    .size(11.0_f32)
+                                    .color(p.ink(PURPLE)),
+                            );
+                            if reversals > 0 {
+                                theme::badge(
+                                    ui,
+                                    &format!(
+                                        "↔ {}",
+                                        counted(
+                                            reversals as u64,
+                                            "polarity reversal",
+                                            "polarity reversals"
+                                        )
+                                    ),
+                                    theme::ACCENT,
+                                );
+                            }
+                        });
+                        ui.add_space(6.0_f32);
+
+                        let paint_row =
+                            |ui: &mut Ui, axis: &ai_personas::persona_model::Axis| {
+                                let val = current
+                                    .outputs
+                                    .get(&axis.id)
+                                    .map(|o| o.value)
+                                    .unwrap_or(0.0_f64);
+                                let old = comparison_eval
+                                    .outputs
+                                    .get(&axis.id)
+                                    .map(|o| o.value)
+                                    .unwrap_or(0.0_f64);
+                                let delta = val - old;
+                                let reversed = val * old < 0.0_f64 && delta.abs() > 1e-4_f64;
+                                let active_col = p.ink(if val >= 0.0_f64 { hue } else { theme::ACCENT });
+                                let cmp_col = p.ink(PURPLE);
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add_sized(
+                                        [88.0_f32, 20.0_f32],
+                                        egui::Label::new(
+                                            RichText::new(title(&axis.id))
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(if reversed {
+                                                    p.ink(theme::ACCENT)
+                                                } else {
+                                                    p.text
+                                                }),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&axis.meaning);
+                                    let bar_w = (ui.available_width() - 96.0_f32).max(60.0_f32);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(bar_w, 18.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    let y = rect.center().y;
+                                    let x = |v: f64| {
+                                        egui::lerp(
+                                            (rect.left() + 4.0_f32)..=(rect.right() - 4.0_f32),
+                                            0.5_f32 + (v.clamp(-1.0_f64, 1.0_f64) as f32) * 0.5_f32,
+                                        )
+                                    };
+                                    let painter = ui.painter();
+                                    painter.line_segment(
+                                        [egui::pos2(x(-1.0_f64), y), egui::pos2(x(1.0_f64), y)],
+                                        Stroke::new(1.0_f32, p.border),
+                                    );
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(x(0.0_f64), y - 4.0_f32),
+                                            egui::pos2(x(0.0_f64), y + 4.0_f32),
+                                        ],
+                                        Stroke::new(1.0_f32, p.muted),
+                                    );
+                                    painter.line_segment(
+                                        [egui::pos2(x(old), y), egui::pos2(x(val), y)],
+                                        Stroke::new(
+                                            2.0_f32,
+                                            if reversed {
+                                                p.ink(theme::ACCENT)
+                                            } else {
+                                                active_col
+                                            },
+                                        ),
+                                    );
+                                    painter.circle_stroke(
+                                        egui::pos2(x(old), y),
+                                        4.2_f32,
+                                        Stroke::new(1.4_f32, cmp_col),
+                                    );
+                                    painter.circle_filled(egui::pos2(x(val), y), 3.0_f32, active_col);
+                                    resp.on_hover_text(format!(
+                                        "{}\nActive: {val:+.4}\nComparison: {old:+.4} (Δ {delta:+.4}){}",
+                                        title(&axis.id),
+                                        if reversed { "\n↔ Polarity reversal" } else { "" }
+                                    ));
+                                    ui.label(
+                                        RichText::new(format!("{val:+.3}"))
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(active_col),
+                                    );
+                                    if delta.abs() >= 0.01_f64 {
+                                        let tag = if reversed {
+                                            format!("↔{delta:+.2}")
+                                        } else {
+                                            format!("{delta:+.2}")
+                                        };
+                                        ui.label(
+                                            RichText::new(tag)
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(if reversed {
+                                                    p.ink(theme::ACCENT)
+                                                } else {
+                                                    p.muted
+                                                }),
+                                        );
+                                    }
+                                });
+                            };
+
+                        let mid = contract.outputs.len().div_ceil(2);
+                        if ui.available_width() >= 540.0_f32 {
+                            ui.columns(2, |cols| {
+                                for axis in &contract.outputs[..mid] {
+                                    paint_row(&mut cols[0], axis);
+                                }
+                                for axis in &contract.outputs[mid..] {
+                                    paint_row(&mut cols[1], axis);
+                                }
+                            });
+                        } else {
+                            for axis in &contract.outputs {
+                                paint_row(ui, axis);
+                            }
+                        }
+                    });
+            });
+
+        if dirty {
+            ui.data_mut(|d| d.insert_temp(synth_id, synth));
+            // Single immediate frame update so the Left Mind Stage compass reflects the drag
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Lens 5: `Life & Bonds` — Unified Life Chronicle + Peer Relationships
+    fn character_life_bonds_lens(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.selectable_value(&mut self.character_tab, 6, "Life Chronicle");
+            ui.selectable_value(&mut self.character_tab, 8, "Peer Relationships");
+        });
+        ui.separator();
+        match self.character_tab {
+            8 => self.show_relationships(ui),
+            _ => self.life_history(ui),
+        }
+    }
+
+    fn output_bars_grid(&self, ui: &mut Ui, evaluation: &Evaluation, contract: &FeatureContract) {
+        let p = theme::palette(ui);
+        let color = p.ink(self.color(&self.persona));
+        let neg_color = p.ink(theme::ACCENT);
+        let paint_one = |ui: &mut Ui, axis: &ai_personas::persona_model::Axis| {
+            let Some(output) = evaluation.outputs.get(&axis.id) else {
                 return;
             };
-            if evaluation.model != character.baseline.model {
-                if ui.link("Open the earlier model used by this appraisal").clicked() {
-                    self.open_resource(ui.ctx(), format!("object:{}", evaluation.model));
+            let ink = if output.value >= 0.0_f64 {
+                color
+            } else {
+                neg_color
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title(&axis.id)).size(12.5_f32));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:+.3}", output.value))
+                            .monospace()
+                            .size(11.5_f32)
+                            .strong()
+                            .color(ink),
+                    );
+                });
+            });
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 6.0_f32),
+                egui::Sense::hover(),
+            );
+            let midpoint = rect.center().x;
+            let end = midpoint + (output.value as f32) * (rect.width() * 0.5_f32);
+            ui.painter().rect_filled(rect, 2, p.field);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(midpoint.min(end), rect.top()),
+                    egui::pos2(midpoint.max(end), rect.bottom()),
+                ),
+                2,
+                ink,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(midpoint, rect.top() - 1.0_f32),
+                    egui::pos2(midpoint, rect.bottom() + 1.0_f32),
+                ],
+                Stroke::new(1.0_f32, p.muted),
+            );
+            response.on_hover_text(format!(
+                "{}\nOutput = tanh(bias + direct + interaction)\nBias {:+.4} · direct {:+.4} · interaction {:+.4}",
+                axis.meaning, output.bias, output.direct, output.interaction
+            ));
+            ui.add_space(5.0_f32);
+        };
+        let mid = contract.outputs.len().div_ceil(2);
+        if ui.available_width() >= 480.0_f32 {
+            ui.columns(2, |cols| {
+                for axis in &contract.outputs[..mid] {
+                    paint_one(&mut cols[0], axis);
                 }
-                return;
+                for axis in &contract.outputs[mid..] {
+                    paint_one(&mut cols[1], axis);
+                }
+            });
+        } else {
+            for axis in &contract.outputs {
+                paint_one(ui, axis);
             }
-            ui.small("Teal shows positive weights · orange shows negative weights · bright curves & pips mark live forward signal · hover or click any node to spotlight paths.");
-            ui.add_space(8.0_f32);
-            egui::ScrollArea::horizontal().id_salt("character-network")
-                .show(ui, |ui| self.network(ui, character, &evaluation));
-        });
+        }
     }
 
     fn character_development(&mut self, ui: &mut Ui) {
@@ -3708,6 +5454,13 @@ impl App {
                 .checkbox(&mut self.development_all_work, "Across all tasks")
                 .changed()
             {
+                let manual_id = egui::Id::new((
+                    "dev-scope-manual",
+                    &self.root,
+                    &self.persona,
+                    &self.work,
+                ));
+                ui.data_mut(|d| d.insert_temp(manual_id, true));
                 self.development_anchor.clear();
             }
             ui.weak(if self.development_all_work {
@@ -4303,7 +6056,7 @@ impl App {
             .max(output_needed)
             .max(460.0_f32);
         let height = header_h + body_span + footer_h;
-        let width = ui.available_width().max(780.0_f32);
+        let width = ui.available_width().max(620.0_f32);
 
         let (rect, bg_resp) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -5393,7 +7146,20 @@ impl App {
             );
         }
     }
+    fn parameter_table_compact(&mut self, ui: &mut Ui, character: &data::Character) {
+        self.parameter_table_inner(ui, character, false);
+    }
+
     fn parameter_table(&mut self, ui: &mut Ui, character: &data::Character) {
+        self.parameter_table_inner(ui, character, true);
+    }
+
+    fn parameter_table_inner(
+        &mut self,
+        ui: &mut Ui,
+        character: &data::Character,
+        show_heatmap: bool,
+    ) {
         let p = theme::palette(ui);
         let contract = FeatureContract::standard();
         let mut output_bias = 0usize;
@@ -5412,7 +7178,7 @@ impl App {
                 Tensor::Hidden => hidden_in_count += 1,
                 Tensor::Output => hidden_out_count += 1,
             }
-            if param.value >= 0.0 {
+            if param.value >= 0.0_f64 {
                 positive_count += 1;
             } else {
                 negative_count += 1;
@@ -5423,35 +7189,6 @@ impl App {
         let hidden_total = hidden_in_count + hidden_out_count;
         let pos_ink = p.ink(TEAL);
         let neg_ink = p.ink(theme::ACCENT);
-
-        card(ui).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                eyebrow(ui, "Stored coefficients");
-                theme::badge(ui, &format!("Bias · {bias_total}"), p.muted);
-                theme::badge(ui, &format!("Direct · {direct_count}"), pos_ink);
-                theme::badge(ui, &format!("Hidden · {hidden_total}"), p.ink(PURPLE));
-                ui.label(
-                    RichText::new(format!("+{positive_count}"))
-                        .monospace()
-                        .size(12.0_f32)
-                        .strong()
-                        .color(pos_ink),
-                )
-                .on_hover_text("Non-negative stored coefficients");
-                ui.label(
-                    RichText::new(format!("−{negative_count}"))
-                        .monospace()
-                        .size(12.0_f32)
-                        .strong()
-                        .color(neg_ink),
-                )
-                .on_hover_text("Negative stored coefficients");
-            });
-            ui.add_space(4.0_f32);
-            ui.small("Literal numerical coefficients authored by the persona. Unspecified coordinates are exactly zero.");
-        });
-        ui.add_space(8.0_f32);
 
         fn tensor_display(t: &str) -> &str {
             match t {
@@ -5464,25 +7201,68 @@ impl App {
                 other => other,
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.parameter_filter)
-                    .hint_text("Filter axis, hidden unit, or coordinate…")
-                    .desired_width(260.0_f32),
-            );
-            egui::ComboBox::from_id_salt("tensor-filter")
-                .selected_text(tensor_display(&self.tensor_filter))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.tensor_filter, String::new(), "All tensors");
-                    for name in ["bias", "direct", "hidden", "hidden_bias", "output"] {
-                        ui.selectable_value(
-                            &mut self.tensor_filter,
-                            name.into(),
-                            tensor_display(name),
-                        );
+
+        // Compact single-row Summary + Filter Bar (wide 320px input — zero "coordina" clipping!)
+        card(ui)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    eyebrow(ui, "Stored coefficients");
+                    theme::badge(ui, &format!("Bias · {bias_total}"), p.muted);
+                    theme::badge(ui, &format!("Direct · {direct_count}"), pos_ink);
+                    theme::badge(ui, &format!("Hidden · {hidden_total}"), p.ink(PURPLE));
+                    ui.label(
+                        RichText::new(format!("+{positive_count}"))
+                            .monospace()
+                            .size(12.0_f32)
+                            .strong()
+                            .color(pos_ink),
+                    )
+                    .on_hover_text("Non-negative stored coefficients");
+                    ui.label(
+                        RichText::new(format!("−{negative_count}"))
+                            .monospace()
+                            .size(12.0_f32)
+                            .strong()
+                            .color(neg_ink),
+                    )
+                    .on_hover_text("Negative stored coefficients");
+                    ui.separator();
+                    let search_w = if show_heatmap {
+                        320.0_f32.min(ui.available_width().max(180.0_f32))
+                    } else {
+                        200.0_f32.min(ui.available_width().max(140.0_f32))
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.parameter_filter)
+                            .hint_text("Filter axis, hidden unit, or coordinate…")
+                            .desired_width(search_w),
+                    );
+                    egui::ComboBox::from_id_salt((
+                        "tensor-filter",
+                        if show_heatmap { "full" } else { "compact" },
+                    ))
+                    .selected_text(tensor_display(&self.tensor_filter))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.tensor_filter, String::new(), "All tensors");
+                        for name in ["bias", "direct", "hidden", "hidden_bias", "output"] {
+                            ui.selectable_value(
+                                &mut self.tensor_filter,
+                                name.into(),
+                                tensor_display(name),
+                            );
+                        }
+                    });
+                    if (!self.parameter_filter.is_empty() || !self.tensor_filter.is_empty())
+                        && ui.small_button("Clear").clicked()
+                    {
+                        self.parameter_filter.clear();
+                        self.tensor_filter.clear();
                     }
                 });
-        });
+            });
+        ui.add_space(7.0_f32);
 
         let output_name = |row: usize| {
             contract
@@ -5578,36 +7358,13 @@ impl App {
             })
             .collect();
 
-        ui.small(format!(
-            "{} of {}",
-            rows.len(),
-            counted(
-                character.model.parameters.len() as u64,
-                "stored coefficient",
-                "stored coefficients"
-            )
-        ));
-        ui.add_space(6.0_f32);
-        if rows.is_empty() {
-            card(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.weak("No stored coefficients match this filter.");
-            });
-            return;
-        }
-
-        let available = ui.available_width();
-        let role_width = 116.0_f32;
-        let coord_width = (available * 0.20_f32).clamp(118.0_f32, 165.0_f32);
-        let value_width = 136.0_f32;
-        let pathway_width =
-            (available - role_width - coord_width - value_width - 36.0_f32).max(200.0_f32);
         fn left_cell(ui: &mut Ui, width: f32, widget: egui::Label, tip: Option<&str>) {
             let resp = ui
                 .allocate_ui_with_layout(
-                    egui::vec2(width, 23.0_f32),
+                    egui::vec2(width, 22.0_f32),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        ui.set_min_width(width);
                         ui.set_max_width(width);
                         ui.add(widget)
                     },
@@ -5618,134 +7375,235 @@ impl App {
             }
         }
 
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(4, 0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    left_cell(
-                        ui,
-                        role_width,
-                        egui::Label::new(RichText::new("Tensor").strong()),
-                        None,
-                    );
-                    left_cell(
-                        ui,
-                        pathway_width,
-                        egui::Label::new(RichText::new("Named pathway").strong()),
-                        None,
-                    );
-                    left_cell(
-                        ui,
-                        coord_width,
-                        egui::Label::new(RichText::new("Coordinate").strong()),
-                        None,
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(value_width, 23.0_f32),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.label(RichText::new("Weight").strong());
-                        },
+        let total_params = character.model.parameters.len();
+        let scale = max_abs.max(1e-6_f64);
+        let render_ledger = |ui: &mut Ui, scroll_h: f32| {
+            ui.horizontal(|ui| {
+                ui.small(format!(
+                    "{} of {}",
+                    rows.len(),
+                    counted(
+                        total_params as u64,
+                        "stored coefficient",
+                        "stored coefficients"
+                    )
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Unspecified coordinates are 0")
+                            .size(10.5_f32)
+                            .color(p.muted),
                     );
                 });
             });
-        ui.separator();
+            ui.add_space(4.0_f32);
+            if rows.is_empty() {
+                card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.weak("No stored coefficients match this filter.");
+                });
+                return;
+            }
+            let available = ui.available_width().max(320.0_f32);
+            let show_coord = available >= 480.0_f32;
+            let role_width = if show_coord { 104.0_f32 } else { 86.0_f32 };
+            let coord_width = if show_coord {
+                (available * 0.21_f32).clamp(108.0_f32, 148.0_f32)
+            } else {
+                0.0_f32
+            };
+            let value_width = if show_coord { 126.0_f32 } else { 104.0_f32 };
+            let spacing_budget = if show_coord { 36.0_f32 } else { 26.0_f32 };
+            let pathway_width =
+                (available - role_width - coord_width - value_width - spacing_budget).max(110.0_f32);
 
-        let scale = max_abs.max(1e-6);
-        egui::ScrollArea::both()
-            .id_salt("parameter-rows")
-            .show_rows(ui, 32.0_f32, rows.len(), |ui, range| {
-                for i in range {
-                    let row = &rows[i];
-                    let background = if i % 2 == 0 {
-                        p.field
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let tint = if row.value >= 0.0 { pos_ink } else { neg_ink };
-                    let hover = format!(
-                        "{}\n{}\nWeight: {:+.6}",
-                        row.pathway, row.coordinate, row.value
-                    );
-                    egui::Frame::new()
-                        .fill(background)
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(4, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                left_cell(
-                                    ui,
-                                    role_width,
-                                    egui::Label::new(
-                                        RichText::new(row.role)
-                                            .small()
-                                            .strong()
-                                            .color(p.ink(row.role_color)),
-                                    )
-                                    .truncate(),
-                                    Some(&hover),
-                                );
-                                left_cell(
-                                    ui,
-                                    pathway_width,
-                                    egui::Label::new(RichText::new(&row.pathway).size(13.5))
-                                        .truncate(),
-                                    Some(&hover),
-                                );
-                                left_cell(
-                                    ui,
-                                    coord_width,
-                                    egui::Label::new(
-                                        RichText::new(&row.coordinate)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.muted),
-                                    )
-                                    .truncate(),
-                                    Some(&hover),
-                                );
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(value_width, 23.0_f32),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:+.5}", row.value))
-                                                .monospace()
-                                                .size(12.5)
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(4, 0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        left_cell(
+                            ui,
+                            role_width,
+                            egui::Label::new(RichText::new("Tensor").size(12.0_f32).strong()),
+                            None,
+                        );
+                        left_cell(
+                            ui,
+                            pathway_width,
+                            egui::Label::new(
+                                RichText::new("Named pathway").size(12.0_f32).strong(),
+                            ),
+                            None,
+                        );
+                        if show_coord {
+                            left_cell(
+                                ui,
+                                coord_width,
+                                egui::Label::new(
+                                    RichText::new("Coordinate").size(12.0_f32).strong(),
+                                ),
+                                None,
+                            );
+                        }
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(value_width, 22.0_f32),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(value_width);
+                                ui.set_max_width(value_width);
+                                ui.label(RichText::new("Weight").size(12.0_f32).strong());
+                            },
+                        );
+                    });
+                });
+            ui.separator();
+
+            egui::ScrollArea::vertical()
+                .id_salt((
+                    "parameter-rows",
+                    if show_heatmap { "full" } else { "compact" },
+                ))
+                .max_height((scroll_h - 46.0_f32).max(180.0_f32))
+                .show_rows(ui, 28.0_f32, rows.len(), |ui, range| {
+                    for i in range {
+                        let row = &rows[i];
+                        let background = if i % 2 == 0 {
+                            p.field
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let tint = if row.value >= 0.0_f64 { pos_ink } else { neg_ink };
+                        let hover = format!(
+                            "{}\n{}\nWeight: {:+.6}",
+                            row.pathway, row.coordinate, row.value
+                        );
+                        egui::Frame::new()
+                            .fill(background)
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    left_cell(
+                                        ui,
+                                        role_width,
+                                        egui::Label::new(
+                                            RichText::new(row.role)
+                                                .size(11.5_f32)
                                                 .strong()
-                                                .color(tint),
+                                                .color(p.ink(row.role_color)),
                                         )
-                                        .on_hover_text(&hover);
-                                        let (bar_rect, bar_resp) = ui.allocate_exact_size(
-                                            egui::vec2(42.0_f32, 7.0_f32),
-                                            egui::Sense::hover(),
+                                        .truncate(),
+                                        Some(&hover),
+                                    );
+                                    left_cell(
+                                        ui,
+                                        pathway_width,
+                                        egui::Label::new(RichText::new(&row.pathway).size(12.5_f32))
+                                            .truncate(),
+                                        Some(&hover),
+                                    );
+                                    if show_coord {
+                                        left_cell(
+                                            ui,
+                                            coord_width,
+                                            egui::Label::new(
+                                                RichText::new(&row.coordinate)
+                                                    .monospace()
+                                                    .size(11.0_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                            Some(&hover),
                                         );
-                                        let mid = bar_rect.center().x;
-                                        let frac =
-                                            (row.value / scale).clamp(-1.0, 1.0) as f32;
-                                        let end = mid + frac * (bar_rect.width() * 0.5_f32);
-                                        ui.painter().rect_filled(bar_rect, 2, p.header);
-                                        ui.painter().rect_filled(
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(mid.min(end), bar_rect.top()),
-                                                egui::pos2(mid.max(end), bar_rect.bottom()),
-                                            ),
-                                            2,
-                                            tint,
-                                        );
-                                        ui.painter().line_segment(
-                                            [
-                                                egui::pos2(mid, bar_rect.top() - 1.0_f32),
-                                                egui::pos2(mid, bar_rect.bottom() + 1.0_f32),
-                                            ],
-                                            Stroke::new(1.0_f32, p.muted),
-                                        );
-                                        bar_resp.on_hover_text(&hover);
-                                    },
-                                );
+                                    }
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(value_width, 22.0_f32),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(value_width);
+                                            ui.set_max_width(value_width);
+                                            ui.label(
+                                                RichText::new(format!("{:+.4}", row.value))
+                                                    .monospace()
+                                                    .size(12.0_f32)
+                                                    .strong()
+                                                    .color(tint),
+                                            )
+                                            .on_hover_text(&hover);
+                                            let bar_w = if show_coord { 42.0_f32 } else { 28.0_f32 };
+                                            let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                                                egui::vec2(bar_w, 7.0_f32),
+                                                egui::Sense::hover(),
+                                            );
+                                            let mid = bar_rect.center().x;
+                                            let frac = (row.value / scale).clamp(-1.0_f64, 1.0_f64)
+                                                as f32;
+                                            let end = mid + frac * (bar_rect.width() * 0.5_f32);
+                                            ui.painter().rect_filled(bar_rect, 2, p.header);
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(mid.min(end), bar_rect.top()),
+                                                    egui::pos2(mid.max(end), bar_rect.bottom()),
+                                                ),
+                                                2,
+                                                tint,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    egui::pos2(mid, bar_rect.top() - 1.0_f32),
+                                                    egui::pos2(mid, bar_rect.bottom() + 1.0_f32),
+                                                ],
+                                                Stroke::new(1.0_f32, p.muted),
+                                            );
+                                            bar_resp.on_hover_text(&hover);
+                                        },
+                                    );
+                                });
                             });
-                        });
-                }
+                    }
+                });
+        };
+
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height().max(320.0_f32);
+        let mut heatmap_filter: Option<String> = None;
+
+        if show_heatmap && avail_w >= 880.0_f32 {
+            let left_w = (avail_w * 0.57_f32).max(500.0_f32);
+            let right_w = (avail_w - left_w - 14.0_f32).max(320.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0_f32;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(left_w);
+                        render_ledger(ui, avail_h);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, avail_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(right_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("parameter-heatmap-scroll")
+                            .max_height(avail_h)
+                            .show(ui, |ui| {
+                                heatmap_filter =
+                                    paint_parameter_heatmap(ui, character, &contract, max_abs, p);
+                            });
+                    },
+                );
             });
+        } else {
+            render_ledger(ui, avail_h);
+        }
+
+        if let Some(tok) = heatmap_filter {
+            self.parameter_filter = tok;
+        }
     }
 }

@@ -38,7 +38,21 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
                         (checker, "Chose the receiving run", format!("experience:{}@1", s(link, "checking_call"))),
                     ] {
                         ui.horizontal_wrapped(|ui| {
-                            avatar(ui, app.label(person), persona_color(person), 20.);
+                            let (av, _) = ui.allocate_exact_size(
+                                egui::vec2(20.0_f32, 20.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            if person.starts_with("operator:") {
+                                theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, theme::palette(ui).muted);
+                            } else {
+                                let work_id = s(&package.body, "work");
+                                app.paint_persona_sigil(
+                                    ui,
+                                    av,
+                                    person,
+                                    (!work_id.is_empty()).then_some(work_id),
+                                );
+                            }
                             ui.strong(app.label(person));
                             ui.weak(role);
                             if ui.link("Open choice ↗").on_hover_text(&address).clicked() {
@@ -165,7 +179,21 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
             }
             let who = s(row, "checker");
             ui.horizontal_wrapped(|ui| {
-                avatar(ui, app.label(who), persona_color(who), 20.);
+                let (av, _) = ui.allocate_exact_size(
+                    egui::vec2(20.0_f32, 20.0_f32),
+                    egui::Sense::hover(),
+                );
+                if who.starts_with("operator:") {
+                    theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, theme::palette(ui).muted);
+                } else {
+                    let work_id = s(&package.body, "work");
+                    app.paint_persona_sigil(
+                        ui,
+                        av,
+                        who,
+                        (!work_id.is_empty()).then_some(work_id),
+                    );
+                }
                 ui.strong(app.label(who));
                 let (label, tint) = observed(row);
                 theme::badge(ui, &label, tint);
@@ -225,7 +253,21 @@ impl App {
                 .and_then(|i| package.body["dispatches"].get(i as usize));
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
-                avatar(ui, name, persona_color(who), 23.);
+                let (av, _) = ui.allocate_exact_size(
+                    egui::vec2(23.0_f32, 23.0_f32),
+                    egui::Sense::hover(),
+                );
+                if who.starts_with("operator:") {
+                    theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, theme::palette(ui).muted);
+                } else {
+                    let work_id = s(&package.body, "work");
+                    self.paint_persona_sigil(
+                        ui,
+                        av,
+                        who,
+                        (!work_id.is_empty()).then_some(work_id),
+                    );
+                }
                 ui.strong(name);
                 let scope = slip.map_or("Full delivery", |s| {
                     s["recipient"].as_str().unwrap_or("Dispatch")

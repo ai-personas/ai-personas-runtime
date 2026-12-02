@@ -17,14 +17,6 @@ impl App {
         self.viewer.clear_selection();
     }
 
-    pub(super) fn reset_library_view(&mut self) {
-        self.artifact_folders.directory.clear();
-        self.asset_filter.clear();
-        self.asset_owner.clear();
-        self.asset_work.clear();
-        self.clear_file_preview();
-    }
-
     fn library_filters(&mut self, ui: &mut Ui) {
         egui::ComboBox::from_id_salt("artifact-scope")
             .selected_text(if self.retired_assets {
@@ -523,8 +515,10 @@ impl App {
                 &self.asset_owner,
                 &self.asset_work,
             ));
+            let scroll_max_h = (ui.available_height() - 6.0_f32).max(40.0_f32);
             egui::ScrollArea::vertical()
                 .id_salt(scroll)
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
                 .show_rows(ui, height, rows.len(), |ui, range| {
                     for i in range {
@@ -552,6 +546,7 @@ impl App {
                             }
                         }
                     }
+                    ui.add_space(8.0_f32);
                 });
         }
         if let Some(dir) = open_directory {

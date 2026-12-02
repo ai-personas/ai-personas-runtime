@@ -1,5 +1,8 @@
 use super::*;
-use ai_personas::neural::membership;
+use ai_personas::{
+    neural::{membership, store},
+    persona_model::{Appraisal, Evaluation, ModelPackage},
+};
 use std::{
     path::Path,
     sync::mpsc::{Receiver, TryRecvError},
@@ -12,6 +15,104 @@ pub(super) use role_draft::Draft as RoleDraft;
 mod terms;
 
 const PERSONA_PROFILE_PREFIX: &str = "persona-profile:";
+
+type RefreshPayload = (Value, BTreeMap<String, design::PersonaSigilSpec>);
+
+fn eval_axes(eval: &Evaluation) -> Option<[f32; 12]> {
+    let mut out = [0.0_f32; 12];
+    let mut count = 0_usize;
+    for (slot, axis) in out.iter_mut().zip(design::CANONICAL_AXES.iter()) {
+        if let Some(val) = eval
+            .outputs
+            .get(*axis)
+            .map(|o| o.value)
+            .filter(|v| v.is_finite())
+        {
+            *slot = (val as f32).clamp(-1.0_f32, 1.0_f32);
+            count += 1;
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        eval.appraisal
+            .features
+            .get(key)
+            .and_then(|f| f.value)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
+
+fn load_persona_sigils(
+    db: &rusqlite::Connection,
+    work: &str,
+) -> BTreeMap<String, design::PersonaSigilSpec> {
+    let mut sigils = BTreeMap::new();
+    let contract = FeatureContract::standard();
+    let parts = store::list(db, "participation").unwrap_or_default();
+    let personas = store::list(db, "persona").unwrap_or_default();
+    for record in personas {
+        let Some(id) = record.body["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut spec = design::PersonaSigilSpec::seeded(id);
+        spec.epoch = record.body["epoch"].as_u64().unwrap_or(0);
+        if let Some(digest) = record.body["model"].as_str() {
+            if let Ok(model) = store::object::<ModelPackage>(db, digest) {
+                if let Ok(base_eval) = model.evaluate(&contract, &Appraisal::default()) {
+                    spec.baseline = eval_axes(&base_eval);
+                    spec.inclinations = spec.baseline;
+                }
+            }
+        }
+        if let Some(part) = parts
+            .iter()
+            .find(|p| p.body["work"] == work && p.body["persona"] == id)
+        {
+            if let Some(digest) = part.body["last_evaluation"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+            {
+                if let Ok(live_eval) = store::object::<Evaluation>(db, digest) {
+                    if let Some(axes) = eval_axes(&live_eval) {
+                        spec.inclinations = Some(axes);
+                        let has_features = live_eval
+                            .appraisal
+                            .features
+                            .values()
+                            .any(|f| f.value.is_some());
+                        spec.contextual = has_features;
+                        if has_features {
+                            spec.vad = eval_vad(&live_eval);
+                        }
+                    }
+                }
+            }
+        }
+        sigils.insert(id.to_owned(), spec);
+    }
+    sigils
+}
+
+pub(super) fn paint_member_sigil(
+    ui: &Ui,
+    rect: egui::Rect,
+    actor: &str,
+    label: &str,
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+) {
+    let hue = persona_color(actor);
+    if let Some(spec) = sigils.get(actor) {
+        design::persona_sigil(ui, rect, label, hue, spec);
+    } else {
+        let seeded = design::PersonaSigilSpec::seeded(actor);
+        design::persona_sigil(ui, rect, label, hue, &seeded);
+    }
+}
 
 pub(super) enum Action {
     SetRole(RoleDraft),
@@ -40,8 +141,9 @@ pub(super) struct Board {
     saving_role: Option<(String, RoleDraft)>,
     terms: Option<terms::Panel>,
     return_from: Option<ReturnFrom>,
-    pending: Option<Receiver<Result<Value, String>>>,
+    pending: Option<Receiver<Result<RefreshPayload, String>>>,
     report: Option<Value>,
+    sigils: BTreeMap<String, design::PersonaSigilSpec>,
     error: Option<String>,
 }
 
@@ -147,7 +249,8 @@ impl Board {
                     let mut report = membership::responsibilities(&db, &work)?;
                     // Read the terms and role editions in one board snapshot.
                     report["brief_terms"] = ai_personas::neural::store::required(&db, "work", &work)?.body;
-                    Ok(report)
+                    let sigils = load_persona_sigils(&db, &work);
+                    Ok((report, sigils))
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
@@ -165,9 +268,13 @@ impl Board {
         };
         self.pending = None;
         match result {
-            Ok(report) => self.report = Some(report),
+            Ok((report, sigils)) => {
+                self.report = Some(report);
+                self.sigils = sigils;
+            }
             Err(error) => {
                 self.report = None;
+                self.sigils.clear();
                 self.error = Some(error);
             }
         }
@@ -280,7 +387,7 @@ impl Board {
                 let ended = report["phase"] == "dissolved";
                 let headers = [
                     ("Needs follow-through", theme::ACCENT),
-                    ("With a participant", TEAL),
+                    ("Active with participant", TEAL),
                     ("Claimed complete", PURPLE),
                 ];
                 let mut lanes: [Vec<&Value>; 3] = Default::default();
@@ -310,19 +417,27 @@ impl Board {
                         .fill(p.header)
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(8)
-                        .inner_margin(16)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
                                 ui.add(
                                     egui::Label::new(design::display(
                                         "Responsibility board",
-                                        28.0_f32,
+                                        24.0_f32,
                                     ))
                                     .wrap(),
                                 );
                                 theme::badge(ui, &phase_label, phase_color);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Brief from {}",
+                                        s(report, "brief_requester")
+                                    ))
+                                    .small()
+                                    .color(p.muted),
+                                );
                                 if let Some(change) = change_activity(ui) {
                                     action = Some(change);
                                 }
@@ -333,18 +448,9 @@ impl Board {
                                     ui.spinner();
                                 }
                             });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "Brief from {}",
-                                        s(report, "brief_requester")
-                                    ))
-                                    .color(p.muted),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(8.0_f32);
+                            ui.add_space(6.0_f32);
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                                 theme::badge(
                                     ui,
                                     &counted(members.len() as u64, "member", "members"),
@@ -365,7 +471,7 @@ impl Board {
                                 );
                                 theme::badge(
                                     ui,
-                                    &format!("{} with participant", lanes[1].len()),
+                                    &format!("{} active with participant", lanes[1].len()),
                                     TEAL,
                                 );
                                 theme::badge(
@@ -375,7 +481,7 @@ impl Board {
                                 );
                             });
                         });
-                    ui.add_space(10.0_f32);
+                    ui.add_space(8.0_f32);
                 } else {
                     if ended {
                         theme::badge(ui, &phase_label, phase_color);
@@ -386,10 +492,12 @@ impl Board {
                             .wrap(),
                     );
                 }
-                if let Some(a) = terms::show(ui, root, work, cursor, members, &mut self.terms) {
+                if let Some(a) =
+                    terms::show(ui, root, work, cursor, members, &self.sigils, &mut self.terms)
+                {
                     action = Some(a);
                 }
-                ui.add_space(10.0_f32);
+                ui.add_space(8.0_f32);
                 if report["kind"] != "social" {
                     let saving = self.saving_role.as_ref().is_some_and(|(_, d)| d.work == work && d.operator == operator);
                     if let Some(chosen) = humans::show(ui, report, operator, busy || self.saving_role.is_some(), saving, &mut self.role_drafts) {
@@ -397,6 +505,7 @@ impl Board {
                     }
                 }
                 let wide = ui.available_width() >= 690.0_f32;
+                let sigils = &self.sigils;
                 let mut lane = |ui: &mut Ui, n: usize| {
                     let (label, color) = headers[n];
                     let p = theme::palette(ui);
@@ -436,7 +545,8 @@ impl Board {
                                 );
                             }
                             for outcome in &lanes[n] {
-                                if let Some(a) = outcome_card(ui, outcome, report, members) {
+                                if let Some(a) = outcome_card(ui, outcome, report, members, sigils)
+                                {
                                     action = Some(a);
                                 }
                                 ui.add_space(6.0_f32);
@@ -464,7 +574,9 @@ impl Board {
                         ui.add_space(8.0_f32);
                     }
                 }
-                if let Some(open) = outside::current(ui, members, items(report, "outside_steps")) {
+                if let Some(open) =
+                    outside::current(ui, members, sigils, items(report, "outside_steps"))
+                {
                     action = Some(open);
                 }
                 ui.add_space(10.0_f32);
@@ -493,7 +605,7 @@ impl Board {
                             .wrap(),
                         );
                         ui.push_id(handle(closure), |ui| {
-                            if let Some(a) = outside::at_end(ui, members, body, items(report, "outside_steps")) {
+                            if let Some(a) = outside::at_end(ui, members, sigils, body, items(report, "outside_steps")) {
                                 action = Some(a);
                             }
                             ui.collapsing("Participation at closure", |ui| {
@@ -520,10 +632,16 @@ impl Board {
                 for departure in items(report, "departures").iter().rev() {
                     let body = &departure["body"];
                     let who = s(body, "actor");
+                    let who_name = person(members, who);
                     card(ui).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("{} left the activity", person(members, who)));
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(20.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_member_sigil(ui, sig_rect, who, who_name, sigils);
+                            ui.strong(format!("{who_name} left the activity"));
                             if ui.small_button("Departure ↗").clicked() {
                                 action = Some(Action::Inspect(handle(departure)));
                             }
@@ -589,9 +707,15 @@ impl Board {
                     for effect in effects {
                         ui.horizontal_wrapped(|ui| {
                             let actor = s(effect, "actor");
+                            let actor_name = person(members, actor);
                             let p = theme::palette(ui);
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(18.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_member_sigil(ui, sig_rect, actor, actor_name, sigils);
                             ui.label(
-                                RichText::new(person(members, actor))
+                                RichText::new(actor_name)
                                     .strong()
                                     .color(p.ink(persona_color(actor))),
                             )
@@ -637,6 +761,7 @@ impl Board {
                         refresh = ui.small_button("Refresh").clicked();
                     });
                 }
+                ui.add_space(14.0_f32);
             });
         if refresh {
             self.refresh(ui.ctx(), root, work, cursor);
@@ -697,7 +822,13 @@ fn meta_chip(ui: &mut Ui, text: &str, color: Color32, tooltip: Option<&str>) {
     }
 }
 
-fn outcome_card(ui: &mut Ui, record: &Value, report: &Value, members: &[Value]) -> Option<Action> {
+fn outcome_card(
+    ui: &mut Ui,
+    record: &Value,
+    report: &Value,
+    members: &[Value],
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+) -> Option<Action> {
     let reference = handle(record);
     let body = &record["body"];
     let ownership = &report["ownership"][&reference];
@@ -755,7 +886,12 @@ fn outcome_card(ui: &mut Ui, record: &Value, report: &Value, members: &[Value]) 
                     if !owner.is_empty() {
                         let name = person(members, owner);
                         let hue = persona_color(owner);
-                        let mark_resp = avatar(ui, name, hue, 16.0_f32)
+                        let (sig_rect, mark_resp) = ui.allocate_exact_size(
+                            egui::Vec2::splat(22.0_f32),
+                            egui::Sense::click(),
+                        );
+                        paint_member_sigil(ui, sig_rect, owner, name, sigils);
+                        let mark_resp = mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Open persona profile");
                         let name_resp = ui
@@ -845,15 +981,10 @@ fn outcome_card(ui: &mut Ui, record: &Value, report: &Value, members: &[Value]) 
                                     let clicked = ui
                                         .horizontal(|ui| {
                                             let (mark, _) = ui.allocate_exact_size(
-                                                egui::vec2(18.0_f32, 18.0_f32),
+                                                egui::vec2(20.0_f32, 20.0_f32),
                                                 egui::Sense::hover(),
                                             );
-                                            design::persona_mark(
-                                                ui,
-                                                mark,
-                                                name,
-                                                persona_color(actor),
-                                            );
+                                            paint_member_sigil(ui, mark, actor, name, sigils);
                                             ui.button(
                                                 RichText::new(format!("{name}{suffix}"))
                                                     .color(p.ink(persona_color(actor))),

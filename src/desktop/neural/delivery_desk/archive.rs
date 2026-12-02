@@ -92,8 +92,12 @@ impl Listing {
         })
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) -> Option<Member> {
-        const PAGE: usize = 6;
+    pub(super) fn show(&mut self, ui: &mut Ui, stage_height: Option<f32>) -> Option<Member> {
+        let page_size: usize = if stage_height.is_some_and(|h| h >= 440.0_f32) {
+            14
+        } else {
+            8
+        };
         let palette = theme::palette(ui);
         let mut selected = None;
         egui::Frame::new()
@@ -103,11 +107,18 @@ impl Listing {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(0.0_f32));
-                eyebrow(ui, "Inside this archive");
-                ui.label(
-                    RichText::new(counted(self.entries.len() as u64, "file", "files")).strong(),
-                );
-                ui.add_space(3.0_f32);
+                ui.horizontal(|ui| {
+                    eyebrow(ui, "Inside this archive");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(counted(self.entries.len() as u64, "file", "files"))
+                                .monospace()
+                                .small()
+                                .color(palette.muted),
+                        );
+                    });
+                });
+                ui.add_space(4.0_f32);
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut self.query)
@@ -138,118 +149,150 @@ impl Listing {
                         .map(|(i, m)| (i, m.path.as_str())),
                 );
                 let found = rows.len();
-                self.page = self.page.min(found.saturating_sub(1) / PAGE);
-                let start = self.page * PAGE;
+                self.page = self.page.min(found.saturating_sub(1) / page_size);
+                let start = self.page * page_size;
                 if found > 0 {
                     ui.add_space(3.0_f32);
                 }
-                for row in rows.into_iter().skip(start).take(PAGE) {
-                    match row {
-                        Entry::Folder { name, files } => {
-                            if self.folders.open_button(ui, &name, files) {
-                                self.page = 0;
-                            }
-                        }
-                        Entry::File(i) => {
-                            let member = &self.entries[i];
-                            let (parent, basename) = library_folders::split(&member.path);
-                            ui.push_id(member.index, |ui| {
-                                egui::Frame::new()
-                                    .fill(palette.panel)
-                                    .stroke(Stroke::new(0.75_f32, palette.border))
-                                    .corner_radius(5)
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width().max(0.0_f32));
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0_f32;
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
+                let list_max_h = stage_height
+                    .map(|h| (h - 118.0_f32).clamp(180.0_f32, 620.0_f32))
+                    .unwrap_or(320.0_f32);
+                egui::ScrollArea::vertical()
+                    .id_salt(("zip-archive-members", self.entries.len(), self.page))
+                    .max_height(list_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for row in rows.into_iter().skip(start).take(page_size) {
+                            match row {
+                                Entry::Folder { name, files } => {
+                                    if self.folders.open_button(ui, &name, files) {
+                                        self.page = 0;
+                                    }
+                                    ui.add_space(3.0_f32);
+                                }
+                                Entry::File(i) => {
+                                    let member = &self.entries[i];
+                                    let (parent, basename) = library_folders::split(&member.path);
+                                    let tag = super::super::classify_artifact(&member.path);
+                                    ui.push_id(member.index, |ui| {
+                                        egui::Frame::new()
+                                            .fill(palette.panel)
+                                            .stroke(Stroke::new(0.75_f32, palette.border))
+                                            .corner_radius(5)
+                                            .inner_margin(egui::Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width().max(0.0_f32));
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(size(member.bytes))
+                                                                        .monospace()
+                                                                        .small()
+                                                                        .color(palette.muted),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "{} bytes uncompressed in the issued ZIP",
+                                                                member.bytes
+                                                            ));
+                                                            ui.with_layout(
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.spacing_mut().item_spacing.x =
+                                                                        6.0_f32;
+                                                                    super::super::file_tag_pill(
+                                                                        ui,
+                                                                        tag.label,
+                                                                        tag.color,
+                                                                        "",
+                                                                    );
+                                                                    let link_color =
+                                                                        ui.visuals().hyperlink_color;
+                                                                    let resp = ui
+                                                                        .add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(
+                                                                                    basename,
+                                                                                )
+                                                                                .monospace()
+                                                                                .small()
+                                                                                .color(link_color),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(
+                                                                                egui::Sense::click(),
+                                                                            ),
+                                                                        )
+                                                                        .on_hover_cursor(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        )
+                                                                        .on_hover_text(&member.path);
+                                                                    if resp.hovered()
+                                                                        || resp.has_focus()
+                                                                    {
+                                                                        let y = resp.rect.bottom()
+                                                                            - 1.0_f32;
+                                                                        ui.painter().line_segment(
+                                                                            [
+                                                                                egui::pos2(
+                                                                                    resp.rect
+                                                                                        .left(),
+                                                                                    y,
+                                                                                ),
+                                                                                egui::pos2(
+                                                                                    resp.rect
+                                                                                        .right(),
+                                                                                    y,
+                                                                                ),
+                                                                            ],
+                                                                            Stroke::new(
+                                                                                1.0_f32,
+                                                                                link_color,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    if resp.clicked() {
+                                                                        selected =
+                                                                            Some(member.clone());
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                if !needle.is_empty() && !parent.is_empty() {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(size(member.bytes))
+                                                            RichText::new(format!("{parent}/"))
                                                                 .monospace()
-                                                                .small()
+                                                                .size(10.5_f32)
                                                                 .color(palette.muted),
                                                         )
                                                         .truncate(),
                                                     )
-                                                    .on_hover_text(format!(
-                                                        "{} bytes uncompressed in the issued ZIP",
-                                                        member.bytes
-                                                    ));
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let link_color =
-                                                                ui.visuals().hyperlink_color;
-                                                            let resp = ui
-                                                                .add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(basename)
-                                                                            .monospace()
-                                                                            .small()
-                                                                            .color(link_color),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
-                                                                )
-                                                                .on_hover_cursor(
-                                                                    egui::CursorIcon::PointingHand,
-                                                                )
-                                                                .on_hover_text(&member.path);
-                                                            if resp.hovered() || resp.has_focus() {
-                                                                let y =
-                                                                    resp.rect.bottom() - 1.0_f32;
-                                                                ui.painter().line_segment(
-                                                                    [
-                                                                        egui::pos2(
-                                                                            resp.rect.left(),
-                                                                            y,
-                                                                        ),
-                                                                        egui::pos2(
-                                                                            resp.rect.right(),
-                                                                            y,
-                                                                        ),
-                                                                    ],
-                                                                    Stroke::new(
-                                                                        1.0_f32, link_color,
-                                                                    ),
-                                                                );
-                                                            }
-                                                            if resp.clicked() {
-                                                                selected = Some(member.clone());
-                                                            }
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        if !needle.is_empty() && !parent.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!("{parent}/"))
-                                                        .monospace()
-                                                        .size(10.5_f32)
-                                                        .color(palette.muted),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&member.path);
-                                        }
+                                                    .on_hover_text(&member.path);
+                                                }
+                                            });
                                     });
-                            });
+                                    ui.add_space(3.0_f32);
+                                }
+                            }
                         }
-                    }
-                }
+                    });
                 if found == 0 {
                     ui.add_space(2.0_f32);
                     ui.weak("No matching file entries.");
                 }
-                if found > PAGE {
+                if found > page_size {
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
@@ -262,10 +305,10 @@ impl Listing {
                         ui.small(format!(
                             "{}–{} of {found}",
                             start + 1,
-                            (start + PAGE).min(found)
+                            (start + page_size).min(found)
                         ));
                         if ui
-                            .add_enabled(start + PAGE < found, egui::Button::new("Next").small())
+                            .add_enabled(start + page_size < found, egui::Button::new("Next").small())
                             .clicked()
                         {
                             self.page += 1;

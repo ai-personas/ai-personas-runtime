@@ -67,7 +67,8 @@ impl Address {
         );
         let subtitle = format!("{}  ·  {}", s(event, "created_utc"), activity.title);
         let open =
-            result_row(ui, Kind::Event, &reference, &title, &subtitle, true).clicked() || enter;
+            result_row(ui, app, Kind::Event, &reference, &title, &subtitle, true).clicked()
+                || enter;
         ui.separator();
         ui.weak("Enter  Open at event    ·    Holds the timeline here, without resuming work.");
         open.then(|| (Kind::Event, reference, work.to_owned()))

@@ -95,6 +95,7 @@ pub(super) struct Panel {
     pending: Option<Receiver<Result<View, String>>>,
     filter: String,
     tab: usize,
+    tab_user_chosen: bool,
     encounters: usize,
     revisions: usize,
     trace_reference: Option<String>,
@@ -130,6 +131,7 @@ impl Panel {
         self.filter.clear();
         self.exchanges.clear();
         self.tab = 0;
+        self.tab_user_chosen = false;
     }
     fn load(&mut self, ctx: &egui::Context, root: &Path) {
         let (sender, rx) = mpsc::channel();
@@ -174,6 +176,13 @@ impl Panel {
         if let Ok(view) = &answer {
             self.selected.clone_from(&view.selected);
             self.contacts = Some(view.contacts.clone());
+            if !self.tab_user_chosen
+                && self.tab == 0
+                && view.account.is_null()
+                && view.history["total"].as_u64().unwrap_or(0) > 0
+            {
+                self.tab = 1;
+            }
         }
         self.result = Some(answer);
         self.pending = None;
@@ -182,8 +191,9 @@ impl Panel {
         &mut self,
         ui: &mut Ui,
         status: &Value,
-        owner_color: Color32,
+        events: &[Value],
         page_scrolls: bool,
+        paint_sigil: &dyn Fn(&Ui, egui::Rect, &str),
     ) -> Option<Action> {
         self.poll();
         let view = match &self.result {
@@ -261,11 +271,37 @@ impl Panel {
         people::scroll_section(ui, section_id, page_scrolls, |ui| {
             card(ui).show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
+                let p = theme::palette(ui);
                 ui.horizontal_wrapped(|ui| {
-                    avatar(ui, owner, owner_color, 32.0_f32);
+                    let (owner_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::hover());
+                    paint_sigil(ui, owner_rect, &self.owner);
+                    ui.label(RichText::new("→").monospace().size(13.0_f32).color(p.muted));
+                    let (partner_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
+                    match person.kind {
+                        Kind::Persona => paint_sigil(ui, partner_rect, &person.id),
+                        Kind::Operator => {
+                            let c = partner_rect.center();
+                            let r = 14.0_f32;
+                            let blue = p.ink(theme::BLUE);
+                            ui.painter().circle_filled(c, r, p.plinth);
+                            ui.painter().circle_stroke(
+                                c,
+                                r - 0.75_f32,
+                                Stroke::new(1.2_f32, blue.gamma_multiply(0.7_f32)),
+                            );
+                            theme::paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(c, egui::Vec2::splat(16.0_f32)),
+                                theme::Icon::People,
+                                blue,
+                            );
+                        }
+                    }
                     ui.label(
                         RichText::new(format!("{owner}’s view of {partner}"))
-                            .size(20.0_f32)
+                            .size(18.0_f32)
                             .strong(),
                     );
                     if person.kind == Kind::Persona
@@ -302,22 +338,35 @@ impl Panel {
             ui.add_space(6.0_f32);
             let history = &view.history;
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.tab, 0, "Account");
-                ui.selectable_value(
-                    &mut self.tab,
-                    1,
-                    format!("Encounters ({})", history["total"]),
-                );
-                ui.selectable_value(
-                    &mut self.tab,
-                    2,
-                    format!("Revisions ({})", history["revision_count"]),
-                );
+                if ui.selectable_value(&mut self.tab, 0, "Account").clicked() {
+                    self.tab_user_chosen = true;
+                }
+                if ui
+                    .selectable_value(
+                        &mut self.tab,
+                        1,
+                        format!("Encounters ({})", history["total"]),
+                    )
+                    .clicked()
+                {
+                    self.tab_user_chosen = true;
+                }
+                if ui
+                    .selectable_value(
+                        &mut self.tab,
+                        2,
+                        format!("Revisions ({})", history["revision_count"]),
+                    )
+                    .clicked()
+                {
+                    self.tab_user_chosen = true;
+                }
                 if let Some(r) = history["current"]["reference"].as_str() {
                     if ui
                         .selectable_label(self.tab == 3, "Decision trace")
                         .clicked()
                     {
+                        self.tab_user_chosen = true;
                         action = Some(Action::Trace(r.to_owned()));
                     }
                 }
@@ -326,19 +375,49 @@ impl Panel {
             match self.tab {
                 1 => {
                     for entry in items(history, "encounters") {
-                        ui.push_id(s(entry, "reference"), |ui| {
+                        let ref_str = s(entry, "reference");
+                        ui.push_id(ref_str, |ui| {
                             let direction = match s(entry, "direction") {
                                 "received" => format!("From {partner}"),
                                 "sent" => format!("To {partner}"),
                                 _ => format!("Shared by {partner}"),
                             };
+                            let dir_color = match s(entry, "direction") {
+                                "received" => PURPLE,
+                                "sent" => TEAL,
+                                _ => theme::palette(ui).muted,
+                            };
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(direction);
-                                ui.label(title(s(entry, "kind")));
+                                theme::badge(ui, &direction, dir_color);
+                                ui.strong(title(s(entry, "kind")));
                                 ui.small(s(entry, "created_utc"));
                             });
-                            ui.label(excerpt(work_name(status, s(entry, "work")), 110))
-                                .on_hover_text(work_name(status, s(entry, "work")));
+                            if let Some(ev) = reader::event(events, ref_str) {
+                                let body = &ev["body"];
+                                if let Some(extract) = [
+                                    "text",
+                                    "reason",
+                                    "title",
+                                    "contribution",
+                                    "finding",
+                                    "description",
+                                ]
+                                .iter()
+                                .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
+                                {
+                                    let clean = map::strip_inline_markdown(extract);
+                                    ui.add(
+                                        egui::Label::new(home::short_text(&clean, 150)).truncate(),
+                                    )
+                                    .on_hover_text(home::short_text(&clean, 480));
+                                }
+                            }
+                            ui.label(
+                                RichText::new(excerpt(work_name(status, s(entry, "work")), 110))
+                                    .small()
+                                    .color(theme::palette(ui).muted),
+                            )
+                            .on_hover_text(work_name(status, s(entry, "work")));
                             ui.horizontal_wrapped(|ui| {
                                 link(ui, "Open exchange ↗", &entry["reference"], &mut action);
                                 link(ui, "In reply to ↗", &entry["linked_to"], &mut action);
@@ -513,6 +592,7 @@ impl Panel {
                         ));
                         if ui.button("Browse their encounters").clicked() {
                             self.tab = 1;
+                            self.tab_user_chosen = true;
                         }
                         return;
                     }
@@ -652,15 +732,19 @@ impl App {
             && self.profile_view == people::ProfileView::Connections;
         let page_scrolls = profile && Self::constrained_activity_layout(&ctx);
         let on_map = profile && !self.relationships.map.detail;
+        let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+        let mut panel = std::mem::take(&mut self.relationships);
+        let mut back_to_map = false;
         let selected = if on_map {
-            match &self.relationships.result {
-                Some(Ok(view)) => self.relationships.map.show(
+            match &panel.result {
+                Some(Ok(view)) => panel.map.show(
                     ui,
                     &self.snapshot.status,
                     &self.persona,
                     &view.contacts,
                     &self.events,
                     page_scrolls,
+                    &|ui, rect, id| self.paint_persona_sigil(ui, rect, id, work_filter),
                 ),
                 Some(Err(error)) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);
@@ -673,14 +757,24 @@ impl App {
             }
         } else {
             if profile && ui.link("← All contacts").clicked() {
-                self.relationships.map.detail = false;
-                self.relationships.exchanges.clear();
-                return;
+                panel.map.detail = false;
+                panel.exchanges.clear();
+                back_to_map = true;
+                None
+            } else {
+                panel.show(
+                    ui,
+                    &self.snapshot.status,
+                    &self.events,
+                    page_scrolls,
+                    &|ui, rect, id| self.paint_persona_sigil(ui, rect, id, work_filter),
+                )
             }
-            let color = self.color(&self.persona);
-            self.relationships
-                .show(ui, &self.snapshot.status, color, page_scrolls)
         };
+        self.relationships = panel;
+        if back_to_map {
+            return;
+        }
         let reading = reader::show(
             &ctx,
             &self.snapshot.status,

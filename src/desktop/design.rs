@@ -23,27 +23,93 @@ pub fn caption(text: &str, color: Color32) -> RichText {
 
 pub fn brand(ui: &mut Ui) {
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, 7, CORAL);
-        for i in 0..3 {
-            let x = r.left() + 8.0 + i as f32 * 5.8;
-            let y = r.top() + 8.0 + (2 - i) as f32 * 2.2;
-            let points = vec![
-                egui::pos2(x, y + 11.0),
-                egui::pos2(x, y + 2.0),
-                egui::pos2(x + 3.8, y),
-                egui::pos2(x + 3.8, y + 9.0),
-            ];
-            ui.painter()
-                .add(egui::Shape::convex_polygon(points, INK, Stroke::NONE));
-        }
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new("Persona Studio")
-                .color(RAIL_TEXT)
-                .strong()
-                .size(19.0),
+        let (r, _) = ui.allocate_exact_size(egui::vec2(30.0_f32, 30.0_f32), egui::Sense::hover());
+        let painter = ui.painter();
+        let center = r.center();
+        let bezel_bg = Color32::from_rgb(31, 33, 37);
+        let amber = Color32::from_rgb(232, 178, 94);
+        painter.rect_filled(r, 7, bezel_bg);
+        painter.rect_stroke(
+            r,
+            7,
+            Stroke::new(1.0_f32, CORAL.gamma_multiply(0.55_f32)),
+            egui::StrokeKind::Inside,
         );
+        // Subtle top inner sheen
+        painter.line_segment(
+            [
+                egui::pos2(r.left() + 5.0_f32, r.top() + 1.0_f32),
+                egui::pos2(r.right() - 5.0_f32, r.top() + 1.0_f32),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 249, 238, 34)),
+        );
+        // Orbital astrolabe ring + growth arc
+        let orbit_r = 10.8_f32;
+        painter.circle_stroke(
+            center,
+            orbit_r,
+            Stroke::new(0.85_f32, CORAL.gamma_multiply(0.40_f32)),
+        );
+        paint_arc(
+            painter,
+            center,
+            orbit_r,
+            -2.15_f32,
+            -0.35_f32,
+            14,
+            Stroke::new(1.3_f32, amber),
+        );
+        // Faceted 8-point studio prism
+        let mut pts = [center; 8];
+        for (k, slot) in pts.iter_mut().enumerate() {
+            let a = (k as f32) * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
+            let rad = if k % 2 == 0 { 8.4_f32 } else { 4.2_f32 };
+            *slot = center + egui::vec2(a.cos() * rad, a.sin() * rad);
+        }
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, Color32::from_rgb(255, 238, 212));
+        for (k, &pt) in pts.iter().enumerate() {
+            let col = if k % 2 == 0 {
+                if k == 0 || k == 2 {
+                    Color32::from_rgb(252, 198, 152)
+                } else {
+                    CORAL
+                }
+            } else {
+                Color32::from_rgb(174, 94, 68)
+            };
+            mesh.colored_vertex(pt, col);
+        }
+        for k in 0u32..8 {
+            mesh.add_triangle(0, 1 + k, 1 + ((k + 1) % 8));
+        }
+        painter.add(mesh);
+        painter.add(egui::Shape::closed_line(
+            pts.to_vec(),
+            Stroke::new(0.85_f32, Color32::from_rgb(255, 224, 194)),
+        ));
+        // Luminous nucleus + orbital pearl
+        painter.circle_filled(center, 2.0_f32, Color32::from_rgb(255, 251, 244));
+        let pearl = center + egui::vec2((-0.35_f32).cos() * orbit_r, (-0.35_f32).sin() * orbit_r);
+        painter.circle_filled(pearl, 1.8_f32, amber);
+
+        ui.add_space(3.0_f32);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0_f32;
+            ui.label(
+                RichText::new("Persona Studio")
+                    .color(RAIL_TEXT)
+                    .strong()
+                    .size(16.5_f32),
+            );
+            ui.label(
+                RichText::new("LIVING ENSEMBLE")
+                    .monospace()
+                    .color(RAIL_MUTED.gamma_multiply(0.85_f32))
+                    .extra_letter_spacing(1.1_f32)
+                    .size(8.8_f32),
+            );
+        });
     });
 }
 
@@ -117,41 +183,47 @@ pub fn rail(
         .frame(
             egui::Frame::new()
                 .fill(RAIL)
-                .inner_margin(egui::Margin::symmetric(14, 22)),
+                .inner_margin(egui::Margin::symmetric(11, 14)),
         )
         .show_separator_line(false)
         .show(ctx, |ui| {
             apply_rail_visuals(ui.visuals_mut());
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 2.0_f32);
             brand(ui);
-            ui.add_space(16.0);
+            ui.add_space(10.0_f32);
             egui::TopBottomPanel::bottom(egui::Id::new((id, "footer")))
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE)
                 .show_inside(ui, |ui| {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0_f32);
                     ui.painter().hline(
                         ui.max_rect().x_range(),
                         ui.cursor().min.y,
-                        Stroke::new(1.0_f32, Color32::from_gray(68)),
+                        Stroke::new(1.0_f32, Color32::from_gray(58)),
                     );
-                    ui.add_space(14.0);
+                    ui.add_space(10.0_f32);
                     ui.horizontal(|ui| {
                         let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
                         ui.painter()
-                            .rect_filled(r, 7, Color32::from_rgb(54, 57, 50));
-                        theme::paint_icon(ui.painter(), r.shrink(7.0), Icon::People, RAIL_TEXT);
+                            .rect_filled(r, 7, Color32::from_rgb(48, 51, 56));
+                        ui.painter().rect_stroke(
+                            r,
+                            7,
+                            Stroke::new(0.8_f32, Color32::from_gray(74)),
+                            egui::StrokeKind::Inside,
+                        );
+                        theme::paint_icon(ui.painter(), r.shrink(6.5_f32), Icon::People, RAIL_TEXT);
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.spacing_mut().item_spacing.y = 0.0_f32;
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(footer).color(RAIL_TEXT).size(14.0),
+                                    RichText::new(footer).color(RAIL_TEXT).size(13.5_f32),
                                 )
                                 .truncate(),
                             )
                             .on_hover_text(footer);
-                            ui.label(RichText::new(foot_detail).color(RAIL_MUTED).size(11.0));
+                            ui.label(RichText::new(foot_detail).color(RAIL_MUTED).size(10.5_f32));
                         });
                     });
                 });
@@ -163,17 +235,17 @@ pub fn rail(
 }
 
 pub fn rail_group(ui: &mut Ui, name: &str) {
-    ui.add_space(14.0);
+    ui.add_space(10.0_f32);
     ui.horizontal(|ui| {
-        ui.add_space(7.0);
+        ui.add_space(7.0_f32);
         ui.label(caption(name, RAIL_MUTED));
     });
-    ui.add_space(5.0);
+    ui.add_space(3.0_f32);
 }
 
 pub fn rail_link(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
     let (r, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0_f32), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -187,9 +259,9 @@ pub fn rail_link(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::
             r,
             6,
             if selected {
-                Color32::from_rgb(60, 61, 54)
+                Color32::from_rgb(56, 58, 56)
             } else {
-                Color32::from_rgb(47, 49, 46)
+                Color32::from_rgb(42, 44, 46)
             },
         );
     }
@@ -200,30 +272,93 @@ pub fn rail_link(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> egui::
     if selected {
         ui.painter().rect_filled(
             Rect::from_center_size(
-                egui::pos2(r.left() + 1.5, r.center().y),
-                egui::vec2(3.0, 15.0),
+                egui::pos2(r.left() + 1.5_f32, r.center().y),
+                egui::vec2(3.0_f32, 14.0_f32),
             ),
             2,
             CORAL,
         );
     }
-    let center = egui::pos2(r.left() + 19.0, r.center().y);
+    let center = egui::pos2(r.left() + 18.0_f32, r.center().y);
     theme::paint_icon(
         ui.painter(),
-        Rect::from_center_size(center, egui::vec2(16.0, 16.0)),
+        Rect::from_center_size(center, egui::vec2(15.0_f32, 15.0_f32)),
         icon,
         if selected { CORAL } else { RAIL_MUTED },
     );
-    ui.painter().text(
-        egui::pos2(r.left() + 36.0, center.y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        if selected {
+
+    let (title_text, badge_text) = match label.split_once("  ·  ") {
+        Some((left, right)) if !right.trim().is_empty() => (left.trim(), Some(right.trim())),
+        _ => (label, None),
+    };
+
+    let mut right_reserve = 6.0_f32;
+    if let Some(count_str) = badge_text {
+        let is_urgent = title_text.eq_ignore_ascii_case("Needs you");
+        let badge_fg = if is_urgent {
+            Color32::from_rgb(255, 186, 152)
+        } else if selected {
             RAIL_TEXT
         } else {
-            Color32::from_rgb(213, 212, 204)
-        },
+            Color32::from_rgb(206, 206, 200)
+        };
+        let badge_bg = if is_urgent {
+            CORAL.gamma_multiply(0.18_f32)
+        } else {
+            Color32::from_rgb(36, 38, 42)
+        };
+        let badge_stroke = if is_urgent {
+            CORAL.gamma_multiply(0.55_f32)
+        } else {
+            Color32::from_gray(68)
+        };
+        let galley = ui.painter().layout_no_wrap(
+            count_str.to_owned(),
+            FontId::monospace(10.5_f32),
+            badge_fg,
+        );
+        let pill_w = (galley.size().x + 11.0_f32).max(20.0_f32);
+        let pill_h = 18.0_f32;
+        let pill_rect = Rect::from_min_size(
+            egui::pos2(r.right() - pill_w - 6.0_f32, r.center().y - pill_h * 0.5_f32),
+            egui::vec2(pill_w, pill_h),
+        );
+        ui.painter().rect_filled(pill_rect, 9, badge_bg);
+        ui.painter().rect_stroke(
+            pill_rect,
+            9,
+            Stroke::new(0.8_f32, badge_stroke),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.center().x - galley.size().x * 0.5_f32,
+                pill_rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            badge_fg,
+        );
+        right_reserve = pill_w + 12.0_f32;
+    }
+
+    let text_color = if selected {
+        RAIL_TEXT
+    } else {
+        Color32::from_rgb(214, 213, 206)
+    };
+    let max_text_w = (r.width() - 34.0_f32 - right_reserve).max(20.0_f32);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title_text.to_owned(),
+        FontId::proportional(13.5_f32),
+        text_color,
+    );
+    job.wrap.max_width = max_text_w;
+    job.wrap.max_rows = 1;
+    let label_galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        egui::pos2(r.left() + 34.0_f32, center.y - label_galley.size().y * 0.5_f32),
+        label_galley,
+        text_color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -241,6 +376,7 @@ pub fn breadcrumb(ui: &mut Ui, parent: &str, page: &str) {
 
 /// The picture sits behind real, keyboard-accessible widgets. Measure the content
 /// first so long workspace names and translated labels can grow the cover.
+#[allow(dead_code)]
 pub fn cover(ui: &mut Ui, label: &str, title: &str, detail: &str, actions: impl FnOnce(&mut Ui)) {
     let width = ui.available_width();
     let dark = ui.visuals().dark_mode;
@@ -466,8 +602,8 @@ pub const CANONICAL_AXES: [&str; 12] = [
 ];
 
 /// Generative optical-astrolabe specification for a persona sigil.
-/// When `inclinations` is `None`, the sigil degrades gracefully to a deterministic
-/// 5-6 star seed constellation with an `Instrument Serif` initial at `>= 26px`.
+/// When `inclinations` is `None`, the sigil renders a deterministic
+/// faceted geometric seed crystal (no monogram letters).
 #[derive(Clone, Copy, Debug)]
 pub struct PersonaSigilSpec {
     pub inclinations: Option<[f32; 12]>,
@@ -660,7 +796,7 @@ fn crystal_star_points(
 /// 2. 25-vertex studio-lit refractive character crystal (or deterministic seed constellation)
 /// 3. Orbital epoch astrolabe bezel with swept growth arcs & constellation pearls
 /// 4. Calm breathing activity halo when the persona has a live worker or active call
-pub fn persona_sigil(ui: &Ui, rect: Rect, label: &str, color: Color32, spec: &PersonaSigilSpec) {
+pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &PersonaSigilSpec) {
     let size = rect.width().min(rect.height());
     if !(size.is_finite() && size > 1.0_f32) {
         return;
@@ -1191,118 +1327,156 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, label: &str, color: Color32, spec: &Pe
             }
         }
     } else {
-        // Layer 4: Fallback deterministic 5-6 star Seed Constellation.
+        // Layer 4: Pure deterministic faceted geometric Seed Crystal (zero monogram letters).
         let mut rng = spec.seed | 1;
-        let star_count = 5 + ((spec.seed as usize) % 2);
-        let const_r = well_r * if size >= 22.0_f32 { 0.80_f32 } else { 0.86_f32 };
+        let lobes = 6 + ((spec.seed as usize) % 3); // 6, 7, or 8 crystal apices
+        let crystal_r = well_r
+            * match lod {
+                SigilLod::Micro => 0.86_f32,
+                SigilLod::Compact => 0.79_f32,
+                SigilLod::Standard => 0.77_f32,
+                SigilLod::Portrait => 0.76_f32,
+            };
         let base_rot = next_prng(&mut rng) * std::f32::consts::TAU;
-        let sector = std::f32::consts::TAU / (star_count as f32);
-        let mut stars = Vec::with_capacity(star_count);
-        for i in 0..star_count {
-            let jitter = (next_prng(&mut rng) - 0.5_f32) * sector * 0.42_f32;
-            let a = base_rot + (i as f32) * sector + jitter;
-            let r = const_r * (0.48_f32 + 0.36_f32 * next_prng(&mut rng));
-            stars.push(center + egui::vec2(a.cos() * r, a.sin() * r));
+        let sector = std::f32::consts::TAU / (lobes as f32);
+        let half_sector = sector * 0.5_f32;
+        let mut apex_radii = Vec::with_capacity(lobes);
+        let mut pts = Vec::with_capacity(lobes * 2);
+        for i in 0..lobes {
+            let r_a = crystal_r * (0.56_f32 + 0.44_f32 * next_prng(&mut rng));
+            apex_radii.push(r_a);
+            let a = base_rot + (i as f32) * sector;
+            pts.push(center + egui::vec2(a.cos() * r_a, a.sin() * r_a));
+            pts.push(center); // valley placeholder filled after all apices are sampled
+        }
+        let valley_ratio = 0.52_f32 + 0.14_f32 * next_prng(&mut rng);
+        for i in 0..lobes {
+            let avg = 0.5_f32 * (apex_radii[i] + apex_radii[(i + 1) % lobes]);
+            let r_v = (avg * valley_ratio).max(crystal_r * 0.24_f32);
+            let a_v = base_rot + (i as f32) * sector + half_sector;
+            pts[i * 2 + 1] = center + egui::vec2(a_v.cos() * r_v, a_v.sin() * r_v);
         }
 
-        // Translucent studio-lit faceted constellation hull.
+        // Studio-lit faceted crystal mesh matching Layer 2 refractive grammar.
         let shadow = if dark {
-            p.plinth.lerp_to_gamma(color, 0.40_f32)
+            p.plinth.lerp_to_gamma(color, 0.44_f32)
         } else {
-            ink.lerp_to_gamma(Color32::from_rgb(36, 36, 38), 0.16_f32)
+            ink.lerp_to_gamma(Color32::from_rgb(30, 30, 32), 0.22_f32)
+        };
+        let mid = if dark {
+            color
+        } else {
+            ink.lerp_to_gamma(color, 0.42_f32)
         };
         let highlight = if dark {
-            color.lerp_to_gamma(Color32::from_rgb(255, 250, 240), 0.58_f32)
+            color.lerp_to_gamma(Color32::from_rgb(255, 250, 240), 0.66_f32)
         } else {
-            color.lerp_to_gamma(Color32::from_rgb(255, 252, 246), 0.46_f32)
+            color.lerp_to_gamma(Color32::from_rgb(255, 252, 246), 0.52_f32)
+        };
+        let core_fill = if dark {
+            color.lerp_to_gamma(Color32::from_rgb(252, 249, 242), 0.46_f32)
+        } else {
+            color.lerp_to_gamma(Color32::from_rgb(255, 253, 248), 0.34_f32)
         };
         let mut hull = egui::Mesh::default();
-        hull.colored_vertex(
-            center,
-            color.gamma_multiply(if dark { 0.34_f32 } else { 0.28_f32 }),
-        );
-        for &pt in &stars {
+        hull.colored_vertex(center, core_fill.gamma_multiply(0.90_f32));
+        for (j, &pt) in pts.iter().enumerate() {
             let delta = pt - center;
             let len = delta.length().max(0.001_f32);
-            let ndotl = ((delta.x / len) * light_x + (delta.y / len) * light_y).clamp(-1.0_f32, 1.0_f32);
+            let ndotl =
+                ((delta.x / len) * light_x + (delta.y / len) * light_y).clamp(-1.0_f32, 1.0_f32);
             let lit = ndotl * 0.5_f32 + 0.5_f32;
+            let is_apex = j % 2 == 0;
+            let shade = if is_apex {
+                (lit * 0.80_f32 + 0.20_f32).clamp(0.0_f32, 1.0_f32)
+            } else {
+                (lit * 0.54_f32).clamp(0.0_f32, 1.0_f32)
+            };
             let col = crystal_facet_color(
                 shadow,
-                if dark { color } else { ink },
+                mid,
                 highlight,
-                lit,
-                if dark { 0.48_f32 } else { 0.36_f32 },
+                shade,
+                if is_apex { 0.88_f32 } else { 0.72_f32 },
             );
             hull.colored_vertex(pt, col);
         }
-        let n_u32 = star_count as u32;
+        let n_u32 = pts.len() as u32;
         for j in 0..n_u32 {
             hull.add_triangle(0, 1 + j, 1 + ((j + 1) % n_u32));
         }
         painter.add(hull);
 
-        // Refractive outer polygon + internal star-chart chords.
-        painter.add(egui::Shape::closed_line(
-            stars.clone(),
-            Stroke::new(
-                (size / 48.0_f32).clamp(0.75_f32, 1.25_f32),
-                ink.gamma_multiply(if dark { 0.62_f32 } else { 0.55_f32 }),
-            ),
-        ));
-        let chord_stroke = Stroke::new(
-            0.75_f32,
-            ink.gamma_multiply(if dark { 0.30_f32 } else { 0.26_f32 }),
-        );
-        for i in 0..star_count.min(3) {
-            painter.line_segment([stars[i], stars[(i + 2) % star_count]], chord_stroke);
-        }
+        // Refractive crystal perimeter + internal star ridges.
+        let rim_w = (size / 46.0_f32).clamp(0.75_f32, 1.35_f32);
+        let rim_col = if dark {
+            color.lerp_to_gamma(Color32::from_rgb(255, 251, 242), 0.34_f32)
+        } else {
+            ink.gamma_multiply(0.88_f32)
+        };
+        painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(rim_w, rim_col)));
 
-        // Luminous star dots.
-        let dot_r = (size * 0.036_f32).clamp(1.0_f32, 2.3_f32);
-        for (i, &pt) in stars.iter().enumerate() {
-            if i == 0 && size >= 24.0_f32 {
-                painter.circle_filled(pt, dot_r * 1.9_f32, color.gamma_multiply(0.24_f32));
-            }
-            painter.circle_filled(
-                pt,
-                if i == 0 { dot_r * 1.15_f32 } else { dot_r * 0.85_f32 },
+        if size >= 24.0_f32 {
+            let ridge_stroke = Stroke::new(
+                0.7_f32,
                 if dark {
-                    color.lerp_to_gamma(Color32::from_rgb(255, 251, 242), if i == 0 { 0.68_f32 } else { 0.38_f32 })
+                    Color32::from_rgba_unmultiplied(255, 250, 240, 44)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 120)
+                },
+            );
+            for i in 0..lobes {
+                painter.line_segment([center, pts[i * 2]], ridge_stroke);
+            }
+            // Inner rotated geometric astrolabe ring & diamond core
+            let inner_r = crystal_r * 0.32_f32;
+            painter.circle_stroke(
+                center,
+                inner_r,
+                Stroke::new(
+                    0.7_f32,
+                    ink.gamma_multiply(if dark { 0.36_f32 } else { 0.32_f32 }),
+                ),
+            );
+            // Dominant crystal tip sparkle
+            let best_i = apex_radii
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let tip = pts[best_i * 2];
+            let dot_r = (size * 0.030_f32).clamp(1.0_f32, 2.0_f32);
+            painter.circle_filled(tip, dot_r * 1.9_f32, color.gamma_multiply(0.24_f32));
+            painter.circle_filled(
+                tip,
+                dot_r,
+                if dark {
+                    Color32::from_rgb(255, 252, 245)
                 } else {
                     ink
                 },
             );
         }
 
-        // Centered `Instrument Serif` uppercase initial over a soft recessed disc at `>= 26px`.
-        if size >= 26.0_f32 {
-            let initial = label
-                .trim()
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .or_else(|| label.trim().chars().next())
-                .map(|c| c.to_uppercase().to_string());
-            if let Some(ch) = initial {
-                let disc_r = size * 0.23_f32;
-                painter.circle_filled(center, disc_r, plinth.gamma_multiply(0.86_f32));
-                painter.circle_stroke(
-                    center,
-                    disc_r,
-                    Stroke::new(0.75_f32, ink.gamma_multiply(if dark { 0.32_f32 } else { 0.28_f32 })),
-                );
-                let font_size = (size * 0.42_f32).clamp(11.0_f32, 34.0_f32);
-                painter.text(
-                    center + egui::vec2(0.0_f32, size * 0.015_f32),
-                    egui::Align2::CENTER_CENTER,
-                    ch,
-                    FontId::new(font_size, FontFamily::Name("Studio display".into())),
-                    if dark {
-                        Color32::from_rgb(246, 242, 234)
-                    } else {
-                        p.text
-                    },
-                );
-            }
+        // Luminous geometric seed nucleus (never a monogram letter).
+        let nuc_r = (crystal_r * 0.16_f32).clamp(1.4_f32, 4.6_f32);
+        let nuc_col = if dark {
+            color.lerp_to_gamma(Color32::from_rgb(255, 251, 242), 0.72_f32)
+        } else {
+            ink.lerp_to_gamma(Color32::from_rgb(255, 253, 248), 0.45_f32)
+        };
+        painter.circle_filled(center, nuc_r, nuc_col);
+        if size >= 32.0_f32 {
+            painter.circle_filled(
+                center + egui::vec2(nuc_r * 0.28_f32, -nuc_r * 0.28_f32),
+                (nuc_r * 0.34_f32).max(0.65_f32),
+                if dark {
+                    Color32::from_rgb(255, 253, 248)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215)
+                },
+            );
         }
     }
 
@@ -1375,41 +1549,33 @@ pub fn specimen_card_chrome(
     }
 }
 
+#[allow(dead_code)]
 pub fn workspace_heading(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
     let p = theme::palette(ui);
-    let wide = ui.available_width() >= 700.0;
-    let title = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
+    let wide = ui.available_width() >= 700.0_f32;
+    let title_block = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 1.0_f32;
         ui.label(caption("Workspace", p.accent));
-        ui.add(egui::Label::new(display(title, if wide { 38.0 } else { 32.0 })).wrap());
-    };
-    let picture = if ui.visuals().dark_mode {
-        egui::Image::new(egui::include_image!("art/studio-glass-graphite.jpg"))
-    } else {
-        egui::Image::new(egui::include_image!("art/studio-glass.jpg"))
+        ui.add(egui::Label::new(display(title, if wide { 32.0_f32 } else { 26.0_f32 })).wrap());
     };
     let width = ui.available_width();
     if wide {
         ui.horizontal(|ui| {
-            let uv = Rect::from_min_max(egui::pos2(0.54, 0.0), egui::pos2(0.99, 1.0));
-            ui.add(
-                picture
-                    .uv(uv)
-                    .maintain_aspect_ratio(false)
-                    .fit_to_exact_size(egui::vec2(82.0, 56.0))
-                    .corner_radius(8),
-            );
-            ui.add_space(6.0);
+            let (emblem_rect, _) =
+                ui.allocate_exact_size(egui::vec2(46.0_f32, 46.0_f32), egui::Sense::hover());
+            let spec = PersonaSigilSpec::seeded(title);
+            persona_sigil(ui, emblem_rect, title, theme::ACCENT, &spec);
+            ui.add_space(6.0_f32);
             ui.vertical(|ui| {
-                ui.set_width((width - 390.0).max(140.0));
-                title(ui);
+                ui.set_width((width - 360.0_f32).max(140.0_f32));
+                title_block(ui);
             });
             action_at_right(ui, |ui| {
                 ui.horizontal_wrapped(actions);
             });
         });
     } else {
-        title(ui);
+        title_block(ui);
         ui.horizontal_wrapped(actions);
     }
 }

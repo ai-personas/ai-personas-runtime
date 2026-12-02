@@ -110,10 +110,345 @@ fn mono_format_pill(ui: &mut Ui, text: &str, color: Color32) {
 }
 
 impl App {
-    pub(super) fn profile_overview(&mut self, ui: &mut Ui, person: &Value) {
+    pub(super) fn profile_telemetry_ribbon(&mut self, ui: &mut Ui, person: &Value) {
+        let id = s(person, "id");
+        let hue = self.color(id);
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let projects = self.observed_projects(id);
+        let records = self.records("participation");
+        let participations: Vec<&Value> = self
+            .home_index
+            .participations
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|i| &records[*i]["body"])
+            .collect();
+        let other_count = participations
+            .iter()
+            .filter(|part| !projects.contains_key(s(part, "work")))
+            .count();
+        let open_activities = participations
+            .iter()
+            .filter(|part| {
+                part["departure"].is_null()
+                    && part["declined"] != true
+                    && part["closed_by_activity"].is_null()
+                    && self
+                        .home_index
+                        .activity(s(part, "work"))
+                        .is_some_and(|a| a.phase == "open")
+            })
+            .count();
+        let live_activities = projects.len();
+        let total_activities = live_activities + other_count;
+        let owned_deliveries = self.delivered_packages(|body| body["owner"] == id);
+
+        let active_library_files = self
+            .snapshot
+            .assets
+            .iter()
+            .filter(|a| {
+                a["current"] != false
+                    && a["body"]["retired"] != true
+                    && a["body"]["owner"] == id
+            })
+            .count();
+        let (files_val, files_sub, files_hover) = match self.profile_files.total() {
+            Some(verified) => (
+                number(verified as u64),
+                if active_library_files > 0 {
+                    format!("{} current", number(active_library_files as u64))
+                } else if verified > 0 {
+                    "verified".to_owned()
+                } else {
+                    "none yet".to_owned()
+                },
+                format!(
+                    "{} ({} current in library)\nClick to open Authored files",
+                    counted(
+                        verified as u64,
+                        "verified file contribution",
+                        "verified file contributions"
+                    ),
+                    number(active_library_files as u64),
+                ),
+            ),
+            None => (
+                number(active_library_files as u64),
+                if active_library_files > 0 {
+                    "in library".to_owned()
+                } else {
+                    "checking…".to_owned()
+                },
+                format!(
+                    "{} owned by this persona\nClick to open Authored files",
+                    counted(
+                        active_library_files as u64,
+                        "current library file",
+                        "current library files"
+                    ),
+                ),
+            ),
+        };
+
+        let package_count = owned_deliveries.len();
+        let mut checked_packages = 0usize;
+        let mut passed_packages = 0usize;
+        let mut issue_packages = 0usize;
+        for d in &owned_deliveries {
+            let tally = self.receiving_check_tally(&inbox::handle(d), None);
+            if tally.total > 0 {
+                checked_packages += 1;
+                if tally.all_passed() {
+                    passed_packages += 1;
+                } else if tally.issues > 0 {
+                    issue_packages += 1;
+                }
+            }
+        }
+        let package_files: usize = owned_deliveries
+            .iter()
+            .map(|d| d["body"]["artifacts"].as_array().map_or(0, Vec::len))
+            .sum();
+        let (packages_sub, packages_tint) = if issue_packages > 0 {
+            (
+                counted(issue_packages as u64, "check issue", "check issues"),
+                theme::ACCENT,
+            )
+        } else if passed_packages > 0 && passed_packages == checked_packages {
+            (format!("{passed_packages} passed"), TEAL)
+        } else if checked_packages > 0 {
+            (format!("{checked_packages} checked"), theme::BLUE)
+        } else if package_count > 0 {
+            (counted(package_files as u64, "file", "files"), p.muted)
+        } else {
+            ("none yet".to_owned(), p.muted)
+        };
+        let check_summary = if checked_packages > 0 {
+            let mut bits = vec![format!(
+                "{} with receiving checks",
+                number(checked_packages as u64)
+            )];
+            if passed_packages > 0 {
+                bits.push(format!("{passed_packages} all passed"));
+            }
+            if issue_packages > 0 {
+                bits.push(format!("{issue_packages} with issues"));
+            }
+            format!(", {}", bits.join(", "))
+        } else {
+            String::new()
+        };
+        let packages_hover = format!(
+            "{} issued ({}{check_summary})\nClick to open Delivered packages",
+            counted(package_count as u64, "package", "packages"),
+            counted(package_files as u64, "packaged file", "packaged files"),
+        );
+
+        let activities_val = format!("{live_activities}/{total_activities}");
+        let activities_sub = if live_activities > 0 {
+            if open_activities > 0 {
+                format!("live · {open_activities} open")
+            } else {
+                "live now".to_owned()
+            }
+        } else if open_activities > 0 {
+            format!("{open_activities} open")
+        } else if total_activities > 0 {
+            "settled".to_owned()
+        } else {
+            "none".to_owned()
+        };
+        let activities_hover = format!(
+            "{live_activities} live observed · {open_activities} open · {}",
+            counted(
+                total_activities as u64,
+                "total activity",
+                "total activities"
+            )
+        );
+        let activities_tint = if live_activities > 0 {
+            TEAL
+        } else if open_activities > 0 {
+            hue
+        } else {
+            p.muted
+        };
+
+        let all_questions = self
+            .records("development")
+            .iter()
+            .filter(|q| s(&q["body"], "owner") == id);
+        let total_questions = all_questions.clone().count();
+        let open_questions = all_questions
+            .filter(|q| {
+                !matches!(
+                    s(&q["body"]["interpretation"], "disposition"),
+                    "closed" | "rejected"
+                )
+            })
+            .count();
+        let trials_count = self
+            .character_decisions
+            .iter()
+            .filter(|d| d["actor"] == id && d["maintenance"]["kind"] == "trial")
+            .count();
+        let decisions_count = self
+            .character_decisions
+            .iter()
+            .filter(|d| d["actor"] == id)
+            .count();
+        let dev_val = format!("{open_questions}Q · {trials_count}T");
+        let dev_sub = if decisions_count > 0 {
+            counted(decisions_count as u64, "decision", "decisions")
+        } else {
+            "development".to_owned()
+        };
+        let dev_hover = format!(
+            "{open_questions} open of {} · {} · {}\nClick to open Character Lab",
+            counted(
+                total_questions as u64,
+                "development question",
+                "development questions"
+            ),
+            counted(trials_count as u64, "character trial", "character trials"),
+            counted(
+                decisions_count as u64,
+                "accepted decision",
+                "accepted decisions"
+            ),
+        );
+
+        let chips: [(&str, String, String, String, Color32, Option<Action>); 4] = [
+            (
+                "Authored files",
+                files_val,
+                files_sub,
+                files_hover,
+                theme::BLUE,
+                Some(Action::ProfileTab(ProfileView::Files)),
+            ),
+            (
+                "Deliveries",
+                number(package_count as u64),
+                packages_sub,
+                packages_hover,
+                packages_tint,
+                Some(Action::ProfileTab(ProfileView::Packages)),
+            ),
+            (
+                "Activities",
+                activities_val,
+                activities_sub,
+                activities_hover,
+                activities_tint,
+                None,
+            ),
+            (
+                "Questions & trials",
+                dev_val,
+                dev_sub,
+                dev_hover,
+                PURPLE,
+                Some(Action::CharacterLab),
+            ),
+        ];
+
+        let mut action: Option<Action> = None;
+        egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border.gamma_multiply(0.75_f32)))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                    for (label, val, sub, hover_txt, tint, target) in &chips {
+                        let ink = p.ink(*tint);
+                        let resp = egui::Frame::new()
+                            .fill(p.panel.lerp_to_gamma(
+                                ink,
+                                if dark { 0.08_f32 } else { 0.045_f32 },
+                            ))
+                            .stroke(Stroke::new(0.85_f32, ink.gamma_multiply(0.32_f32)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*label).size(11.5_f32).color(p.muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(val.as_str())
+                                                .monospace()
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(ink),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("· {sub}"))
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                });
+                            })
+                            .response;
+                        let sense = if target.is_some() {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        };
+                        let mut hit = ui.interact(
+                            resp.rect,
+                            ui.id().with(("profile-ribbon-chip", *label)),
+                            sense,
+                        );
+                        if target.is_some() {
+                            if hit.hovered() {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    6.0_f32,
+                                    Stroke::new(1.1_f32, ink),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        let clicked = hit.clicked();
+                        hit.on_hover_text(hover_txt.as_str());
+                        if clicked {
+                            if let Some(t) = target {
+                                action = Some(t.clone());
+                            }
+                        }
+                    }
+                });
+            });
+
+        if let Some(target) = action {
+            self.apply_profile_work_action(ui.ctx(), id, target);
+        }
+    }
+
+    pub(super) fn profile_work_and_deliveries(&mut self, ui: &mut Ui, person: &Value) {
         let id = s(person, "id");
         let person_name = self.label(id).to_owned();
-        let hue = self.color(id);
         let p = theme::palette(ui);
         let projects = self.observed_projects(id);
         let records = self.records("participation");
@@ -130,42 +465,12 @@ impl App {
             .copied()
             .filter(|part| !projects.contains_key(s(part, "work")))
             .collect();
-        let open_activities = participations
-            .iter()
-            .filter(|part| {
-                part["departure"].is_null()
-                    && part["declined"] != true
-                    && part["closed_by_activity"].is_null()
-                    && self
-                        .home_index
-                        .activity(s(part, "work"))
-                        .is_some_and(|a| a.phase == "open")
-            })
-            .count();
         let mut projects: Vec<_> = projects.into_iter().collect();
         projects.sort_by_key(|(work, _)| !self.runner_observation.has_worker(work, id));
         let owned_deliveries = self.delivered_packages(|body| body["owner"] == id);
         let mut action: Option<Action> = None;
         let now = ai_personas::neural::now();
 
-        self.profile_telemetry_strip(
-            ui,
-            id,
-            hue,
-            projects.len(),
-            projects.len() + other.len(),
-            open_activities,
-            &owned_deliveries,
-            &mut action,
-        );
-        ui.add_space(10.0_f32);
-
-        let current_detail = if projects.is_empty() {
-            String::new()
-        } else {
-            projects.len().to_string()
-        };
-        section(ui, "Current work", &current_detail);
         if projects.is_empty() {
             let message = if matches!(
                 self.runner_observation,
@@ -175,9 +480,22 @@ impl App {
             } else if other.is_empty() {
                 "No activity invitations yet."
             } else {
-                "No live work observed."
+                "No live runner work observed right now."
             };
-            ui.weak(message);
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(design::caption("Live work", p.muted));
+                        ui.label(RichText::new(message).small().color(p.muted));
+                    });
+                });
+        } else {
+            section(ui, "Current work", &projects.len().to_string());
         }
         for (work, observations) in &projects {
             let live_worker = self.runner_observation.has_worker(work, id);
@@ -226,10 +544,10 @@ impl App {
                     ))
                     .corner_radius(8)
                     .inner_margin(egui::Margin {
-                        left: 16,
-                        right: 12,
-                        top: 12,
-                        bottom: 12,
+                        left: 15,
+                        right: 11,
+                        top: 9,
+                        bottom: 9,
                     })
                     .show(ui, |ui| {
                         let w = ui.available_width();
@@ -270,7 +588,7 @@ impl App {
                                 }
                             }
                         });
-                        ui.add_space(5.0_f32);
+                        ui.add_space(4.0_f32);
                         if let Some(reference) =
                             self.work_observations(ui, id, work, observations, now)
                         {
@@ -291,12 +609,12 @@ impl App {
         }
 
         if !owned_deliveries.is_empty() {
-            ui.add_space(10.0_f32);
+            ui.add_space(7.0_f32);
             self.profile_latest_deliveries(ui, &person_name, &owned_deliveries, &mut action);
         }
 
         if !other.is_empty() {
-            ui.add_space(10.0_f32);
+            ui.add_space(8.0_f32);
             let title = if projects.is_empty() {
                 "Activities"
             } else {
@@ -323,17 +641,17 @@ impl App {
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(8)
                         .inner_margin(egui::Margin {
-                            left: 16,
-                            right: 12,
-                            top: 11,
-                            bottom: 11,
+                            left: 15,
+                            right: 11,
+                            top: 8,
+                            bottom: 8,
                         })
                         .show(ui, |ui| {
                             let w = ui.available_width();
                             ui.set_width(w);
                             ui.set_max_width(w);
                             self.profile_activity_header(ui, work, id, &mut action);
-                            ui.add_space(4.0_f32);
+                            ui.add_space(3.0_f32);
                             ui.horizontal_wrapped(|ui| {
                                 status_pill(
                                     ui,
@@ -360,10 +678,10 @@ impl App {
                                 .or(part["continuation"]["purpose"].as_str())
                                 .filter(|s| !s.is_empty())
                             {
-                                ui.add_space(3.0_f32);
+                                ui.add_space(2.0_f32);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(excerpt(reason, 225))
+                                        RichText::new(excerpt(reason, 180))
                                             .size(theme::SMALL_TEXT)
                                             .color(p.muted),
                                     )
@@ -381,10 +699,10 @@ impl App {
                         );
                         ui.painter().rect_filled(bar, 2, stripe_color);
                     }
-                    ui.add_space(6.0_f32);
+                    ui.add_space(5.0_f32);
                 });
             };
-            let shown = other.len().min(6);
+            let shown = other.len().min(5);
             for part in &other[..shown] {
                 participation(ui, part);
             }
@@ -402,392 +720,31 @@ impl App {
             }
         }
         if let Some(target) = action {
-            match target {
-                Action::Timeline(work) => {
-                    self.open_home_activity(&work);
-                    self.live_board.show_person_timeline(&work, id);
-                }
-                Action::Message(work) => self.open_home_message(&work, id),
-                Action::EarlierWork(work) => self.open_sources(ui.ctx(), &work, Some(id)),
-                Action::Resource(work, reference) => {
-                    self.open_home_activity(&work);
-                    self.open_resource(ui.ctx(), reference);
-                }
-                Action::OpenDelivery(reference, work) => {
-                    self.open_home_delivery(&reference, &work);
-                }
-                Action::ProfileTab(view) => {
-                    self.profile_view = view;
-                }
-                Action::CharacterLab => {
-                    self.layout.editor = Editor::Character;
-                }
-            }
+            self.apply_profile_work_action(ui.ctx(), id, target);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn profile_telemetry_strip(
-        &self,
-        ui: &mut Ui,
-        id: &str,
-        hue: Color32,
-        live_activities: usize,
-        total_activities: usize,
-        open_activities: usize,
-        owned_deliveries: &[Value],
-        action: &mut Option<Action>,
-    ) {
-        let p = theme::palette(ui);
-
-        let active_library_files = self
-            .snapshot
-            .assets
-            .iter()
-            .filter(|a| {
-                a["current"] != false
-                    && a["body"]["retired"] != true
-                    && a["body"]["owner"] == id
-            })
-            .count();
-        let (files_big, files_sub, files_hover) = match self.profile_files.total() {
-            Some(verified) => (
-                number(verified as u64),
-                if active_library_files > 0 {
-                    format!("{} current in library", number(active_library_files as u64))
-                } else if verified == 1 {
-                    "Verified contribution".to_owned()
-                } else if verified > 0 {
-                    "Verified contributions".to_owned()
-                } else {
-                    "No authored files yet".to_owned()
-                },
-                format!(
-                    "{} ({} current in library)\nClick to open Authored files",
-                    counted(
-                        verified as u64,
-                        "verified file contribution",
-                        "verified file contributions"
-                    ),
-                    number(active_library_files as u64),
-                ),
-            ),
-            None => (
-                number(active_library_files as u64),
-                if active_library_files > 0 {
-                    "Current in library".to_owned()
-                } else {
-                    "Checking catalogue…".to_owned()
-                },
-                format!(
-                    "{} owned by this persona\nClick to open Authored files",
-                    counted(
-                        active_library_files as u64,
-                        "current library file",
-                        "current library files"
-                    ),
-                ),
-            ),
-        };
-
-        let package_count = owned_deliveries.len();
-        let mut checked_packages = 0usize;
-        let mut passed_packages = 0usize;
-        let mut issue_packages = 0usize;
-        for d in owned_deliveries {
-            let tally = self.receiving_check_tally(&inbox::handle(d), None);
-            if tally.total > 0 {
-                checked_packages += 1;
-                if tally.all_passed() {
-                    passed_packages += 1;
-                } else if tally.issues > 0 {
-                    issue_packages += 1;
-                }
+    fn apply_profile_work_action(&mut self, ctx: &egui::Context, id: &str, target: Action) {
+        match target {
+            Action::Timeline(work) => {
+                self.open_home_activity(&work);
+                self.live_board.show_person_timeline(&work, id);
             }
-        }
-        let package_files: usize = owned_deliveries
-            .iter()
-            .map(|d| d["body"]["artifacts"].as_array().map_or(0, Vec::len))
-            .sum();
-        let packages_sub = if issue_packages > 0 {
-            format!(
-                "{} · {}",
-                counted(issue_packages as u64, "check issue", "check issues"),
-                counted(package_files as u64, "file", "files")
-            )
-        } else if passed_packages > 0 && passed_packages == checked_packages {
-            format!(
-                "{passed_packages} passed · {}",
-                counted(package_files as u64, "file", "files")
-            )
-        } else if checked_packages > 0 {
-            format!(
-                "{checked_packages} checked · {}",
-                counted(package_files as u64, "file", "files")
-            )
-        } else if package_count > 0 {
-            format!("{} packaged", counted(package_files as u64, "file", "files"))
-        } else {
-            "No packages issued yet".to_owned()
-        };
-        let check_summary = if checked_packages > 0 {
-            let mut bits = vec![format!(
-                "{} with receiving checks",
-                number(checked_packages as u64)
-            )];
-            if passed_packages > 0 {
-                bits.push(format!("{passed_packages} all passed"));
+            Action::Message(work) => self.open_home_message(&work, id),
+            Action::EarlierWork(work) => self.open_sources(ctx, &work, Some(id)),
+            Action::Resource(work, reference) => {
+                self.open_home_activity(&work);
+                self.open_resource(ctx, reference);
             }
-            if issue_packages > 0 {
-                bits.push(format!("{issue_packages} with issues"));
+            Action::OpenDelivery(reference, work) => {
+                self.open_home_delivery(&reference, &work);
             }
-            format!(", {}", bits.join(", "))
-        } else {
-            String::new()
-        };
-        let packages_hover = format!(
-            "{} issued ({}{check_summary})\nClick to open Delivered packages",
-            counted(package_count as u64, "package", "packages"),
-            counted(package_files as u64, "packaged file", "packaged files"),
-        );
-
-        let activities_big = format!("{live_activities} / {total_activities}");
-        let activities_sub = if live_activities > 0 {
-            if open_activities > 0 {
-                format!("live now · {open_activities} open")
-            } else {
-                "live now".to_owned()
+            Action::ProfileTab(view) => {
+                self.profile_view = view;
             }
-        } else if open_activities > 0 {
-            format!("{open_activities} open · idle")
-        } else if total_activities > 0 {
-            "All activities settled".to_owned()
-        } else {
-            "No invitations yet".to_owned()
-        };
-        let activities_hover = format!(
-            "{live_activities} live observed · {open_activities} open · {}",
-            counted(
-                total_activities as u64,
-                "total activity",
-                "total activities"
-            )
-        );
-        let activities_tint = if live_activities > 0 {
-            TEAL
-        } else if open_activities > 0 {
-            hue
-        } else {
-            p.muted
-        };
-
-        let all_questions = self
-            .records("development")
-            .iter()
-            .filter(|q| s(&q["body"], "owner") == id);
-        let total_questions = all_questions.clone().count();
-        let open_questions = all_questions
-            .filter(|q| {
-                !matches!(
-                    s(&q["body"]["interpretation"], "disposition"),
-                    "closed" | "rejected"
-                )
-            })
-            .count();
-        let trials_count = self
-            .character_decisions
-            .iter()
-            .filter(|d| d["actor"] == id && d["maintenance"]["kind"] == "trial")
-            .count();
-        let decisions_count = self
-            .character_decisions
-            .iter()
-            .filter(|d| d["actor"] == id)
-            .count();
-        let dev_big = format!("{open_questions}Q · {trials_count}T");
-        let dev_sub = if total_questions > open_questions {
-            format!(
-                "{} · {}",
-                counted(total_questions as u64, "question", "questions"),
-                counted(trials_count as u64, "trial", "trials")
-            )
-        } else if total_questions > 0 || trials_count > 0 {
-            format!(
-                "{} · {}",
-                counted(open_questions as u64, "open question", "open questions"),
-                counted(trials_count as u64, "trial", "trials")
-            )
-        } else if decisions_count > 0 {
-            format!(
-                "{} accepted",
-                counted(decisions_count as u64, "decision", "decisions")
-            )
-        } else {
-            "No questions or trials".to_owned()
-        };
-        let dev_hover = format!(
-            "{open_questions} open of {} · {} · {}\nClick to open Character Lab",
-            counted(
-                total_questions as u64,
-                "development question",
-                "development questions"
-            ),
-            counted(trials_count as u64, "character trial", "character trials"),
-            counted(
-                decisions_count as u64,
-                "accepted decision",
-                "accepted decisions"
-            ),
-        );
-
-        let stats: [(&str, String, String, String, Color32, Option<Action>); 4] = [
-            (
-                "AUTHORED FILES",
-                files_big,
-                files_sub,
-                files_hover,
-                theme::BLUE,
-                Some(Action::ProfileTab(ProfileView::Files)),
-            ),
-            (
-                "DELIVERED PACKAGES",
-                number(package_count as u64),
-                packages_sub,
-                packages_hover,
-                theme::ACCENT,
-                Some(Action::ProfileTab(ProfileView::Packages)),
-            ),
-            (
-                "ACTIVE / TOTAL ACTIVITIES",
-                activities_big,
-                activities_sub,
-                activities_hover,
-                activities_tint,
-                None,
-            ),
-            (
-                "QUESTIONS & TRIALS",
-                dev_big,
-                dev_sub,
-                dev_hover,
-                PURPLE,
-                Some(Action::CharacterLab),
-            ),
-        ];
-
-        let avail = ui.available_width().floor().max(120.0_f32);
-        let cols = if avail >= 820.0_f32 {
-            4
-        } else if avail >= 380.0_f32 {
-            2
-        } else {
-            1
-        };
-        let gap = 8.0_f32;
-        let usable = (avail - gap * (cols - 1) as f32).max(0.0_f32);
-        let base_tile_w = (usable / cols as f32).floor().max(100.0_f32);
-        let remainder = if base_tile_w * cols as f32 <= usable {
-            (usable - base_tile_w * cols as f32).floor() as usize
-        } else {
-            0
-        };
-        let pad_x = 11_i8;
-        let base_spacing_x = ui.spacing().item_spacing.x;
-
-        for row in stats.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (col_idx, (eyebrow_txt, big, sub, hover_txt, tint, target_action)) in
-                    row.iter().enumerate()
-                {
-                    let tile_w = base_tile_w + if col_idx < remainder { 1.0_f32 } else { 0.0_f32 };
-                    let inner_w = (tile_w - 2.0_f32 * f32::from(pad_x)).max(60.0_f32);
-                    let ink = p.ink(*tint);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.x = base_spacing_x;
-                        ui.set_width(tile_w);
-                        ui.set_max_width(tile_w);
-                        let resp = egui::Frame::new()
-                            .fill(p.panel)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(8)
-                            .inner_margin(egui::Margin::symmetric(pad_x, 9))
-                            .show(ui, |ui| {
-                                ui.set_width(inner_w);
-                                ui.set_max_width(inner_w);
-                                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(*eyebrow_txt)
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(p.muted)
-                                            .extra_letter_spacing(0.6_f32),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add_space(2.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(big.as_str())
-                                            .size(21.0_f32)
-                                            .strong()
-                                            .color(ink),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sub.as_str())
-                                            .size(11.5_f32)
-                                            .color(p.muted),
-                                    )
-                                    .truncate(),
-                                );
-                            })
-                            .response;
-                        let r = resp.rect;
-                        let sense = if target_action.is_some() {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        };
-                        let mut interact = ui.interact(
-                            r,
-                            ui.id().with(("profile-stat", *eyebrow_txt)),
-                            sense,
-                        );
-                        if target_action.is_some() {
-                            if interact.hovered() {
-                                ui.painter().rect_stroke(
-                                    r,
-                                    8,
-                                    Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32)),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        if r.width() > 16.0_f32 {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
-                                    egui::pos2(r.right() - 8.0_f32, r.top() + 1.0_f32),
-                                ],
-                                Stroke::new(2.0_f32, ink),
-                            );
-                        }
-                        let clicked = interact.clicked();
-                        interact.on_hover_text(hover_txt.as_str());
-                        if clicked {
-                            if let Some(target) = target_action {
-                                *action = Some(target.clone());
-                            }
-                        }
-                    });
-                }
-            });
-            ui.add_space(6.0_f32);
+            Action::CharacterLab => {
+                self.layout.editor = Editor::Character;
+            }
         }
     }
 
@@ -837,7 +794,7 @@ impl App {
                 }
             });
         }
-        ui.add_space(7.0_f32);
+        ui.add_space(5.0_f32);
 
         let asset_paths: BTreeMap<&str, &str> = self
             .snapshot
@@ -860,7 +817,7 @@ impl App {
         } else {
             0
         };
-        let pad_x = 12_i8;
+        let pad_x = 11_i8;
         let base_spacing_x = ui.spacing().item_spacing.x;
 
         let draw_delivery = |ui: &mut Ui,
@@ -897,7 +854,7 @@ impl App {
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(pad_x, 10))
+                    .inner_margin(egui::Margin::symmetric(pad_x, 8))
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
@@ -916,17 +873,17 @@ impl App {
                                 status_pill(ui, label, col, false, hover);
                             }
                         });
-                        ui.add_space(4.0_f32);
+                        ui.add_space(3.0_f32);
                         let mut job = egui::WidgetText::from(
                             RichText::new(display_title)
-                                .size(14.5_f32)
+                                .size(13.5_f32)
                                 .strong()
                                 .color(p.text),
                         )
                         .into_layout_job(
                             ui.style(),
                             egui::FontSelection::Default,
-                            egui::Align::Center,
+                            egui::Align::Min,
                         );
                         Arc::make_mut(&mut job).wrap.max_rows = 2;
                         if ui
@@ -947,44 +904,64 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(excerpt(&activity_name, 74))
-                                        .size(11.5_f32)
+                                        .size(11.0_f32)
                                         .color(p.muted),
                                 )
                                 .truncate(),
                             )
                             .on_hover_text(&activity_name);
                         }
-                        ui.add_space(5.0_f32);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(counted(files.len() as u64, "file", "files"))
-                                    .small()
-                                    .color(p.muted),
-                            );
-                            for (tag, (n, col)) in counts.iter().take(5) {
-                                mono_format_pill(ui, &format!("{n} {tag}"), *col);
-                            }
-                            if counts.len() > 5 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "+{}",
-                                        counted((counts.len() - 5) as u64, "type", "types")
-                                    ))
-                                    .small()
-                                    .color(p.muted),
-                                );
-                            }
-                        });
                         ui.add_space(4.0_f32);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button("Open package →")
-                                .on_hover_text(format!("Inspect {display_title} in Delivery Desk"))
-                                .clicked()
-                            {
-                                *action = Some(Action::OpenDelivery(href.clone(), work.to_owned()));
-                            }
-                        });
+                        egui::Sides::new()
+                            .shrink_left()
+                            .spacing(6.0_f32)
+                            .show(
+                                ui,
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(counted(
+                                                files.len() as u64,
+                                                "file",
+                                                "files",
+                                            ))
+                                            .small()
+                                            .color(p.muted),
+                                        );
+                                        for (tag, (n, col)) in counts.iter().take(4) {
+                                            mono_format_pill(ui, &format!("{n} {tag}"), *col);
+                                        }
+                                        if counts.len() > 4 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "+{}",
+                                                    counted(
+                                                        (counts.len() - 4) as u64,
+                                                        "type",
+                                                        "types"
+                                                    )
+                                                ))
+                                                .small()
+                                                .color(p.muted),
+                                            );
+                                        }
+                                    });
+                                },
+                                |ui| {
+                                    if ui
+                                        .small_button("Open package →")
+                                        .on_hover_text(format!(
+                                            "Inspect {display_title} in Delivery Desk"
+                                        ))
+                                        .clicked()
+                                    {
+                                        *action = Some(Action::OpenDelivery(
+                                            href.clone(),
+                                            work.to_owned(),
+                                        ));
+                                    }
+                                },
+                            );
                     })
                     .response;
                 let r = frame_resp.rect;
@@ -1044,11 +1021,11 @@ impl App {
         let title = |ui: &mut Ui| {
             // The activity title can be the full original brief. Keep actions and
             // the live reply in reach for activities with a multi-paragraph brief.
-            let mut job = egui::WidgetText::from(RichText::new(name).strong().size(16.0_f32))
+            let mut job = egui::WidgetText::from(RichText::new(name).strong().size(14.0_f32))
                 .into_layout_job(
                     ui.style(),
                     egui::FontSelection::Default,
-                    egui::Align::Center,
+                    egui::Align::Min,
                 );
             Arc::make_mut(&mut job).wrap.max_rows = 2;
             ui.add(egui::Label::new(job).wrap())
@@ -1061,7 +1038,7 @@ impl App {
         let member = activity.members.iter().any(|person| person == id);
         let person = self.label(id);
         let action_button = |ui: &mut Ui, caption: &str, description: String| {
-            let response = ui.button(caption);
+            let response = ui.small_button(caption);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
@@ -1071,7 +1048,7 @@ impl App {
             });
             response.on_hover_text(description).clicked()
         };
-        if ui.available_width() >= 650.0_f32 {
+        if ui.available_width() >= 480.0_f32 {
             ui.horizontal_top(|ui| {
                 let spacing = ui.spacing();
                 let per_button = 2.0_f32 * spacing.button_padding.x + spacing.item_spacing.x;

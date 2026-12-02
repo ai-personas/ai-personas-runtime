@@ -150,7 +150,7 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
         ));
         ui.small(format!("Issued by {issuer}"));
     });
-    ui.add(egui::Label::new(design::display(&r.delivery_title, 22.0_f32)).wrap());
+    ui.add(egui::Label::new(safe_display(&r.delivery_title, 22.0_f32, p.text)).wrap());
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!(
             "Request editions {} → {}",

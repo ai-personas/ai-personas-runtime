@@ -280,12 +280,38 @@ impl App {
             .or_else(|| row["created"].as_i64().map(time_label));
         ui.horizontal_wrapped(|ui| {
             theme::badge(ui, label, color);
-            let who = if human {
-                format!("Operator {author}")
+            if human {
+                let (crest, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(crest.center(), 10.0_f32, p.header);
+                theme::paint_icon(
+                    ui.painter(),
+                    crest.shrink(4.5_f32),
+                    Icon::People,
+                    p.ink(theme::ACCENT),
+                );
+                ui.label(RichText::new(format!("Operator {author}")).strong())
+                    .on_hover_text(author);
             } else {
-                self.label(author).to_owned()
-            };
-            ui.label(RichText::new(who).strong()).on_hover_text(author);
+                if !author.is_empty() {
+                    let (sig_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(22.0_f32), egui::Sense::hover());
+                    self.paint_persona_sigil(
+                        ui,
+                        sig_rect,
+                        author,
+                        (!work.is_empty()).then_some(work),
+                    );
+                }
+                let who = self.label(author).to_owned();
+                ui.label(
+                    RichText::new(who)
+                        .strong()
+                        .color(p.ink(persona_color(author))),
+                )
+                .on_hover_text(author);
+            }
             if let Some(time) = stamp {
                 ui.small(RichText::new(time).color(p.muted));
             }

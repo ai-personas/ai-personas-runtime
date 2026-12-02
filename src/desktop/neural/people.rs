@@ -43,9 +43,29 @@ pub(super) fn starting_description(ui: &mut Ui, person: &Value) {
     }
 }
 
+const SHIFT_REVERSAL_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
+
 enum HighlightAction {
     OpenDecision(String),
     OpenEpoch(String),
+}
+
+#[derive(Clone)]
+struct ContextualShiftAxis {
+    axis: String,
+    base: f64,
+    live: f64,
+    delta: f64,
+    reversed: bool,
+}
+
+struct DossierEval {
+    live_eval: Option<ai_personas::persona_model::Evaluation>,
+    base_eval: Option<ai_personas::persona_model::Evaluation>,
+    basis_code: &'static str,
+    basis_label: &'static str,
+    eval_work: Option<String>,
+    shifts: Vec<ContextualShiftAxis>,
 }
 
 #[derive(Clone, Default)]
@@ -122,6 +142,7 @@ struct PersonaIntel {
 struct IntelKey {
     root: PathBuf,
     persona: String,
+    work: String,
     epoch: u64,
     model_digest: String,
     latest_invocation: String,
@@ -248,38 +269,74 @@ fn parse_character_state(raw: &Value) -> CharacterStateData {
     }
 }
 
-fn load_persona_intel(root: &std::path::Path, persona_id: &str) -> PersonaIntel {
+fn load_persona_intel(
+    root: &std::path::Path,
+    persona_id: &str,
+    preferred_work: &str,
+) -> PersonaIntel {
     let mut intel = PersonaIntel::default();
     let Ok(db) = data::open(root) else {
         return intel;
     };
 
-    // 1. Latest accepted decision -> v1.0 character_stance & character_state
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT id, work, response, snapshot, updated, \
-                strftime('%Y-%m-%d %H:%M:%S UTC', updated, 'unixepoch') \
-         FROM invocations \
-         WHERE actor = ?1 AND state = 'accepted' AND response IS NOT NULL \
-         ORDER BY updated DESC, rowid DESC \
-         LIMIT 25",
-    ) {
-        let rows: Vec<(String, String, String, String, i64, Option<String>)> = stmt
-            .query_map([persona_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                ))
-            })
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect();
-
+    // 1. Latest accepted decision -> v1.0 character_stance & character_state,
+    //    preferring the canonical selected activity so hero & stance share one scope.
+    let read_rows = |work_filter: Option<&str>| -> Vec<(String, String, String, String, i64, Option<String>)> {
+        let query = if work_filter.is_some() {
+            "SELECT id, work, response, snapshot, updated, \
+                    strftime('%Y-%m-%d %H:%M:%S UTC', updated, 'unixepoch') \
+             FROM invocations \
+             WHERE actor = ?1 AND work = ?2 AND state = 'accepted' AND response IS NOT NULL \
+             ORDER BY updated DESC, rowid DESC \
+             LIMIT 25"
+        } else {
+            "SELECT id, work, response, snapshot, updated, \
+                    strftime('%Y-%m-%d %H:%M:%S UTC', updated, 'unixepoch') \
+             FROM invocations \
+             WHERE actor = ?1 AND state = 'accepted' AND response IS NOT NULL \
+             ORDER BY updated DESC, rowid DESC \
+             LIMIT 25"
+        };
+        let Ok(mut stmt) = db.prepare(query) else {
+            return Vec::new();
+        };
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        };
+        if let Some(work) = work_filter {
+            stmt.query_map([persona_id, work], mapper)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect()
+        } else {
+            stmt.query_map([persona_id], mapper)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .collect()
+        }
+    };
+    let rows = if !preferred_work.is_empty() {
+        let scoped = read_rows(Some(preferred_work));
+        if scoped.is_empty() {
+            read_rows(None)
+        } else {
+            scoped
+        }
+    } else {
+        read_rows(None)
+    };
+    {
         for (invocation, work, response_digest, snapshot_digest, updated, accepted_utc) in rows {
             let Ok(decision) = ai_personas::neural::store::object::<Value>(&db, &response_digest)
             else {
@@ -600,6 +657,85 @@ impl App {
         }
     }
 
+    fn resolve_dossier_eval(&self, pid: &str) -> DossierEval {
+        let scoped_work = (!self.work.is_empty()
+            && self
+                .home_index
+                .activity(&self.work)
+                .is_some_and(|a| a.members.iter().any(|m| m == pid)))
+        .then_some(self.work.as_str());
+
+        let (live_eval, base_eval, basis_code, basis_label) =
+            ecosystem::persona_live_eval(self, pid, scoped_work);
+
+        let eval_work = if let Some(w) = scoped_work {
+            Some(w.to_owned())
+        } else if basis_code == "contextual" {
+            let parts = self.records("participation");
+            self.home_index
+                .participations
+                .get(pid)
+                .into_iter()
+                .flatten()
+                .find_map(|&idx| {
+                    let part = &parts.get(idx)?["body"];
+                    let work = s(part, "work");
+                    let prov = self
+                        .snapshot
+                        .appraisal_provenance
+                        .get(&(work.to_owned(), pid.to_owned()));
+                    let is_ctx = prov.and_then(|v| v["basis"].as_str()) == Some("contextual")
+                        && part["last_evaluation"]
+                            .as_str()
+                            .is_some_and(|r| self.snapshot.evaluations.contains_key(r));
+                    is_ctx.then(|| work.to_owned())
+                })
+        } else {
+            None
+        };
+
+        let shifts = match (live_eval, base_eval) {
+            (Some(live), Some(base)) if basis_code == "contextual" => {
+                let mut list: Vec<ContextualShiftAxis> = live
+                    .outputs
+                    .iter()
+                    .filter_map(|(axis, lo)| {
+                        let bv = base.outputs.get(axis)?.value;
+                        let lv = lo.value;
+                        let delta = lv - bv;
+                        (bv.is_finite()
+                            && lv.is_finite()
+                            && delta.is_finite()
+                            && delta.abs() >= 0.05_f64)
+                            .then(|| ContextualShiftAxis {
+                                axis: axis.clone(),
+                                base: bv,
+                                live: lv,
+                                delta,
+                                reversed: bv * lv < 0.0_f64,
+                            })
+                    })
+                    .collect();
+                list.sort_by(|a, b| {
+                    b.reversed
+                        .cmp(&a.reversed)
+                        .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
+                });
+                list
+            }
+            _ => Vec::new(),
+        };
+
+        DossierEval {
+            live_eval: live_eval.cloned(),
+            base_eval: base_eval.cloned(),
+            basis_code,
+            basis_label,
+            eval_work,
+            shifts,
+        }
+    }
+
     fn profile_page(&mut self, ui: &mut Ui, page_scrolls: bool) {
         let showed_full_heading = self.profile_heading(ui);
         let person = self.selected_person();
@@ -629,7 +765,7 @@ impl App {
         } else {
             format!("Human requests  {}", requests.count())
         };
-        ui.add_space(8.0_f32);
+        ui.add_space(6.0_f32);
         let tabs = [
             (ProfileView::Overview, "Overview".to_owned()),
             (ProfileView::Briefs, "Received briefs".to_owned()),
@@ -664,7 +800,7 @@ impl App {
         ui.separator();
         let view = self.profile_view;
         let mut contents = |ui: &mut Ui| {
-            ui.add_space(6.0_f32);
+            ui.add_space(5.0_f32);
             match view {
                 ProfileView::Overview => {
                     if !showed_full_heading && !s(&person, "seed").trim().is_empty() {
@@ -675,27 +811,55 @@ impl App {
                             self.profile_view = ProfileView::Origin;
                         }
                         starting_description(ui, &person);
-                        ui.add_space(8.0_f32);
+                        ui.add_space(6.0_f32);
                     }
                     let pid_owned = id.to_owned();
                     let epoch = person["epoch"].as_u64().unwrap_or(0);
                     let color = self.color(id);
-                    let (live_eval, _, basis_code, _) =
-                        ecosystem::persona_live_eval(self, id, None);
-                    let live_owned = live_eval.cloned();
-                    if let Some(act) = self.render_v1_highlights(
-                        ui,
-                        &person,
-                        id,
-                        epoch,
-                        color,
-                        live_owned.as_ref(),
-                        basis_code,
-                    ) {
+                    let dossier = self.resolve_dossier_eval(id);
+
+                    // Compact single-row inline telemetry ribbon (replaces 4-box SaaS KPI wall)
+                    self.profile_telemetry_ribbon(ui, &person);
+                    ui.add_space(7.0_f32);
+
+                    let avail = ui.available_width();
+                    let mut highlight_action = None;
+                    if avail >= 840.0_f32 {
+                        let gap = 12.0_f32;
+                        let left_w = ((avail - gap) * 0.54_f32).floor().max(380.0_f32);
+                        let right_w = (avail - gap - left_w).max(320.0_f32);
+                        let prev_x = ui.spacing().item_spacing.x;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                highlight_action = self.render_v1_highlights(
+                                    ui,
+                                    &person,
+                                    id,
+                                    epoch,
+                                    color,
+                                    &dossier,
+                                );
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(right_w);
+                                ui.set_max_width(right_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                self.profile_work_and_deliveries(ui, &person);
+                            });
+                        });
+                    } else {
+                        highlight_action =
+                            self.render_v1_highlights(ui, &person, id, epoch, color, &dossier);
+                        ui.add_space(4.0_f32);
+                        self.profile_work_and_deliveries(ui, &person);
+                    }
+                    if let Some(act) = highlight_action {
                         self.apply_highlight_action(ui.ctx(), &pid_owned, act);
                     }
-                    ui.add_space(4.0_f32);
-                    self.profile_overview(ui, &person);
                 }
                 ProfileView::Origin => self.profile_origin(ui, &person),
                 ProfileView::Packages => {
@@ -755,14 +919,14 @@ impl App {
     }
 
     fn profile_heading(&mut self, ui: &mut Ui) -> bool {
-        let current = self.label(&self.persona);
+        let current = self.label(&self.persona).to_owned();
         let color = self.color(&self.persona);
         let mut selected = None;
         if Self::constrained_activity_layout(ui.ctx()) || ui.available_width() < 370.0_f32 {
             let width = ui.available_width().max(1.0_f32);
             egui::ComboBox::from_id_salt("profile-persona")
                 .width(width.min(230.0_f32))
-                .selected_text(current)
+                .selected_text(&current)
                 .show_ui(ui, |ui| {
                     for record in self.records("personas") {
                         let person = &record["body"];
@@ -782,26 +946,27 @@ impl App {
             return false;
         }
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let person = self.selected_person();
         let pid = self.persona.clone();
         let epoch = person["epoch"].as_u64().unwrap_or(0);
         let state_text = self.persona_state(&pid);
         let contract = FeatureContract::standard();
-        let (live_eval, base_eval, basis_code, basis_label) =
-            ecosystem::persona_live_eval(self, &pid, None);
-        let live_owned = live_eval.cloned();
-        let base_owned = base_eval.cloned();
+        let dossier = self.resolve_dossier_eval(&pid);
         let model_intent = self
             .snapshot
             .characters
             .get(&pid)
             .map(|c| c.model.intent.clone())
             .unwrap_or_default();
+        let seed_text = s(&person, "seed").trim().to_owned();
         let mut show_origin = false;
         let mut open_lab = false;
         let mut open_atlas = false;
+        let mut message_work: Option<String> = None;
+        let mut chosen_work: Option<String> = None;
 
-        // Horizontal ensemble switcher pills for 1-click browsing
+        // Collect ensemble personas & this persona's activities for the top bar
         let all_people: Vec<(String, String, u64)> = self
             .records("personas")
             .iter()
@@ -813,72 +978,206 @@ impl App {
                 (id, lbl, ep)
             })
             .collect();
-        if all_people.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
+        let person_works: Vec<(String, String)> = {
+            let parts = self.records("participation");
+            let mut seen = BTreeSet::new();
+            self.home_index
+                .participations
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .filter_map(|&idx| {
+                    let w = s(&parts.get(idx)?["body"], "work");
+                    if w.is_empty() || !seen.insert(w.to_owned()) {
+                        return None;
+                    }
+                    let title_str = self.work_name(w);
+                    let display = if title_str.is_empty() {
+                        w.to_owned()
+                    } else {
+                        title_str
+                    };
+                    Some((w.to_owned(), display))
+                })
+                .collect()
+        };
+        let active_member_work = (!self.work.is_empty()
+            && self
+                .home_index
+                .activity(&self.work)
+                .is_some_and(|a| a.members.iter().any(|m| m == &pid)))
+        .then(|| self.work.clone());
+
+        // Top Bar: Ensemble Switcher with live Optical Astrolabe sigils + Activity Scope Selector
+        if all_people.len() > 1 || person_works.len() > 1 {
+            let draw_ensemble_pills = |ui: &mut Ui, selected: &mut Option<String>| {
+                if all_people.len() <= 1 {
+                    return;
+                }
                 ui.label(design::caption("Ensemble", p.muted));
                 for (id, name, ep) in &all_people {
                     let hue = p.ink(persona_color(id));
                     let is_cur = *id == self.persona;
                     let text = if *ep > 0 {
-                        format!("{name}  E{ep}")
+                        format!("{name} · E{ep}")
                     } else {
                         name.clone()
                     };
-                    let label = if is_cur {
-                        RichText::new(text).strong().color(hue)
+                    let label_rt = if is_cur {
+                        RichText::new(&text).size(12.5_f32).strong().color(hue)
                     } else {
-                        RichText::new(text).color(p.text)
+                        RichText::new(&text).size(12.5_f32).color(p.text)
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(label)
-                                .selected(is_cur)
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if is_cur { hue } else { p.border },
-                                )),
+                    let galley = egui::WidgetText::from(label_rt).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::FontSelection::Default,
+                    );
+                    let sigil_d = 18.0_f32;
+                    let pad_x = 7.0_f32;
+                    let gap_x = 5.0_f32;
+                    let pill_w = pad_x + sigil_d + gap_x + galley.size().x + pad_x;
+                    let pill_h = 25.0_f32;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(pill_w, pill_h),
+                        egui::Sense::click(),
+                    );
+                    let hovered = resp.hovered() || resp.has_focus();
+                    let fill = if is_cur {
+                        p.panel
+                            .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.08_f32 })
+                    } else if hovered {
+                        p.panel
+                            .lerp_to_gamma(hue, if dark { 0.08_f32 } else { 0.05_f32 })
+                    } else {
+                        p.field
+                    };
+                    let stroke = Stroke::new(
+                        if is_cur { 1.25_f32 } else { 0.9_f32 },
+                        if is_cur || hovered { hue } else { p.border },
+                    );
+                    ui.painter()
+                        .rect(rect, 7.0_f32, fill, stroke, egui::StrokeKind::Inside);
+                    let sigil_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + pad_x + sigil_d * 0.5_f32, rect.center().y),
+                        egui::vec2(sigil_d, sigil_d),
+                    );
+                    self.paint_persona_sigil(ui, sigil_rect, id, None);
+                    ui.painter().galley(
+                        egui::pos2(
+                            rect.left() + pad_x + sigil_d + gap_x,
+                            rect.center().y - galley.size().y * 0.5_f32,
+                        ),
+                        galley,
+                        if is_cur { hue } else { p.text },
+                    );
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Switch to {name} ({id})"));
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            is_cur,
+                            name.as_str(),
                         )
-                        .on_hover_text(id)
-                        .clicked()
-                    {
-                        selected = Some(id.clone());
+                    });
+                    if resp.clicked() {
+                        *selected = Some(id.clone());
                     }
                 }
-            });
-            ui.add_space(6.0_f32);
+            };
+            let draw_scope_combo = |ui: &mut Ui, chosen_work: &mut Option<String>| {
+                let current_work_title = person_works
+                    .iter()
+                    .find(|(w, _)| *w == self.work)
+                    .map(|(_, t)| home::short_text(t, 34))
+                    .unwrap_or_else(|| "Select activity".to_owned());
+                egui::ComboBox::from_id_salt(("profile-activity-scope", &pid))
+                    .width(220.0_f32)
+                    .selected_text(current_work_title)
+                    .show_ui(ui, |ui| {
+                        for (w_id, w_title) in &person_works {
+                            if ui
+                                .selectable_label(
+                                    *w_id == self.work,
+                                    home::short_text(w_title, 48),
+                                )
+                                .on_hover_text(w_title)
+                                .clicked()
+                            {
+                                *chosen_work = Some(w_id.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Scope this Persona Dossier's radar, contextual shifts, and stance to a specific activity",
+                    );
+            };
+
+            if person_works.len() > 1 && ui.available_width() >= 860.0_f32 && all_people.len() <= 5
+            {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    draw_ensemble_pills(ui, &mut selected);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        draw_scope_combo(ui, &mut chosen_work);
+                        ui.label(design::caption("Scope", p.muted));
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    draw_ensemble_pills(ui, &mut selected);
+                    if person_works.len() > 1 {
+                        ui.label(design::caption("Scope", p.muted));
+                        draw_scope_combo(ui, &mut chosen_work);
+                    }
+                });
+            }
+            ui.add_space(5.0_f32);
         }
 
-        let dark = ui.visuals().dark_mode;
         let ink = p.ink(color);
-        let wide_hero = ui.available_width() >= 760.0_f32 && live_owned.is_some();
+        let wide_hero = ui.available_width() >= 760.0_f32 && dossier.live_eval.is_some();
         let hero_resp = egui::Frame::new()
-            .fill(p.panel.lerp_to_gamma(color, 0.08_f32))
+            .fill(p.panel.lerp_to_gamma(color, if dark { 0.08_f32 } else { 0.045_f32 }))
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 p.border.lerp_to_gamma(color, 0.36_f32),
             ))
-            .inner_margin(16)
+            .inner_margin(egui::Margin::symmetric(14, 11))
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_top(|ui| {
+                    let right_panel_w = 274.0_f32;
                     let left_w = if wide_hero {
-                        (ui.available_width() - 285.0_f32).max(260.0_f32)
+                        (ui.available_width() - right_panel_w - 14.0_f32).max(260.0_f32)
                     } else {
                         ui.available_width()
                     };
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        let sigil_size = 62.0_f32;
+                        let sigil_gap = 12.0_f32;
+                        let text_w = (left_w - sigil_size - sigil_gap).max(180.0_f32);
                         ui.horizontal_top(|ui| {
-                            self.persona_avatar(ui, &pid, 68.0_f32);
-                            ui.add_space(4.0_f32);
+                            ui.spacing_mut().item_spacing.x = sigil_gap;
+                            self.persona_avatar(ui, &pid, sigil_size);
                             ui.vertical(|ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_width(text_w);
+                                ui.set_max_width(text_w);
+                                ui.spacing_mut().item_spacing.y = 3.0_f32;
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     ui.add(
                                         egui::Label::new(design::caption(
-                                            "Persona profile",
+                                            "Persona dossier",
                                             ink,
                                         ))
                                         .wrap_mode(egui::TextWrapMode::Extend),
@@ -892,47 +1191,79 @@ impl App {
                                             None,
                                         );
                                     }
+                                    let basis_tip = dossier
+                                        .eval_work
+                                        .as_deref()
+                                        .map(|w| self.work_name(w))
+                                        .filter(|t| !t.is_empty())
+                                        .map(|t| {
+                                            format!(
+                                                "{} on activity:\n{t}",
+                                                dossier.basis_label
+                                            )
+                                        });
                                     info_badge(
                                         ui,
-                                        basis_label,
-                                        if basis_code == "contextual" {
+                                        dossier.basis_label,
+                                        if dossier.basis_code == "contextual" {
                                             TEAL
                                         } else {
                                             p.muted
                                         },
                                         false,
-                                        None,
+                                        basis_tip.as_deref(),
                                     );
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&state_text).small())
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
+                                    dossier_state_pill(ui, &state_text);
                                 });
                                 ui.add(
-                                    egui::Label::new(design::display(current, 44.0_f32)).truncate(),
+                                    egui::Label::new(
+                                        design::display(&current, 34.0_f32).color(p.text),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(&pid);
-                                if !model_intent.trim().is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(home::short_text(&model_intent, 260))
-                                                .size(13.5_f32),
-                                        )
-                                        .wrap(),
+                                let bio_prose = if !model_intent.trim().is_empty() {
+                                    model_intent.trim()
+                                } else {
+                                    seed_text.as_str()
+                                };
+                                if !bio_prose.is_empty() {
+                                    let mut job = egui::WidgetText::from(
+                                        RichText::new(bio_prose)
+                                            .size(13.0_f32)
+                                            .color(p.text.gamma_multiply(0.92_f32)),
                                     )
-                                    .on_hover_text(&model_intent);
-                                } else if !s(&person, "seed").trim().is_empty() {
-                                    starting_description(ui, &person);
+                                    .into_layout_job(
+                                        ui.style(),
+                                        egui::FontSelection::Default,
+                                        egui::Align::Min,
+                                    );
+                                    Arc::make_mut(&mut job).wrap.max_width = text_w;
+                                    Arc::make_mut(&mut job).wrap.max_rows = 3;
+                                    ui.add(egui::Label::new(job).wrap())
+                                        .on_hover_text(bio_prose);
                                 }
-                                ui.add_space(6.0_f32);
+                                ui.add_space(3.0_f32);
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
                                     if ui.small_button("Character Lab →").clicked() {
                                         open_lab = true;
                                     }
                                     if ui.small_button("Compare in Atlas →").clicked() {
                                         open_atlas = true;
                                     }
-                                    if !s(&person, "seed").trim().is_empty()
+                                    if let Some(work_id) = active_member_work.as_ref() {
+                                        if ui
+                                            .small_button("Message")
+                                            .on_hover_text(format!(
+                                                "Send a direct message to {current}"
+                                            ))
+                                            .clicked()
+                                        {
+                                            message_work = Some(work_id.clone());
+                                        }
+                                    }
+                                    if !seed_text.is_empty()
                                         && ui
                                             .link(
                                                 RichText::new(starting_profile_credit(&person))
@@ -950,39 +1281,74 @@ impl App {
                     if wide_hero {
                         ui.add_space(10.0_f32);
                         ui.vertical(|ui| {
-                            ui.set_width(265.0_f32);
-                            ui.set_max_width(265.0_f32);
+                            ui.set_width(right_panel_w);
+                            ui.set_max_width(right_panel_w);
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
                             let (radar_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(260.0_f32, 138.0_f32),
+                                egui::vec2(right_panel_w, 126.0_f32),
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter_at(radar_rect);
                             ecosystem::paint_radar(
                                 &painter,
                                 radar_rect.center(),
-                                50.0_f32,
+                                45.0_f32,
                                 &contract,
-                                live_owned.as_ref(),
-                                base_owned.as_ref(),
+                                dossier.live_eval.as_ref(),
+                                dossier.base_eval.as_ref(),
                                 color,
                                 p,
                                 true,
                             );
-                            if let Some(ev) = &live_owned {
-                                let drives = ecosystem::top_drives(ev, 3);
-                                ui.add_space(2.0_f32);
+                            if dossier.basis_code == "contextual" && !dossier.shifts.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                                    for sh in dossier.shifts.iter().take(2) {
+                                        let axis_title = title(&sh.axis);
+                                        let mark = if sh.reversed { " ↔" } else { "" };
+                                        let label = format!(
+                                            "{axis_title} {:+.2}→{:+.2}{mark}",
+                                            sh.base, sh.live
+                                        );
+                                        let tip = format!(
+                                            "Baseline → {} shift on {axis_title}:\n\
+                                             Baseline {:+.3} → Live {:+.3} (Δ {:+.3}){}",
+                                            dossier.basis_label,
+                                            sh.base,
+                                            sh.live,
+                                            sh.delta,
+                                            if sh.reversed {
+                                                "\nPolarity reversal across 0.0"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                        let tone = if sh.reversed {
+                                            SHIFT_REVERSAL_GOLD
+                                        } else if sh.delta >= 0.0_f64 {
+                                            TEAL
+                                        } else {
+                                            theme::ACCENT
+                                        };
+                                        info_badge(ui, &label, tone, true, Some(&tip));
+                                    }
+                                });
+                            } else if let Some(ev) = &dossier.live_eval {
+                                let drives = ecosystem::top_drives(ev, 3);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                                     for (ax, val) in drives {
                                         let axis_title = title(&ax);
                                         let label = format!("{axis_title} {val:+.2}");
-                                        let tip =
-                                            format!("Top inclination: {axis_title} ({val:+.3})");
+                                        let tip = format!(
+                                            "Top {} inclination: {axis_title} ({val:+.3})",
+                                            dossier.basis_label
+                                        );
                                         info_badge(
                                             ui,
                                             &label,
                                             if val >= 0.0_f64 { TEAL } else { theme::ACCENT },
-                                            false,
+                                            true,
                                             Some(&tip),
                                         );
                                     }
@@ -1010,6 +1376,13 @@ impl App {
         if open_atlas {
             self.layout.editor = Editor::Atlas;
         }
+        if let Some(work_id) = message_work {
+            self.open_home_message(&work_id, &pid);
+        }
+        if let Some(work_id) = chosen_work {
+            self.work = work_id;
+            self.conversation_page = 0;
+        }
         if let Some(id) = selected {
             self.show_person(&id);
         }
@@ -1032,6 +1405,7 @@ impl App {
         ui: &Ui,
         person: &Value,
         pid: &str,
+        work_scope: &str,
         epoch: u64,
     ) -> Option<Arc<PersonaIntel>> {
         let decision_count = self
@@ -1043,7 +1417,13 @@ impl App {
             .character_decisions
             .iter()
             .rev()
-            .find(|d| d["actor"] == pid)
+            .find(|d| d["actor"] == pid && (work_scope.is_empty() || d["work"] == work_scope))
+            .or_else(|| {
+                self.character_decisions
+                    .iter()
+                    .rev()
+                    .find(|d| d["actor"] == pid)
+            })
             .and_then(|d| d["invocation"].as_str())
             .unwrap_or_default()
             .to_owned();
@@ -1055,6 +1435,7 @@ impl App {
         let key = IntelKey {
             root: self.root.clone(),
             persona: pid.to_owned(),
+            work: work_scope.to_owned(),
             epoch,
             model_digest: s(person, "model").to_owned(),
             latest_invocation,
@@ -1074,9 +1455,10 @@ impl App {
         let slot = Arc::clone(&pending);
         let root = self.root.clone();
         let owner = pid.to_owned();
+        let scoped = work_scope.to_owned();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            let loaded = Arc::new(load_persona_intel(&root, &owner));
+            let loaded = Arc::new(load_persona_intel(&root, &owner, &scoped));
             let _ = slot.set(loaded);
             ctx.request_repaint();
         });
@@ -1136,19 +1518,24 @@ impl App {
         pid: &str,
         epoch: u64,
         color: Color32,
-        live_eval: Option<&ai_personas::persona_model::Evaluation>,
-        basis_code: &str,
+        dossier: &DossierEval,
     ) -> Option<HighlightAction> {
-        let intel = self.persona_intel(ui, person, pid, epoch);
+        let work_scope = dossier
+            .eval_work
+            .as_deref()
+            .unwrap_or(self.work.as_str());
+        let intel = self.persona_intel(ui, person, pid, work_scope, epoch);
         let character = self.snapshot.characters.get(pid);
         let mut action = None;
         ui.push_id(("v1-highlights", pid), |ui| {
+            self.render_contextual_shift_card(ui, dossier);
             if let Some(a) = self.render_active_stance_card(
                 ui,
                 epoch,
                 color,
                 character.is_some(),
                 intel.as_deref(),
+                dossier,
             ) {
                 action = Some(a);
             }
@@ -1158,14 +1545,188 @@ impl App {
                 epoch,
                 color,
                 character,
-                live_eval,
-                basis_code,
+                dossier.live_eval.as_ref(),
+                dossier.basis_code,
                 intel.as_deref(),
             ) {
                 action = Some(a);
             }
         });
         action
+    }
+
+    fn render_contextual_shift_card(&self, ui: &mut Ui, dossier: &DossierEval) {
+        if dossier.basis_code != "contextual" || dossier.shifts.is_empty() {
+            return;
+        }
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let reversals = dossier.shifts.iter().filter(|sh| sh.reversed).count();
+        let accent = if reversals > 0 {
+            SHIFT_REVERSAL_GOLD
+        } else {
+            TEAL
+        };
+        let accent_ink = p.ink(accent);
+        let contract = FeatureContract::standard();
+
+        let resp = egui::Frame::new()
+            .fill(p.panel.lerp_to_gamma(accent, if dark { 0.055_f32 } else { 0.04_f32 }))
+            .stroke(Stroke::new(
+                1.0_f32,
+                p.border.lerp_to_gamma(accent, 0.34_f32),
+            ))
+            .corner_radius(8)
+            .inner_margin(egui::Margin {
+                left: 15,
+                right: 11,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(design::caption("Baseline → contextual shift", accent_ink));
+                    info_badge(ui, dossier.basis_label, TEAL, false, None);
+                    if reversals > 0 {
+                        info_badge(
+                            ui,
+                            &format!(
+                                "↔ {}",
+                                counted(reversals as u64, "reversal", "reversals")
+                            ),
+                            SHIFT_REVERSAL_GOLD,
+                            true,
+                            Some("Inclination axes that flipped sign relative to active model baseline"),
+                        );
+                    }
+                    if let Some(w_id) = dossier.eval_work.as_deref() {
+                        let w_title = self.work_name(w_id);
+                        if !w_title.is_empty() {
+                            ui.label(
+                                RichText::new(home::short_text(&w_title, 34))
+                                    .small()
+                                    .color(p.muted),
+                            )
+                            .on_hover_text(&w_title);
+                        }
+                    }
+                });
+
+                let row_w = ui.available_width().max(180.0_f32);
+                for sh in dossier.shifts.iter().take(4) {
+                    let axis_name = title(&sh.axis);
+                    let meaning = contract
+                        .outputs
+                        .iter()
+                        .find(|a| a.id == sh.axis)
+                        .map(|a| a.meaning.as_str())
+                        .unwrap_or("");
+                    let tone = if sh.reversed {
+                        SHIFT_REVERSAL_GOLD
+                    } else if sh.delta >= 0.0_f64 {
+                        TEAL
+                    } else {
+                        theme::ACCENT
+                    };
+                    let tone_ink = p.ink(tone);
+                    let delta_lbl = if sh.reversed {
+                        format!("↔ {:+.2}", sh.delta)
+                    } else {
+                        format!("{:+.2}", sh.delta)
+                    };
+                    let tip = format!(
+                        "{axis_name}{}\nBaseline: {:+.3} → {}: {:+.3} (Δ {:+.3}){}",
+                        if meaning.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{meaning}")
+                        },
+                        sh.base,
+                        dossier.basis_label,
+                        sh.live,
+                        sh.delta,
+                        if sh.reversed {
+                            "\nPolarity reversal across 0.0"
+                        } else {
+                            ""
+                        }
+                    );
+                    let row_resp = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            let name_w = 98.0_f32.min(row_w * 0.28_f32);
+                            let vals_w = 152.0_f32.min(row_w * 0.42_f32);
+                            let track_w = (row_w - name_w - vals_w - 14.0_f32).max(52.0_f32);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(name_w, 18.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&axis_name)
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            let (track_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(track_w, 16.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_shift_track(
+                                ui.painter(),
+                                track_rect,
+                                sh.base,
+                                sh.live,
+                                tone_ink,
+                                p,
+                                dark,
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(vals_w, 18.0_f32),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&delta_lbl)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .strong()
+                                                .color(tone_ink),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{:+.2}→{:+.2}",
+                                                sh.base, sh.live
+                                            ))
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                        })
+                        .response;
+                    row_resp.on_hover_text(tip);
+                }
+            })
+            .response;
+        paint_left_accent(ui, resp.rect, accent_ink);
+        ui.add_space(6.0_f32);
     }
 
     fn render_active_stance_card(
@@ -1175,6 +1736,7 @@ impl App {
         color: Color32,
         has_character: bool,
         intel: Option<&PersonaIntel>,
+        dossier: &DossierEval,
     ) -> Option<HighlightAction> {
         let stance = intel.and_then(|i| i.stance.as_ref());
         let state = intel.and_then(|i| i.state.as_ref());
@@ -1240,18 +1802,38 @@ impl App {
                 ui.set_min_width(ui.available_width());
 
                 // Header row: eyebrow + epoch + basis + activity/time + Decision link
+                let decision_is_baseline_with_ctx_shift = state
+                    .is_some_and(|st| st.basis == "baseline")
+                    && dossier.basis_code == "contextual"
+                    && !dossier.shifts.is_empty();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(design::caption("Latest active stance", accent_ink));
+                    ui.label(design::caption("Latest decision stance", accent_ink));
                     if let Some(ep) = stance.and_then(|st| st.epoch) {
                         info_badge(ui, &format!("E{ep}"), color, false, None);
                     }
                     if let Some(st) = state.filter(|st| !st.basis.is_empty()) {
-                        let (basis_text, basis_col) = if st.basis == "contextual" {
-                            ("Contextual", TEAL)
+                        let (basis_text, basis_col, basis_tip) = if st.basis == "contextual" {
+                            (
+                                "Contextual turn",
+                                TEAL,
+                                Some("This decision received a contextual situational appraisal"),
+                            )
+                        } else if decision_is_baseline_with_ctx_shift {
+                            (
+                                "Baseline turn",
+                                p.muted,
+                                Some(
+                                    "This final decision ran at active model baseline without a new appraisal; the shift card above shows this activity's latest contextual pre-decision appraisal.",
+                                ),
+                            )
                         } else {
-                            ("Baseline", p.muted)
+                            (
+                                "Baseline",
+                                p.muted,
+                                Some("This decision ran at the active model's baseline inclinations"),
+                            )
                         };
-                        info_badge(ui, basis_text, basis_col, false, None);
+                        info_badge(ui, basis_text, basis_col, false, basis_tip);
                     }
                     if let Some(st) = stance {
                         if !st.work.is_empty() {
@@ -1288,6 +1870,16 @@ impl App {
                         );
                     }
                 });
+                if decision_is_baseline_with_ctx_shift {
+                    ui.add_space(2.0_f32);
+                    ui.label(
+                        RichText::new(
+                            "This turn evaluated at Baseline (see Baseline → Contextual Shift above for the activity's latest pre-decision appraisal).",
+                        )
+                        .size(11.0_f32)
+                        .color(p.muted),
+                    );
+                }
 
                 // Discretionary effect callout quote
                 if let Some(st) = stance.filter(|st| !st.discretionary_effect.is_empty()) {
@@ -1868,64 +2460,338 @@ impl App {
     }
 }
 
+fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
+    let text = state_text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let p = theme::palette(ui);
+    let lower = text.to_ascii_lowercase();
+    let (tint, with_dot) = if lower.contains("thinking")
+        || lower.contains("running")
+        || lower.contains("model call")
+        || lower.contains("tool")
+        || lower.contains("dispatched")
+        || lower.contains("streaming")
+        || lower.contains("ready to continue")
+        || lower == "participating"
+    {
+        (TEAL, true)
+    } else if lower.contains("wait")
+        || lower.contains("paused")
+        || lower.contains("busy")
+        || lower.contains("recovery")
+        || lower.contains("scheduling")
+    {
+        (theme::ACCENT, true)
+    } else if lower.contains("resume") || lower.contains("invited") {
+        (PURPLE, true)
+    } else {
+        (p.muted, false)
+    };
+    let ink = p.ink(tint);
+    let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+    let pad = egui::vec2(6.5_f32, 2.0_f32);
+    let dot_w = if with_dot { 8.5_f32 } else { 0.0_f32 };
+    let size = egui::vec2(
+        galley.size().x.ceil() + dot_w + pad.x * 2.0_f32,
+        galley.size().y.ceil() + pad.y * 2.0_f32,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        6.0_f32,
+        ink.gamma_multiply(0.10_f32),
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)),
+        egui::StrokeKind::Inside,
+    );
+    let text_x = if with_dot {
+        ui.painter().circle_filled(
+            egui::pos2(rect.left() + pad.x + 2.8_f32, rect.center().y),
+            2.6_f32,
+            ink,
+        );
+        rect.left() + pad.x + dot_w
+    } else {
+        rect.left() + pad.x
+    };
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+}
+
+fn paint_shift_track(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    base: f64,
+    live: f64,
+    tone_ink: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if rect.width() <= 14.0_f32 || rect.height() <= 6.0_f32 {
+        return;
+    }
+    let pad_x = 5.0_f32;
+    let x0 = rect.left() + pad_x;
+    let x1 = (rect.right() - pad_x).max(x0 + 1.0_f32);
+    let cy = rect.center().y;
+    let x_for = |v: f64| -> f32 {
+        let clamped = if v.is_finite() {
+            (v as f32).clamp(-1.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        egui::lerp(x0..=x1, (clamped + 1.0_f32) * 0.5_f32)
+    };
+    let x_zero = x_for(0.0_f64);
+    let trough = egui::Rect::from_min_max(
+        egui::pos2(x0, cy - 2.0_f32),
+        egui::pos2(x1, cy + 2.0_f32),
+    );
+    painter.rect_filled(
+        trough,
+        2.0_f32,
+        if dark {
+            Color32::from_rgb(20, 23, 27)
+        } else {
+            Color32::from_rgb(232, 227, 216)
+        },
+    );
+    painter.line_segment(
+        [egui::pos2(x_zero, cy - 5.0_f32), egui::pos2(x_zero, cy + 5.0_f32)],
+        Stroke::new(0.9_f32, p.muted.gamma_multiply(0.65_f32)),
+    );
+    let xb = x_for(base);
+    let xl = x_for(live);
+    painter.line_segment(
+        [egui::pos2(xb, cy), egui::pos2(xl, cy)],
+        Stroke::new(2.2_f32, tone_ink),
+    );
+    // Hollow origin dot at Baseline
+    painter.circle_filled(egui::pos2(xb, cy), 3.0_f32, p.panel);
+    painter.circle_stroke(
+        egui::pos2(xb, cy),
+        3.0_f32,
+        Stroke::new(1.2_f32, p.muted),
+    );
+    // Solid live bead at Contextual appraisal
+    painter.circle_filled(egui::pos2(xl, cy), 4.8_f32, tone_ink.gamma_multiply(0.22_f32));
+    painter.circle_filled(egui::pos2(xl, cy), 3.1_f32, tone_ink);
+}
+
+fn origin_axis_label(id: &str, compact: bool) -> &str {
+    if compact {
+        match id {
+            "exploration" => "Expl",
+            "verification" => "Verif",
+            "clarification" => "Clar",
+            "collaboration" => "Coll",
+            "challenge" => "Chal",
+            "revision" => "Rev",
+            "integration" => "Intg",
+            "persistence" => "Pers",
+            "initiative" => "Init",
+            "warmth" => "Warm",
+            "assertiveness" => "Asst",
+            "detail" => "Det",
+            other => other,
+        }
+    } else {
+        match id {
+            "exploration" => "Explore",
+            "verification" => "Verify",
+            "clarification" => "Clarify",
+            "collaboration" => "Collab",
+            "challenge" => "Challenge",
+            "revision" => "Revise",
+            "integration" => "Integrate",
+            "persistence" => "Persist",
+            "initiative" => "Initiative",
+            "warmth" => "Warmth",
+            "assertiveness" => "Assert",
+            "detail" => "Detail",
+            other => other,
+        }
+    }
+}
+
+fn origin_label_align(dir: egui::Vec2) -> egui::Align2 {
+    if dir.x.abs() < 0.22_f32 {
+        if dir.y < 0.0_f32 {
+            egui::Align2::CENTER_BOTTOM
+        } else {
+            egui::Align2::CENTER_TOP
+        }
+    } else if dir.x > 0.0_f32 {
+        if dir.y < -0.72_f32 {
+            egui::Align2::LEFT_BOTTOM
+        } else if dir.y > 0.72_f32 {
+            egui::Align2::LEFT_TOP
+        } else {
+            egui::Align2::LEFT_CENTER
+        }
+    } else if dir.y < -0.72_f32 {
+        egui::Align2::RIGHT_BOTTOM
+    } else if dir.y > 0.72_f32 {
+        egui::Align2::RIGHT_TOP
+    } else {
+        egui::Align2::RIGHT_CENTER
+    }
+}
+
 fn signature(ui: &mut Ui, values: &BTreeMap<String, f64>, color: Color32) {
     ui.strong("Character at baseline");
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 154.0_f32),
+        egui::vec2(ui.available_width(), 224.0_f32),
         egui::Sense::hover(),
     );
-    let center = rect.center();
-    let radius = (rect.width() / 2.0_f32 - 75.0_f32).clamp(22.0_f32, 53.0_f32);
     let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let ink = p.ink(color);
     let painter = ui.painter_at(rect);
-    let mut points = Vec::new();
-    let mut hovered = None;
-    for fraction in [0.5_f32, 1.0_f32] {
-        painter.circle_stroke(center, radius * fraction, Stroke::new(1.0_f32, p.border));
+
+    // Build ordered axis list in canonical contract order so this compass aligns
+    // with the Hero Radar, Character Lab, and Character Atlas.
+    let contract = FeatureContract::standard();
+    let mut ordered: Vec<(String, f64)> = contract
+        .outputs
+        .iter()
+        .filter_map(|ax| values.get(&ax.id).copied().map(|v| (ax.id.clone(), v)))
+        .collect();
+    if ordered.len() < 3 {
+        ordered = values.iter().map(|(k, v)| (k.clone(), *v)).collect();
     }
-    for (i, (name, value)) in values.iter().enumerate() {
+    let count = ordered.len();
+    if count < 3 {
+        return;
+    }
+
+    let center = rect.center();
+    let compact = rect.width() < 340.0_f32;
+    let side_pad = if compact { 46.0_f32 } else { 78.0_f32 };
+    let radius = ((rect.width() * 0.5_f32 - side_pad).min(rect.height() * 0.5_f32 - 30.0_f32))
+        .clamp(38.0_f32, 70.0_f32);
+
+    // Calibrated concentric rings: -1 inner floor (0.14r), 0.0 dashed equilibrium (0.57r), +1 rim (1.0r)
+    let rim_stroke = Stroke::new(
+        1.0_f32,
+        if dark {
+            p.border
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.30_f32)
+        },
+    );
+    painter.circle_stroke(center, radius, rim_stroke);
+    painter.circle_stroke(
+        center,
+        radius * 0.14_f32,
+        Stroke::new(0.7_f32, p.border.gamma_multiply(0.55_f32)),
+    );
+    let zero_r = radius * 0.57_f32;
+    let zero_stroke = Stroke::new(
+        0.95_f32,
+        p.muted.gamma_multiply(if dark { 0.52_f32 } else { 0.66_f32 }),
+    );
+    let dashes = 28usize;
+    let step = std::f32::consts::TAU / dashes as f32;
+    for d in 0..dashes {
+        let a0 = step * d as f32 - std::f32::consts::FRAC_PI_2;
+        let a1 = a0 + step * 0.54_f32;
+        painter.line_segment(
+            [
+                center + egui::vec2(a0.cos() * zero_r, a0.sin() * zero_r),
+                center + egui::vec2(a1.cos() * zero_r, a1.sin() * zero_r),
+            ],
+            zero_stroke,
+        );
+    }
+
+    let mut points = Vec::with_capacity(count);
+    let mut hovered = None;
+    let spoke_stroke = Stroke::new(
+        0.7_f32,
+        if dark {
+            p.border.gamma_multiply(0.55_f32)
+        } else {
+            p.muted.gamma_multiply(0.24_f32)
+        },
+    );
+    for (i, (name, value)) in ordered.iter().enumerate() {
         let angle =
-            std::f32::consts::TAU * i as f32 / values.len() as f32 - std::f32::consts::FRAC_PI_2;
+            std::f32::consts::TAU * i as f32 / count as f32 - std::f32::consts::FRAC_PI_2;
         let direction = egui::vec2(angle.cos(), angle.sin());
         let edge = center + direction * radius;
-        painter.line_segment([center, edge], Stroke::new(1.0_f32, p.hover));
-        let endpoint = center
-            + direction * (radius * ((*value as f32 + 1.0_f32) * 0.5_f32).clamp(0.0_f32, 1.0_f32));
-        points.push(endpoint);
-        let align = if direction.x.abs() < 0.2_f32 {
-            egui::Align2::CENTER_CENTER
-        } else if direction.x < 0.0_f32 {
-            egui::Align2::RIGHT_CENTER
+        painter.line_segment([center + direction * (radius * 0.14_f32), edge], spoke_stroke);
+        let clamped = if value.is_finite() {
+            (*value as f32).clamp(-1.0_f32, 1.0_f32)
         } else {
-            egui::Align2::LEFT_CENTER
+            0.0_f32
+        };
+        let norm = (clamped + 1.0_f32) * 0.5_f32;
+        let endpoint = center + direction * (radius * (0.14_f32 + 0.86_f32 * norm));
+        points.push(endpoint);
+
+        let align = origin_label_align(direction);
+        let label_pad = if direction.x.abs() < 0.22_f32 {
+            9.5_f32
+        } else {
+            11.0_f32
+        };
+        let short = origin_axis_label(name, compact);
+        let label_text = if short == name.as_str() {
+            title(name)
+        } else {
+            short.to_owned()
         };
         painter.text(
-            center + direction * (radius + 11.0_f32),
+            center + direction * (radius + label_pad),
             align,
-            title(name),
-            FontId::proportional(10.5_f32),
-            p.text,
+            label_text,
+            FontId::monospace(9.5_f32),
+            p.muted,
         );
         if response
             .hover_pos()
-            .is_some_and(|pos| pos.distance(endpoint) < 12.0_f32)
+            .is_some_and(|pos| pos.distance(endpoint) < 14.0_f32)
         {
             hovered = Some(format!("{}  {value:+.3}", title(name)));
         }
     }
+
+    // Radial translucent GPU mesh fill + crisp contour + vertex beads
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, ink.gamma_multiply(0.04_f32));
+    for &pt in &points {
+        mesh.colored_vertex(
+            pt,
+            ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 }),
+        );
+    }
     for i in 0..points.len() {
-        let next = points[(i + 1) % points.len()];
-        painter.add(egui::Shape::convex_polygon(
-            vec![center, points[i], next],
-            color.gamma_multiply(0.18_f32),
-            Stroke::NONE,
-        ));
-        painter.line_segment([points[i], next], Stroke::new(1.8_f32, ink));
-        painter.circle_filled(points[i], 2.5_f32, ink);
+        let a = (i + 1) as u32;
+        let b = ((i + 1) % points.len() + 1) as u32;
+        mesh.add_triangle(0, a, b);
+    }
+    painter.add(mesh);
+    painter.add(egui::Shape::closed_line(
+        points.clone(),
+        Stroke::new(1.8_f32, ink),
+    ));
+    for &pt in &points {
+        painter.circle_filled(pt, 3.6_f32, ink.gamma_multiply(0.22_f32));
+        painter.circle_filled(pt, 2.3_f32, ink);
     }
     if let Some(text) = hovered {
         response.on_hover_text(text);
     }
-    ui.small("Each inclination runs from −1 at the centre to +1 at the edge.");
+    ui.small("Each inclination runs from −1 near the centre across the dashed 0.0 ring to +1 at the rim.");
 }

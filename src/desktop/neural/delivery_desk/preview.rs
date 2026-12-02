@@ -454,6 +454,7 @@ impl Inline {
         root: &Path,
         edition: &str,
         file: &File,
+        stage_height: Option<f32>,
     ) -> Option<(String, String)> {
         if self.reference != file.reference
             || self.edition != edition
@@ -466,24 +467,50 @@ impl Inline {
             self.html_source = false;
             self.request(ui, root, file);
         }
-        if self.member.is_some() && ui.link("← Archive contents").clicked() {
+        let mut back_to_archive = false;
+        let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
+        let reference = member_key.as_deref().unwrap_or(&file.reference);
+        let (path, kind) = match &self.member {
+            Some(m) => {
+                let p_col = theme::palette(ui);
+                let tag = super::classify_artifact(&m.path);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if ui
+                        .small_button("← Archive")
+                        .on_hover_text("Return to ZIP archive directory")
+                        .clicked()
+                    {
+                        back_to_archive = true;
+                    }
+                    super::file_tag_pill(ui, tag.label, tag.color, "");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&m.path)
+                                .monospace()
+                                .size(12.0_f32)
+                                .strong()
+                                .color(p_col.text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&m.path);
+                });
+                (m.path.clone(), m.kind)
+            }
+            None => (file.path.clone(), file.format.kind),
+        };
+        if back_to_archive {
             self.latest.fetch_add(1, Ordering::Relaxed);
             self.member = None;
-            if let Some(viewer) = &mut self.studio { viewer.clear_selection(); }
+            if let Some(viewer) = &mut self.studio {
+                viewer.clear_selection();
+            }
             self.pages = Default::default();
             self.html_source = false;
             self.image_zoom.reset();
             self.request(ui, root, file);
         }
-        let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
-        let reference = member_key.as_deref().unwrap_or(&file.reference);
-        let (path, kind) = match &self.member {
-            Some(m) => {
-                ui.add(egui::Label::new(RichText::new(&m.path).strong()).wrap());
-                (m.path.clone(), m.kind)
-            }
-            None => (file.path.clone(), file.format.kind),
-        };
         if let Some(worker) = &self.worker {
             for (serial, result) in worker.rx.try_iter() {
                 if serial != self.latest.load(Ordering::Relaxed) {
@@ -563,7 +590,7 @@ impl Inline {
             }
             View::Pdf(texture) => self.pages.show(ui, texture, &path, reference),
             View::Html(page) => page.show(ui, reference, &mut self.html_source),
-            View::Archive(listing) => selected = listing.show(ui),
+            View::Archive(listing) => selected = listing.show(ui, stage_height),
             View::Table(rows, table, meta) => {
                 let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 let dims = format!("{} × {}", number(rows.len() as u64), number(cols as u64));
@@ -575,10 +602,12 @@ impl Inline {
                 text_preview_header(ui, &path, *meta, status, Some(&dims), None);
                 ui.add_space(4.0_f32);
                 ui.push_id(("issued-table", reference), |ui| {
-                    // Keep the inner viewport bounded inside the delivery's own
-                    // scrolling page, including when this ZIP has many rows.
-                    let viewport_h = ui.ctx().content_rect().height();
-                    let height = 440.0_f32.min((viewport_h * 0.54_f32).max(1.0_f32));
+                    let height = stage_height
+                        .map(|h| (h - 62.0_f32).clamp(240.0_f32, 680.0_f32))
+                        .unwrap_or_else(|| {
+                            let viewport_h = ui.ctx().content_rect().height();
+                            440.0_f32.min((viewport_h * 0.54_f32).max(1.0_f32))
+                        });
                     let area = egui::vec2(ui.available_width(), height);
                     ui.allocate_ui(area, |ui| table.ui(ui, rows));
                 });
@@ -599,10 +628,17 @@ impl Inline {
                 }
                 let centerlines_active = drawing.is_some() && *centerlines;
                 let available = ui.available_width();
-                let viewport_h = ui.ctx().content_rect().height();
-                let height = (available * 0.72_f32)
-                    .clamp(160.0_f32, 440.0_f32)
-                    .min((viewport_h * 0.54_f32).max(1.0_f32));
+                let chrome_deduct = if cam.is_some() { 118.0_f32 } else { 82.0_f32 }
+                    + if note.is_some() { 20.0_f32 } else { 0.0_f32 }
+                    + if drawing.is_some() { 28.0_f32 } else { 0.0_f32 };
+                let height = stage_height
+                    .map(|h| (h - chrome_deduct).clamp(260.0_f32, 660.0_f32))
+                    .unwrap_or_else(|| {
+                        let viewport_h = ui.ctx().content_rect().height();
+                        (available * 0.72_f32)
+                            .clamp(160.0_f32, 440.0_f32)
+                            .min((viewport_h * 0.54_f32).max(1.0_f32))
+                    });
                 let resolution = texture.size_vec2();
                 let inner_w = (available - 12.0_f32).max(1.0_f32);
                 let inner_h = (height - 12.0_f32).max(1.0_f32);
@@ -846,7 +882,7 @@ impl Inline {
                         .member
                         .as_ref()
                         .map_or(&identity.source.sha256, |m| &m.2);
-                    follow = doc.show(ui, (edition, reference, hash));
+                    follow = doc.show(ui, (edition, reference, hash), stage_height);
                 }
             }
             View::Text(body, meta) => {
@@ -859,6 +895,9 @@ impl Inline {
                 };
                 text_preview_header(ui, &path, *meta, status, None, Some(body.as_str()));
                 ui.add_space(4.0_f32);
+                let text_max_h = stage_height
+                    .map(|h| (h - 76.0_f32).clamp(240.0_f32, 660.0_f32))
+                    .unwrap_or(360.0_f32);
                 egui::Frame::new()
                     .fill(p.canvas)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -871,7 +910,7 @@ impl Inline {
                         } else {
                             egui::ScrollArea::vertical()
                                 .id_salt(("delivery-text-preview", reference))
-                                .max_height(360.0_f32)
+                                .max_height(text_max_h)
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
@@ -888,8 +927,12 @@ impl Inline {
             }
             View::Studio => {
                 if let Some(viewer) = &mut self.studio {
-                    let height = (ui.ctx().content_rect().height() * 0.48_f32)
-                        .clamp(200.0_f32, 420.0_f32);
+                    let height = stage_height
+                        .map(|h| (h - 32.0_f32).clamp(240.0_f32, 680.0_f32))
+                        .unwrap_or_else(|| {
+                            (ui.ctx().content_rect().height() * 0.48_f32)
+                                .clamp(200.0_f32, 420.0_f32)
+                        });
                     let area = egui::vec2(ui.available_width(), height);
                     ui.push_id(("delivery-studio-preview", reference), |ui| {
                         ui.allocate_ui(area, |ui| viewer.embedded_ui(ui));

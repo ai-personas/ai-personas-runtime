@@ -183,7 +183,12 @@ impl Document {
                 .map_or(self.text.len(), |s| s.start)
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, key: (&str, &str, &str)) -> Option<(String, String)> {
+    pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        key: (&str, &str, &str),
+        stage_height: Option<f32>,
+    ) -> Option<(String, String)> {
         // Remember the reading position on this exact file, including when
         // another revision has the same path. It is not a permission to read.
         let id = egui::Id::new(("issued-markdown", ui.ctx().viewport_id(), key));
@@ -254,10 +259,11 @@ impl Document {
             .corner_radius(6)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                // The page around us also scrolls, and its columns may report
-                // no remaining height. Give long sections a usable viewport;
-                // auto_shrink still fits a short paragraph to its content.
-                let height = (ui.ctx().content_rect().height() * 0.44).clamp(155., 450.);
+                let height = stage_height
+                    .map(|h| (h - if count > 1 { 120.0_f32 } else { 78.0_f32 }).clamp(220.0_f32, 680.0_f32))
+                    .unwrap_or_else(|| {
+                        (ui.ctx().content_rect().height() * 0.44_f32).clamp(155.0_f32, 450.0_f32)
+                    });
                 egui::ScrollArea::vertical()
                     .id_salt(id.with(("body", n, source)))
                     .min_scrolled_height(height)

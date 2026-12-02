@@ -294,10 +294,8 @@ fn render_character_stance(
                     })
                     .show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(
-                                design::display(format!("“{effect}”"), 18.0_f32).color(p.text),
-                            )
-                            .wrap(),
+                            egui::Label::new(safe_display(&format!("“{effect}”"), 18.0_f32, p.text))
+                                .wrap(),
                         );
                     });
                 let qrect = quote.response.rect;
@@ -522,13 +520,20 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            if avatar(ui, actor_name, hue, 30.0_f32)
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                egui::Vec2::splat(36.0_f32),
+                                egui::Sense::click(),
+                            );
+                            self.paint_persona_sigil(ui, sig_rect, id, Some(self.work.as_str()));
+                            if sig_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!("Open {actor_name}’s profile"))
                                 .clicked()
                             {
                                 action = Some(Action::Profile(id.to_owned()));
                             }
-                            ui.label(design::display(actor_name, 25.0_f32).color(tint))
+                            ui.label(safe_display(actor_name, 25.0_f32, tint))
                                 .on_hover_text(id);
                             theme::badge(ui, label, color);
                             if let Some(basis) = selected["basis"].as_str() {

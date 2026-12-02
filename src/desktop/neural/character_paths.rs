@@ -11,8 +11,45 @@ pub(super) struct Window {
     query: Option<Query>,
     owner: String,
     accepted: String,
-    pending: Option<Receiver<Result<Value, String>>>,
+    pending: Option<Receiver<Result<(Value, Option<String>), String>>>,
     result: Option<Result<Value, String>>,
+}
+
+fn strongest_axis(report: &Value, contract: &FeatureContract) -> Option<String> {
+    if let Some(changes) = report["alternate"]["changed_outputs"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(best) = changes.iter().max_by(|a, b| {
+            let rev_a = a["supplied"].as_f64().unwrap_or(0.0_f64)
+                * a["alternate"].as_f64().unwrap_or(0.0_f64)
+                < 0.0_f64;
+            let rev_b = b["supplied"].as_f64().unwrap_or(0.0_f64)
+                * b["alternate"].as_f64().unwrap_or(0.0_f64)
+                < 0.0_f64;
+            rev_a.cmp(&rev_b).then_with(|| {
+                a["delta"]
+                    .as_f64()
+                    .unwrap_or(0.0_f64)
+                    .abs()
+                    .total_cmp(&b["delta"].as_f64().unwrap_or(0.0_f64).abs())
+            })
+        }) {
+            if let Some(axis) = best["axis"].as_str() {
+                return Some(axis.to_owned());
+            }
+        }
+    }
+    let outputs = report["supplied"]["paths"]["outputs"].as_object()?;
+    contract
+        .outputs
+        .iter()
+        .filter_map(|axis| {
+            let val = outputs.get(&axis.id)?.as_f64()?.abs();
+            val.is_finite().then_some((axis.id.as_str(), val))
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(id, _)| id.to_owned())
 }
 
 impl Window {
@@ -54,7 +91,24 @@ impl Window {
         self.result = None;
         let (ctx, root, owner) = (ctx.clone(), root.to_owned(), self.owner.clone());
         std::thread::spawn(move || {
-            let result = data::open(&root).and_then(|db| inspect(&db, Some(&owner), &query));
+            let result = data::open(&root).and_then(|db| {
+                let mut report = inspect(&db, Some(&owner), &query)?;
+                let mut chosen_axis = query.axis.clone();
+                if chosen_axis.is_none() {
+                    let contract = FeatureContract::standard();
+                    if let Some(best) = strongest_axis(&report, &contract) {
+                        let focused = Query {
+                            axis: Some(best.clone()),
+                            ..query.clone()
+                        };
+                        if let Ok(detailed) = inspect(&db, Some(&owner), &focused) {
+                            report = detailed;
+                            chosen_axis = Some(best);
+                        }
+                    }
+                }
+                Ok((report, chosen_axis))
+            });
             let _ = tx.send(result.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
@@ -70,8 +124,15 @@ impl Window {
         let query = self.query.as_mut()?;
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(result) => {
-                    self.result = Some(result);
+                Ok(Ok((report, chosen_axis))) => {
+                    if query.axis.is_none() {
+                        query.axis = chosen_axis;
+                    }
+                    self.result = Some(Ok(report));
+                    self.pending = None;
+                }
+                Ok(Err(error)) => {
+                    self.result = Some(Err(error));
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -85,59 +146,40 @@ impl Window {
         let mut refresh = false;
         let mut open = None;
         let contract = FeatureContract::standard();
-        let bounds = (ctx.content_rect().size() - egui::vec2(46., 92.)).max(egui::vec2(1., 1.));
-        let compact = bounds.y < 400. || bounds.x < 360.;
+        let bounds =
+            (ctx.content_rect().size() - egui::vec2(46.0_f32, 84.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+        let compact = bounds.y < 400.0_f32 || bounds.x < 420.0_f32;
         egui::Window::new("Decision paths")
             .id(egui::Id::new("decision-paths"))
             .open(&mut visible)
-            .min_size(egui::vec2(1., 1.))
+            .min_size(egui::vec2(1.0_f32, 1.0_f32))
             .max_size(bounds)
-            .default_size(egui::vec2(710., 530.).min(bounds))
+            .default_size(egui::vec2(980.0_f32, 620.0_f32).min(bounds))
             .vscroll(compact)
             .resizable(true)
             .show(ctx, |ui| {
-                if compact { ui.set_max_width(ui.available_width().min(bounds.x)); }
+                if compact {
+                    ui.set_max_width(ui.available_width().min(bounds.x));
+                }
+                let p = theme::palette(ui);
+                let width = ui.available_width();
                 ui.horizontal_wrapped(|ui| {
-                    let name = self.result.as_ref().and_then(|r| r.as_ref().ok())
-                        .and_then(|r| r["owner_label"].as_str()).filter(|s| !s.trim().is_empty());
-                    ui.heading(name.unwrap_or("Decision record")).on_hover_text(&self.owner);
+                    let name = self
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|r| r["owner_label"].as_str())
+                        .filter(|s| !s.trim().is_empty());
+                    ui.heading(name.unwrap_or("Decision record"))
+                        .on_hover_text(&self.owner);
                     ui.weak(&self.accepted);
                     if let Some(Ok(report)) = &self.result {
                         theme::badge(ui, &title(s(report, "basis")), TEAL);
-                        ui.small(format!("Epoch {}", report["epoch"]));
+                        if let Some(ep) = report["epoch"].as_u64() {
+                            theme::badge(ui, &format!("Epoch {ep}"), p.ink(persona_color(&self.owner)));
+                        }
                     }
-                });
-                let width = ui.available_width();
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("paths-axis")
-                        .width(width.min(168.))
-                        .truncate()
-                        .selected_text(
-                            query
-                                .axis
-                                .as_deref()
-                                .map(title)
-                                .unwrap_or_else(|| "All inclinations".into()),
-                        )
-                        .show_ui(ui, |ui| {
-                            let mut changed = ui
-                                .selectable_value(&mut query.axis, None, "All inclinations")
-                                .changed();
-                            for axis in &contract.outputs {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut query.axis,
-                                        Some(axis.id.clone()),
-                                        title(&axis.id),
-                                    )
-                                    .on_hover_text(&axis.meaning)
-                                    .changed();
-                            }
-                            if changed {
-                                query.hidden_unit = None;
-                                refresh = true;
-                            }
-                        });
+                    ui.add_space(6.0_f32);
                     let choices = candidates
                         .iter()
                         .filter(|c| c["body"]["owner"] == self.owner);
@@ -150,33 +192,45 @@ impl Window {
                         )
                     };
                     let comparison = query.compare.as_deref();
-                    let epoch = self.result.as_ref().and_then(|r| r.as_ref().ok())
+                    let epoch = self
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
                         .and_then(|r| r["epoch"].as_u64());
                     let selected = choices.clone().find(|c| {
-                        comparison == Some(s(c, "reference")) || comparison
-                            .and_then(|v| v.strip_prefix("object:"))
-                            .is_some_and(|v| c["body"]["model"] == v)
+                        comparison == Some(s(c, "reference"))
+                            || comparison
+                                .and_then(|v| v.strip_prefix("object:"))
+                                .is_some_and(|v| c["body"]["model"] == v)
                     });
                     egui::ComboBox::from_id_salt("paths-package")
-                        .width(width.min(236.))
+                        .width(width.min(236.0_f32))
                         .truncate()
-                        .selected_text(
-                            if comparison == Some("previous-epoch") {
-                                "Previous active epoch".into()
-                            } else {
-                                selected.map(&caption)
-                                    .or_else(|| query.compare.as_deref().map(|p| excerpt(p,25)))
-                                    .unwrap_or_else(|| "Compare another package…".into())
-                            },
-                        )
+                        .selected_text(if comparison == Some("previous-epoch") {
+                            "Previous active epoch".into()
+                        } else {
+                            selected
+                                .map(&caption)
+                                .or_else(|| query.compare.as_deref().map(|p| excerpt(p, 25)))
+                                .unwrap_or_else(|| "Compare another package…".into())
+                        })
                         .show_ui(ui, |ui| {
                             refresh |= ui
                                 .selectable_value(&mut query.compare, None, "Supplied package only")
                                 .changed();
-                            if epoch.is_some_and(|n| n > 1) || query.compare.as_deref() == Some("previous-epoch") {
-                                refresh |= ui.selectable_value(
-                                    &mut query.compare, Some("previous-epoch".into()), "Previous active epoch",
-                                ).on_hover_text("Use the package in effect immediately before this recorded epoch.").changed();
+                            if epoch.is_some_and(|n| n > 1)
+                                || query.compare.as_deref() == Some("previous-epoch")
+                            {
+                                refresh |= ui
+                                    .selectable_value(
+                                        &mut query.compare,
+                                        Some("previous-epoch".into()),
+                                        "Previous active epoch",
+                                    )
+                                    .on_hover_text(
+                                        "Use the package in effect immediately before this recorded epoch.",
+                                    )
+                                    .changed();
                             }
                             for c in choices {
                                 refresh |= ui
@@ -200,238 +254,137 @@ impl Window {
                     }
                     Some(Err(error)) => {
                         ui.strong("Cannot verify this decision");
-                        ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
+                        ui.colored_label(p.ink(theme::ACCENT), error);
                         refresh |= ui.button("Retry").clicked();
                     }
                     Some(Ok(report)) => {
                         let supplied = &report["supplied"]["paths"];
                         let alternate = &report["alternate"]["paths"];
                         if !alternate.is_null() {
-                            let prior = &report["alternate"]["previous"];
-                            if let (Some(epoch), Some(change)) = (prior["epoch"].as_u64(), prior["change"].as_str()) {
-                                ui.horizontal_wrapped(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let prior = &report["alternate"]["previous"];
+                                if let (Some(epoch), Some(change)) =
+                                    (prior["epoch"].as_u64(), prior["change"].as_str())
+                                {
                                     ui.strong(format!("Compared with epoch {epoch}"));
-                                    if ui.link("Open switch record").clicked() { open = Some(change.into()); }
-                                });
-                            }
-                            let count = report["alternate"]["changed_outputs"]
-                                .as_array()
-                                .map_or(0, Vec::len);
-                            let verb = if count == 1 { "changes" } else { "change" };
-                            ui.small(format!(
-                                "{count} of {} inclinations {verb} on this recorded appraisal.",
-                                contract.outputs.len()
-                            ));
+                                    if ui.link("Open switch record").clicked() {
+                                        open = Some(change.into());
+                                    }
+                                }
+                                let count = report["alternate"]["changed_outputs"]
+                                    .as_array()
+                                    .map_or(0, Vec::len);
+                                let verb = if count == 1 { "changes" } else { "change" };
+                                ui.small(format!(
+                                    "{count} of {} inclinations {verb} on this recorded appraisal.",
+                                    contract.outputs.len()
+                                ));
+                            });
                         }
                         let decision = query.decision.clone();
-                        let mut body = |ui: &mut Ui| {
-                                let choice = &report["choice"];
-                                let judgment = s(&choice["judgment"], "reason");
-                                let caption = choice["reply"].as_str().unwrap_or(judgment);
-                                // A collapsing header doesn't wrap. In a narrow pane keep the
-                                // full judgment inside rather than pushing Close off screen.
-                                let label = if ui.available_width() < 650. { "Recorded choice".into() } else {
-                                    format!("Recorded choice · {}", excerpt(caption.lines().next().unwrap_or(""), 58))
-                                };
-                                egui::CollapsingHeader::new(label).id_salt(("paths-choice", &decision)).show(ui, |ui| {
-                                        if let Some(reply) = choice["reply"].as_str() {
-                                            ui.label(reply);
-                                        }
-                                        if !judgment.is_empty() {
-                                            ui.weak(judgment);
-                                        }
-                                        if let Some(w) = choice.get("work_choice") {
-                                            let route = &w["independent"];
-                                            ui.label(format!("Still open: {}", s(w, "open_result")));
-                                            ui.strong(match s(route, "kind") {
-                                                "pursue" => "Independent step chosen",
-                                                "defer" => "Avenue deliberately deferred",
-                                                _ => "No useful independent step identified",
+                        let wide = !compact && ui.available_width() >= 680.0_f32;
+                        if wide {
+                            let avail_h = ui.available_height().max(320.0_f32);
+                            let left_w = if alternate.is_null() {
+                                280.0_f32
+                            } else {
+                                312.0_f32
+                            };
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0_f32;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, avail_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(left_w);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("paths-left", &decision))
+                                            .max_height(avail_h)
+                                            .show(ui, |ui| {
+                                                render_inclination_list(
+                                                    ui,
+                                                    &contract,
+                                                    supplied,
+                                                    alternate,
+                                                    query,
+                                                    &mut refresh,
+                                                );
                                             });
-                                            for k in ["action", "reason"] {
-                                                if let Some(text) = route[k].as_str() { ui.label(text); }
-                                            }
-                                            ui.small(format!("Basis at this decision: {}", s(w, "basis")));
-                                        }
-                                        if ui.small_button("Open exact response").clicked() {
-                                            open = choice["response"].as_str().map(str::to_owned);
-                                        }
                                     },
                                 );
-                                for (field, received) in [("received_pause", true), ("requested_pause", false)] {
-                                    if report[field].is_object() {
-                                        ui.push_id((s(report, "decision"), field), |ui| {
-                                            if let Some(source) = pause_card(ui, &report[field], received, status, &mut refresh) {
-                                                open = Some(source);
-                                            }
-                                        });
-                                    }
-                                }
-                                if let Some(images) = report["ordered_image_inputs"].as_array() {
-                                    ui.collapsing(format!("Image inputs to this choice · {}", images.len()), |ui| {
-                                        ui.weak("In provider input order. Receiving an image does not establish what the persona inferred from it.");
-                                        for (i, item) in images.iter().enumerate() {
-                                            let object = s(item, "object");
-                                            ui.push_id(i, |ui| {
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.strong(format!("{} · {}", i + 1, s(item, "mime")));
-                                                    let bytes_text = match item["bytes"].as_u64() {
-                                                        Some(bytes) => counted(bytes, "byte", "bytes"),
-                                                        None => format!("{} bytes", item["bytes"]),
-                                                    };
-                                                    ui.small(bytes_text);
-                                                    if ui.link("Open image ↗").on_hover_text(object).clicked() { open = Some(object.into()); }
-                                                    if ui.small_button("Copy address").clicked() { ui.ctx().copy_text(object.into()); }
-                                                });
-                                                for (field, label) in [("images_selected_for_next_choice", "Named at this pause for the next choice"), ("images_from_pause", "Received again from the earlier pause")] {
-                                                    for src in report[field].as_array().into_iter().flatten().filter(|v| v["object"] == object) {
-                                                        ui.small(label).on_hover_text(s(src, "reference"));
-                                                    }
-                                                }
+                                ui.separator();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width().max(260.0_f32), avail_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("paths-right", &decision))
+                                            .max_height(avail_h)
+                                            .show(ui, |ui| {
+                                                render_path_detail(
+                                                    ui,
+                                                    &contract,
+                                                    report,
+                                                    supplied,
+                                                    alternate,
+                                                    status,
+                                                    &decision,
+                                                    query,
+                                                    &mut refresh,
+                                                    &mut open,
+                                                );
                                             });
-                                        }
-                                    });
-                                }
-                                if let Some(ranges) = report["selected_text_for_next_choice"].as_array() {
-                                    let unit = if ranges.len() == 1 { "range" } else { "ranges" };
-                                    ui.collapsing(format!("Text behind the next appraisal · {} {unit}", ranges.len()), |ui| {
-                                        ui.weak("The persona read this text before pausing and selected it again. A selection does not mean the next decision ran.");
-                                        for item in ranges {
-                                            let reference = s(item, "reference");
-                                            let label = item["path"].as_str().map(|p| excerpt(p, 48)).unwrap_or_else(|| {
-                                                format!("Retained text · {}", excerpt(reference.trim_start_matches("object:"), 12))
-                                            });
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.strong(label).on_hover_text(reference);
-                                                if ui.small_button("Copy range").on_hover_text("Copy the exact file selection, not the whole file").clicked() {
-                                                    ui.ctx().copy_text(serde_json::json!({"reference":reference,"start":item["range"][0],"end":item["range"][1]}).to_string());
-                                                }
-                                            });
-                                            ui.small(format!("UTF-8 bytes [{}..{}) of {}", item["range"][0], item["range"][1], item["resource_bytes"]))
-                                                .on_hover_text(format!("SHA-256 of this range: {}", s(item, "text_sha256")));
-                                        }
-                                    });
-                                }
-                                if let Some(axis) = query.axis.as_deref() {
-                                    if let Some(axis) =
-                                        contract.outputs.iter().find(|a| a.id == axis)
-                                    {
-                                        ui.weak(&axis.meaning);
-                                    }
-                                    let units = supplied["hidden_units"]
-                                        .as_u64()
-                                        .unwrap_or(0)
-                                        .max(alternate["hidden_units"].as_u64().unwrap_or(0));
-                                    if units > 0 {
-                                        ui.horizontal_wrapped(|ui| {
-                                            let mut focus = query.hidden_unit.is_some();
-                                            if ui
-                                                .checkbox(&mut focus, "Inspect one hidden unit")
-                                                .changed()
-                                            {
-                                                query.hidden_unit = focus.then_some(0);
-                                                refresh = true;
-                                            }
-                                            if let Some(unit) = query.hidden_unit.as_mut() {
-                                                refresh |= ui
-                                                    .add(
-                                                        egui::DragValue::new(unit)
-                                                            .range(0..=units as usize - 1),
-                                                    )
-                                                    .changed();
-                                            }
-                                        });
-                                    }
-                                    path_card(
+                                    },
+                                );
+                            });
+                        } else if compact {
+                            render_inclination_list(
+                                ui,
+                                &contract,
+                                supplied,
+                                alternate,
+                                query,
+                                &mut refresh,
+                            );
+                            ui.separator();
+                            render_path_detail(
+                                ui,
+                                &contract,
+                                report,
+                                supplied,
+                                alternate,
+                                status,
+                                &decision,
+                                query,
+                                &mut refresh,
+                                &mut open,
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("paths-body", &decision))
+                                .show(ui, |ui| {
+                                    render_inclination_list(
                                         ui,
-                                        "Supplied to the decision",
+                                        &contract,
                                         supplied,
-                                        TEAL,
-                                        query.hidden_unit,
+                                        alternate,
+                                        query,
+                                        &mut refresh,
                                     );
-                                    if !alternate.is_null() {
-                                        path_card(
-                                            ui,
-                                            "Local comparison",
-                                            alternate,
-                                            PURPLE,
-                                            query.hidden_unit,
-                                        );
-                                    }
-                                } else {
-                                    let bars = ui.available_width()
-                                        >= if alternate.is_null() { 290.0_f32 } else { 385.0_f32 };
-                                    egui::Grid::new("paths-outputs")
-                                        .num_columns(2 + usize::from(bars) + usize::from(!alternate.is_null()))
-                                        .striped(true)
-                                        .min_col_width(60.0_f32)
-                                        .show(ui, |ui| {
-                                            ui.strong("Inclination");
-                                            ui.strong("Supplied");
-                                            if bars { ui.label(""); }
-                                            if !alternate.is_null() {
-                                                ui.strong("Compared");
-                                            }
-                                            ui.end_row();
-                                            for axis in &contract.outputs {
-                                                if ui
-                                                    .link(title(&axis.id))
-                                                    .on_hover_text(&axis.meaning)
-                                                    .clicked()
-                                                {
-                                                    query.axis = Some(axis.id.clone());
-                                                    refresh = true;
-                                                }
-                                                let value = supplied["outputs"][&axis.id]
-                                                    .as_f64()
-                                                    .unwrap_or_default();
-                                                let other = (!alternate.is_null()).then(|| {
-                                                    alternate["outputs"][&axis.id]
-                                                        .as_f64()
-                                                        .unwrap_or_default()
-                                                });
-                                                ui.monospace(format!("{value:+.4}"));
-                                                if bars {
-                                                    inclination_bar_compared(ui, value, other);
-                                                }
-                                                if let Some(other) = other {
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                                        ui.label(
-                                                            RichText::new(format!("{other:+.4}"))
-                                                                .monospace()
-                                                                .color(if other != value {
-                                                                    theme::palette(ui).ink(PURPLE)
-                                                                } else {
-                                                                    ui.visuals().weak_text_color()
-                                                                }),
-                                                        );
-                                                        if value * other < 0.0_f64 {
-                                                            reversal_pill(ui, value, other);
-                                                        }
-                                                    });
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                }
-                                ui.add_space(8.);
-                                ui.horizontal_wrapped(|ui| {
-                                    for (key, label) in [
-                                        ("character_use", "Character receipt"),
-                                        ("evaluation", "Appraisal & evidence"),
-                                        ("provider_receipt", "Provider receipt"),
-                                    ] {
-                                        if let Some(r) = report[key].as_str() {
-                                            if ui.small_button(label).clicked() {
-                                                open = Some(r.to_owned());
-                                            }
-                                        }
-                                    }
+                                    ui.separator();
+                                    render_path_detail(
+                                        ui,
+                                        &contract,
+                                        report,
+                                        supplied,
+                                        alternate,
+                                        status,
+                                        &decision,
+                                        query,
+                                        &mut refresh,
+                                        &mut open,
+                                    );
                                 });
-                        };
-                        if compact { body(ui); } else {
-                            egui::ScrollArea::vertical().id_salt(("paths-body", &decision)).show(ui, body);
                         }
                     }
                 }
@@ -445,6 +398,410 @@ impl Window {
         }
         open
     }
+}
+
+fn render_inclination_list(
+    ui: &mut Ui,
+    contract: &FeatureContract,
+    supplied: &Value,
+    alternate: &Value,
+    query: &mut Query,
+    refresh: &mut bool,
+) {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        eyebrow(ui, "12 inclinations");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new("Click to trace").size(10.5_f32).color(p.muted));
+        });
+    });
+    ui.add_space(4.0_f32);
+    for axis in &contract.outputs {
+        let is_sel = query.axis.as_deref() == Some(axis.id.as_str());
+        let value = supplied["outputs"][&axis.id].as_f64().unwrap_or_default();
+        let other = (!alternate.is_null())
+            .then(|| alternate["outputs"][&axis.id].as_f64().unwrap_or_default());
+        let val_ink = if value >= 0.0_f64 {
+            p.ink(TEAL)
+        } else {
+            p.ink(theme::ACCENT)
+        };
+        let row_frame = egui::Frame::new()
+            .fill(if is_sel {
+                p.selection
+            } else {
+                Color32::TRANSPARENT
+            })
+            .stroke(if is_sel {
+                Stroke::new(1.0_f32, val_ink.gamma_multiply(0.55_f32))
+            } else {
+                Stroke::NONE
+            })
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(6, 3));
+        let frame_resp = row_frame
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    let name_lbl = egui::Label::new(
+                        RichText::new(title(&axis.id))
+                            .size(12.5_f32)
+                            .strong()
+                            .color(if is_sel { p.text } else { p.muted }),
+                    )
+                    .selectable(false)
+                    .truncate();
+                    ui.add_sized([92.0_f32, 18.0_f32], name_lbl);
+                    ui.label(
+                        RichText::new(format!("{value:+.3}"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .strong()
+                            .color(val_ink),
+                    );
+                    inclination_bar_compared(ui, value, other);
+                    if let Some(other_val) = other {
+                        if value * other_val < 0.0_f64 {
+                            reversal_pill(ui, value, other_val);
+                        }
+                    }
+                });
+            })
+            .response;
+        let click_resp = ui
+            .interact(
+                frame_resp.rect,
+                ui.id().with(("path-axis-row", &axis.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{} ({value:+.4})\n{}\nClick to inspect exact synaptic pathway",
+                title(&axis.id),
+                axis.meaning
+            ));
+        if click_resp.clicked() && !is_sel {
+            query.axis = Some(axis.id.clone());
+            query.hidden_unit = None;
+            *refresh = true;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_path_detail(
+    ui: &mut Ui,
+    contract: &FeatureContract,
+    report: &Value,
+    supplied: &Value,
+    alternate: &Value,
+    status: &Value,
+    decision: &str,
+    query: &mut Query,
+    refresh: &mut bool,
+    open: &mut Option<String>,
+) {
+    let p = theme::palette(ui);
+    if let Some(axis_id) = query.axis.as_deref() {
+        if supplied["selected"].is_object() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(title(axis_id))
+                        .size(16.0_f32)
+                        .strong()
+                        .color(p.text),
+                );
+                if let Some(axis_meta) = contract.outputs.iter().find(|a| a.id == axis_id) {
+                    ui.small(&axis_meta.meaning);
+                }
+            });
+            let units = supplied["hidden_units"]
+                .as_u64()
+                .unwrap_or(0)
+                .max(alternate["hidden_units"].as_u64().unwrap_or(0));
+            if units > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    let mut focus = query.hidden_unit.is_some();
+                    if ui
+                        .checkbox(&mut focus, "Inspect one hidden unit")
+                        .changed()
+                    {
+                        query.hidden_unit = focus.then_some(0);
+                        *refresh = true;
+                    }
+                    if let Some(unit) = query.hidden_unit.as_mut() {
+                        *refresh |= ui
+                            .add(egui::DragValue::new(unit).range(0..=units as usize - 1))
+                            .changed();
+                    }
+                });
+            }
+            ui.add_space(4.0_f32);
+            path_card(
+                ui,
+                "Supplied to the decision",
+                supplied,
+                TEAL,
+                query.hidden_unit,
+            );
+            if !alternate.is_null() && alternate["selected"].is_object() {
+                path_card(
+                    ui,
+                    "Local comparison",
+                    alternate,
+                    PURPLE,
+                    query.hidden_unit,
+                );
+            }
+        }
+    } else {
+        ui.weak("Select an inclination on the left to inspect its exact Bias + Direct + Hidden pathway.");
+    }
+    let choice = &report["choice"];
+    let judgment = s(&choice["judgment"], "reason");
+    let caption = choice["reply"].as_str().unwrap_or(judgment);
+    let label = if ui.available_width() < 520.0_f32 {
+        "Recorded choice".into()
+    } else {
+        format!(
+            "Recorded choice · {}",
+            excerpt(caption.lines().next().unwrap_or(""), 52)
+        )
+    };
+    egui::CollapsingHeader::new(label)
+        .id_salt(("paths-choice", decision))
+        .show(ui, |ui| {
+            if let Some(reply) = choice["reply"].as_str() {
+                ui.label(reply);
+            }
+            if !judgment.is_empty() {
+                ui.weak(judgment);
+            }
+            if let Some(w) = choice.get("work_choice") {
+                let route = &w["independent"];
+                ui.label(format!("Still open: {}", s(w, "open_result")));
+                ui.strong(match s(route, "kind") {
+                    "pursue" => "Independent step chosen",
+                    "defer" => "Avenue deliberately deferred",
+                    _ => "No useful independent step identified",
+                });
+                for k in ["action", "reason"] {
+                    if let Some(text) = route[k].as_str() {
+                        ui.label(text);
+                    }
+                }
+                ui.small(format!("Basis at this decision: {}", s(w, "basis")));
+            }
+            if ui.small_button("Open exact response").clicked() {
+                *open = choice["response"].as_str().map(str::to_owned);
+            }
+        });
+    for (field, received) in [("received_pause", true), ("requested_pause", false)] {
+        if report[field].is_object() {
+            ui.push_id((s(report, "decision"), field), |ui| {
+                if let Some(source) = pause_card(ui, &report[field], received, status, refresh) {
+                    *open = Some(source);
+                }
+            });
+        }
+    }
+    if let Some(images) = report["ordered_image_inputs"].as_array() {
+        ui.collapsing(
+            format!("Image inputs to this choice · {}", images.len()),
+            |ui| {
+                ui.weak("In provider input order. Receiving an image does not establish what the persona inferred from it.");
+                for (i, item) in images.iter().enumerate() {
+                    let object = s(item, "object");
+                    ui.push_id(i, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("{} · {}", i + 1, s(item, "mime")));
+                            let bytes_text = match item["bytes"].as_u64() {
+                                Some(bytes) => counted(bytes, "byte", "bytes"),
+                                None => format!("{} bytes", item["bytes"]),
+                            };
+                            ui.small(bytes_text);
+                            if ui.link("Open image ↗").on_hover_text(object).clicked() {
+                                *open = Some(object.into());
+                            }
+                            if ui.small_button("Copy address").clicked() {
+                                ui.ctx().copy_text(object.into());
+                            }
+                        });
+                        for (field, label) in [
+                            (
+                                "images_selected_for_next_choice",
+                                "Named at this pause for the next choice",
+                            ),
+                            (
+                                "images_from_pause",
+                                "Received again from the earlier pause",
+                            ),
+                        ] {
+                            for src in report[field]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter(|v| v["object"] == object)
+                            {
+                                ui.small(label).on_hover_text(s(src, "reference"));
+                            }
+                        }
+                    });
+                }
+            },
+        );
+    }
+    if let Some(ranges) = report["selected_text_for_next_choice"].as_array() {
+        let unit = if ranges.len() == 1 { "range" } else { "ranges" };
+        ui.collapsing(
+            format!("Text behind the next appraisal · {} {unit}", ranges.len()),
+            |ui| {
+                ui.weak("The persona read this text before pausing and selected it again. A selection does not mean the next decision ran.");
+                for item in ranges {
+                    let reference = s(item, "reference");
+                    let label = item["path"]
+                        .as_str()
+                        .map(|p| excerpt(p, 48))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Retained text · {}",
+                                excerpt(reference.trim_start_matches("object:"), 12)
+                            )
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(label).on_hover_text(reference);
+                        if ui
+                            .small_button("Copy range")
+                            .on_hover_text("Copy the exact file selection, not the whole file")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(
+                                serde_json::json!({
+                                    "reference": reference,
+                                    "start": item["range"][0],
+                                    "end": item["range"][1]
+                                })
+                                .to_string(),
+                            );
+                        }
+                    });
+                    ui.small(format!(
+                        "UTF-8 bytes [{}..{}) of {}",
+                        item["range"][0], item["range"][1], item["resource_bytes"]
+                    ))
+                    .on_hover_text(format!("SHA-256 of this range: {}", s(item, "text_sha256")));
+                }
+            },
+        );
+    }
+    ui.add_space(6.0_f32);
+    ui.horizontal_wrapped(|ui| {
+        for (key, label) in [
+            ("character_use", "Character receipt"),
+            ("evaluation", "Appraisal & evidence"),
+            ("provider_receipt", "Provider receipt"),
+        ] {
+            if let Some(r) = report[key].as_str() {
+                if ui.small_button(label).clicked() {
+                    *open = Some(r.to_owned());
+                }
+            }
+        }
+    });
+}
+
+/// Compact inline forward-pass path decomposition embedded directly in
+/// Character Lab's `Stance & Voice` lens for the auto-selected leading axis.
+pub(super) fn inline_axis_decomposition(
+    ui: &mut Ui,
+    model: &ai_personas::persona_model::ModelPackage,
+    contract: &FeatureContract,
+    appraisal: &ai_personas::persona_model::Appraisal,
+    axis_id: &str,
+    accent: Color32,
+) {
+    let Ok(paths) = model.output_paths(contract, appraisal, Some(axis_id), None) else {
+        return;
+    };
+    let Ok(val) = serde_json::to_value(&paths) else {
+        return;
+    };
+    let axis = &val["selected"];
+    let total = &axis["total"];
+    let bias = total["bias"].as_f64().unwrap_or_default();
+    let direct = total["direct"].as_f64().unwrap_or_default();
+    let hidden = total["interaction"].as_f64().unwrap_or_default();
+    let pre = axis["preactivation"]
+        .as_f64()
+        .unwrap_or(bias + direct + hidden);
+    let out = total["value"].as_f64().unwrap_or_default();
+    let at_limit = axis["tanh_at_limit"] == true;
+    let p = theme::palette(ui);
+
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                eyebrow(ui, "Active pathway decomposition");
+                ui.label(
+                    RichText::new(title(axis_id))
+                        .size(12.5_f32)
+                        .strong()
+                        .color(p.ink(accent)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Bias {bias:+.3}  ·  Direct {direct:+.3}  ·  Hidden {hidden:+.3}  →  tanh({pre:+.3}) = {out:+.3}"
+                    ))
+                    .monospace()
+                    .size(11.0_f32)
+                    .color(p.muted),
+                );
+            });
+            ui.add_space(4.0_f32);
+            decomposition_waterfall(ui, bias, direct, hidden, pre, out, at_limit);
+            // Highlight top active direct & hidden contributors inline
+            let mut drivers: Vec<(String, f64)> = Vec::new();
+            for term in axis["direct_terms"].as_array().into_iter().flatten() {
+                let prod = term["product"].as_f64().unwrap_or(0.0_f64);
+                if prod.abs() >= 1e-4_f64 {
+                    let ch = if term["channel"] == "known" {
+                        "known"
+                    } else {
+                        "val"
+                    };
+                    drivers.push((format!("{} ({ch})", title(s(term, "axis"))), prod));
+                }
+            }
+            for unit in axis["hidden_paths"].as_array().into_iter().flatten() {
+                let contrib = unit["contribution"].as_f64().unwrap_or(0.0_f64);
+                if contrib.abs() >= 1e-4_f64 {
+                    let idx = unit["unit"].as_u64().unwrap_or(0) + 1;
+                    drivers.push((format!("Hidden h{idx}"), contrib));
+                }
+            }
+            drivers.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+            if !drivers.is_empty() {
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    ui.label(RichText::new("Top terms:").size(11.0_f32).color(p.muted));
+                    for (name, contrib) in drivers.into_iter().take(4) {
+                        let col = if contrib >= 0.0_f64 {
+                            TEAL
+                        } else {
+                            theme::ACCENT
+                        };
+                        theme::badge(ui, &format!("{name} {contrib:+.3}"), col);
+                    }
+                });
+            }
+        });
 }
 
 /// Keep the decision-maker's words distinct from what the forward pass did.

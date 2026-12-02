@@ -135,6 +135,74 @@ fn path_field(
     });
 }
 
+/// Synthesizes a deterministic, jewel-cut 12-axis Optical Astrolabe preview crystal
+/// from a persona's identifier/name and optional character seed prose.
+/// Always populates `inclinations: Some(...)` so draft and library marks render true
+/// faceted astrolabe crystals with zero letter monograms.
+fn seeded_crystal_spec(
+    seed_key: &str,
+    profile_text: &str,
+    epoch: u64,
+) -> design::PersonaSigilSpec {
+    let mut h: u32 = 0x811c_9dc5;
+    for byte in seed_key.bytes().chain([0x1f_u8]).chain(profile_text.bytes()) {
+        h ^= u32::from(byte);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    let seed = h | 1;
+
+    let mut prng = seed;
+    let mut next_f = || -> f32 {
+        let mut x = prng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        prng = x;
+        ((x >> 8) as f32) / 16_777_216.0_f32
+    };
+
+    // Harmonic dual-lobe envelope + persona-specific dominant peaks for crisp optical facets.
+    let phase_a = next_f() * std::f32::consts::TAU;
+    let phase_b = next_f() * std::f32::consts::TAU;
+    let peak_primary = (seed as usize) % 12;
+    let peak_secondary = (peak_primary + 3 + ((seed >> 5) as usize % 5)) % 12;
+    let peak_tertiary = (peak_primary + 8 + ((seed >> 9) as usize % 3)) % 12;
+    let has_prose = !profile_text.trim().is_empty();
+    let prose_boost = if has_prose { 0.14_f32 } else { 0.0_f32 };
+
+    let mut inclinations = [0.0_f32; 12];
+    for (k, slot) in inclinations.iter_mut().enumerate() {
+        let theta = (k as f32) * std::f32::consts::TAU / 12.0_f32;
+        let harmonic =
+            0.34_f32 * (theta * 2.0_f32 + phase_a).cos() + 0.24_f32 * (theta * 3.0_f32 + phase_b).sin();
+        let jitter = (next_f() - 0.5_f32) * 0.44_f32;
+        let mut v = harmonic + jitter;
+        if k == peak_primary {
+            v = (0.72_f32 + prose_boost + next_f() * 0.16_f32).min(0.95_f32);
+        } else if k == peak_secondary {
+            v = (0.48_f32 + prose_boost * 0.7_f32 + next_f() * 0.20_f32).min(0.86_f32);
+        } else if k == peak_tertiary {
+            v = (-0.52_f32 - next_f() * 0.24_f32).max(-0.86_f32);
+        }
+        *slot = v.clamp(-0.88_f32, 0.95_f32);
+    }
+
+    design::PersonaSigilSpec {
+        inclinations: Some(inclinations),
+        baseline: None,
+        epoch,
+        vad: None,
+        contextual: false,
+        active: false,
+        seed,
+    }
+}
+
 fn onboarding_card(
     ui: &mut egui::Ui,
     step: &str,
@@ -166,7 +234,7 @@ fn onboarding_card(
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, border))
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(20, 18))
+        .inner_margin(egui::Margin::symmetric(16, 13))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -177,22 +245,22 @@ fn onboarding_card(
                     });
                 }
             });
-            ui.add_space(2.0_f32);
-            ui.label(design::display(title, 28.0_f32).color(p.text));
+            ui.add_space(1.0_f32);
+            ui.label(design::display(title, 24.0_f32).color(p.text));
             if !subtitle.is_empty() {
-                ui.add_space(2.0_f32);
+                ui.add_space(1.0_f32);
                 ui.add(
-                    egui::Label::new(RichText::new(subtitle).size(13.5_f32).color(p.muted)).wrap(),
+                    egui::Label::new(RichText::new(subtitle).size(12.5_f32).color(p.muted)).wrap(),
                 );
             }
-            ui.add_space(10.0_f32);
+            ui.add_space(7.0_f32);
             let rule = ui.available_rect_before_wrap();
             ui.painter().hline(
                 rule.x_range(),
                 rule.top(),
                 egui::Stroke::new(1.0_f32, fill.lerp_to_gamma(border, 0.7_f32)),
             );
-            ui.add_space(12.0_f32);
+            ui.add_space(9.0_f32);
             contents(ui);
         });
     let rect = card.response.rect;
@@ -827,26 +895,126 @@ impl App {
     fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let progress = self.setup_progress();
         self.setup_onboarding_strip(ui, &progress);
-        ui.add_space(16.0_f32);
+        ui.add_space(10.0_f32);
         if ui.available_width() >= 860.0_f32 {
             let gap = ui.spacing().item_spacing.x;
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 20.0_f32;
+                ui.spacing_mut().item_spacing.x = 16.0_f32;
                 ui.columns(2, |columns| {
                     columns[0].spacing_mut().item_spacing.x = gap;
                     columns[1].spacing_mut().item_spacing.x = gap;
                     self.setup_people(&mut columns[0], progress.ensemble_ready);
                     self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
-                    columns[1].add_space(16.0_f32);
-                    self.setup_workspace(&mut columns[1], ctx, &progress);
+                    columns[1].add_space(12.0_f32);
+                    self.setup_workspace(&mut columns[1], &progress);
                 });
             });
         } else {
             self.setup_people(ui, progress.ensemble_ready);
-            ui.add_space(16.0_f32);
+            ui.add_space(12.0_f32);
             self.setup_connection(ui, ctx, progress.connection_ready);
-            ui.add_space(16.0_f32);
-            self.setup_workspace(ui, ctx, &progress);
+            ui.add_space(12.0_f32);
+            self.setup_workspace(ui, &progress);
+        }
+    }
+
+    fn create_launch_bar(&mut self, ctx: &egui::Context, wide: bool) {
+        let progress = self.setup_progress();
+        let valid = progress.missing.is_empty();
+        let p = theme::Palette::new(self.library_dark);
+        let dark = self.library_dark;
+        let accent_hue = if valid { theme::GREEN } else { p.accent };
+        let accent_ink = p.ink(accent_hue);
+        let mut launch = false;
+        let mut back = false;
+
+        egui::TopBottomPanel::bottom("create-launch-bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::symmetric(if wide { 28 } else { 16 }, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 7.0_f32);
+                            if ui
+                                .add_enabled(!self.busy && valid, theme::primary("Create workspace"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_disabled_hover_text(if self.busy {
+                                    "Wait for the current operation to finish.".to_owned()
+                                } else {
+                                    format!("Still needed: {}.", progress.missing.join(", "))
+                                })
+                                .clicked()
+                            {
+                                launch = true;
+                            }
+                        });
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
+                            back = true;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            let pill_text = if valid { "READY" } else { "SETUP" };
+                            egui::Frame::new()
+                                .fill(p.panel.lerp_to_gamma(
+                                    accent_hue,
+                                    if dark { 0.20_f32 } else { 0.12_f32 },
+                                ))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    accent_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.32_f32 }),
+                                ))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(7, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(pill_text)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .strong()
+                                            .color(accent_ink),
+                                    );
+                                });
+                            if valid {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "All steps ready — creating a workspace makes no reasoning calls.",
+                                        )
+                                        .size(13.0_f32)
+                                        .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                            } else {
+                                let summary = format!("Still needed: {}", progress.missing.join(" · "));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&summary)
+                                            .size(12.5_f32)
+                                            .color(p.ink(theme::ACCENT)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(summary);
+                            }
+                        });
+                    });
+                });
+            });
+
+        if back {
+            self.create_mode = false;
+        } else if launch {
+            self.create(ctx);
         }
     }
 
@@ -916,19 +1084,27 @@ impl App {
                     ))
                     .corner_radius(9)
                     .inner_margin(egui::Margin {
-                        left: 16,
-                        right: 14,
-                        top: 13,
-                        bottom: 13,
+                        left: 14,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
                     })
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let (mark, _) = ui.allocate_exact_size(
+                            let (mark, mark_resp) = ui.allocate_exact_size(
                                 egui::Vec2::splat(52.0_f32),
                                 egui::Sense::hover(),
                             );
-                            design::persona_mark(ui, mark, &persona.name, color);
+                            let crystal_spec = seeded_crystal_spec(
+                                &format!("draft-{}-{}", i + 1, persona.name.trim()),
+                                persona.profile.trim(),
+                                1,
+                            );
+                            design::persona_sigil(ui, mark, &persona.name, color, &crystal_spec);
+                            mark_resp.on_hover_text(
+                                "Live seeded Optical Astrolabe preview — shifts geometry as you refine this persona's name and starting character.",
+                            );
                             ui.add_space(4.0_f32);
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
@@ -1013,7 +1189,7 @@ impl App {
                         ui.add_space(2.0_f32);
                         ui.add(
                             egui::TextEdit::multiline(&mut persona.profile)
-                                .desired_rows(4)
+                                .desired_rows(3)
                                 .desired_width(f32::INFINITY)
                                 .hint_text(
                                     "Describe their traits, temperament, voice, and behavioral tendencies.",
@@ -1359,12 +1535,7 @@ impl App {
         }
     }
 
-    fn setup_workspace(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        progress: &SetupProgress,
-    ) {
+    fn setup_workspace(&mut self, ui: &mut egui::Ui, progress: &SetupProgress) {
         let badge = if progress.missing.is_empty() {
             ("Ready to create", theme::GREEN)
         } else if progress.workspace_ready {
@@ -1379,16 +1550,11 @@ impl App {
             "Choose the project folder and where saved workspace state is stored.",
             Some(badge),
             progress.workspace_ready,
-            |ui| self.setup_workspace_body(ui, ctx, &progress.missing),
+            |ui| self.setup_workspace_body(ui),
         );
     }
 
-    fn setup_workspace_body(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        missing: &[&'static str],
-    ) {
+    fn setup_workspace_body(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui);
         path_field(
             ui,
@@ -1404,12 +1570,12 @@ impl App {
                 RichText::new(
                     "Choose the folder containing the files this group can import. Deliveries can be exported from the studio.",
                 )
-                .size(12.5_f32)
+                .size(12.0_f32)
                 .color(p.muted),
             )
             .wrap(),
         );
-        ui.add_space(6.0_f32);
+        ui.add_space(5.0_f32);
         ui.collapsing("Workspace state location", |ui| {
             ui.add_space(4.0_f32);
             path_field(
@@ -1421,55 +1587,6 @@ impl App {
                 true,
             );
         });
-        ui.add_space(12.0_f32);
-        let rule = ui.available_rect_before_wrap();
-        ui.painter().hline(
-            rule.x_range(),
-            rule.top(),
-            egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7_f32)),
-        );
-        ui.add_space(12.0_f32);
-        let valid = missing.is_empty();
-        if !valid {
-            egui::Frame::new()
-                .fill(p.field)
-                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("Still needed: {}.", missing.join(", ")))
-                                .size(12.5_f32)
-                                .color(p.ink(theme::ACCENT)),
-                        )
-                        .wrap(),
-                    );
-                });
-            ui.add_space(10.0_f32);
-        }
-        let mut create_clicked = false;
-        ui.scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 8.0_f32);
-            create_clicked = ui
-                .add_enabled(valid, theme::primary("Create workspace"))
-                .clicked();
-        });
-        ui.add_space(6.0_f32);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Creating a workspace makes no reasoning calls. Add a task and start work when ready.",
-                )
-                .size(12.5_f32)
-                .color(p.muted),
-            )
-            .wrap(),
-        );
-        if create_clicked {
-            self.create(ctx);
-        }
     }
 }
 
@@ -1494,7 +1611,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let (r, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0_f32), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0_f32), egui::Sense::hover());
     let ui_ref: &egui::Ui = ui;
     let painter = ui_ref.painter();
 
@@ -1635,7 +1752,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     } else {
         total_text_w
     };
-    let title_y = r.top() + 15.0_f32;
+    let title_y = r.top() + 9.0_f32;
     let title_galley = egui::WidgetText::from(
         RichText::new(step.title)
             .size(14.0_f32)
@@ -1693,8 +1810,8 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
         total_text_w,
         egui::TextStyle::Body,
     );
-    let detail_y = (r.bottom() - 14.0_f32 - detail_galley.size().y)
-        .max(title_y + title_h + 5.0_f32);
+    let detail_y = (r.bottom() - 9.0_f32 - detail_galley.size().y)
+        .max(title_y + title_h + 2.0_f32);
     painter.galley(egui::Pos2::new(text_left, detail_y), detail_galley, p.muted);
 
     response.on_hover_text(format!(

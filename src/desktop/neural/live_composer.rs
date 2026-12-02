@@ -1,5 +1,8 @@
 //! Human messages use the same attributed, idempotent write as the operator CLI.
-use super::{excerpt, input_files::Picker, operator_call, theme, App, Command, Icon, Update};
+use super::{
+    design, excerpt, input_files::Picker, operator_call, persona_color, theme, App, Command, Icon,
+    Update,
+};
 use ai_personas::neural::input_files::{CapturedFile, InputFiles};
 use eframe::egui::{self, RichText, Ui};
 use std::collections::BTreeMap;
@@ -56,9 +59,9 @@ impl Activity {
         }
         let mut selected = None;
         ui.menu_button("Package feedback", |ui| {
-            ui.set_max_width((ui.ctx().content_rect().width().min(340.) - 30.).max(1.));
+            ui.set_max_width((ui.ctx().content_rect().width().min(340.0_f32) - 30.0_f32).max(1.0_f32));
             egui::ScrollArea::vertical()
-                .max_height(220.)
+                .max_height(220.0_f32)
                 .show(ui, |ui| {
                     for (to, draft, status) in drafts {
                         let reference = to.delivery.as_deref().unwrap_or_default();
@@ -313,12 +316,12 @@ impl Draft {
         if let Some((reference, quote)) = &self.input.reply {
             let clear = ui
                 .allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 22.),
+                    egui::vec2(ui.available_width(), 22.0_f32),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         let clear = ui.small_button("Clear reply").clicked();
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width().max(0.), 22.),
+                            egui::vec2(ui.available_width().max(0.0_f32), 22.0_f32),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.add(
@@ -347,11 +350,11 @@ impl Draft {
         let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
         let enter = ui.memory(|memory| memory.has_focus(id))
             && ui.input_mut(|input| input.consume_shortcut(&shortcut));
-        let stacked = ui.available_width() < 270.;
+        let stacked = ui.available_width() < 270.0_f32;
         let width = if stacked {
             ui.available_width()
         } else {
-            ui.available_width() - 74. - ui.spacing().item_spacing.x
+            ui.available_width() - 78.0_f32 - ui.spacing().item_spacing.x
         };
         let layout = if stacked {
             egui::Layout::top_down(egui::Align::Min)
@@ -359,25 +362,28 @@ impl Draft {
             egui::Layout::left_to_right(egui::Align::Center)
         };
         let send = ui
-            .allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.), layout, |ui| {
+            .allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0_f32), layout, |ui| {
                 ui.allocate_ui_with_layout(
-                    egui::vec2(width.max(1.), 0.),
+                    egui::vec2(width.max(1.0_f32), 0.0_f32),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt(id)
-                            .max_height(66.)
+                            .max_height(66.0_f32)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let editor = ui.add(
                                     egui::TextEdit::multiline(&mut self.input.text)
                                         .id(id)
                                         .hint_text(if !self.input.files.is_empty() {
-                                            "Add a message (optional)…".into()
+                                            "Add a note to accompany these files (optional)…".into()
                                         } else if destination.delivery.is_some() {
-                                            format!("Write feedback to {}…", person.name)
+                                            format!("Write package feedback to {}…", person.name)
                                         } else {
-                                            format!("Write to {}…", person.name)
+                                            format!(
+                                                "Steer ensemble, answer a question, or write to {}…",
+                                                person.name
+                                            )
                                         })
                                         .margin(egui::Margin::symmetric(9, 6))
                                         .desired_rows(2)
@@ -406,7 +412,7 @@ impl Draft {
                     .add_enabled(
                         enabled,
                         theme::primary(if retry { "Retry" } else { "Send" })
-                            .min_size(egui::vec2(74., 32.)),
+                            .min_size(egui::vec2(78.0_f32, 32.0_f32)),
                     )
                     .on_hover_text(format!(
                         "Send as {operator} to {} ({})",
@@ -424,7 +430,7 @@ impl Draft {
         if !self.failed.is_empty() {
             egui::ScrollArea::vertical()
                 .id_salt((id, "unsent"))
-                .max_height(80.)
+                .max_height(80.0_f32)
                 .show(ui, |ui| {
                     for (index, (sent, reason)) in self.failed.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
@@ -522,7 +528,7 @@ impl App {
                 top: 8,
                 ..Default::default()
             }))
-            .default_height(145.)
+            .default_height(145.0_f32)
             .resizable(false)
             .show_separator_line(false)
             .show_inside(ui, |ui| {
@@ -533,7 +539,7 @@ impl App {
                             .on_hover_text("Hide the composer and keep this draft")
                             .clicked();
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width().max(1.), 23.),
+                            egui::vec2(ui.available_width().max(1.0_f32), 23.0_f32),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -549,7 +555,7 @@ impl App {
                 // Measure the fields independently of last frame's dock height.
                 // A newly attached file or a failed send may add another row.
                 ui.scope(|ui| {
-                    ui.set_max_height((available * 0.48).max(40.));
+                    ui.set_max_height((available * 0.48_f32).max(40.0_f32));
                     egui::ScrollArea::vertical()
                         .id_salt(("overview-message-fields", &work))
                         .auto_shrink([false, true])
@@ -636,6 +642,10 @@ impl App {
                 .records("work")
                 .iter()
                 .any(|row| row["body"]["id"] == work && row["body"]["phase"] != "dissolved");
+        let sigil_specs: BTreeMap<String, design::PersonaSigilSpec> = members
+            .iter()
+            .map(|m| (m.id.clone(), self.persona_sigil_spec(&m.id, Some(work))))
+            .collect();
         let activity = self
             .live_composer
             .activities
@@ -660,7 +670,7 @@ impl App {
         let mut invite = false;
         let mut review_choice = None;
         let can_review = self.dialog.is_none() && !self.busy;
-        let sent = egui::Frame::new()
+        let frame_resp = egui::Frame::new()
             .fill(p.panel)
             .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
@@ -672,11 +682,11 @@ impl App {
                     let title = activity.drafts.get(&activity.selected)
                         .map_or("", |draft| draft.delivery_title.as_str());
                     let mut conversation = false;
-                    ui.allocate_ui_with_layout(egui::vec2(width, 22.), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(width, 22.0_f32), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         conversation = ui.small_button("Conversation")
                             .on_hover_text("Return to the regular conversation and keep this feedback draft.")
                             .clicked();
-                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width().max(1.), 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(ui.available_width().max(1.0_f32), 22.0_f32), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     if feedback_link(ui, title, reference, 2).clicked() {
                                 open_package = Some(reference.clone());
                             }
@@ -688,42 +698,61 @@ impl App {
                 }
                 let bound = activity.selected.delivery.is_some();
                 ui.horizontal_wrapped(|ui| {
-                    if width >= 245. {
+                    if width >= 245.0_f32 {
                         theme::glyph(ui, Icon::Conversation, p.accent);
                     }
                     if bound {
                         ui.strong("To");
-                    } else if members.is_empty() || width >= 330. {
+                    } else if members.is_empty() || width >= 330.0_f32 {
                         ui.strong(excerpt(operator, 28)).on_hover_text(format!("Writing as {operator}"));
                         if members.is_empty() {
                             return;
                         }
-                        ui.add_space(4.);
+                        ui.add_space(4.0_f32);
                         ui.label(RichText::new("To").small().color(p.muted));
                     } else {
-                        ui.strong(if width >= 177. { "Message to" } else { "To" });
+                        ui.strong(if width >= 177.0_f32 { "Message to" } else { "To" });
                     }
                     let selected = members
                         .iter()
                         .find(|person| person.id == activity.selected.person);
+                    if let Some(person) = selected {
+                        if let Some(spec) = sigil_specs.get(&person.id) {
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(22.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            design::persona_sigil(
+                                ui,
+                                sig_rect,
+                                &person.name,
+                                persona_color(&person.id),
+                                spec,
+                            );
+                        }
+                    }
                     if let Some(person) = selected.filter(|_| bound || members.len() == 1) {
                         ui.add(
-                            egui::Label::new(RichText::new(&person.name).color(p.text))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(&person.name)
+                                    .strong()
+                                    .color(p.ink(persona_color(&person.id))),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&person.id);
                     } else if bound {
                         ui.weak("Issuer unavailable");
                     } else {
                         egui::ComboBox::from_id_salt(("message-to", work))
-                            .width(75.)
+                            .width(92.0_f32)
                             .truncate()
                             .selected_text(
                                 selected
                                     .map_or("Choose a recipient", |person| person.name.as_str()),
                             )
                             .show_ui(ui, |ui| {
-                                ui.set_max_width(width.min(320.));
+                                ui.set_max_width(width.min(320.0_f32));
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                                 for person in &members {
                                     let to = Destination::conversation(&person.id);
@@ -763,7 +792,7 @@ impl App {
                     }
                     if let Some(draft) = activity.drafts.get(&activity.selected) {
                         if draft.pending.is_some() {
-                            ui.add(egui::Spinner::new().size(13.));
+                            ui.add(egui::Spinner::new().size(13.0_f32));
                             ui.small("Saving…");
                         } else if let Some(event) = draft.saved_event {
                             if ui
@@ -798,8 +827,18 @@ impl App {
                 }
                 let draft = activity.drafts.entry(activity.selected.clone()).or_default();
                 draft.editor(ui, work, &activity.selected, person, operator)
-            })
-            .inner;
+            });
+        let dock_rect = frame_resp.response.rect;
+        if dock_rect.width() > 24.0_f32 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(dock_rect.left() + 10.0_f32, dock_rect.top() + 1.0_f32),
+                    egui::pos2(dock_rect.right() - 10.0_f32, dock_rect.top() + 1.0_f32),
+                ],
+                egui::Stroke::new(1.5_f32, p.accent.gamma_multiply(0.45_f32)),
+            );
+        }
+        let sent = frame_resp.inner;
         if let Some(choice) = review_choice {
             self.review_continuation(choice);
         }

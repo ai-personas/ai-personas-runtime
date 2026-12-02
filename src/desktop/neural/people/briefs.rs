@@ -63,15 +63,17 @@ impl ReceivedBriefs {
             }
         }
         section(ui, "Received briefs", name);
-        ui.label("Search the requests and amendments that reached this person’s decisions. Receiving a brief doesn’t mean agreeing to do the work.");
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.term)
-                .desired_width(f32::INFINITY)
-                .hint_text("Words from a request or amendment…"),
-        );
-        let mut submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.small("Search the requests and amendments that reached this person’s decisions. Receiving a brief doesn’t mean agreeing to do the work.");
+        let mut submit = false;
         ui.horizontal_wrapped(|ui| {
-            let changed = ui.checkbox(&mut self.regex, "Regular expression").changed();
+            let input_w = (ui.available_width() - 210.0_f32).clamp(160.0_f32, 620.0_f32);
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.term)
+                    .desired_width(input_w)
+                    .hint_text("Words from a request or amendment…"),
+            );
+            submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let changed = ui.checkbox(&mut self.regex, "Regex").changed();
             if changed || edit.changed() {
                 self.result = None;
                 self.pending = None;

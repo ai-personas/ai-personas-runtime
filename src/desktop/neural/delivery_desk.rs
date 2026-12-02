@@ -747,14 +747,16 @@ fn detail_tab_button(
     icon: Icon,
     label: &str,
     badge: Option<(&str, Color32)>,
+    compact: bool,
 ) {
     let p = theme::palette(ui);
     let selected = *current == target;
     let text_col = if selected { p.text } else { p.muted };
+    let font_size = if compact { 12.5_f32 } else { 14.0_f32 };
     let galley = egui::WidgetText::from(if selected {
-        RichText::new(label).size(14.0_f32).strong()
+        RichText::new(label).size(font_size).strong()
     } else {
-        RichText::new(label).size(14.0_f32)
+        RichText::new(label).size(font_size)
     })
     .into_galley(
         ui,
@@ -763,7 +765,10 @@ fn detail_tab_button(
         egui::TextStyle::Button,
     );
     let badge_galley = badge.map(|(text, col)| {
-        let g = egui::WidgetText::from(RichText::new(text).size(11.0_f32)).into_galley(
+        let g = egui::WidgetText::from(
+            RichText::new(text).size(if compact { 10.0_f32 } else { 11.0_f32 }),
+        )
+        .into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
             f32::INFINITY,
@@ -771,16 +776,16 @@ fn detail_tab_button(
         );
         (g, p.ink(col))
     });
-    let pad_x = 10.0_f32;
-    let icon_w = 14.0_f32;
-    let gap = 6.0_f32;
-    let badge_pad_x = 5.5_f32;
+    let pad_x = if compact { 7.0_f32 } else { 10.0_f32 };
+    let icon_w = if compact { 12.0_f32 } else { 14.0_f32 };
+    let gap = if compact { 4.5_f32 } else { 6.0_f32 };
+    let badge_pad_x = if compact { 4.5_f32 } else { 5.5_f32 };
     let badge_w = badge_galley
         .as_ref()
         .map_or(0.0_f32, |(g, _)| gap + g.size().x + badge_pad_x * 2.0_f32);
     let width = (pad_x * 2.0_f32 + icon_w + gap + galley.size().x + badge_w)
-        .min(ui.max_rect().width().max(80.0_f32));
-    let height = 31.0_f32;
+        .min(ui.max_rect().width().max(64.0_f32));
+    let height = if compact { 27.0_f32 } else { 31.0_f32 };
     let (r, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -1191,25 +1196,682 @@ impl App {
                 self.layout.editor = Editor::Home;
             }
             ui.weak("/");
-            if ui.link("Deliveries").on_hover_text("Browse all deliveries across the workspace").clicked() {
+            if ui
+                .link("Deliveries")
+                .on_hover_text("Browse all deliveries across the workspace")
+                .clicked()
+            {
                 self.layout.editor = Editor::Deliveries;
             }
             if let Some(p) = package {
                 let work = s(&p.body, "work");
                 let title = self.work_name(work);
                 ui.weak("/");
-                let label = if compact { "Activity".to_owned() } else {
+                let label = if compact {
+                    "Activity".to_owned()
+                } else {
                     home::short_text(
                         &title,
-                        (ui.available_width() / 9.0_f32).clamp(14.0_f32, 96.0_f32) as usize,
+                        (ui.available_width() / 9.0_f32).clamp(14.0_f32, 72.0_f32) as usize,
                     )
                 };
-                if ui.link(label).on_hover_text(format!("{title}\n{work}")).clicked() {
+                if ui
+                    .link(label)
+                    .on_hover_text(format!("{title}\n{work}"))
+                    .clicked()
+                {
                     self.open_home_activity(work);
                 }
             }
         });
+    }
+
+    fn workbench_command_bar(&mut self, ui: &mut Ui, p: &Package) {
+        let colors = theme::palette(ui);
+        let b = &p.body;
+        let title = s(b, "title");
+        let owner = s(b, "owner");
+        let owner_label = self.label(owner).to_owned();
+        let single = match p.files.as_slice() {
+            [file] => Some(file),
+            _ => None,
+        };
+        let has_md = p.files.iter().any(|f| f.format.markdown());
+        let has_zip = p.files.iter().any(|f| f.format.archive());
+        let mut go_home = false;
+        let mut go_deliveries = false;
+        let mut go_activity: Option<String> = None;
+
+        egui::Frame::new()
+            .fill(colors.header)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.menu_button("Package ▾", |ui| {
+                            ui.set_min_width(185.0_f32);
+                            if single.is_some()
+                                && ui
+                                    .button("Save handoff…")
+                                    .on_hover_text(
+                                        "Save the printable delivery sheet and its files together.",
+                                    )
+                                    .clicked()
+                            {
+                                self.save_delivery_handoff(&p.reference, title, p.files.len());
+                                ui.close();
+                            }
+                            if p.files.len() > 1
+                                && ui
+                                    .button("Save files ZIP…")
+                                    .on_hover_text("Collect all the issued files into a ZIP.")
+                                    .clicked()
+                            {
+                                self.export_package(&p.reference, title);
+                                ui.close();
+                            }
+                            if ui
+                                .button("New brief from edition…")
+                                .on_hover_text(
+                                    "Start a separate activity with this exact edition as its source.",
+                                )
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::from_edition(&p.reference, title, owner));
+                                ui.close();
+                            }
+                            if !p.files.is_empty()
+                                && ui
+                                    .button("File origins…")
+                                    .on_hover_text(
+                                        "See where files came from and which earlier deliveries share them",
+                                    )
+                                    .clicked()
+                            {
+                                self.delivery_desk.origins = Some(origins::Window::default());
+                                ui.close();
+                            }
+                            if has_zip
+                                && ui
+                                    .button("Compare ZIPs…")
+                                    .on_hover_text(
+                                        "Compare the file bytes inside two ZIPs from issued editions",
+                                    )
+                                    .clicked()
+                            {
+                                self.delivery_desk.compare = Some(compare::Window::new(self, p));
+                                ui.close();
+                            }
+                            if has_md {
+                                ui.separator();
+                                ui.small("Markdown documents");
+                                for (i, f) in p
+                                    .files
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, f)| f.format.markdown())
+                                {
+                                    if ui
+                                        .add(egui::Button::selectable(false, &f.path).wrap())
+                                        .on_hover_text(&f.reference)
+                                        .clicked()
+                                    {
+                                        self.delivery_desk.selected = i;
+                                        self.delivery_desk.focus_preview = true;
+                                        self.delivery_desk.document_trail.clear();
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                        if ui
+                            .button("Send feedback…")
+                            .on_hover_text(format!(
+                                "Write to {owner_label} about this delivery revision."
+                            ))
+                            .clicked()
+                        {
+                            self.open_delivery_feedback(&p.reference, s(b, "work"), owner, title);
+                        }
+                        if let Some(file) = single {
+                            let label = if file.format.archive() {
+                                "Save original ZIP…"
+                            } else {
+                                "Save original file…"
+                            };
+                            if ui
+                                .add_enabled(file.digest.is_some(), theme::primary(label))
+                                .on_hover_text(format!("Save {} exactly as issued.", file.path))
+                                .on_disabled_hover_text(
+                                    "This edition’s byte reference is unavailable.",
+                                )
+                                .clicked()
+                            {
+                                if let Some(digest) = &file.digest {
+                                    self.save_package_member(
+                                        &p.reference,
+                                        &file.reference,
+                                        &file.path,
+                                        digest,
+                                        None,
+                                    );
+                                }
+                            }
+                        } else if ui
+                            .add(theme::primary("Save handoff…"))
+                            .on_hover_text(
+                                "Save the printable delivery sheet and its files together.",
+                            )
+                            .clicked()
+                        {
+                            self.save_delivery_handoff(&p.reference, title, p.files.len());
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            if ui.link("← Overview").clicked() {
+                                go_home = true;
+                            }
+                            ui.weak("/");
+                            if ui
+                                .link("Deliveries")
+                                .on_hover_text("Browse all deliveries across the workspace")
+                                .clicked()
+                            {
+                                go_deliveries = true;
+                            }
+                            let work = s(b, "work");
+                            if !work.is_empty() {
+                                let act_title = self.work_name(work);
+                                ui.weak("/");
+                                let max_chars = ((ui.available_width() / 7.8_f32) as usize).clamp(12, 46);
+                                let short = home::short_text(&act_title, max_chars);
+                                if ui
+                                    .link(short)
+                                    .on_hover_text(format!("{act_title}\n{work}"))
+                                    .clicked()
+                                {
+                                    go_activity = Some(work.to_owned());
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+        if go_home {
+            self.layout.editor = Editor::Home;
+        } else if go_deliveries {
+            self.layout.editor = Editor::Deliveries;
+        } else if let Some(work) = go_activity {
+            self.open_home_activity(&work);
+        }
+    }
+
+    fn compact_folio_header(&mut self, ui: &mut Ui, p: &Package) -> Option<Jump> {
+        let b = &p.body;
+        let mut jump = None;
+        let mut open_issuer = None;
+        let colors = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let (scope_label, scope_tint) = scope(b);
+        let owner = s(b, "owner");
+        let work = s(b, "work");
+        let owner_label = self.label(owner).to_owned();
+        let owner_hue = persona_color(owner);
+        let owner_ink = colors.ink(owner_hue);
+        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let check_badge = self.check_summary_badge(&p.reference, None);
+        let review_badge = self.review_summary_badge(&p.reference);
+        let operator_accepted = self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
+        let cited = cited_reviews(&p.body);
+        let cited_concerns = cited
+            .iter()
+            .filter(|r| {
+                self.find_cited_review_event(r)
+                    .is_some_and(|e| s(&e["body"], "verdict") == "concern")
+            })
+            .count();
+        let updates_summary = self
+            .delivery_desk
+            .updates
+            .summary(self.home_index.generation);
+        let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
+        let total_bytes: u64 = p.files.iter().filter_map(|f| f.bytes).sum();
+        let has_any_bytes = p.files.iter().any(|f| f.bytes.is_some());
+
+        let hero_resp = egui::Frame::new()
+            .fill(colors.header)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin {
+                left: 13,
+                right: 11,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Row 1: Optical Astrolabe issuer + Revision + Timestamp + Size
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    let (av, av_resp) = ui.allocate_exact_size(
+                        egui::vec2(24.0_f32, 24.0_f32),
+                        egui::Sense::click(),
+                    );
+                    if owner.starts_with("operator:") {
+                        theme::paint_icon(ui.painter(), av.shrink(3.0_f32), Icon::People, colors.muted);
+                    } else {
+                        self.paint_persona_sigil(
+                            ui,
+                            av,
+                            owner,
+                            (!work.is_empty()).then_some(work),
+                        );
+                    }
+                    if !owner.is_empty()
+                        && av_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
+                            .clicked()
+                    {
+                        open_issuer = Some(owner.to_owned());
+                    }
+                    if ui
+                        .link(RichText::new(&owner_label).strong().color(owner_ink))
+                        .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
+                        .clicked()
+                    {
+                        open_issuer = Some(owner.to_owned());
+                    }
+                    if let Some(rev) = revision(&p.reference) {
+                        ui.weak(RichText::new(format!("Rev {rev}")).monospace().small())
+                            .on_hover_text(&p.reference);
+                    }
+                    if let Some(utc) = &p.issued {
+                        ui.weak(RichText::new(short_utc(utc)).small())
+                            .on_hover_text(utc);
+                    }
+                    let files_label = if has_any_bytes {
+                        format!(
+                            "{} ({})",
+                            counted(p.files.len() as u64, "file", "files"),
+                            size(total_bytes)
+                        )
+                    } else {
+                        counted(p.files.len() as u64, "file", "files")
+                    };
+                    if ui
+                        .link(RichText::new(files_label).small())
+                        .on_hover_text("Jump to full package manifest and provenance")
+                        .clicked()
+                    {
+                        jump = Some(Jump::Files);
+                    }
+                });
+
+                ui.add_space(4.0_f32);
+                // Row 2: Crisp Folio Title
+                let title = s(b, "title");
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(16.5_f32)
+                            .strong()
+                            .color(colors.text),
+                    )
+                    .wrap(),
+                );
+
+                ui.add_space(6.0_f32);
+                // Row 3: Honest Verification Seal + Status Badges
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                    if check_tally.issues > 0 {
+                        let issue_col = if check_tally.passed > 0 {
+                            theme::ACCENT
+                        } else {
+                            deliveries_hub::PEER_CONCERN_COLOR
+                        };
+                        let stamp_lbl = if check_tally.total > 1 {
+                            format!("! CHECK ISSUE · {}/{}", check_tally.issues, check_tally.total)
+                        } else {
+                            "! CHECK ISSUE".to_owned()
+                        };
+                        let hover = check_badge
+                            .as_ref()
+                            .map(|(_, _, h)| h.as_str())
+                            .unwrap_or("Receiving check recorded an issue");
+                        deliveries_hub::verification_seal_stamp(ui, &stamp_lbl, issue_col, true, hover);
+                    } else if check_tally.all_passed() {
+                        let hover = check_badge
+                            .as_ref()
+                            .map(|(_, _, h)| h.as_str())
+                            .unwrap_or("All recorded receiving checks passed");
+                        deliveries_hub::verification_seal_stamp(
+                            ui,
+                            "VERIFIED SEAL",
+                            theme::GREEN,
+                            false,
+                            hover,
+                        );
+                    } else if check_tally.total == 0 && operator_accepted == Some(true) {
+                        let hover = review_badge
+                            .as_ref()
+                            .map(|(_, _, h)| h.as_str())
+                            .unwrap_or("Operator accepted this edition");
+                        deliveries_hub::verification_seal_stamp(
+                            ui,
+                            "VERIFIED SEAL",
+                            theme::GREEN,
+                            false,
+                            hover,
+                        );
+                    }
+
+                    status_pill(
+                        ui,
+                        scope_label,
+                        scope_tint,
+                        "Issuer-declared completeness scope for this edition",
+                    );
+
+                    if let Some((label, col, hover)) = &check_badge {
+                        if status_pill_button(ui, label, *col, false, hover) {
+                            jump = Some(Jump::Updates);
+                        }
+                    } else if status_pill_button(
+                        ui,
+                        "No receiving checks",
+                        colors.muted,
+                        false,
+                        "No receiving verification run has been addressed to this edition yet.\nClick to inspect Checks & reviews.",
+                    ) {
+                        jump = Some(Jump::Updates);
+                    }
+
+                    if let Some((label, col, hover)) = &review_badge {
+                        if status_pill_button(ui, label, *col, false, hover) {
+                            jump = Some(Jump::Updates);
+                        }
+                    } else if status_pill_button(
+                        ui,
+                        "Awaiting review",
+                        colors.muted,
+                        false,
+                        "No operator acceptance decision recorded yet.\nClick to open Operator review.",
+                    ) {
+                        jump = Some(Jump::Updates);
+                    }
+
+                    if updates_summary.concerns > 0 {
+                        let label = format!(
+                            "! {}",
+                            counted(
+                                updates_summary.concerns as u64,
+                                "later concern",
+                                "later concerns"
+                            )
+                        );
+                        if status_pill_button(
+                            ui,
+                            &label,
+                            theme::ACCENT,
+                            false,
+                            "Published verification records after issue flagging a concern.\nClick to inspect.",
+                        ) {
+                            jump = Some(Jump::Updates);
+                        }
+                    } else if updates_summary.supported > 0 {
+                        let label = format!("✓ {} verified", updates_summary.supported);
+                        if status_pill_button(
+                            ui,
+                            &label,
+                            TEAL,
+                            false,
+                            "Supported verification findings after issue.\nClick to inspect.",
+                        ) {
+                            jump = Some(Jump::Updates);
+                        }
+                    } else if updates_summary.total > 0 {
+                        let label = format!("After issue · {}", updates_summary.total);
+                        if status_pill_button(
+                            ui,
+                            &label,
+                            PURPLE,
+                            false,
+                            "Inspect published findings and later editions citing this issue",
+                        ) {
+                            jump = Some(Jump::Updates);
+                        }
+                    }
+
+                    if !cited.is_empty() {
+                        let (label, tint) = if cited_concerns > 0 {
+                            (
+                                format!("! {} cited", counted(cited.len() as u64, "review", "reviews")),
+                                theme::ACCENT,
+                            )
+                        } else {
+                            (
+                                format!("{} cited", counted(cited.len() as u64, "review", "reviews")),
+                                TEAL,
+                            )
+                        };
+                        if status_pill_button(
+                            ui,
+                            &label,
+                            tint,
+                            false,
+                            "Independent pre-issue reviews cited by the issuer at delivery time.\nClick to inspect.",
+                        ) {
+                            jump = Some(Jump::Updates);
+                        }
+                    }
+
+                    if !open_items.is_empty() {
+                        let label = format!("! {} open", open_items.len());
+                        let mut hover = "Open items recorded by the issuer at release:".to_owned();
+                        for item in open_items.iter().take(4) {
+                            hover.push_str("\n• ");
+                            hover.push_str(item);
+                        }
+                        if open_items.len() > 4 {
+                            hover.push_str(&format!("\n… +{} more", open_items.len() - 4));
+                        }
+                        if status_pill_button(ui, &label, theme::ACCENT, false, &hover) {
+                            jump = Some(Jump::UseAndLimits);
+                        }
+                    }
+                });
+            })
+            .response;
+
+        design::specimen_card_chrome(
+            ui.painter(),
+            hero_resp.rect,
+            8.0_f32,
+            Some(owner_hue),
+            colors,
+            dark,
+        );
+        paint_left_stripe(ui, hero_resp.rect, 3.5_f32, 3.0_f32, 7.0_f32, owner_ink);
+
+        if let Some(person) = open_issuer {
+            self.show_person(&person);
+        }
+        jump
+    }
+
+    fn detail_ledger(&mut self, ui: &mut Ui, p: &Package, compact_tabs: bool) {
+        let colors = theme::palette(ui);
+        let open_n = strings(&p.body["remaining"]).count();
+        let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
+        let use_badge = match (open_n, slips_n) {
+            (0, 0) => None,
+            (o, 0) => Some((format!("{o} open"), theme::ACCENT)),
+            (0, s_n) => Some((counted(s_n as u64, "slip", "slips"), TEAL)),
+            (o, s_n) => Some((
+                if compact_tabs {
+                    format!("{o} open")
+                } else {
+                    format!("{o} open · {}", counted(s_n as u64, "slip", "slips"))
+                },
+                theme::ACCENT,
+            )),
+        };
+        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let checks_n = check_tally.total;
+        let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
+            .as_u64()
+            .unwrap_or(0) as usize;
+        let cited = cited_reviews(&p.body);
+        let cited_n = cited.len();
+        let cited_concerns = cited
+            .iter()
+            .filter(|r| {
+                self.find_cited_review_event(r)
+                    .is_some_and(|e| s(&e["body"], "verdict") == "concern")
+            })
+            .count();
+        let updates_summary = self
+            .delivery_desk
+            .updates
+            .summary(self.home_index.generation);
+        let total_concerns = updates_summary.concerns + cited_concerns;
+        let checks_total = checks_n + review_n + cited_n + updates_summary.total;
+        let checks_badge = if total_concerns > 0 {
+            let text = if compact_tabs {
+                format!("! {}", total_concerns + check_tally.issues)
+            } else if check_tally.issues > 0 {
+                format!(
+                    "! {} · {}",
+                    counted(total_concerns as u64, "concern", "concerns"),
+                    counted(check_tally.issues as u64, "check issue", "check issues")
+                )
+            } else {
+                format!("! {}", counted(total_concerns as u64, "concern", "concerns"))
+            };
+            Some((text, theme::ACCENT))
+        } else if check_tally.issues > 0 {
+            Some((
+                if compact_tabs {
+                    format!("! {}", check_tally.issues)
+                } else {
+                    format!(
+                        "! {}",
+                        counted(check_tally.issues as u64, "check issue", "check issues")
+                    )
+                },
+                theme::ACCENT,
+            ))
+        } else if checks_total > 0 {
+            Some((
+                checks_total.to_string(),
+                if check_tally.all_passed() || review_n > 0 || cited_n > 0 {
+                    TEAL
+                } else if updates_summary.total > 0 {
+                    PURPLE
+                } else {
+                    colors.muted
+                },
+            ))
+        } else {
+            None
+        };
+        let prov_n = p.requests.len() + p.briefs.len();
+        let prov_badge = if compact_tabs {
+            (!p.files.is_empty()).then(|| (p.files.len().to_string(), colors.muted))
+        } else if prov_n > 0 {
+            Some((
+                format!(
+                    "{} · {prov_n} linked",
+                    counted(p.files.len() as u64, "file", "files")
+                ),
+                colors.muted,
+            ))
+        } else if !p.files.is_empty() {
+            Some((counted(p.files.len() as u64, "file", "files"), colors.muted))
+        } else {
+            None
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+            detail_tab_button(
+                ui,
+                &mut self.delivery_desk.detail_tab,
+                DetailTab::ChecksAndReviews,
+                Icon::Activity,
+                "Checks & reviews",
+                checks_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
+                compact_tabs,
+            );
+            detail_tab_button(
+                ui,
+                &mut self.delivery_desk.detail_tab,
+                DetailTab::UseAndLimits,
+                Icon::Task,
+                "Use & limits",
+                use_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
+                compact_tabs,
+            );
+            detail_tab_button(
+                ui,
+                &mut self.delivery_desk.detail_tab,
+                DetailTab::Provenance,
+                Icon::Files,
+                if compact_tabs {
+                    "Provenance"
+                } else {
+                    "Provenance & manifest"
+                },
+                prov_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
+                compact_tabs,
+            );
+        });
+        ui.separator();
         ui.add_space(6.0_f32);
+
+        match self.delivery_desk.detail_tab {
+            DetailTab::UseAndLimits => {
+                panel(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    supported_use(ui, p);
+                    ui.add_space(10.0_f32);
+                    remaining_work(ui, p);
+                });
+                self.dispatch_slips(ui, p);
+            }
+            DetailTab::ChecksAndReviews => {
+                self.edition_updates(ui, p);
+                self.pre_issue_cited_reviews(ui, p);
+                self.receiving_checks(ui, p);
+                ui.add_space(8.0_f32);
+                panel(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    heading(ui, "Operator review");
+                    self.review_controls(ui, &p.reference, s(&p.body, "title"));
+                });
+                ui.add_space(8.0_f32);
+                panel(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    heading(ui, "Messages about this edition");
+                    self.delivery_followup_summary(ui, &p.reference);
+                });
+            }
+            DetailTab::Provenance => {
+                self.package_human_requests(ui, p);
+                self.package_briefs(ui, p);
+                ui.add_space(8.0_f32);
+                self.package_manifest(ui, p);
+                ui.add_space(10.0_f32);
+                self.package_sources(ui, p);
+            }
+        }
     }
 
     pub(super) fn home_package_page(&mut self, ui: &mut Ui) {
@@ -1217,10 +1879,9 @@ impl App {
         self.refresh_delivery_model();
         let package = self.delivery_desk.model.clone();
         let compact = Self::constrained_activity_layout(ui.ctx());
-        if !compact || package.is_none() {
-            self.delivery_breadcrumb(ui, package.as_deref(), compact);
-        }
         let Some(p) = package else {
+            self.delivery_breadcrumb(ui, None, compact);
+            ui.add_space(6.0_f32);
             if self.snapshot.status.is_null() {
                 if self.error.is_none() {
                     ui.spinner();
@@ -1241,216 +1902,198 @@ impl App {
             &p.reference,
             self.home_index.generation,
         );
-        egui::ScrollArea::vertical()
-            .id_salt(("issued-delivery", &p.reference))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let jump = self.package_heading(ui, &p);
-                if compact {
-                    self.delivery_breadcrumb(ui, Some(&p), true);
-                }
-                match jump {
-                    Some(Jump::UseAndLimits) => {
-                        self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
-                    }
-                    Some(Jump::Updates) => {
-                        self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
-                    }
-                    Some(Jump::Files) => self.delivery_desk.detail_tab = DetailTab::Provenance,
-                    None => {}
-                }
-                ui.add_space(10.0_f32);
 
-                // Showcase Split-Pane: Left Package File Explorer + Right Spacious Live Preview Stage
-                let wide_split = !p.files.is_empty() && ui.available_width() >= 860.0_f32;
-                if !p.files.is_empty() {
-                    if wide_split {
-                        let avail = ui.available_width();
-                        let gap = 12.0_f32;
-                        let nav_w = (avail * 0.30_f32).clamp(260.0_f32, 348.0_f32);
-                        let stage_w = (avail - gap - nav_w).max(400.0_f32);
-                        let spacing_x = ui.spacing().item_spacing.x;
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.x = spacing_x;
-                                ui.set_width(nav_w);
-                                ui.set_max_width(nav_w);
-                                self.package_file_explorer(ui, &p);
-                            });
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.x = spacing_x;
-                                ui.set_width(stage_w);
-                                ui.set_max_width(stage_w);
-                                self.package_preview(ui, &p, true);
-                            });
+        let avail_w = ui.available_width();
+        let wide_workbench = !compact && !p.files.is_empty() && avail_w >= 880.0_f32;
+
+        if wide_workbench {
+            // Blender-Grade 2-Pane Engineering Folio Workbench:
+            // Top slim command strip (~34px) + Left Folio/Explorer/Ledger Pane (~380-412px)
+            // + Right Full-Height Unobstructed CAD/Gerber/Document/Archive Viewport.
+            self.workbench_command_bar(ui, &p);
+            ui.add_space(8.0_f32);
+
+            let pane_h = (ui.available_height() - 4.0_f32).max(460.0_f32);
+            let gap = 12.0_f32;
+            let left_w = (avail_w * 0.34_f32).clamp(360.0_f32, 412.0_f32);
+            let right_w = (avail_w - gap - left_w).max(460.0_f32);
+            let spacing_x = ui.spacing().item_spacing.x;
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                // Left Pane: Compact Folio Header + Honest Seal + Package Explorer + Tabbed Ledger
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing_x;
+                    ui.set_width(left_w);
+                    ui.set_max_width(left_w);
+                    ui.set_min_height(pane_h);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("delivery-workbench-left", &p.reference))
+                        .max_height(pane_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let inner_w = (left_w - 8.0_f32).max(260.0_f32);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            let jump = self.compact_folio_header(ui, &p);
+                            match jump {
+                                Some(Jump::UseAndLimits) => {
+                                    self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                                }
+                                Some(Jump::Updates) => {
+                                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                                }
+                                Some(Jump::Files) => {
+                                    self.delivery_desk.detail_tab = DetailTab::Provenance;
+                                }
+                                None => {}
+                            }
+                            ui.add_space(8.0_f32);
+                            self.package_file_explorer(ui, &p, true);
+                            ui.add_space(8.0_f32);
+                            self.detail_ledger(ui, &p, true);
+                            ui.add_space(10.0_f32);
                         });
-                    } else {
-                        self.package_preview(ui, &p, false);
-                        ui.add_space(10.0_f32);
-                        self.package_file_explorer(ui, &p);
-                    }
-                    ui.add_space(12.0_f32);
-                }
-
-                // Clean Tabbed Package Details Deck
-                let colors = theme::palette(ui);
-                let open_n = strings(&p.body["remaining"]).count();
-                let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
-                let use_badge = match (open_n, slips_n) {
-                    (0, 0) => None,
-                    (o, 0) => Some((format!("{o} open"), theme::ACCENT)),
-                    (0, s_n) => Some((counted(s_n as u64, "slip", "slips"), TEAL)),
-                    (o, s_n) => Some((
-                        format!("{o} open · {}", counted(s_n as u64, "slip", "slips")),
-                        theme::ACCENT,
-                    )),
-                };
-                let check_tally = self.receiving_check_tally(&p.reference, None);
-                let checks_n = check_tally.total;
-                let review_n = self.snapshot.status["delivery_reviews"][&p.reference]
-                    ["decision_count"]
-                    .as_u64()
-                    .unwrap_or(0) as usize;
-                let cited = cited_reviews(&p.body);
-                let cited_n = cited.len();
-                let cited_concerns = cited
-                    .iter()
-                    .filter(|r| {
-                        self.find_cited_review_event(r)
-                            .is_some_and(|e| s(&e["body"], "verdict") == "concern")
-                    })
-                    .count();
-                let updates_summary = self
-                    .delivery_desk
-                    .updates
-                    .summary(self.home_index.generation);
-                let total_concerns = updates_summary.concerns + cited_concerns;
-                let checks_total = checks_n + review_n + cited_n + updates_summary.total;
-                let checks_badge = if total_concerns > 0 {
-                    let text = if check_tally.issues > 0 {
-                        format!(
-                            "! {} · {}",
-                            counted(total_concerns as u64, "concern", "concerns"),
-                            counted(check_tally.issues as u64, "check issue", "check issues")
-                        )
-                    } else {
-                        format!(
-                            "! {}",
-                            counted(total_concerns as u64, "concern", "concerns")
-                        )
-                    };
-                    Some((text, theme::ACCENT))
-                } else if check_tally.issues > 0 {
-                    Some((
-                        format!(
-                            "! {}",
-                            counted(check_tally.issues as u64, "check issue", "check issues")
-                        ),
-                        theme::ACCENT,
-                    ))
-                } else if checks_total > 0 {
-                    Some((
-                        checks_total.to_string(),
-                        if check_tally.all_passed() || review_n > 0 || cited_n > 0 {
-                            TEAL
-                        } else if updates_summary.total > 0 {
-                            PURPLE
-                        } else {
-                            colors.muted
-                        },
-                    ))
-                } else {
-                    None
-                };
-                let prov_n = p.requests.len() + p.briefs.len();
-                let prov_badge = if prov_n > 0 {
-                    Some((
-                        format!("{} · {prov_n} linked", counted(p.files.len() as u64, "file", "files")),
-                        colors.muted,
-                    ))
-                } else if !p.files.is_empty() {
-                    Some((counted(p.files.len() as u64, "file", "files"), colors.muted))
-                } else {
-                    None
-                };
-                if jump.is_some() {
-                    ui.scroll_to_cursor(Some(egui::Align::TOP));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    detail_tab_button(
-                        ui,
-                        &mut self.delivery_desk.detail_tab,
-                        DetailTab::UseAndLimits,
-                        Icon::Task,
-                        "Use & limits",
-                        use_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
-                    );
-                    detail_tab_button(
-                        ui,
-                        &mut self.delivery_desk.detail_tab,
-                        DetailTab::ChecksAndReviews,
-                        Icon::Activity,
-                        "Checks & reviews",
-                        checks_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
-                    );
-                    detail_tab_button(
-                        ui,
-                        &mut self.delivery_desk.detail_tab,
-                        DetailTab::Provenance,
-                        Icon::Files,
-                        "Provenance & manifest",
-                        prov_badge.as_ref().map(|(t, c)| (t.as_str(), *c)),
-                    );
                 });
-                ui.separator();
-                ui.add_space(8.0_f32);
 
-                match self.delivery_desk.detail_tab {
-                    DetailTab::UseAndLimits => {
-                        panel(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            supported_use(ui, &p);
-                            ui.add_space(12.0_f32);
-                            remaining_work(ui, &p);
+                // Right Pane: Full-Height Unobstructed CAD / Gerber / CAM / Document / Archive Viewport
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing_x;
+                    ui.set_width(right_w);
+                    ui.set_max_width(right_w);
+                    ui.set_min_height(pane_h);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("delivery-workbench-right", &p.reference))
+                        .max_height(pane_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(right_w);
+                            ui.set_max_width(right_w);
+                            self.package_preview(ui, &p, true, Some(pane_h));
                         });
-                        self.dispatch_slips(ui, &p);
-                    }
-                    DetailTab::ChecksAndReviews => {
-                        self.edition_updates(ui, &p);
-                        self.pre_issue_cited_reviews(ui, &p);
-                        self.receiving_checks(ui, &p);
-                        ui.add_space(8.0_f32);
-                        panel(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            heading(ui, "Operator review");
-                            self.review_controls(ui, &p.reference, s(&p.body, "title"));
-                        });
-                        ui.add_space(8.0_f32);
-                        panel(ui).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            heading(ui, "Messages about this edition");
-                            self.delivery_followup_summary(ui, &p.reference);
-                        });
-                    }
-                    DetailTab::Provenance => {
-                        self.package_human_requests(ui, &p);
-                        self.package_briefs(ui, &p);
-                        ui.add_space(8.0_f32);
-                        self.package_manifest(ui, &p);
-                        ui.add_space(10.0_f32);
-                        self.package_sources(ui, &p);
-                    }
-                }
-                ui.add_space(12.0_f32);
+                });
             });
+        } else {
+            if !compact {
+                self.delivery_breadcrumb(ui, Some(&p), false);
+                ui.add_space(6.0_f32);
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(("issued-delivery", &p.reference))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let jump = self.package_heading(ui, &p);
+                    if compact {
+                        self.delivery_breadcrumb(ui, Some(&p), true);
+                        ui.add_space(4.0_f32);
+                    }
+                    match jump {
+                        Some(Jump::UseAndLimits) => {
+                            self.delivery_desk.detail_tab = DetailTab::UseAndLimits;
+                        }
+                        Some(Jump::Updates) => {
+                            self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                        }
+                        Some(Jump::Files) => {
+                            self.delivery_desk.detail_tab = DetailTab::Provenance;
+                        }
+                        None => {}
+                    }
+                    ui.add_space(10.0_f32);
+                    if !p.files.is_empty() {
+                        self.package_preview(ui, &p, false, None);
+                        ui.add_space(10.0_f32);
+                        self.package_file_explorer(ui, &p, false);
+                        ui.add_space(12.0_f32);
+                    }
+                    if jump.is_some() {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    self.detail_ledger(ui, &p, false);
+                    ui.add_space(12.0_f32);
+                });
+        }
+
         self.delivery_origins_window(ui.ctx(), &p);
         self.zip_comparison_window(ui.ctx(), &p);
         self.cam_overlay_window(ui.ctx(), &p);
     }
 
-    fn package_file_explorer(&mut self, ui: &mut Ui, p: &Package) {
+    fn package_file_explorer(&mut self, ui: &mut Ui, p: &Package, compact_pane: bool) {
         let colors = theme::palette(ui);
+        if p.files.is_empty() {
+            return;
+        }
+        // Smart compact single-file strip: avoids wasting 160px on a 1-folder root tree
+        // when the entire delivery is a single archive or file (e.g. integrated-rotating-field-study.zip).
+        if compact_pane && p.files.len() == 1 {
+            let file = &p.files[0];
+            let (_, basename) = ai_personas::library_folders::split(&file.path);
+            let tag = classify_artifact(&file.path);
+            let mut hover = format!("{}\n{}\n{}", file.path, file.reference, file.format.label);
+            if let Some(n) = file.bytes {
+                hover.push_str(&format!(" · {}", size(n)));
+            }
+            let resp = egui::Frame::new()
+                .fill(colors.panel)
+                .stroke(Stroke::new(1.0_f32, colors.border.lerp_to_gamma(colors.accent, 0.45_f32)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin {
+                    left: 11,
+                    right: 9,
+                    top: 6,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(rev) = revision(&file.reference) {
+                                ui.label(
+                                    RichText::new(format!("v{rev}"))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(colors.muted),
+                                );
+                            }
+                            if let Some(n) = file.bytes {
+                                ui.label(
+                                    RichText::new(size(n))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(colors.muted),
+                                );
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                file_tag_pill(ui, tag.label, tag.color, &file.format.label);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(basename)
+                                            .size(12.5_f32)
+                                            .strong()
+                                            .color(colors.text),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hover);
+            paint_left_stripe(ui, resp.rect, 2.5_f32, 3.0_f32, 4.0_f32, colors.accent);
+            if resp.clicked() {
+                self.delivery_desk.selected = 0;
+                self.delivery_desk.document_trail.clear();
+            }
+            return;
+        }
+
         let group_counts = package_group_counts(&p.files);
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1461,7 +2104,7 @@ impl App {
                 });
             });
             if group_counts.len() >= 2 {
-                ui.add_space(5.0_f32);
+                ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
                     let all_active = self.delivery_desk.explorer_category.is_none();
@@ -1494,7 +2137,7 @@ impl App {
                     }
                 });
             }
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
             let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(
                 row,
@@ -1566,7 +2209,7 @@ impl App {
             ui.add_space(4.0_f32);
             egui::ScrollArea::vertical()
                 .id_salt(("delivery-explorer", &p.reference))
-                .max_height(540.0_f32)
+                .max_height(if compact_pane { 196.0_f32 } else { 420.0_f32 })
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
@@ -1618,8 +2261,8 @@ impl App {
                             .inner_margin(egui::Margin {
                                 left: 10,
                                 right: 8,
-                                top: 6,
-                                bottom: 6,
+                                top: 5,
+                                bottom: 5,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -1629,7 +2272,7 @@ impl App {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(basename)
-                                                .size(13.0_f32)
+                                                .size(12.5_f32)
                                                 .strong()
                                                 .color(colors.text),
                                         )
@@ -1691,13 +2334,20 @@ impl App {
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(hover);
                         if selected {
-                            paint_left_stripe(ui, resp.rect, 2.5_f32, 3.0_f32, 4.0_f32, colors.accent);
+                            paint_left_stripe(
+                                ui,
+                                resp.rect,
+                                2.5_f32,
+                                3.0_f32,
+                                4.0_f32,
+                                colors.accent,
+                            );
                         }
                         if resp.clicked() {
                             self.delivery_desk.selected = index;
                             self.delivery_desk.document_trail.clear();
                         }
-                        ui.add_space(4.0_f32);
+                        ui.add_space(3.0_f32);
                     }
                     if matching.is_empty() {
                         ui.weak("No matching files.");
@@ -1924,8 +2574,18 @@ impl App {
                 // Tier 3: Provenance + Engineering Composition Strip
                 ui.horizontal_wrapped(|ui| {
                     let (av, _) =
-                        ui.allocate_exact_size(egui::vec2(20.0_f32, 20.0_f32), egui::Sense::hover());
-                    design::persona_mark(ui, av, &owner_label, owner_hue);
+                        ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
+                    let work_id = s(b, "work");
+                    if owner.starts_with("operator:") {
+                        theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, colors.muted);
+                    } else {
+                        self.paint_persona_sigil(
+                            ui,
+                            av,
+                            owner,
+                            (!work_id.is_empty()).then_some(work_id),
+                        );
+                    }
                     if ui
                         .link(RichText::new(&owner_label).strong().color(owner_ink))
                         .on_hover_text(format!("Open {owner_label}'s profile ({owner})"))
@@ -2137,7 +2797,13 @@ impl App {
         jump
     }
 
-    fn package_preview(&mut self, ui: &mut Ui, p: &Package, wide_split: bool) {
+    fn package_preview(
+        &mut self,
+        ui: &mut Ui,
+        p: &Package,
+        wide_split: bool,
+        pane_height: Option<f32>,
+    ) {
         enum Action {
             Open,
             History,
@@ -2153,42 +2819,93 @@ impl App {
         }
         let desk = &mut self.delivery_desk;
         let status = &self.snapshot.status;
+        let colors = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let mut action = None;
-        let response = panel(ui)
+        let frame_margin = if wide_split {
+            egui::Margin::symmetric(12, 10)
+        } else {
+            egui::Margin::same(13)
+        };
+        let response = egui::Frame::new()
+            .fill(colors.panel)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .inner_margin(frame_margin)
+            .corner_radius(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some(h) = pane_height {
+                    ui.set_min_height((h - 22.0_f32).max(240.0_f32));
+                }
                 desk.selected = desk.selected.min(p.files.len() - 1);
+                let has_cam = {
+                    let cur = &p.files[desk.selected];
+                    desk.archive_has_cam(ui.ctx(), &self.root, &p.reference, cur)
+                };
                 if wide_split {
                     let cur = &p.files[desk.selected];
                     let tag = classify_artifact(&cur.path);
                     let counter = format!("{} / {}", desk.selected + 1, p.files.len());
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    desk.selected + 1 < p.files.len(),
-                                    egui::Button::new("›").small(),
-                                )
-                                .on_hover_text("Next file")
-                                .clicked()
-                            {
-                                desk.selected = (desk.selected + 1).min(p.files.len() - 1);
-                                desk.document_trail.clear();
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            if p.files.len() > 1 {
+                                if ui
+                                    .add_enabled(
+                                        desk.selected + 1 < p.files.len(),
+                                        egui::Button::new("›").small(),
+                                    )
+                                    .on_hover_text("Next file")
+                                    .clicked()
+                                {
+                                    desk.selected = (desk.selected + 1).min(p.files.len() - 1);
+                                    desk.document_trail.clear();
+                                }
+                                ui.small(&counter);
+                                if ui
+                                    .add_enabled(desk.selected > 0, egui::Button::new("‹").small())
+                                    .on_hover_text("Previous file")
+                                    .clicked()
+                                {
+                                    desk.selected = desk.selected.saturating_sub(1);
+                                    desk.document_trail.clear();
+                                }
                             }
-                            ui.small(&counter);
-                            if ui
-                                .add_enabled(desk.selected > 0, egui::Button::new("‹").small())
-                                .on_hover_text("Previous file")
-                                .clicked()
-                            {
-                                desk.selected = desk.selected.saturating_sub(1);
-                                desk.document_trail.clear();
+                            if has_cam {
+                                let cam_hue = Color32::from_rgb(82, 206, 152);
+                                let cam_ink = colors.ink(cam_hue);
+                                let btn = egui::Button::new(
+                                    RichText::new("Overlay CAM layers…")
+                                        .size(12.5_f32)
+                                        .strong()
+                                        .color(cam_ink),
+                                )
+                                .fill(deliveries_hub::dual_wash(colors, dark, cam_hue))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    deliveries_hub::dual_border(colors, dark, cam_hue),
+                                ))
+                                .corner_radius(5)
+                                .small();
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(
+                                        "Overlay Gerber and Excellon drill layers from this issued ZIP. Nothing is uploaded.",
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::Overlay);
+                                }
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                 file_tag_pill(ui, tag.label, tag.color, &cur.format.label);
                                 ui.add(
-                                    egui::Label::new(RichText::new(&cur.path).strong()).truncate(),
+                                    egui::Label::new(
+                                        RichText::new(&cur.path).strong().color(colors.text),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(format!("{}\n{}", cur.path, cur.reference));
                             });
@@ -2219,8 +2936,12 @@ impl App {
                 match desk.document_trail.last() {
                     Some((from, to)) if *to == file.reference => {
                         if let Some(&i) = p.by_reference.get(from) {
-                            let link = ui.link("← Back to document").on_hover_text(&p.files[i].path);
-                            if link.clicked() { action = Some(Action::BackToDocument(i)); }
+                            let link = ui
+                                .link("← Back to document")
+                                .on_hover_text(&p.files[i].path);
+                            if link.clicked() {
+                                action = Some(Action::BackToDocument(i));
+                            }
                         }
                     }
                     _ => desk.document_trail.clear(),
@@ -2266,7 +2987,8 @@ impl App {
                             &q_hover,
                         );
                     }
-                    if desk.archive_has_cam(ui.ctx(), &self.root, &p.reference, file)
+                    if !wide_split
+                        && has_cam
                         && ui
                             .button("Overlay CAM layers…")
                             .on_hover_text(
@@ -2276,17 +2998,21 @@ impl App {
                     {
                         action = Some(Action::Overlay);
                     }
-                });
-                ui.add_space(3.0_f32);
-                if file.format.html() && !desk.inline.detected_pdf(&file.reference) {
-                    let print = ui.add_enabled(file.digest.is_some(), egui::Button::new("Print preview"))
-                        .on_hover_text("Lay out this issued HTML and its package files for printing");
-                    if print.clicked() {
-                        action = Some(Action::Print(print.id));
+                    if file.format.html() && !desk.inline.detected_pdf(&file.reference) {
+                        let print = ui
+                            .add_enabled(file.digest.is_some(), egui::Button::new("Print preview").small())
+                            .on_hover_text("Lay out this issued HTML and its package files for printing");
+                        if print.clicked() {
+                            action = Some(Action::Print(print.id));
+                        }
                     }
-                    ui.add_space(3.0_f32);
-                }
-                if let Some((path, reference)) = desk.inline.show(ui, &self.root, &p.reference, file) {
+                });
+                ui.add_space(4.0_f32);
+                let stage_height = pane_height.map(|h| (h - 118.0_f32).max(280.0_f32));
+                if let Some((path, reference)) =
+                    desk.inline
+                        .show(ui, &self.root, &p.reference, file, stage_height)
+                {
                     action = Some(Action::FollowDocumentPath(path, reference));
                 }
                 ui.add_space(4.0_f32);
@@ -2717,14 +3443,15 @@ impl App {
                                 } else if !actor.is_empty() {
                                     let display_name = self.label(actor);
                                     let (av, _) = ui.allocate_exact_size(
-                                        egui::vec2(18.0_f32, 18.0_f32),
+                                        egui::vec2(20.0_f32, 20.0_f32),
                                         egui::Sense::hover(),
                                     );
-                                    design::persona_mark(
+                                    let work_id = s(&p.body, "work");
+                                    self.paint_persona_sigil(
                                         ui,
                                         av,
-                                        display_name,
-                                        persona_color(actor),
+                                        actor,
+                                        (!work_id.is_empty()).then_some(work_id),
                                     );
                                     ui.strong(display_name).on_hover_text(actor);
                                 } else {

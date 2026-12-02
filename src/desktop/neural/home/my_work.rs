@@ -24,13 +24,16 @@ enum Open {
 impl App {
     pub(super) fn my_work(&mut self, ui: &mut Ui) {
         let operator = self.operator.trim();
-        eyebrow(ui, "My work  /  Local operator");
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         if operator.is_empty() {
+            eyebrow(ui, "My work  /  Local operator");
             ui.weak("This window has no operator name.");
             return;
         }
-        ui.label(design::display(operator, 26.0_f32));
         if self.snapshot.status.is_null() {
+            eyebrow(ui, "My work  /  Local operator");
+            ui.label(design::display(operator, 24.0_f32));
             ui.weak(if self.error.is_some() {
                 "Workspace data unavailable."
             } else {
@@ -38,15 +41,59 @@ impl App {
             });
             return;
         }
-        ui.label("Your declared roles and the requests you’re following through on. Taking a role does not accept a delivery.");
-        ui.add_space(10.0_f32);
 
         let tasks = self.home_index.roles_for(operator);
         let steps = self.home_index.steps_for(operator);
+
+        let header_resp = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    let (cr, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(34.0_f32), egui::Sense::hover());
+                    ui.painter().circle_filled(cr.center(), 17.0_f32, p.field);
+                    ui.painter().circle_stroke(
+                        cr.center(),
+                        16.5_f32,
+                        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.50_f32)),
+                    );
+                    theme::paint_icon(ui.painter(), cr.shrink(8.0_f32), Icon::People, p.accent);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::display(operator, 23.0_f32));
+                            theme::badge(
+                                ui,
+                                &counted(tasks.len() as u64, "task role", "task roles"),
+                                TEAL,
+                            );
+                            theme::badge(
+                                ui,
+                                &counted(steps.len() as u64, "outside step", "outside steps"),
+                                PURPLE,
+                            );
+                        });
+                        ui.label(
+                            RichText::new("Your declared roles and the requests you’re following through on. Taking a role does not accept a delivery.")
+                                .size(12.5_f32)
+                                .color(p.muted),
+                        );
+                    });
+                });
+            })
+            .response;
+        design::specimen_card_chrome(ui.painter(), header_resp.rect, 8.0_f32, None, p, dark);
+        ui.add_space(10.0_f32);
+
         let mut pages = self.home.my_work;
         let mut open = None;
         let show_tasks = |ui: &mut Ui, page: &mut usize, open: &mut Option<Open>| {
-            panel(ui).show(ui, |ui| {
+            let resp = panel(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 panel_heading(ui, Icon::Task, TEAL, "My task roles", tasks.len());
                 *page = (*page).min(last_page(tasks.len(), PER_PAGE));
@@ -76,10 +123,11 @@ impl App {
                     }
                 }
                 pager(ui, page, tasks.len(), PER_PAGE, "task roles");
-            });
+            }).response;
+            design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(TEAL), p, dark);
         };
         let show_steps = |ui: &mut Ui, page: &mut usize, open: &mut Option<Open>| {
-            panel(ui).show(ui, |ui| {
+            let resp = panel(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 panel_heading(ui, Icon::Questions, PURPLE, "Outside steps I hold", steps.len());
                 *page = (*page).min(last_page(steps.len(), PER_PAGE));
@@ -142,7 +190,8 @@ impl App {
                 if ui.link("Browse the field desk →").clicked() {
                     *open = Some(Open::FieldDesk);
                 }
-            });
+            }).response;
+            design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(PURPLE), p, dark);
         };
         let width = ui.available_width();
         if width >= 810.0_f32 {
@@ -272,6 +321,13 @@ impl App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let owner = s(b, "owner");
+                        if !owner.is_empty() {
+                            let (sr, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(16.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            self.paint_persona_sigil(ui, sr, owner, Some(&activity.id));
+                        }
                         let by = if owner.is_empty() {
                             "Unknown"
                         } else {

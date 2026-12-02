@@ -12,11 +12,13 @@ struct Key {
     decision: Option<String>,
 }
 
+type LoadReply = (Values, Option<&'static str>, Result<Atlas, String>);
+
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: Option<Key>,
     result: Option<Result<Atlas, String>>,
-    pending: Option<(Key, mpsc::Receiver<Result<Atlas, String>>)>,
+    pending: Option<(Key, bool, mpsc::Receiver<LoadReply>)>,
     inputs: Values,
     draft: Values,
     decision: Option<String>,
@@ -27,6 +29,11 @@ pub(super) struct Panel {
     people_filter: String,
     // Absence follows the active epoch, including after a live switch.
     epochs: BTreeMap<String, u64>,
+    // Once the operator picks a preset, edits inputs, or opens a recorded decision,
+    // never override their situation automatically.
+    user_selected_situation: bool,
+    auto_probed_identities: Option<Vec<String>>,
+    auto_preset_label: Option<&'static str>,
 }
 
 enum Action {
@@ -69,38 +76,125 @@ impl Panel {
         self.inputs.clear();
         self.draft.clear();
         self.editing = false;
+        self.user_selected_situation = true;
+        self.auto_preset_label = None;
     }
 
-    fn refresh(&mut self, ctx: &egui::Context, root: &Path, key: Key) {
-        if let Some((loading, rx)) = &self.pending {
-            let result = match rx.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Disconnected) => {
-                    Err("The character history reader stopped.".into())
-                }
-                Err(TryRecvError::Empty) => return,
-            };
-            if *loading == key {
-                self.loaded = Some(key.clone());
-                self.result = Some(result);
+    fn poll_pending(&mut self, identities: &[String]) {
+        let Some((loading, did_auto_probe, rx)) = &self.pending else {
+            return;
+        };
+        let reply = match rx.try_recv() {
+            Ok(reply) => reply,
+            Err(TryRecvError::Disconnected) => (
+                loading.inputs.clone(),
+                None,
+                Err("The character history reader stopped.".into()),
+            ),
+            Err(TryRecvError::Empty) => return,
+        };
+        let loading = loading.clone();
+        let did_auto_probe = *did_auto_probe;
+        self.pending = None;
+
+        let (resolved_inputs, auto_label, result) = reply;
+        let same_request = loading.identities == identities
+            && loading.decision == self.decision
+            && loading.inputs == self.inputs;
+        if same_request {
+            if did_auto_probe {
+                self.auto_probed_identities = Some(loading.identities.clone());
             }
-            self.pending = None;
+            if auto_label.is_some() && self.user_selected_situation {
+                return;
+            }
+            if let Some(label) = auto_label {
+                self.inputs = resolved_inputs.clone();
+                self.draft = resolved_inputs.clone();
+                self.auto_preset_label = Some(label);
+            }
+            self.loaded = Some(Key {
+                identities: loading.identities,
+                inputs: resolved_inputs,
+                decision: loading.decision,
+            });
+            self.result = Some(result);
         }
+    }
+
+    fn ensure_loaded(&mut self, ctx: &egui::Context, root: &Path, key: Key) {
         if self.loaded.as_ref() == Some(&key) {
+            return;
+        }
+        if self.pending.as_ref().is_some_and(|(k, _, _)| k == &key) {
             return;
         }
         self.result = None;
         self.loaded = None;
+        let should_auto_probe = key.decision.is_none()
+            && key.inputs.is_empty()
+            && !self.user_selected_situation
+            && self.auto_probed_identities.as_ref() != Some(&key.identities);
         let (tx, rx) = mpsc::channel();
         let (root, ctx, inputs) = (root.to_owned(), ctx.clone(), key.inputs.clone());
         let decision = key.decision.clone();
-        self.pending = Some((key, rx));
+        self.pending = Some((key, should_auto_probe, rx));
         std::thread::spawn(move || {
-            let result = data::open(&root).and_then(|db| match decision {
-                Some(reference) => model::from_decision(&db, &[], &reference),
-                None => model::inspect(&db, &[], &inputs),
-            });
-            let _ = tx.send(result.map_err(|e| e.to_string()));
+            let reply: LoadReply = match data::open(&root) {
+                Err(error) => (inputs, None, Err(error.to_string())),
+                Ok(db) => match decision {
+                    Some(reference) => (
+                        inputs,
+                        None,
+                        model::from_decision(&db, &[], &reference).map_err(|e| e.to_string()),
+                    ),
+                    None => match model::inspect(&db, &[], &inputs) {
+                        Err(error) => (inputs, None, Err(error.to_string())),
+                        Ok(base_report) => {
+                            let mut chosen: Option<(Values, &'static str, Atlas, usize, f64)> =
+                                None;
+                            if should_auto_probe {
+                                let (has_evolved, base_rev, base_delta) =
+                                    atlas_evolution_signal(&base_report);
+                                if has_evolved && base_rev == 0 && base_delta < 1e-4_f64 {
+                                    for preset in SCENARIO_PRESETS.iter().skip(1) {
+                                        let pv = preset_values(preset.inputs);
+                                        if let Ok(probe_report) = model::inspect(&db, &[], &pv) {
+                                            let (_, rev, max_d) =
+                                                atlas_evolution_signal(&probe_report);
+                                            if max_d >= 1e-4_f64 {
+                                                let better = match &chosen {
+                                                    None => true,
+                                                    Some((_, _, _, best_rev, best_d)) => {
+                                                        rev > *best_rev
+                                                            || (rev == *best_rev
+                                                                && max_d > *best_d + 1e-4_f64)
+                                                    }
+                                                };
+                                                if better {
+                                                    chosen = Some((
+                                                        pv,
+                                                        preset.label,
+                                                        probe_report,
+                                                        rev,
+                                                        max_d,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((best_inputs, best_label, best_report, _, _)) = chosen {
+                                (best_inputs, Some(best_label), Ok(best_report))
+                            } else {
+                                (inputs, None, Ok(base_report))
+                            }
+                        }
+                    },
+                },
+            };
+            let _ = tx.send(reply);
             ctx.request_repaint();
         });
     }
@@ -115,6 +209,12 @@ impl Panel {
         let mut action = None;
         let contract = FeatureContract::standard();
         let p = theme::palette(ui);
+        let identities: Vec<String> = people
+            .iter()
+            .map(|person| s(&person["reference"], "digest").to_owned())
+            .collect();
+        self.poll_pending(&identities);
+
         let (persona_total, evolved_total) = match self.result.as_ref() {
             Some(Ok(report)) => {
                 let total = report.people.len();
@@ -125,7 +225,7 @@ impl Panel {
                         matches!(
                             &entry.reading,
                             model::Reading::Available { epochs, .. }
-                                if epochs.last().is_some_and(|e| e.epoch > 1)
+                                if epochs.len() > 1 && epochs.last().is_some_and(|e| e.epoch > 1)
                         )
                     })
                     .count();
@@ -140,15 +240,25 @@ impl Panel {
                 (total, ev)
             }
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().interact_size.y = 20.0_f32;
-            if ui.small_button("← Character Lab").clicked() {
-                action = Some(Action::Lab);
-            }
-            eyebrow(ui, "Ensemble observatory");
-        });
-        ui.add_space(1.0_f32);
-        let draw_ensemble_summary = |ui: &mut Ui| {
+
+        let focus = self.focus.min(contract.outputs.len().saturating_sub(1));
+        self.focus = focus;
+        let hidden_count = people
+            .iter()
+            .filter(|person| self.hidden.contains(s(&person["body"], "id")))
+            .count();
+        let picker_label = if hidden_count > 0 {
+            format!(
+                "People ({}/{})…",
+                people.len().saturating_sub(hidden_count),
+                people.len()
+            )
+        } else {
+            "Choose people…".to_owned()
+        };
+
+        // Row 1: Compact Blender-grade Observatory Masthead (<= 34px)
+        let draw_ensemble_pill = |ui: &mut Ui| {
             let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
             let hover = if persona_total == 0 {
                 "No personas adopted in this workspace yet.".to_owned()
@@ -163,10 +273,36 @@ impl Panel {
                 .fill(p.header)
                 .stroke(Stroke::new(1.0_f32, p.border.gamma_multiply(0.70_f32)))
                 .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(8, 3))
+                .inner_margin(egui::Margin::symmetric(7, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        if persona_total > 0 && evolved_total > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} evolved",
+                                        number(evolved_total as u64)
+                                    ))
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .strong()
+                                    .color(gold_ink),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("·")
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted.gamma_multiply(0.75_f32)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                        }
                         ui.add(
                             egui::Label::new(
                                 RichText::new(counted(
@@ -175,72 +311,164 @@ impl Panel {
                                     "personas",
                                 ))
                                 .monospace()
-                                .size(11.5_f32)
+                                .size(11.0_f32)
                                 .color(p.muted),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .selectable(false),
                         );
-                        if persona_total > 0 {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("·")
-                                        .monospace()
-                                        .size(11.5_f32)
-                                        .color(p.muted.gamma_multiply(0.75_f32)),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend)
-                                .selectable(false),
-                            );
-                            let mut ev_rt = RichText::new(format!(
-                                "{} evolved",
-                                number(evolved_total as u64)
-                            ))
-                            .monospace()
-                            .size(11.5_f32)
-                            .color(if evolved_total > 0 {
-                                gold_ink
-                            } else {
-                                p.muted
-                            });
-                            if evolved_total > 0 {
-                                ev_rt = ev_rt.strong();
-                            }
-                            ui.add(
-                                egui::Label::new(ev_rt)
-                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                    .selectable(false),
-                            );
-                        }
                     });
                 })
                 .response
                 .on_hover_text(hover);
         };
-        if ui.available_width() >= 480.0_f32 {
+        let draw_people_menu = |ui: &mut Ui, panel: &mut Self| {
+            egui::containers::menu::MenuButton::new(picker_label.as_str())
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut panel.people_filter)
+                            .hint_text("Find name or ID")
+                            .desired_width(180.0_f32),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Show everyone").clicked() {
+                            panel.hidden.clear();
+                        }
+                        if ui.small_button("Clear selection").clicked() {
+                            panel.hidden.extend(
+                                people.iter().map(|pr| s(&pr["body"], "id").to_owned()),
+                            );
+                        }
+                    });
+                    let find = panel.people_filter.to_lowercase();
+                    egui::ScrollArea::vertical()
+                        .id_salt("atlas-choose-people")
+                        .max_height(240.0_f32)
+                        .show(ui, |ui| {
+                            for person in people {
+                                let b = &person["body"];
+                                let id = s(b, "id");
+                                let name = s(b, "label");
+                                let label = if name.trim().is_empty() { id } else { name };
+                                if !find.is_empty()
+                                    && !id.to_lowercase().contains(&find)
+                                    && !label.to_lowercase().contains(&find)
+                                {
+                                    continue;
+                                }
+                                ui.push_id(id, |ui| {
+                                    let mut shown = !panel.hidden.contains(id);
+                                    if ui
+                                        .checkbox(&mut shown, label)
+                                        .on_hover_text(id)
+                                        .changed()
+                                    {
+                                        if shown {
+                                            panel.hidden.remove(id);
+                                        } else {
+                                            panel.hidden.insert(id.into());
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+        };
+        let draw_spotlight_combo = |ui: &mut Ui, panel: &mut Self| {
+            let focus_meaning = contract
+                .outputs
+                .get(panel.focus)
+                .map(|a| a.meaning.as_str())
+                .unwrap_or("");
+            let focus_name = contract
+                .outputs
+                .get(panel.focus)
+                .map(|a| title(&a.id))
+                .unwrap_or_default();
+            egui::ComboBox::from_id_salt("output-axis")
+                .width(118.0_f32)
+                .selected_text(focus_name)
+                .show_ui(ui, |ui| {
+                    for (index, axis) in contract.outputs.iter().enumerate() {
+                        ui.selectable_value(&mut panel.focus, index, title(&axis.id))
+                            .on_hover_text(&axis.meaning);
+                    }
+                })
+                .response
+                .on_hover_text(focus_meaning);
+        };
+        let draw_spotlight_label = |ui: &mut Ui, panel: &Self| {
+            let focus_meaning = contract
+                .outputs
+                .get(panel.focus)
+                .map(|a| a.meaning.as_str())
+                .unwrap_or("");
+            ui.label(RichText::new("Spotlight").small().color(p.muted))
+                .on_hover_text(focus_meaning);
+        };
+
+        let avail_top = ui.available_width();
+        if avail_top >= 820.0_f32 {
             ui.horizontal(|ui| {
-                ui.label(design::display("Character Atlas", 32.0_f32).color(p.text));
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    draw_ensemble_summary,
-                );
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                if ui
+                    .small_button("← Lab")
+                    .on_hover_text("Return to Character Lab")
+                    .clicked()
+                {
+                    action = Some(Action::Lab);
+                }
+                ui.label(design::display("Character Atlas", 24.0_f32).color(p.text));
+                if avail_top >= 960.0_f32 {
+                    eyebrow(ui, "Observatory");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.spacing_mut().interact_size.y = 22.0_f32;
+                    draw_people_menu(ui, self);
+                    draw_spotlight_combo(ui, self);
+                    draw_spotlight_label(ui, self);
+                    draw_ensemble_pill(ui);
+                });
             });
         } else {
-            ui.label(design::display("Character Atlas", 32.0_f32).color(p.text));
-            draw_ensemble_summary(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                if ui
+                    .small_button("← Lab")
+                    .on_hover_text("Return to Character Lab")
+                    .clicked()
+                {
+                    action = Some(Action::Lab);
+                }
+                ui.label(design::display("Character Atlas", 24.0_f32).color(p.text));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spacing_mut().interact_size.y = 22.0_f32;
+                draw_ensemble_pill(ui);
+                draw_spotlight_label(ui, self);
+                draw_spotlight_combo(ui, self);
+                draw_people_menu(ui, self);
+            });
         }
-        ui.add_space(5.0_f32);
-        self.controls(ui, &contract, people);
+
+        // Row 2: Compact Dual-Purpose Situation Synth Bar (<= 34px)
+        ui.add_space(4.0_f32);
+        self.controls(ui, &contract);
+
         let key = Key {
-            identities: people
-                .iter()
-                .map(|p| s(&p["reference"], "digest").to_owned())
-                .collect(),
+            identities,
             inputs: self.inputs.clone(),
             decision: self.decision.clone(),
         };
-        self.refresh(ui.ctx(), root, key.clone());
-        ui.add_space(7.0_f32);
+        self.ensure_loaded(ui.ctx(), root, key.clone());
+        ui.add_space(5.0_f32);
         // Never show the old chart under the label of a new situation.
         if self.loaded.as_ref() != Some(&key) {
             ui.horizontal(|ui| {
@@ -304,7 +532,7 @@ impl Panel {
             };
             ui.label(inputs);
             ui.small("Only the source persona at the named epoch received this input in that decision. Other portraits are local comparisons.");
-            ui.add_space(8.0_f32);
+            ui.add_space(6.0_f32);
         }
         let visible: Vec<_> = report
             .people
@@ -336,7 +564,7 @@ impl Panel {
                     .copied()
                     .and_then(|n| epochs.iter().find(|e| e.epoch == n))
                     .or_else(|| epochs.last())?;
-                let evolved = chosen.epoch > first.epoch;
+                let evolved = epochs.len() > 1 && chosen.epoch > first.epoch;
                 let has_e1_ghost = evolved
                     && first.package != chosen.package
                     && !first.inclinations.is_empty();
@@ -460,7 +688,7 @@ impl Panel {
 
             card(ui)
                 .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(12, 9))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -471,22 +699,34 @@ impl Panel {
                         }
                         if !report.inputs.is_empty() {
                             theme::badge(ui, "Contextual probe", TEAL);
+                            let active_inputs = input_label(&report.inputs);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(excerpt(&active_inputs, 48))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            )
+                            .on_hover_text(&active_inputs);
                         }
                     });
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
 
                     let draw_radar = |ui: &mut Ui, focus: &mut usize| {
-                        let canvas_w = ui.available_width().min(384.0_f32);
-                        let canvas_h = 232.0_f32;
+                        let canvas_w = ui.available_width().min(368.0_f32);
+                        let canvas_h = 200.0_f32;
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(canvas_w, canvas_h),
                             egui::Sense::click(),
                         );
                         let painter = ui.painter_at(rect);
-                        let center = egui::pos2(rect.center().x, rect.center().y + 2.0_f32);
-                        let radius = ((canvas_w * 0.5_f32 - 50.0_f32)
-                            .min(canvas_h * 0.5_f32 - 30.0_f32))
-                            .clamp(54.0_f32, 84.0_f32);
+                        let center = egui::pos2(rect.center().x, rect.center().y + 1.0_f32);
+                        let radius = ((canvas_w * 0.5_f32 - 48.0_f32)
+                            .min(canvas_h * 0.5_f32 - 26.0_f32))
+                            .clamp(50.0_f32, 74.0_f32);
                         let n = contract.outputs.len().max(1);
                         let axis_at = |pos: egui::Pos2| -> Option<usize> {
                             let delta = pos - center;
@@ -601,10 +841,10 @@ impl Panel {
                                     ));
                                 });
                         }
-                        ui.add_space(4.0_f32);
+                        ui.add_space(3.0_f32);
                         let focus_axis = &contract.outputs[*focus];
                         ui.scope(|ui| {
-                            ui.spacing_mut().interact_size.y = 18.0_f32;
+                            ui.spacing_mut().interact_size.y = 16.0_f32;
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                                 ui.add(
@@ -638,7 +878,7 @@ impl Panel {
                                         egui::Label::new(
                                             RichText::new(format!("{} {v:+.2}", s.name))
                                                 .monospace()
-                                                .size(11.5_f32)
+                                                .size(11.0_f32)
                                                 .color(p.ink(s.hue)),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
@@ -647,13 +887,13 @@ impl Panel {
                             });
                         });
                         if !evolved.is_empty() {
-                            ui.add_space(1.0_f32);
+                            ui.add_space(2.0_f32);
                             draw_evolution_callout(ui, canvas_w, &evolved, baseline_probe, focus);
                         }
                     };
                     let draw_spread = |ui: &mut Ui, focus: &mut usize| {
                         ui.scope(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0_f32;
+                            ui.spacing_mut().item_spacing.y = 3.0_f32;
                             ui.horizontal(|ui| {
                                 ui.strong("Widest trait separation on this situation");
                                 ui.with_layout(
@@ -663,7 +903,6 @@ impl Panel {
                                     },
                                 );
                             });
-                            ui.add_space(1.0_f32);
                             let teal_ink = p.ink(TEAL);
                             let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
                             let accent_ink = p.ink(theme::ACCENT);
@@ -694,21 +933,21 @@ impl Panel {
                                         .inner_margin(egui::Margin {
                                             left: 10,
                                             right: 10,
-                                            top: 4,
-                                            bottom: 4,
+                                            top: 3,
+                                            bottom: 3,
                                         })
                                         .show(ui, |ui| {
                                             let row_w =
                                                 (ui.available_width() - 2.0_f32).max(0.0_f32);
                                             ui.set_min_width(row_w);
-                                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                            ui.spacing_mut().interact_size.y = 18.0_f32;
+                                            ui.spacing_mut().item_spacing.y = 1.5_f32;
+                                            ui.spacing_mut().interact_size.y = 16.0_f32;
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(title(ax))
-                                                            .size(13.0_f32)
+                                                            .size(12.5_f32)
                                                             .strong()
                                                             .color(if selected {
                                                                 teal_ink
@@ -724,7 +963,7 @@ impl Panel {
                                                         egui::Label::new(
                                                             RichText::new("↔")
                                                                 .monospace()
-                                                                .size(11.5_f32)
+                                                                .size(11.0_f32)
                                                                 .strong()
                                                                 .color(gold_ink),
                                                         )
@@ -781,7 +1020,7 @@ impl Panel {
                                                                             "Δ {spread:.2}"
                                                                         ))
                                                                         .monospace()
-                                                                        .size(11.5_f32)
+                                                                        .size(11.0_f32)
                                                                         .strong()
                                                                         .color(teal_ink),
                                                                     )
@@ -807,9 +1046,9 @@ impl Panel {
                                                     .max(72.0_f32);
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = gap_x;
-                                                    ui.spacing_mut().interact_size.y = 18.0_f32;
+                                                    ui.spacing_mut().interact_size.y = 16.0_f32;
                                                     let (left_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(side_w, 18.0_f32),
+                                                        egui::vec2(side_w, 16.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_gauge_endpoint(
@@ -821,7 +1060,7 @@ impl Panel {
                                                         true,
                                                     );
                                                     let (track_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(track_w, 18.0_f32),
+                                                        egui::vec2(track_w, 16.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_bipolar_tension_track(
@@ -837,7 +1076,7 @@ impl Panel {
                                                         dark,
                                                     );
                                                     let (right_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(side_w, 18.0_f32),
+                                                        egui::vec2(side_w, 16.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_gauge_endpoint(
@@ -851,7 +1090,7 @@ impl Panel {
                                                 });
                                             } else {
                                                 let (track_rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(row_w.max(40.0_f32), 16.0_f32),
+                                                    egui::vec2(row_w.max(40.0_f32), 15.0_f32),
                                                     egui::Sense::hover(),
                                                 );
                                                 paint_bipolar_tension_track(
@@ -867,7 +1106,7 @@ impl Panel {
                                                     dark,
                                                 );
                                                 ui.horizontal(|ui| {
-                                                    ui.spacing_mut().interact_size.y = 16.0_f32;
+                                                    ui.spacing_mut().interact_size.y = 15.0_f32;
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(format!(
@@ -976,10 +1215,10 @@ impl Panel {
                                         let r = row.rect;
                                         ui.painter().rect_filled(
                                             egui::Rect::from_min_max(
-                                                egui::pos2(r.left() + 1.5_f32, r.top() + 4.0_f32),
+                                                egui::pos2(r.left() + 1.5_f32, r.top() + 3.5_f32),
                                                 egui::pos2(
                                                     r.left() + 4.0_f32,
-                                                    r.bottom() - 4.0_f32,
+                                                    r.bottom() - 3.5_f32,
                                                 ),
                                             ),
                                             1.5_f32,
@@ -991,14 +1230,14 @@ impl Panel {
                                     }
                                 });
                             }
-                            ui.add_space(2.0_f32);
+                            ui.add_space(1.0_f32);
                             ui.small("Each persona maintains its own distinct numerical network rather than converging to one uniform average.");
                         });
                     };
                     let avail = ui.available_width();
                     if avail >= 680.0_f32 {
-                        let gap = 14.0_f32;
-                        let radar_w = (avail * 0.44_f32).clamp(290.0_f32, 384.0_f32);
+                        let gap = 12.0_f32;
+                        let radar_w = (avail * 0.42_f32).clamp(284.0_f32, 368.0_f32);
                         let right_w = (avail - radar_w - gap).max(240.0_f32);
                         let prev_x = ui.spacing().item_spacing.x;
                         ui.horizontal_top(|ui| {
@@ -1016,12 +1255,12 @@ impl Panel {
                         });
                     } else {
                         draw_radar(ui, &mut focus);
-                        ui.add_space(10.0_f32);
+                        ui.add_space(8.0_f32);
                         draw_spread(ui, &mut focus);
                     }
                 });
             self.focus = focus;
-            ui.add_space(8.0_f32);
+            ui.add_space(5.0_f32);
         }
         ui.horizontal_wrapped(|ui| {
             eyebrow(ui, "Model signatures");
@@ -1029,7 +1268,7 @@ impl Panel {
                 "Hollow marks: first model   ·   Solid line: chosen epoch   ·   Scale: −1 to +1",
             );
         });
-        ui.add_space(4.0_f32);
+        ui.add_space(3.0_f32);
         let cols = ((ui.available_width() / 268.0_f32).floor() as usize).clamp(1, visible.len());
         for group in visible.chunks(cols) {
             ui.columns(cols, |columns| {
@@ -1057,255 +1296,87 @@ impl Panel {
                     });
                 }
             });
-            ui.add_space(9.0_f32);
+            ui.add_space(8.0_f32);
         }
         ui.small("These are inclinations, not measures of skill or improvement. To compare a situation someone actually encountered, choose Inspect decisions → Use situation in Atlas.");
         action
     }
 
-    fn controls(&mut self, ui: &mut Ui, contract: &FeatureContract, people: &[Value]) {
+    fn controls(&mut self, ui: &mut Ui, contract: &FeatureContract) {
         let p = theme::palette(ui);
         card(ui)
             .fill(p.header)
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(11, 7))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(9, 4))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 4.0_f32;
-                let focus = self.focus.min(contract.outputs.len().saturating_sub(1));
-                self.focus = focus;
-                let hidden_count = people
-                    .iter()
-                    .filter(|person| self.hidden.contains(s(&person["body"], "id")))
-                    .count();
-                let picker_label = if hidden_count > 0 {
-                    format!(
-                        "People ({}/{})…",
-                        people.len().saturating_sub(hidden_count),
-                        people.len()
-                    )
-                } else {
-                    "Choose people…".to_owned()
-                };
-                let measure_w = |ui: &Ui, rt: RichText| -> f32 {
-                    egui::WidgetText::from(rt)
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        )
-                        .size()
-                        .x
-                };
-                let spotlight_rt = RichText::new("Spotlight").small().color(p.muted);
-                let combo_w = 128.0_f32;
-                let picker_w = measure_w(ui, RichText::new(&picker_label).size(15.0_f32))
-                    + ui.spacing().button_padding.x * 2.0_f32
-                    + 8.0_f32;
-                let right_w = (measure_w(ui, spotlight_rt.clone())
-                    + 6.0_f32
-                    + combo_w
-                    + 4.0_f32
-                    + 6.0_f32
-                    + picker_w)
-                    .ceil();
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
 
-                let draw_left = |ui: &mut Ui, panel: &mut Self, max_w: Option<f32>| {
-                    ui.spacing_mut().item_spacing.x = 7.0_f32;
-                    eyebrow(ui, "Shared situation");
-                    if panel.decision.is_some() {
+                let is_custom = self.decision.is_none()
+                    && !SCENARIO_PRESETS
+                        .iter()
+                        .any(|preset| matches_preset(&self.inputs, preset.inputs));
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.spacing_mut().interact_size.y = 20.0_f32;
+                    eyebrow(ui, "Situation");
+                    if self.decision.is_some() {
                         theme::badge(ui, "Recorded decision", theme::ACCENT);
                         if ui.small_button("Return to all unknown").clicked() {
-                            panel.decision = None;
-                            panel.inputs.clear();
-                            panel.draft.clear();
-                            panel.editing = false;
+                            self.decision = None;
+                            self.inputs.clear();
+                            self.draft.clear();
+                            self.editing = false;
+                            self.user_selected_situation = true;
+                            self.auto_preset_label = None;
                         }
                     } else {
-                        let sit_text = input_label(&panel.inputs);
-                        let edit_label = if panel.editing {
+                        for preset in SCENARIO_PRESETS {
+                            let active = self.decision.is_none()
+                                && matches_preset(&self.inputs, preset.inputs);
+                            let auto_note = if active && self.auto_preset_label == Some(preset.label)
+                            {
+                                "\nAuto-selected on open to reveal active E1 → E2 shifts (baseline had Δ 0.00). Click All unknown anytime to inspect baseline."
+                            } else {
+                                ""
+                            };
+                            let hover = if preset.inputs.is_empty() {
+                                format!("{}{auto_note}", preset.summary)
+                            } else {
+                                let detail = preset
+                                    .inputs
+                                    .iter()
+                                    .map(|&(id, v)| format!("{} {v:+.2}", title(id)))
+                                    .collect::<Vec<_>>()
+                                    .join("  ·  ");
+                                format!("{detail}\n{}{auto_note}", preset.summary)
+                            };
+                            if ui
+                                .add(egui::Button::selectable(active, preset.label).small())
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                self.decision = None;
+                                self.inputs = preset_values(preset.inputs);
+                                self.draft = self.inputs.clone();
+                                self.editing = false;
+                                self.user_selected_situation = true;
+                                self.auto_preset_label = None;
+                            }
+                        }
+                        if is_custom {
+                            let custom_text = input_label(&self.inputs);
+                            theme::badge(ui, &excerpt(&custom_text, 34), TEAL);
+                        }
+                        let edit_label = if self.editing {
                             "Close editor"
                         } else {
                             "Edit inputs…"
                         };
-                        let sit_rt = RichText::new(&sit_text)
-                            .strong()
-                            .size(14.0_f32)
-                            .color(p.text);
-                        if let Some(row_cap) = max_w {
-                            let eyebrow_w = measure_w(
-                                ui,
-                                RichText::new("SHARED SITUATION")
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .extra_letter_spacing(1.2_f32),
-                            );
-                            let edit_w = measure_w(ui, RichText::new(edit_label).size(15.0_f32))
-                                + ui.spacing().button_padding.x * 2.0_f32
-                                + 8.0_f32;
-                            let sit_nat = measure_w(ui, sit_rt.clone());
-                            let label_cap = (row_cap - eyebrow_w - edit_w - 22.0_f32).max(56.0_f32);
-                            if sit_nat > label_cap {
-                                ui.add_sized(
-                                    [label_cap, 20.0_f32],
-                                    egui::Label::new(sit_rt).truncate(),
-                                )
-                                .on_hover_text(&sit_text);
-                            } else {
-                                ui.add(
-                                    egui::Label::new(sit_rt)
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            }
-                        } else {
-                            ui.label(sit_rt);
-                        }
                         if ui.small_button(edit_label).clicked() {
-                            panel.editing = !panel.editing;
-                            panel.draft = panel.inputs.clone();
-                        }
-                    }
-                };
-
-                let draw_right = |ui: &mut Ui, panel: &mut Self| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    let focus_meaning = contract
-                        .outputs
-                        .get(panel.focus)
-                        .map(|a| a.meaning.as_str())
-                        .unwrap_or("");
-                    let focus_name = contract
-                        .outputs
-                        .get(panel.focus)
-                        .map(|a| title(&a.id))
-                        .unwrap_or_default();
-                    ui.label(spotlight_rt.clone()).on_hover_text(focus_meaning);
-                    egui::ComboBox::from_id_salt("output-axis")
-                        .width(combo_w)
-                        .selected_text(focus_name)
-                        .show_ui(ui, |ui| {
-                            for (index, axis) in contract.outputs.iter().enumerate() {
-                                ui.selectable_value(&mut panel.focus, index, title(&axis.id))
-                                    .on_hover_text(&axis.meaning);
-                            }
-                        })
-                        .response
-                        .on_hover_text(focus_meaning);
-                    egui::containers::menu::MenuButton::new(picker_label.as_str())
-                        .config(
-                            egui::containers::menu::MenuConfig::new()
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-                        )
-                        .ui(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut panel.people_filter)
-                                    .hint_text("Find name or ID")
-                                    .desired_width(180.0_f32),
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Show everyone").clicked() {
-                                    panel.hidden.clear();
-                                }
-                                if ui.small_button("Clear selection").clicked() {
-                                    panel.hidden.extend(
-                                        people.iter().map(|p| s(&p["body"], "id").to_owned()),
-                                    );
-                                }
-                            });
-                            let find = panel.people_filter.to_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("atlas-choose-people")
-                                .max_height(240.0_f32)
-                                .show(ui, |ui| {
-                                    for person in people {
-                                        let b = &person["body"];
-                                        let id = s(b, "id");
-                                        let name = s(b, "label");
-                                        let label = if name.trim().is_empty() { id } else { name };
-                                        if !find.is_empty()
-                                            && !id.to_lowercase().contains(&find)
-                                            && !label.to_lowercase().contains(&find)
-                                        {
-                                            continue;
-                                        }
-                                        ui.push_id(id, |ui| {
-                                            let mut shown = !panel.hidden.contains(id);
-                                            if ui
-                                                .checkbox(&mut shown, label)
-                                                .on_hover_text(id)
-                                                .changed()
-                                            {
-                                                if shown {
-                                                    panel.hidden.remove(id);
-                                                } else {
-                                                    panel.hidden.insert(id.into());
-                                                }
-                                            }
-                                        });
-                                    }
-                                });
-                        });
-                };
-
-                // Row 1: Shared situation (left) + Spotlight & People picker (right)
-                let avail = ui.available_width();
-                if avail >= (right_w + 360.0_f32).max(740.0_f32) {
-                    let gap = 10.0_f32;
-                    let left_w = (avail - right_w - gap).max(200.0_f32);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.spacing_mut().interact_size.y = 22.0_f32;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(left_w, 24.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| draw_left(ui, self, Some(left_w)),
-                        );
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(right_w, 24.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| draw_right(ui, self),
-                        );
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().interact_size.y = 22.0_f32;
-                        draw_left(ui, self, None);
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().interact_size.y = 22.0_f32;
-                        draw_right(ui, self);
-                    });
-                }
-
-                // Row 2: Compact scenario preset pills
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                    ui.spacing_mut().interact_size.y = 20.0_f32;
-                    ui.label(RichText::new("Presets").small().color(p.muted));
-                    for preset in SCENARIO_PRESETS {
-                        let active =
-                            self.decision.is_none() && matches_preset(&self.inputs, preset.inputs);
-                        let hover = if preset.inputs.is_empty() {
-                            preset.summary.to_owned()
-                        } else {
-                            let detail = preset
-                                .inputs
-                                .iter()
-                                .map(|&(id, v)| format!("{} {v:+.2}", title(id)))
-                                .collect::<Vec<_>>()
-                                .join("  ·  ");
-                            format!("{detail}\n{}", preset.summary)
-                        };
-                        if ui
-                            .add(egui::Button::selectable(active, preset.label).small())
-                            .on_hover_text(hover)
-                            .clicked()
-                        {
-                            self.decision = None;
-                            self.inputs = preset_values(preset.inputs);
+                            self.editing = !self.editing;
                             self.draft = self.inputs.clone();
-                            self.editing = false;
                         }
                     }
                 });
@@ -1317,7 +1388,7 @@ impl Panel {
                         .fill(p.field)
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
                             let input_axis = self
@@ -1360,6 +1431,8 @@ impl Panel {
                                 if ui.add(theme::primary("Apply situation")).clicked() {
                                     self.inputs = self.draft.clone();
                                     self.editing = false;
+                                    self.user_selected_situation = true;
+                                    self.auto_preset_label = None;
                                 }
                                 if !self.draft.is_empty()
                                     && ui.small_button("Clear draft").clicked()
@@ -1372,6 +1445,53 @@ impl Panel {
                 }
             });
     }
+}
+
+/// Measure real `E1 -> En` divergence across adopted models in an Atlas snapshot
+/// using strict distinct-package gating (zero fabrication).
+fn atlas_evolution_signal(report: &Atlas) -> (bool, usize, f64) {
+    let mut has_evolved_distinct = false;
+    let mut reversals = 0usize;
+    let mut max_abs_delta = 0.0_f64;
+    for entry in &report.people {
+        let model::Reading::Available { epochs, .. } = &entry.reading else {
+            continue;
+        };
+        if epochs.len() <= 1 {
+            continue;
+        }
+        let Some(first) = epochs.first() else {
+            continue;
+        };
+        let Some(last) = epochs.last() else {
+            continue;
+        };
+        if last.epoch <= first.epoch
+            || first.package == last.package
+            || first.inclinations.is_empty()
+        {
+            continue;
+        }
+        has_evolved_distinct = true;
+        for (axis, &v1) in &first.inclinations {
+            let Some(&vn) = last.inclinations.get(axis) else {
+                continue;
+            };
+            if !v1.is_finite() || !vn.is_finite() {
+                continue;
+            }
+            let delta = (vn - v1).abs();
+            if delta >= 1e-4_f64 {
+                if delta > max_abs_delta {
+                    max_abs_delta = delta;
+                }
+                if v1 * vn < 0.0_f64 {
+                    reversals += 1;
+                }
+            }
+        }
+    }
+    (has_evolved_distinct, reversals, max_abs_delta)
 }
 
 struct ScenarioPreset {
@@ -1476,28 +1596,37 @@ fn collect_evolved<'a>(
                 .copied()
                 .and_then(|n| epochs.iter().find(|e| e.epoch == n))
                 .or_else(|| epochs.last())?;
-            if chosen.epoch <= first.epoch {
+            if epochs.len() <= 1 || chosen.epoch <= first.epoch {
                 return None;
             }
-            let mut shifts: Vec<RadarShift<'a>> = contract
-                .outputs
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, axis)| {
-                    let v1 = first.inclinations.get(&axis.id).copied()?;
-                    let vn = chosen.inclinations.get(&axis.id).copied()?;
-                    let delta = vn - v1;
-                    (delta.is_finite() && delta.abs() >= 1e-4_f64).then_some(RadarShift {
-                        idx,
-                        id: axis.id.as_str(),
-                        meaning: axis.meaning.as_str(),
-                        v1,
-                        vn,
-                        delta,
-                        reversed: v1 * vn < 0.0_f64,
+            let distinct_pkg = first.package != chosen.package && !first.inclinations.is_empty();
+            let mut shifts: Vec<RadarShift<'a>> = if distinct_pkg {
+                contract
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, axis)| {
+                        let v1 = first.inclinations.get(&axis.id).copied()?;
+                        let vn = chosen.inclinations.get(&axis.id).copied()?;
+                        let delta = vn - v1;
+                        (v1.is_finite()
+                            && vn.is_finite()
+                            && delta.is_finite()
+                            && delta.abs() >= 1e-4_f64)
+                            .then_some(RadarShift {
+                                idx,
+                                id: axis.id.as_str(),
+                                meaning: axis.meaning.as_str(),
+                                v1,
+                                vn,
+                                delta,
+                                reversed: v1 * vn < 0.0_f64,
+                            })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
             shifts.sort_by(|a, b| b.delta.abs().total_cmp(&a.delta.abs()));
             let total_reversals = shifts.iter().filter(|s| s.reversed).count();
             let max_abs_delta = shifts
@@ -1568,15 +1697,15 @@ fn draw_evolution_callout(
                 .inner_margin(egui::Margin {
                     left: 10,
                     right: 8,
-                    top: 5,
-                    bottom: 5,
+                    top: 4,
+                    bottom: 4,
                 })
                 .show(ui, |ui| {
                     let content_w = ui.available_width().max(0.0_f32);
                     ui.set_min_width(content_w);
                     let inner_w = (content_w - 1.0_f32).max(0.0_f32);
-                    ui.spacing_mut().item_spacing.y = 3.0_f32;
-                    ui.spacing_mut().interact_size.y = 16.0_f32;
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    ui.spacing_mut().interact_size.y = 15.0_f32;
 
                     let display_name = excerpt(lead.name, 16);
                     ui.horizontal(|ui| {

@@ -160,14 +160,21 @@ pub(super) fn show(
     work: &str,
     cursor: i64,
     members: &[Value],
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     panel: &mut Option<Panel>,
 ) -> Option<Action> {
     let mut action = None;
     let mut select = None;
-    ui.small("Persona participation · Select a name to inspect terms");
+    let palette = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    ui.small("Persona participation · Select a persona to inspect terms");
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
         for m in members {
             let actor = s(m, "actor");
+            let label = person(members, actor);
+            let hue = persona_color(actor);
+            let ink = palette.ink(hue);
             let status = if m["pending_resume"].is_object() {
                 "resume requested"
             } else if m["state"] == "accepted" {
@@ -180,16 +187,56 @@ pub(super) fn show(
                 s(m, "state")
             };
             let on = panel.as_ref().is_some_and(|p| p.actor == actor);
-            if ui
-                .add(
-                    egui::Button::new(format!("{} · {status}", person(members, actor)))
-                        .selected(on),
-                )
+            let fill = if on {
+                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 })
+            } else {
+                palette.panel
+            };
+            let stroke = if on {
+                Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32))
+            } else {
+                Stroke::new(0.9_f32, palette.border)
+            };
+            let pill = egui::Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(7, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        let (sig_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(20.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        paint_member_sigil(ui, sig_rect, actor, label, sigils);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(12.5_f32)
+                                    .strong()
+                                    .color(if on { ink } else { palette.text }),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("· {status}"))
+                                    .size(11.5_f32)
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                });
+            let resp = pill
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(
                     "Read posted offers, the persona’s choices and its recorded continuation",
-                )
-                .clicked()
-            {
+                );
+            if resp.clicked() {
                 select = Some(if on { None } else { Some(actor) });
             }
         }
@@ -206,8 +253,17 @@ pub(super) fn show(
         ui.set_min_width(ui.available_width());
         eyebrow(ui, "Participation  /  Posted terms");
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(person(members, &p.actor)).size(20.0_f32).strong())
-                .on_hover_text(&p.actor);
+            let label = person(members, &p.actor);
+            let (sig_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
+            paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
+            ui.label(
+                RichText::new(label)
+                    .size(19.0_f32)
+                    .strong()
+                    .color(palette.ink(persona_color(&p.actor))),
+            )
+            .on_hover_text(&p.actor);
             link(
                 ui,
                 "Current participation ↗",

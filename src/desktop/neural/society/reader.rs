@@ -90,33 +90,33 @@ impl View {
             (Some(a), Some(b)) if h.is_pair(self.scope) => {
                 ui.label(design::display(
                     format!("{} & {}", h.name(a), h.name(b)),
-                    28.0_f32,
+                    22.0_f32,
                 ));
             }
             (Some(a), Some(b)) => {
                 let p = theme::palette(ui);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(design::display(h.name(a), 28.0_f32));
-                    ui.label(RichText::new("→").size(22.0_f32).color(p.muted));
-                    ui.label(design::display(recipient_name(b), 28.0_f32));
+                    ui.label(design::display(h.name(a), 22.0_f32));
+                    ui.label(RichText::new("→").size(18.0_f32).color(p.muted));
+                    ui.label(design::display(recipient_name(b), 22.0_f32));
                 });
             }
             (Some(a), None) => {
-                ui.label(design::display(format!("From {}", h.name(a)), 28.0_f32));
+                ui.label(design::display(format!("From {}", h.name(a)), 22.0_f32));
             }
             (None, Some(b)) => {
                 ui.label(design::display(
                     format!("To {}", recipient_name(b)),
-                    28.0_f32,
+                    22.0_f32,
                 ));
             }
             _ => {
                 let heading = if self.activity.is_some() {
                     "Activity record"
                 } else {
-                    "Society record"
+                    "Society chronicle"
                 };
-                ui.label(design::display(heading, 28.0_f32));
+                ui.label(design::display(heading, 22.0_f32));
             }
         }
         if self.scope != Scope::default() || self.activity.is_some() {
@@ -246,7 +246,15 @@ impl View {
         });
     }
 
-    fn direction_picker(&mut self, ui: &mut Ui, h: &History, a: usize, b: usize, end: usize) {
+    fn direction_picker(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        h: &History,
+        a: usize,
+        b: usize,
+        end: usize,
+    ) {
         let p = theme::palette(ui);
         let both = h.time.between(a, b, end).len();
         let from_a = h.time.matches(self.scope, end).unwrap_or_default().len();
@@ -324,14 +332,16 @@ impl View {
                 if let Some(n) = sender.filter(|_| width >= 96.0_f32) {
                     map::mark(
                         ui,
+                        app,
                         egui::Rect::from_center_size(
-                            egui::pos2(x + 11.0_f32, r.center().y),
-                            egui::Vec2::splat(23.0_f32),
+                            egui::pos2(x + 12.0_f32, r.center().y),
+                            egui::Vec2::splat(24.0_f32),
                         ),
                         h,
                         n,
+                        self.activity.as_deref(),
                     );
-                    x += 29.0_f32;
+                    x += 30.0_f32;
                 }
                 let room = r.right() - x - 3.0_f32;
                 map::text_line(
@@ -375,21 +385,24 @@ impl View {
             self.reader_heading(ui, app, h, end, action);
             if let (Some(a), Some(b)) = (self.scope.from, self.scope.to) {
                 if h.is_pair(self.scope) {
-                    self.direction_picker(ui, h, a, b, end);
+                    self.direction_picker(ui, app, h, a, b, end);
                 }
             }
             self.record_controls(ui, h, end);
             if split {
-                let height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 26.0_f32)
-                    .max(160.0_f32);
+                let height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 20.0_f32)
+                    .max(220.0_f32);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("society-reader-events")
                     .max_height(height)
-                    .auto_shrink([false, true]);
+                    .auto_shrink([false, false]);
                 if std::mem::take(&mut self.reset_record_scroll) {
                     area = area.vertical_scroll_offset(0.0_f32);
                 }
-                area.show(ui, |ui| self.entries(ui, app, h, end, action));
+                area.show(ui, |ui| {
+                    self.entries(ui, app, h, end, action);
+                    ui.add_space(8.0_f32);
+                });
             } else {
                 self.entries(ui, app, h, end, action);
             }
@@ -446,10 +459,10 @@ impl View {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(
-                                egui::Vec2::splat(26.0_f32),
+                                egui::Vec2::splat(28.0_f32),
                                 egui::Sense::hover(),
                             );
-                            map::mark(ui, r, h, mark.from);
+                            map::mark(ui, app, r, h, mark.from, self.activity.as_deref());
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     design::display(sender_name, 17.5_f32).color(sender_ink),

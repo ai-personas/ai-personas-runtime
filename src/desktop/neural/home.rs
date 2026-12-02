@@ -72,74 +72,49 @@ impl App {
 
     pub(super) fn workspace_home(&mut self, ui: &mut Ui) {
         self.overview_composer(ui);
+        self.home_header_ribbon(ui);
+        ui.add_space(6.0_f32);
+        match self.home.view {
+            View::Ecosystem => {
+                self.ecosystem_view(ui);
+                return;
+            }
+            View::Society => {
+                if ui.available_width() >= 930.0_f32 {
+                    self.society_view(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("workspace-overview-society-narrow", self.society_reading()))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.society_view(ui);
+                            ui.add_space(12.0_f32);
+                        });
+                }
+                return;
+            }
+            View::MyWork => {
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace-overview-my-work")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.my_work(ui);
+                        ui.add_space(14.0_f32);
+                    });
+                return;
+            }
+            View::WorkDesk => {}
+        }
         egui::ScrollArea::vertical()
-            .id_salt(("workspace-overview", self.home.view, self.viewing_society() && self.society_reading()))
+            .id_salt("workspace-overview-work-desk")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.home_heading(ui);
-                ui.add_space(10.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    overview_tab(
-                        ui,
-                        &mut self.home.view,
-                        View::Ecosystem,
-                        Icon::Activity,
-                        "Ecosystem",
-                        "Live spatial overview of persona minds, activities, and produced deliverables",
-                    );
-                    overview_tab(
-                        ui,
-                        &mut self.home.view,
-                        View::Society,
-                        Icon::Map,
-                        "Society",
-                        "Spatial society map and collaborative thread reader",
-                    );
-                    overview_tab(
-                        ui,
-                        &mut self.home.view,
-                        View::WorkDesk,
-                        Icon::Workspaces,
-                        "Work desk",
-                        "Live people, handoffs, recent deliveries, and activity directory",
-                    );
-                    overview_tab(
-                        ui,
-                        &mut self.home.view,
-                        View::MyWork,
-                        Icon::People,
-                        "My work",
-                        "Your declared task roles and the outside steps you hold",
-                    );
-                    if self.viewing_society() && !self.home_index.activities.is_empty() {
-                        ui.separator();
-                        self.society_activity_picker(ui);
-                    }
-                    if self.viewing_society() && !self.home_index.requests.is_empty() {
-                        let requests = counted(self.home_index.requests.len() as u64, "active outside step", "active outside steps");
-                        if ui.link(requests).clicked() {
-                            self.inbox.active_list();
-                            self.layout.editor = Editor::Inbox;
-                        }
-                    }
-                });
-                ui.separator();
-                match self.home.view {
-                    View::Ecosystem => {
-                        ui.add_space(4.0_f32);
-                        return self.ecosystem_view(ui);
-                    }
-                    View::Society => return self.society_view(ui),
-                    View::MyWork => return self.my_work(ui),
-                    View::WorkDesk => {}
-                }
-                ui.add_space(6.0_f32);
                 let jump = self.home_sections(ui);
-                ui.add_space(16.0_f32);
+                ui.add_space(12.0_f32);
                 Section::People.jump_here(ui, jump);
                 let width = ui.available_width();
                 if width >= 920.0_f32 {
-                    let gap = 20.0_f32;
+                    let gap = 18.0_f32;
                     let left = (width - gap) * 0.49_f32;
                     let spacing = ui.spacing().item_spacing.x;
                     ui.horizontal_top(|ui| {
@@ -148,7 +123,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = spacing;
                             ui.set_width(left);
                             self.workspace_live_people(ui);
-                            ui.add_space(16.0_f32);
+                            ui.add_space(14.0_f32);
                             self.home_handoffs(ui, jump);
                         });
                         ui.vertical(|ui| {
@@ -160,17 +135,289 @@ impl App {
                     });
                 } else {
                     self.workspace_live_people(ui);
-                    ui.add_space(14.0_f32);
+                    ui.add_space(12.0_f32);
                     self.home_handoffs(ui, jump);
-                    ui.add_space(14.0_f32);
+                    ui.add_space(12.0_f32);
                     Section::Feed.jump_here(ui, jump);
                     self.home_feed(ui);
                 }
-                ui.add_space(16.0_f32);
+                ui.add_space(14.0_f32);
                 Section::Activities.jump_here(ui, jump);
                 self.home_activities(ui);
-                ui.add_space(8.0_f32);
+                ui.add_space(18.0_f32);
             });
+    }
+
+    fn home_header_ribbon(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+
+        let paused_control: Option<(String, String)> = self
+            .records("controls")
+            .iter()
+            .find(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+            .map(|c| {
+                let scope = s(c, "scope").to_owned();
+                let label = scope
+                    .strip_prefix("persona:")
+                    .map(|id| self.label(id).to_owned())
+                    .unwrap_or_else(|| scope.clone());
+                (scope, label)
+            });
+        let paused_total = self
+            .records("controls")
+            .iter()
+            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+            .count();
+
+        let (waiting_count, resumable_work) = self.home_resumable_summary();
+        let mut enable_scope: Option<String> = None;
+        let mut wake_work: Option<String> = None;
+
+        let ribbon = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let wide = ui.available_width() >= 820.0_f32;
+                if wide {
+                    ui.horizontal(|ui| {
+                        self.home_ribbon_left(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            self.home_ribbon_right(
+                                ui,
+                                paused_control.as_ref(),
+                                paused_total,
+                                waiting_count,
+                                resumable_work.as_deref(),
+                                &mut enable_scope,
+                                &mut wake_work,
+                            );
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| self.home_ribbon_left(ui));
+                    if !self.snapshot.status.is_null() {
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            self.home_ribbon_right(
+                                ui,
+                                paused_control.as_ref(),
+                                paused_total,
+                                waiting_count,
+                                resumable_work.as_deref(),
+                                &mut enable_scope,
+                                &mut wake_work,
+                            );
+                        });
+                    }
+                }
+            })
+            .response;
+        design::specimen_card_chrome(ui.painter(), ribbon.rect, 8.0_f32, None, p, dark);
+
+        if let Some(scope) = enable_scope {
+            self.command(
+                ui.ctx(),
+                Command::Control {
+                    reason: format!("Operator enabled scheduling for {scope} in Studio"),
+                    scope,
+                    state: "running".into(),
+                },
+            );
+        } else if let Some(work_id) = wake_work {
+            self.select_activity(&work_id);
+            self.review_resume_all();
+        }
+    }
+
+    fn home_ribbon_left(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+        overview_tab(
+            ui,
+            &mut self.home.view,
+            View::Ecosystem,
+            Icon::Activity,
+            "Ecosystem",
+            "Live spatial observatory of persona minds, work, and engineering folios",
+        );
+        overview_tab(
+            ui,
+            &mut self.home.view,
+            View::Society,
+            Icon::Map,
+            "Society",
+            "Orbital harmonic chord observatory and stance-annotated chronicle",
+        );
+        overview_tab(
+            ui,
+            &mut self.home.view,
+            View::WorkDesk,
+            Icon::Workspaces,
+            "Work desk",
+            "Live people, handoffs, recent deliveries, and activity directory",
+        );
+        overview_tab(
+            ui,
+            &mut self.home.view,
+            View::MyWork,
+            Icon::People,
+            "My work",
+            "Your declared task roles and the outside steps you hold",
+        );
+
+        if self.home.view == View::Ecosystem && self.home_index.activities.len() > 1 {
+            ui.separator();
+            self.ecosystem_scope_picker(ui);
+        } else if self.viewing_society() && !self.home_index.activities.is_empty() {
+            ui.separator();
+            self.society_activity_picker(ui);
+            if !self.home_index.requests.is_empty() {
+                let reqs = counted(
+                    self.home_index.requests.len() as u64,
+                    "outside step",
+                    "outside steps",
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(reqs)
+                                .size(11.5_f32)
+                                .color(p.ink(theme::ACCENT)),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("Open active human requests in Needs you")
+                    .clicked()
+                {
+                    self.inbox.active_list();
+                    self.layout.editor = Editor::Inbox;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn home_ribbon_right(
+        &mut self,
+        ui: &mut Ui,
+        paused_control: Option<&(String, String)>,
+        paused_total: usize,
+        waiting_count: usize,
+        resumable_work: Option<&str>,
+        enable_scope: &mut Option<String>,
+        wake_work: &mut Option<String>,
+    ) {
+        if self.snapshot.status.is_null() {
+            return;
+        }
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        if ui
+            .add(
+                egui::Button::new(RichText::new("New brief…").size(12.5_f32))
+                    .min_size(egui::vec2(0.0_f32, 26.0_f32)),
+            )
+            .on_hover_text("Start a new task or conversation brief")
+            .clicked()
+        {
+            self.dialog = Some(Dialog::activity(false));
+        }
+        self.workspace_run_controls(ui);
+        if let Some((scope, label)) = paused_control {
+            let btn_text = if paused_total > 1 {
+                format!("Enable paused ({paused_total})")
+            } else {
+                format!("Enable {label}")
+            };
+            let coral = p.ink(Color32::from_rgb(237, 133, 130));
+            let btn = egui::Button::new(
+                RichText::new(btn_text).size(12.0_f32).strong().color(coral),
+            )
+            .fill(coral.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 }))
+            .stroke(Stroke::new(1.0_f32, coral.gamma_multiply(0.55_f32)))
+            .min_size(egui::vec2(0.0_f32, 26.0_f32));
+            if ui
+                .add_enabled(!self.busy, btn)
+                .on_hover_text(format!("Re-enable paused scheduling for {scope}"))
+                .clicked()
+            {
+                *enable_scope = Some(scope.clone());
+            }
+        } else if waiting_count > 0 {
+            if let Some(work_id) = resumable_work {
+                let amber = p.ink(p.amber);
+                let btn = egui::Button::new(
+                    RichText::new(format!("Wake waiting ({waiting_count})…"))
+                        .size(12.0_f32)
+                        .strong()
+                        .color(amber),
+                )
+                .fill(amber.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 }))
+                .stroke(Stroke::new(1.0_f32, amber.gamma_multiply(0.50_f32)))
+                .min_size(egui::vec2(0.0_f32, 26.0_f32));
+                if ui
+                    .add_enabled(!self.busy && self.dialog.is_none(), btn)
+                    .on_hover_text(
+                        "Review waiting or stopped participants and request another decision",
+                    )
+                    .clicked()
+                {
+                    *wake_work = Some(work_id.to_owned());
+                }
+            }
+        }
+    }
+
+    fn home_resumable_summary(&self) -> (usize, Option<String>) {
+        let mut waiting_people: BTreeSet<&str> = BTreeSet::new();
+        let preferred_work = self.home.ecosystem.activity_filter_ref();
+        let mut preferred_match: Option<String> = None;
+        let mut first_match: Option<String> = None;
+        let parts = self.records("participation");
+        for act in &self.home_index.activities {
+            if act.phase != "open" {
+                continue;
+            }
+            for record in parts {
+                let part = &record["body"];
+                if s(part, "work") != act.id.as_str() {
+                    continue;
+                }
+                if part["declined"] == true
+                    || !part["departure"].is_null()
+                    || !part["closed_by_activity"].is_null()
+                    || !part["pending_resume"].is_null()
+                {
+                    continue;
+                }
+                let kind = s(&part["continuation"], "kind");
+                if !matches!(kind, "wait" | "waiting" | "stop" | "stopped") {
+                    continue;
+                }
+                let pid = s(part, "persona");
+                let deciding = self
+                    .snapshot
+                    .active
+                    .iter()
+                    .any(|c| c["actor"] == pid && c["work"] == act.id.as_str());
+                if deciding {
+                    continue;
+                }
+                if matches!(kind, "wait" | "waiting") {
+                    waiting_people.insert(pid);
+                }
+                if preferred_work == Some(act.id.as_str()) {
+                    preferred_match.get_or_insert_with(|| act.id.clone());
+                }
+                first_match.get_or_insert_with(|| act.id.clone());
+            }
+        }
+        (waiting_people.len(), preferred_match.or(first_match))
     }
 
     fn home_handoffs(&mut self, ui: &mut Ui, jump: Option<Section>) {
@@ -287,38 +534,6 @@ impl App {
         });
         ui.separator();
         jump
-    }
-
-    fn home_heading(&mut self, ui: &mut Ui) {
-        let name = self
-            .root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        let generic = |name: &str| {
-            name.is_empty()
-                || matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "state" | "workspace" | "runtime"
-                )
-        };
-        let title = if generic(name) {
-            self.snapshot
-                .directory
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !generic(name))
-                .unwrap_or("Workspace overview")
-        } else {
-            name
-        }
-        .to_owned();
-        design::workspace_heading(ui, &title, |ui| {
-            if !self.snapshot.status.is_null() {
-                if ui.button("New brief…").clicked() { self.dialog = Some(Dialog::activity(false)); }
-                self.workspace_run_controls(ui);
-            }
-        });
     }
 
     fn home_activity_title<'a>(&'a self, work: &'a str) -> &'a str {
@@ -772,9 +987,9 @@ fn overview_tab(
     let selected = *current == target;
     let text_col = if selected { p.text } else { p.muted };
     let galley = egui::WidgetText::from(if selected {
-        RichText::new(label).size(14.0_f32).strong()
+        RichText::new(label).size(13.0_f32).strong()
     } else {
-        RichText::new(label).size(14.0_f32)
+        RichText::new(label).size(13.0_f32)
     })
     .into_galley(
         ui,
@@ -782,11 +997,11 @@ fn overview_tab(
         f32::INFINITY,
         egui::TextStyle::Button,
     );
-    let pad_x = 10.0_f32;
-    let icon_w = 14.0_f32;
-    let gap = 6.0_f32;
+    let pad_x = 9.0_f32;
+    let icon_w = 13.0_f32;
+    let gap = 5.0_f32;
     let width = pad_x * 2.0_f32 + icon_w + gap + galley.size().x;
-    let height = 30.0_f32;
+    let height = 28.0_f32;
     let (r, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(

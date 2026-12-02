@@ -157,11 +157,20 @@ struct PulseMetaScanKey {
     latest_seq: i64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocalTab {
+    NeedsHuman,
+    Created,
+    LiveStream,
+}
+
 #[derive(Default)]
 pub(super) struct Ecosystem {
     selected_person: String,
+    hovered_person: Option<String>,
     activity_filter: Option<String>,
     selected_activity: Option<String>,
+    focal_tab: Option<FocalTab>,
     stance_key: Option<StanceCacheKey>,
     stance_data: EcosystemStanceCache,
     stance_pending: Option<(StanceCacheKey, mpsc::Receiver<Result<EcosystemStanceCache, String>>)>,
@@ -175,6 +184,10 @@ pub(super) struct Ecosystem {
 }
 
 impl Ecosystem {
+    pub(super) fn activity_filter_ref(&self) -> Option<&str> {
+        self.activity_filter.as_deref()
+    }
+
     fn refresh_stances(&mut self, ctx: &egui::Context, root: &Path, key: StanceCacheKey) {
         if let Some((loading, rx)) = self.stance_pending.take() {
             match rx.try_recv() {
@@ -1994,11 +2007,13 @@ fn paint_vad_weather_arc(
     }
 }
 
-/// Real-data-only VAD Emotional Weather strip for the Mind Inspector.
+/// Real-data-only compact VAD Emotional Weather tri-meter for the Docked Mind Lens.
 fn ui_mind_vad_strip(ui: &mut Ui, vad: ContextualVad, p: theme::Palette, dark: bool) {
-    let mut rows: Vec<(&'static str, f64, Color32, Color32, &'static str)> = Vec::with_capacity(3);
+    let mut rows: Vec<(&'static str, &'static str, f64, Color32, Color32, &'static str)> =
+        Vec::with_capacity(3);
     if let Some(v) = vad.valence {
         rows.push((
+            "V",
             "Valence",
             v,
             VAD_VALENCE_NEG,
@@ -2014,6 +2029,7 @@ fn ui_mind_vad_strip(ui: &mut Ui, vad: ContextualVad, p: theme::Palette, dark: b
     }
     if let Some(a) = vad.arousal {
         rows.push((
+            "A",
             "Arousal",
             a,
             VAD_AROUSAL_NEG,
@@ -2029,6 +2045,7 @@ fn ui_mind_vad_strip(ui: &mut Ui, vad: ContextualVad, p: theme::Palette, dark: b
     }
     if let Some(d) = vad.dominance {
         rows.push((
+            "D",
             "Dominance",
             d,
             VAD_DOMINANCE_NEG,
@@ -2049,95 +2066,92 @@ fn ui_mind_vad_strip(ui: &mut Ui, vad: ContextualVad, p: theme::Palette, dark: b
     let frame_resp = egui::Frame::new()
         .fill(if dark { p.plinth } else { p.field })
         .stroke(Stroke::new(0.9_f32, p.border))
-        .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             let box_w = ui.available_width();
             ui.set_width(box_w);
             ui.set_max_width(box_w);
             ui.horizontal(|ui| {
-                ui.label(design::caption("Emotional weather · VAD", p.muted));
+                ui.label(design::caption("VAD weather", p.muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Contextual appraisal")
+                        RichText::new("Recorded appraisal")
                             .monospace()
-                            .size(9.5_f32)
+                            .size(9.0_f32)
                             .color(p.muted.gamma_multiply(0.85_f32)),
                     );
                 });
             });
-            ui.add_space(4.0_f32);
-            let label_w = 68.0_f32;
-            let val_w = 42.0_f32;
-            let row_gap = 7.0_f32;
-            let bar_w = (box_w - label_w - val_w - row_gap * 2.0_f32).clamp(48.0_f32, 260.0_f32);
-            for (name, val, neg_col, pos_col, desc) in rows {
-                let col = vad_polarity_color(val, neg_col, pos_col, p);
-                let tip = format!("{name}: {val:+.2} · {desc}");
-                let row_resp = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = row_gap;
-                        ui.allocate_ui_with_layout(
-                            vec2(label_w, 15.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(name).size(11.0_f32).color(p.text),
-                                    )
-                                    .truncate(),
-                                );
-                            },
-                        );
-                        let (br, _) =
-                            ui.allocate_exact_size(vec2(bar_w, 7.0_f32), Sense::hover());
-                        let bp = ui.painter();
-                        bp.rect_filled(br, 3.5_f32, p.panel);
-                        bp.rect_stroke(
-                            br,
-                            3.5_f32,
-                            Stroke::new(0.6_f32, p.hairline),
-                            egui::StrokeKind::Inside,
-                        );
-                        let mid = br.center().x;
-                        let frac = (val as f32).clamp(-1.0_f32, 1.0_f32);
-                        let half = bar_w * 0.5_f32;
-                        let fill_r = if frac >= 0.0_f32 {
-                            Rect::from_min_max(
-                                pos2(mid, br.top() + 0.5_f32),
-                                pos2(mid + frac * half, br.bottom() - 0.5_f32),
-                            )
-                        } else {
-                            Rect::from_min_max(
-                                pos2(mid + frac * half, br.top() + 0.5_f32),
-                                pos2(mid, br.bottom() - 0.5_f32),
-                            )
-                        };
-                        if fill_r.width() >= 1.0_f32 {
-                            bp.rect_filled(fill_r, 3.0_f32, col);
-                        }
-                        bp.vline(mid, br.y_range(), Stroke::new(1.0_f32, p.border));
-                        let tip_x = mid + frac * half;
-                        bp.circle_filled(pos2(tip_x, br.center().y), 2.3_f32, col);
-                        ui.allocate_ui_with_layout(
-                            vec2(val_w, 15.0_f32),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
+            ui.add_space(3.0_f32);
+            let cols = rows.len().max(1);
+            let col_gap = 8.0_f32;
+            let col_w = ((box_w - col_gap * (cols - 1) as f32) / cols as f32).max(60.0_f32);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = col_gap;
+                for (short, name, val, neg_col, pos_col, desc) in rows {
+                    let col = vad_polarity_color(val, neg_col, pos_col, p);
+                    let tip = format!("{name}: {val:+.2} · {desc}");
+                    let cell_resp = ui
+                        .vertical(|ui| {
+                            ui.set_width(col_w);
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{val:+.2}"))
-                                        .monospace()
+                                    RichText::new(if col_w >= 110.0_f32 { name } else { short })
                                         .size(10.5_f32)
-                                        .color(col),
+                                        .color(p.muted),
                                 );
-                            },
-                        );
-                    })
-                    .response;
-                row_resp.on_hover_text(tip);
-            }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{val:+.2}"))
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .strong()
+                                                .color(col),
+                                        );
+                                    },
+                                );
+                            });
+                            let (br, _) =
+                                ui.allocate_exact_size(vec2(col_w, 6.0_f32), Sense::hover());
+                            let bp = ui.painter();
+                            bp.rect_filled(br, 3.0_f32, p.panel);
+                            bp.rect_stroke(
+                                br,
+                                3.0_f32,
+                                Stroke::new(0.6_f32, p.hairline),
+                                egui::StrokeKind::Inside,
+                            );
+                            let mid = br.center().x;
+                            let frac = (val as f32).clamp(-1.0_f32, 1.0_f32);
+                            let half = col_w * 0.5_f32;
+                            let fill_r = if frac >= 0.0_f32 {
+                                Rect::from_min_max(
+                                    pos2(mid, br.top() + 0.5_f32),
+                                    pos2(mid + frac * half, br.bottom() - 0.5_f32),
+                                )
+                            } else {
+                                Rect::from_min_max(
+                                    pos2(mid + frac * half, br.top() + 0.5_f32),
+                                    pos2(mid, br.bottom() - 0.5_f32),
+                                )
+                            };
+                            if fill_r.width() >= 1.0_f32 {
+                                bp.rect_filled(fill_r, 2.5_f32, col);
+                            }
+                            bp.vline(mid, br.y_range(), Stroke::new(1.0_f32, p.border));
+                            bp.circle_filled(pos2(mid + frac * half, br.center().y), 2.0_f32, col);
+                        })
+                        .response;
+                    cell_resp.on_hover_text(tip);
+                }
+            });
         })
         .response;
-    design::specimen_card_chrome(ui.painter(), frame_resp.rect, 7.0_f32, None, p, dark);
+    design::specimen_card_chrome(ui.painter(), frame_resp.rect, 6.0_f32, None, p, dark);
 }
 
 /// Zero-banding 2-ring GPU `egui::Mesh` radial focal glow with smooth quadratic falloff.
@@ -3013,6 +3027,150 @@ pub(super) fn paint_radar(
     }
 }
 
+#[derive(Clone, Debug)]
+enum PersonaLiveness {
+    Thinking,
+    RunningTool,
+    Paused { scope: String, reason: String },
+    Waiting(String),
+    Ready,
+    Stopped,
+    Idle,
+}
+
+fn focal_tab_chip(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    tint: Color32,
+    p: theme::Palette,
+) -> bool {
+    let ink = p.ink(tint);
+    let galley = egui::WidgetText::from(if selected {
+        RichText::new(label).size(11.5_f32).strong()
+    } else {
+        RichText::new(label).size(11.5_f32)
+    })
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = vec2(8.0_f32, 3.5_f32);
+    let (r, resp) = ui.allocate_exact_size(
+        vec2(galley.size().x + pad.x * 2.0_f32, galley.size().y + pad.y * 2.0_f32),
+        Sense::click(),
+    );
+    let hovered = resp.hovered() || resp.has_focus();
+    let (bg, border, text_col) = if selected {
+        (
+            p.field.lerp_to_gamma(ink, 0.16_f32),
+            ink.gamma_multiply(0.55_f32),
+            ink,
+        )
+    } else if hovered {
+        (p.hover, p.border.lerp_to_gamma(p.muted, 0.45_f32), p.text)
+    } else {
+        (p.field, p.border, p.muted)
+    };
+    ui.painter().rect(
+        r,
+        5,
+        bg,
+        Stroke::new(0.9_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(r.left() + 6.0_f32, r.bottom() - 2.0_f32),
+                pos2(r.right() - 6.0_f32, r.bottom() - 0.5_f32),
+            ),
+            1,
+            ink,
+        );
+    }
+    ui.painter().galley(
+        pos2(r.left() + pad.x, r.center().y - galley.size().y * 0.5_f32),
+        galley,
+        text_col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn telemetry_sep(ui: &mut Ui, p: theme::Palette) {
+    let (r, _) = ui.allocate_exact_size(vec2(5.0_f32, 16.0_f32), Sense::hover());
+    ui.painter().vline(
+        r.center().x,
+        r.top() + 2.0_f32..=r.bottom() - 2.0_f32,
+        Stroke::new(1.0_f32, p.border),
+    );
+}
+
+fn telemetry_chip(
+    ui: &mut Ui,
+    label: &str,
+    tint: Color32,
+    tip: &str,
+    target: Option<EcoAction>,
+    p: theme::Palette,
+    action: &mut Option<EcoAction>,
+) {
+    let ink = p.ink(tint);
+    let galley = egui::WidgetText::from(
+        RichText::new(label).monospace().size(11.0_f32).strong(),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = vec2(7.0_f32, 2.5_f32);
+    let size = vec2(galley.size().x + pad.x * 2.0_f32, galley.size().y + pad.y * 2.0_f32);
+    let sense = if target.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (r, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = target.is_some() && (resp.hovered() || resp.has_focus());
+    let bg = if hovered {
+        ink.gamma_multiply(0.18_f32)
+    } else {
+        ink.gamma_multiply(0.08_f32)
+    };
+    let border = if hovered {
+        ink.gamma_multiply(0.55_f32)
+    } else {
+        ink.gamma_multiply(0.24_f32)
+    };
+    ui.painter().rect(
+        r,
+        5,
+        bg,
+        Stroke::new(0.8_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(r.left() + pad.x, r.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+    let resp = if target.is_some() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+    } else {
+        resp.on_hover_text(tip)
+    };
+    if resp.clicked() {
+        if let Some(t) = target {
+            *action = Some(t);
+        }
+    }
+}
+
 #[derive(Clone)]
 enum EcoAction {
     OpenDeliveries,
@@ -3024,14 +3182,73 @@ enum EcoAction {
     OpenArtifacts,
     OpenAtlas,
     OpenInbox,
+    OpenRequest(String),
     MessagePerson(String),
+    EnableControl(String),
+    WakePersona(String, String),
 }
 
 impl App {
+    pub(super) fn ecosystem_scope_picker(&mut self, ui: &mut Ui) {
+        let selected_label = self
+            .home
+            .ecosystem
+            .activity_filter
+            .as_deref()
+            .and_then(|aid| self.home_index.activity(aid))
+            .map(|a| home::short_text(&a.title, 26))
+            .unwrap_or_else(|| "Whole ecosystem".to_owned());
+        let selected_full = self
+            .home
+            .ecosystem
+            .activity_filter
+            .as_deref()
+            .and_then(|aid| self.home_index.activity(aid))
+            .map(|a| a.title.clone())
+            .unwrap_or_else(|| "Whole ecosystem (all activities)".to_owned());
+        let width = if self.home.ecosystem.activity_filter.is_some() {
+            175.0_f32
+        } else {
+            142.0_f32
+        };
+        let mut next_filter = self.home.ecosystem.activity_filter.clone();
+        egui::ComboBox::from_id_salt("eco-scope-picker")
+            .width(width)
+            .truncate()
+            .height(320.0_f32)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(220.0_f32);
+                if ui
+                    .selectable_label(next_filter.is_none(), "Whole ecosystem")
+                    .clicked()
+                {
+                    next_filter = None;
+                }
+                for act in &self.home_index.activities {
+                    let active = next_filter.as_deref() == Some(&act.id);
+                    if ui
+                        .selectable_label(active, home::short_text(&act.title, 48))
+                        .on_hover_text(&act.title)
+                        .clicked()
+                    {
+                        next_filter = Some(act.id.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(selected_full);
+        if next_filter != self.home.ecosystem.activity_filter {
+            self.home.ecosystem.activity_filter = next_filter.clone();
+            if self.home.ecosystem.selected_activity != next_filter {
+                self.home.ecosystem.selected_activity = None;
+            }
+        }
+    }
+
     pub(super) fn ecosystem_view(&mut self, ui: &mut Ui) {
         let mut action: Option<EcoAction> = None;
         let contract = FeatureContract::standard();
-        let p = theme::palette(ui);
 
         let personas: Vec<Value> = self.records("personas").to_vec();
         if self.home.ecosystem.selected_person.is_empty()
@@ -3069,69 +3286,60 @@ impl App {
             .ecosystem
             .refresh_pulse_workspace_meta(ui.ctx(), &self.root, &self.events);
 
-        // 1. Live Telemetry Pulse Strip
-        self.ecosystem_kpi_strip(ui, &personas, &mut action);
-        ui.add_space(10.0_f32);
-        if !self.toolchain.is_empty() {
-            toolchain_strip(ui, &self.toolchain, "eco", 14, false);
-            ui.add_space(8.0_f32);
-        }
+        // 1. Blender-Crisp Inline Telemetry Strip (replaces the 6-box SaaS KPI wall)
+        self.ecosystem_telemetry_strip(ui, &personas, &mut action);
+        ui.add_space(6.0_f32);
 
-        // Optional Activity scope filter pills
-        if self.home_index.activities.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(design::caption("Scope", p.muted));
-                if ui
-                    .selectable_label(self.home.ecosystem.activity_filter.is_none(), "Whole ecosystem")
-                    .clicked()
-                {
-                    self.home.ecosystem.activity_filter = None;
-                }
-                for act in self.home_index.activities.iter().take(6) {
-                    let active = self.home.ecosystem.activity_filter.as_deref() == Some(&act.id);
-                    if ui
-                        .selectable_label(active, home::short_text(&act.title, 34))
-                        .on_hover_text(&act.title)
-                        .clicked()
-                    {
-                        self.home.ecosystem.activity_filter = Some(act.id.clone());
-                        if self.home.ecosystem.selected_activity.as_deref() != Some(act.id.as_str())
-                        {
-                            self.home.ecosystem.selected_activity = None;
-                        }
-                    }
-                }
-            });
-            ui.add_space(6.0_f32);
-        }
+        // 2. Full-Stage Two-Column Living Ecosystem Observatory
+        let avail_w = (ui.available_width() - 2.0_f32).max(260.0_f32);
+        let avail_h = ui.available_height().max(480.0_f32);
+        let has_toolchain = !self.toolchain.is_empty();
+        let toolchain_reserve = if has_toolchain { 38.0_f32 } else { 0.0_f32 };
 
-        // 2. Interactive Spatial Ecosystem Canvas
-        self.ecosystem_canvas(ui, &personas, &mut action);
-        ui.add_space(12.0_f32);
+        if avail_w >= 960.0_f32 {
+            let gap = 10.0_f32;
+            let right_w = (avail_w * 0.345_f32).clamp(355.0_f32, 424.0_f32).floor();
+            let left_w = (avail_w - right_w - gap).max(520.0_f32).floor();
+            let left_canvas_budget = (avail_h - toolchain_reserve).max(430.0_f32);
 
-        // 3. Lower 2-column Deck: Selected Persona Mind Inspector + Deliverables & Live Pulse
-        let width = (ui.available_width() - 6.0_f32).max(200.0_f32);
-        if width >= 920.0_f32 {
-            let gap = 14.0_f32;
-            let left_w = ((width - gap) * 0.45_f32).floor();
-            let right_w = (width - gap - left_w).floor();
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     ui.set_max_width(left_w);
-                    self.ecosystem_mind_inspector(ui, &contract, &mut action);
+                    self.ecosystem_canvas(ui, &personas, Some(left_canvas_budget), &mut action);
+                    if has_toolchain {
+                        ui.add_space(6.0_f32);
+                        toolchain_strip(ui, &self.toolchain, "eco", 12, true);
+                    }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
                     ui.set_max_width(right_w);
-                    self.ecosystem_deliverables_and_pulse(ui, &mut action);
+                    let col_top = ui.cursor().top();
+                    self.ecosystem_mind_lens(ui, &contract, &mut action);
+                    ui.add_space(8.0_f32);
+                    let used = (ui.cursor().top() - col_top).max(0.0_f32);
+                    let remaining_h = (avail_h - used).max(185.0_f32);
+                    self.ecosystem_focal_stack(ui, remaining_h, &mut action);
                 });
             });
         } else {
-            self.ecosystem_mind_inspector(ui, &contract, &mut action);
-            ui.add_space(12.0_f32);
-            self.ecosystem_deliverables_and_pulse(ui, &mut action);
+            egui::ScrollArea::vertical()
+                .id_salt("ecosystem-narrow-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.ecosystem_canvas(ui, &personas, None, &mut action);
+                    if has_toolchain {
+                        ui.add_space(6.0_f32);
+                        toolchain_strip(ui, &self.toolchain, "eco", 10, true);
+                    }
+                    ui.add_space(10.0_f32);
+                    self.ecosystem_mind_lens(ui, &contract, &mut action);
+                    ui.add_space(10.0_f32);
+                    self.ecosystem_focal_stack(ui, 320.0_f32, &mut action);
+                    ui.add_space(12.0_f32);
+                });
         }
 
         match action {
@@ -3155,10 +3363,28 @@ impl App {
                 self.inbox.active_list();
                 self.layout.editor = Editor::Inbox;
             }
+            Some(EcoAction::OpenRequest(id)) => self.show_human_request(&id),
             Some(EcoAction::MessagePerson(id)) => {
                 if let Some(target_work) = self.ecosystem_message_target_work().map(str::to_owned) {
                     self.open_home_activity(&target_work);
                     self.address_in_live(&id);
+                }
+            }
+            Some(EcoAction::EnableControl(scope)) => {
+                self.command(
+                    ui.ctx(),
+                    Command::Control {
+                        reason: format!("Operator enabled scheduling for {scope} in Studio"),
+                        scope,
+                        state: "running".into(),
+                    },
+                );
+            }
+            Some(EcoAction::WakePersona(work, pid)) => {
+                self.select_activity(&work);
+                self.persona = pid;
+                if self.dialog.is_none() && !self.busy {
+                    self.dialog = Some(self.resume_dialog());
                 }
             }
             None => {}
@@ -3247,13 +3473,112 @@ impl App {
         })
     }
 
-    fn ecosystem_kpi_strip(
+    fn ecosystem_persona_liveness(
+        &self,
+        pid: &str,
+        scope: Option<&str>,
+    ) -> PersonaLiveness {
+        let active_call = self.snapshot.active.iter().any(|c| {
+            c["actor"] == pid && scope.is_none_or(|w| c["work"] == w)
+        });
+        let active_tool = self.snapshot.active_effects.iter().any(|e| {
+            e["actor"] == pid
+                && e["state"] == "dispatched"
+                && scope.is_none_or(|w| e["work"] == w)
+        });
+        let active_worker = match (&self.runner_observation, scope) {
+            (
+                ai_personas::neural::live::RunnerObservation::Observed { workers, .. },
+                Some(w),
+            ) => workers.get(pid).is_some_and(|wk| wk == w),
+            (
+                ai_personas::neural::live::RunnerObservation::Observed { workers, .. },
+                None,
+            ) => workers.contains_key(pid),
+            _ => false,
+        };
+        if active_tool {
+            return PersonaLiveness::RunningTool;
+        }
+        if active_call || active_worker {
+            return PersonaLiveness::Thinking;
+        }
+        let paused_scope = format!("persona:{pid}");
+        if let Some(ctrl) = self
+            .records("controls")
+            .iter()
+            .find(|c| s(c, "scope") == paused_scope && c["state"] != "running")
+        {
+            return PersonaLiveness::Paused {
+                scope: paused_scope,
+                reason: s(ctrl, "reason").to_owned(),
+            };
+        }
+        let parts = self.records("participation");
+        let mut waiting_work: Option<String> = None;
+        let mut stopped_work: Option<String> = None;
+        let mut ready_work: Option<String> = None;
+        if let Some(indices) = self.home_index.participations.get(pid) {
+            for &idx in indices {
+                let Some(record) = parts.get(idx) else {
+                    continue;
+                };
+                let part = &record["body"];
+                let work = s(part, "work");
+                if scope.is_some_and(|w| w != work) {
+                    continue;
+                }
+                if !self
+                    .home_index
+                    .activity(work)
+                    .is_some_and(|a| a.phase == "open")
+                {
+                    continue;
+                }
+                if part["declined"] == true
+                    || !part["departure"].is_null()
+                    || !part["closed_by_activity"].is_null()
+                {
+                    continue;
+                }
+                match s(&part["continuation"], "kind") {
+                    "wait" | "waiting" => {
+                        if part["pending_resume"].is_null() {
+                            waiting_work.get_or_insert_with(|| work.to_owned());
+                        } else {
+                            ready_work.get_or_insert_with(|| work.to_owned());
+                        }
+                    }
+                    "ready" => {
+                        ready_work.get_or_insert_with(|| work.to_owned());
+                    }
+                    "stop" | "stopped" => {
+                        stopped_work.get_or_insert_with(|| work.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(work) = waiting_work {
+            return PersonaLiveness::Waiting(work);
+        }
+        if ready_work.is_some() {
+            return PersonaLiveness::Ready;
+        }
+        if stopped_work.is_some() {
+            return PersonaLiveness::Stopped;
+        }
+        PersonaLiveness::Idle
+    }
+
+    fn ecosystem_telemetry_strip(
         &self,
         ui: &mut Ui,
         personas: &[Value],
         action: &mut Option<EcoAction>,
     ) {
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let live_workers = match &self.runner_observation {
             ai_personas::neural::live::RunnerObservation::Observed { workers, .. } => workers.len(),
             _ => 0,
@@ -3265,6 +3590,25 @@ impl App {
             .iter()
             .filter(|e| e["state"] == "dispatched")
             .count();
+        let live_busy = live_workers > 0 || active_calls > 0 || active_tools > 0;
+        let live_count = live_workers.max(active_calls).max(active_tools);
+
+        let paused_controls = self
+            .records("controls")
+            .iter()
+            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+            .count();
+
+        let waiting_personas = personas
+            .iter()
+            .filter(|pr| {
+                matches!(
+                    self.ecosystem_persona_liveness(s(&pr["body"], "id"), None),
+                    PersonaLiveness::Waiting(_)
+                )
+            })
+            .count();
+
         let max_epoch = personas
             .iter()
             .filter_map(|pr| pr["body"]["epoch"].as_u64())
@@ -3276,31 +3620,7 @@ impl App {
             .filter(|d| d["maintenance"]["kind"] == "trial")
             .count();
         let assessments = self.snapshot.assessments.len();
-        let evolution_sub = {
-            let trials_txt = counted(trials as u64, "trial", "trials");
-            let comps_txt = counted(assessments as u64, "comparison", "comparisons");
-            if max_epoch > 1 {
-                if trials > 0 || assessments > 0 {
-                    format!("Evolved to E{max_epoch} · {trials_txt} · {comps_txt}")
-                } else {
-                    format!("Evolved to E{max_epoch}")
-                }
-            } else if max_epoch == 1 {
-                if trials > 0 || assessments > 0 {
-                    format!("Epoch 1 · {trials_txt} · {comps_txt}")
-                } else {
-                    "Epoch 1 · Baseline".to_owned()
-                }
-            } else if trials > 0 || assessments > 0 {
-                format!("{trials_txt} · {comps_txt}")
-            } else if personas.is_empty() {
-                "No personas yet".to_owned()
-            } else {
-                "Awaiting initialization".to_owned()
-            }
-        };
 
-        // Contextual mind rate across ordinary active-model decisions
         let mut ctx_total = 0usize;
         let mut ctx_hits = 0usize;
         for d in &self.character_decisions {
@@ -3311,15 +3631,17 @@ impl App {
                 }
             }
         }
-        let ctx_label = if ctx_total > 0 {
-            format!("{:.0}%", 100.0_f64 * ctx_hits as f64 / ctx_total as f64)
+        let ctx_chip = if ctx_total > 0 {
+            format!("{:.0}% Ctx", 100.0_f64 * ctx_hits as f64 / ctx_total as f64)
         } else {
-            "—".into()
+            "Ctx —".to_owned()
         };
-        let ctx_sub = if ctx_total > 0 {
-            format!("{ctx_hits}/{ctx_total} contextual")
+        let ctx_tip = if ctx_total > 0 {
+            format!(
+                "{ctx_hits}/{ctx_total} active decisions used contextual appraisal · Open Character Atlas"
+            )
         } else {
-            "Awaiting active choices".into()
+            "No active choices recorded yet · Open Character Atlas".to_owned()
         };
 
         let active_assets = self
@@ -3328,11 +3650,11 @@ impl App {
             .iter()
             .filter(|a| a["current"] != false && a["body"]["retired"] != true)
             .count();
+
         let all_deliveries = self.records("deliveries");
         let deliveries_count = self.home_index.deliveries.len();
         let mut verified_deliveries = 0usize;
         let mut check_issue_deliveries = 0usize;
-        let mut other_checked_deliveries = 0usize;
         let mut unreviewed_deliveries = 0usize;
         for d in all_deliveries {
             let href = inbox::handle(d);
@@ -3344,307 +3666,252 @@ impl App {
                     verified_deliveries += 1;
                 } else if cs.failed > 0 {
                     check_issue_deliveries += 1;
-                } else {
-                    other_checked_deliveries += 1;
                 }
             }
         }
-        let deliveries_sub = match (verified_deliveries, check_issue_deliveries) {
-            (v, i) if v > 0 && i > 0 => format!(
-                "{v} verified · {}",
-                counted(i as u64, "check issue", "check issues")
-            ),
-            (v, 0) if v > 0 => format!("{v} verified"),
-            (0, i) if i > 0 => counted(i as u64, "check issue", "check issues"),
-            _ if other_checked_deliveries > 0 => counted(
-                other_checked_deliveries as u64,
-                "check recorded",
-                "checks recorded",
-            ),
-            _ if deliveries_count == 1 => "Issued package".to_owned(),
-            _ => "Issued packages".to_owned(),
-        };
 
         let open_requests = self.home_index.requests.len();
-        let paused_controls_iter = self
-            .records("controls")
-            .iter()
-            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"));
-        let mut paused_controls = 0usize;
-        let mut paused_personas = 0usize;
-        for ctrl in paused_controls_iter {
-            paused_controls += 1;
-            if s(ctrl, "scope").starts_with("persona:") {
-                paused_personas += 1;
-            }
-        }
-        let needs_you_total = open_requests + unreviewed_deliveries + paused_controls;
-        let needs_you_sub = if needs_you_total == 0 {
-            "All clear".to_owned()
+        let urgent_count = paused_controls + open_requests;
+
+        let (pulse_label, pulse_tint, pulse_tip) = if live_busy {
+            (
+                format!("● {live_count} Active"),
+                TEAL,
+                format!(
+                    "{} · {} · Click to open latest activity",
+                    counted(active_calls as u64, "model call", "model calls"),
+                    counted(active_tools as u64, "tool", "tools"),
+                ),
+            )
+        } else if paused_controls > 0 {
+            (
+                format!("▪ {paused_controls} Paused"),
+                PULSE_CORAL,
+                format!(
+                    "{} paused · {} accepted decisions",
+                    counted(paused_controls as u64, "control", "controls"),
+                    self.character_decisions.len(),
+                ),
+            )
+        } else if waiting_personas > 0 {
+            (
+                format!("○ {waiting_personas} Waiting"),
+                p.amber,
+                format!(
+                    "{} chose to wait on open work · {} accepted decisions",
+                    counted(waiting_personas as u64, "persona", "personas"),
+                    self.character_decisions.len(),
+                ),
+            )
         } else {
-            let nonzero_groups = usize::from(paused_controls > 0)
-                + usize::from(open_requests > 0)
-                + usize::from(unreviewed_deliveries > 0);
-            if nonzero_groups == 1 {
-                if unreviewed_deliveries > 0 {
-                    counted(
-                        unreviewed_deliveries as u64,
-                        "delivery to review",
-                        "deliveries to review",
-                    )
-                } else if open_requests > 0 {
-                    counted(open_requests as u64, "open request", "open requests")
-                } else if paused_personas == paused_controls {
-                    counted(paused_controls as u64, "paused persona", "paused personas")
-                } else {
-                    format!("{paused_controls} paused")
-                }
+            (
+                format!("● {} dec", self.character_decisions.len()),
+                p.muted,
+                format!(
+                    "Ready · {} accepted decisions",
+                    self.character_decisions.len()
+                ),
+            )
+        };
+
+        let minds_label = if max_epoch > 0 {
+            format!(
+                "{} · E{max_epoch}",
+                counted(personas.len() as u64, "Mind", "Minds")
+            )
+        } else {
+            counted(personas.len() as u64, "Mind", "Minds")
+        };
+        let minds_tip = {
+            let mut parts = Vec::new();
+            if max_epoch > 1 {
+                parts.push(format!("Evolved to Epoch {max_epoch}"));
+            } else if max_epoch == 1 {
+                parts.push("Epoch 1".to_owned());
+            }
+            if trials > 0 {
+                parts.push(counted(trials as u64, "trial", "trials"));
+            }
+            if assessments > 0 {
+                parts.push(counted(assessments as u64, "comparison", "comparisons"));
+            }
+            if parts.is_empty() {
+                "Open Character Atlas".to_owned()
             } else {
-                let mut parts = Vec::new();
-                if paused_controls > 0 {
-                    parts.push(format!("{paused_controls} paused"));
-                }
-                if open_requests > 0 {
-                    parts.push(counted(open_requests as u64, "request", "requests"));
-                }
-                if unreviewed_deliveries > 0 {
-                    parts.push(counted(
-                        unreviewed_deliveries as u64,
-                        "delivery to review",
-                        "deliveries to review",
-                    ));
-                }
-                parts.join(" · ")
+                format!("{} · Open Character Atlas", parts.join(" · "))
             }
         };
 
-        let live_busy = live_workers > 0 || active_calls > 0 || active_tools > 0;
-        let cards: Vec<(&str, String, String, Color32, Option<EcoAction>, String)> = vec![
+        let folios_label = if verified_deliveries > 0 && check_issue_deliveries > 0 {
+            format!("{deliveries_count} Folios · ✓{verified_deliveries} · !{check_issue_deliveries}")
+        } else if verified_deliveries > 0 {
+            format!("{deliveries_count} Folios · ✓{verified_deliveries}")
+        } else if check_issue_deliveries > 0 {
+            format!("{deliveries_count} Folios · !{check_issue_deliveries}")
+        } else {
+            counted(deliveries_count as u64, "Folio", "Folios")
+        };
+        let folios_tip = format!(
+            "{} · {} verified · {} with check issues · Open Deliveries",
+            counted(deliveries_count as u64, "delivery", "deliveries"),
+            verified_deliveries,
+            check_issue_deliveries,
+        );
+
+        let (needs_label, needs_tint, needs_tip) = if urgent_count > 0 {
+            let mut parts = Vec::new();
+            if paused_controls > 0 {
+                parts.push(format!("{paused_controls} paused"));
+            }
+            if open_requests > 0 {
+                parts.push(counted(open_requests as u64, "request", "requests"));
+            }
+            if unreviewed_deliveries > 0 {
+                parts.push(format!("{unreviewed_deliveries} to review"));
+            }
             (
-                "LIVE PULSE",
-                if live_busy {
-                    format!("{}", live_workers.max(active_calls).max(active_tools))
-                } else {
-                    "Idle".into()
-                },
-                if active_calls > 0 || active_tools > 0 {
-                    format!(
-                        "{} · {}",
-                        counted(active_calls as u64, "call", "calls"),
-                        counted(active_tools as u64, "tool", "tools"),
-                    )
-                } else {
-                    counted(
-                        self.character_decisions.len() as u64,
-                        "accepted decision",
-                        "accepted decisions",
-                    )
-                },
-                if live_busy { TEAL } else { p.muted },
-                self.home_index
+                format!("● {urgent_count} Needs human"),
+                theme::ACCENT,
+                format!("{} · Open Needs you", parts.join(" · ")),
+            )
+        } else if unreviewed_deliveries > 0 {
+            (
+                format!("{unreviewed_deliveries} To review"),
+                p.amber,
+                format!(
+                    "{} awaiting review · Open Needs you",
+                    counted(unreviewed_deliveries as u64, "delivery", "deliveries")
+                ),
+            )
+        } else {
+            (
+                "✓ All clear".to_owned(),
+                theme::GREEN,
+                "No paused controls, open requests, or unreviewed deliveries".to_owned(),
+            )
+        };
+
+        let strip_bg = if dark { p.plinth } else { p.field };
+        let resp = egui::Frame::new()
+            .fill(strip_bg)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let wide = ui.available_width() >= 900.0_f32;
+                let pulse_target = self
+                    .home_index
                     .activities
                     .first()
-                    .map(|a| EcoAction::OpenActivity(a.id.clone())),
-                if self.home_index.activities.is_empty() {
-                    "No activities yet".to_owned()
-                } else {
-                    "Click to open latest activity workspace".to_owned()
-                },
-            ),
-            (
-                "PERSONAS & MINDS",
-                format!("{}", personas.len()),
-                evolution_sub.clone(),
-                PURPLE,
-                Some(EcoAction::OpenAtlas),
-                format!("Click to open Mind Atlas · {evolution_sub}"),
-            ),
-            (
-                "CONTEXTUAL MIND",
-                ctx_label,
-                ctx_sub,
-                TEAL,
-                Some(EcoAction::OpenAtlas),
-                "Click to open Mind Atlas · share of active choices using contextual appraisal"
-                    .to_owned(),
-            ),
-            (
-                "ARTIFACTS",
-                format!("{active_assets}"),
-                if active_assets == 1 {
-                    "Active library file".into()
-                } else {
-                    "Active library files".into()
-                },
-                theme::BLUE,
-                Some(EcoAction::OpenArtifacts),
-                "Click to open Retained Artifact Library".to_owned(),
-            ),
-            (
-                "DELIVERIES",
-                format!("{deliveries_count}"),
-                deliveries_sub.clone(),
-                theme::ACCENT,
-                Some(EcoAction::OpenDeliveries),
-                format!("Click to open Deliveries showcase · {deliveries_sub}"),
-            ),
-            (
-                "NEEDS YOU",
-                format!("{needs_you_total}"),
-                needs_you_sub.clone(),
-                if needs_you_total > 0 {
+                    .map(|a| EcoAction::OpenActivity(a.id.clone()));
+                let artifacts_label = counted(active_assets as u64, "Artifact", "Artifacts");
+                let folios_tint = if check_issue_deliveries > 0 {
                     theme::ACCENT
-                } else {
+                } else if verified_deliveries > 0 {
                     theme::GREEN
-                },
-                Some(EcoAction::OpenInbox),
-                if needs_you_total > 0 {
-                    format!("Click to open Needs you · {needs_you_sub}")
                 } else {
-                    "Click to open Needs you · All clear".to_owned()
-                },
-            ),
-        ];
-
-        let dark = ui.visuals().dark_mode;
-        let kpi_shadow = if dark {
-            egui::Shadow::NONE
-        } else {
-            egui::Shadow {
-                offset: [0, 1],
-                blur: 6,
-                spread: 0,
-                color: Color32::from_black_alpha(12),
-            }
-        };
-        let cols = if ui.available_width() >= 980.0_f32 {
-            6
-        } else if ui.available_width() >= 640.0_f32 {
-            3
-        } else {
-            2
-        };
-        let gap = 8.0_f32;
-        let avail_kpi = (ui.available_width() - 6.0_f32).max(200.0_f32);
-        let tile_w = ((avail_kpi - gap * (cols - 1) as f32) / cols as f32)
-            .max(110.0_f32)
-            .floor();
-        for row in cards.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (eyebrow_txt, big, sub, tint, target, hint) in row {
-                    let ink = p.ink(*tint);
-                    let clickable = target.is_some();
-                    let tile_id = ui.id().with(("eco-kpi", *eyebrow_txt));
-                    let was_hovered = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<bool>(tile_id).unwrap_or(false));
-                    let fill = if clickable && was_hovered {
-                        p.panel.lerp_to_gamma(p.hover, 0.55_f32)
-                    } else {
-                        p.panel
-                    };
-                    let resp = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .shadow(kpi_shadow)
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin {
-                            left: 11,
-                            right: 11,
-                            top: 10,
-                            bottom: 9,
-                        })
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                ui.set_width((tile_w - 24.0_f32).max(80.0_f32));
-                                ui.set_min_height(68.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(*eyebrow_txt)
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(if clickable && was_hovered {
-                                                ink
-                                            } else {
-                                                p.muted
-                                            })
-                                            .extra_letter_spacing(0.9_f32),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.label(design::display(big.as_str(), 29.0_f32).color(ink));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(sub).size(11.5_f32).color(p.muted),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        })
-                        .response;
-
-                    let r = resp.rect;
-                    let sense = if clickable {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    };
-                    let mut click = resp.interact(sense).on_hover_text(hint.as_str());
-                    if clickable {
-                        click = click.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    }
-                    let hovered = clickable && (click.hovered() || click.has_focus());
-                    ui.ctx().data_mut(|d| d.insert_temp(tile_id, hovered));
-
-                    // Specimen top accent hairline + subtle specular bevel sheen
-                    design::specimen_card_chrome(
-                        ui.painter(),
-                        r,
-                        8.0_f32,
-                        Some(*tint),
+                    p.muted
+                };
+                let minds_tint = if max_epoch > 1 { p.amber } else { PURPLE };
+                let paint_chips = |ui: &mut Ui, action: &mut Option<EcoAction>| {
+                    ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                    telemetry_chip(
+                        ui,
+                        &pulse_label,
+                        pulse_tint,
+                        &pulse_tip,
+                        pulse_target.clone(),
                         p,
-                        dark,
+                        action,
                     );
-                    // Subtle hover border brightening tinted with the tile's semantic color
-                    if hovered {
-                        let hover_border = p.border.lerp_to_gamma(ink, 0.62_f32);
-                        ui.painter().rect_stroke(
-                            r,
-                            8,
-                            Stroke::new(1.25_f32, hover_border),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    if clickable && r.width() >= 156.0_f32 {
-                        ui.painter().text(
-                            pos2(r.right() - 10.0_f32, r.top() + 16.0_f32),
-                            egui::Align2::RIGHT_CENTER,
-                            "→",
-                            FontId::proportional(11.0_f32),
-                            if hovered {
-                                ink
-                            } else {
-                                p.muted.gamma_multiply(0.45_f32)
-                            },
-                        );
-                    }
-                    if click.clicked() {
-                        if let Some(t) = target {
-                            *action = Some(t.clone());
-                        }
-                    }
+                    telemetry_sep(ui, p);
+                    telemetry_chip(
+                        ui,
+                        &minds_label,
+                        minds_tint,
+                        &minds_tip,
+                        Some(EcoAction::OpenAtlas),
+                        p,
+                        action,
+                    );
+                    telemetry_sep(ui, p);
+                    telemetry_chip(
+                        ui,
+                        &ctx_chip,
+                        TEAL,
+                        &ctx_tip,
+                        Some(EcoAction::OpenAtlas),
+                        p,
+                        action,
+                    );
+                    telemetry_sep(ui, p);
+                    telemetry_chip(
+                        ui,
+                        &artifacts_label,
+                        theme::BLUE,
+                        "Active library files · Click to open Retained Artifacts",
+                        Some(EcoAction::OpenArtifacts),
+                        p,
+                        action,
+                    );
+                    telemetry_sep(ui, p);
+                    telemetry_chip(
+                        ui,
+                        &folios_label,
+                        folios_tint,
+                        &folios_tip,
+                        Some(EcoAction::OpenDeliveries),
+                        p,
+                        action,
+                    );
+                    telemetry_sep(ui, p);
+                    telemetry_chip(
+                        ui,
+                        &needs_label,
+                        needs_tint,
+                        &needs_tip,
+                        Some(EcoAction::OpenInbox),
+                        p,
+                        action,
+                    );
+                };
+                if wide {
+                    ui.horizontal(|ui| {
+                        paint_chips(ui, action);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Character Atlas →")
+                                            .size(11.0_f32)
+                                            .color(p.ink(PURPLE)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    "Compare all persona models side-by-side in Character Atlas",
+                                )
+                                .clicked()
+                            {
+                                *action = Some(EcoAction::OpenAtlas);
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| paint_chips(ui, action));
                 }
-            });
-            ui.add_space(6.0_f32);
-        }
+            })
+            .response;
+        design::specimen_card_chrome(ui.painter(), resp.rect, 7.0_f32, None, p, dark);
     }
 
     fn ecosystem_canvas(
         &mut self,
         ui: &mut Ui,
         personas: &[Value],
+        stage_budget_h: Option<f32>,
         action: &mut Option<EcoAction>,
     ) {
         let p = theme::palette(ui);
@@ -3775,10 +4042,31 @@ impl App {
                 0
             };
         let max_rows = personas.len().max(activities.len()).max(right_nodes).max(2);
-        let min_persona_canvas = personas.len() as f32 * 96.0_f32 + 64.0_f32;
-        let canvas_h = (max_rows as f32 * 112.0_f32 + 64.0_f32)
-            .max(min_persona_canvas)
-            .clamp(340.0_f32, 740.0_f32.max(min_persona_canvas));
+        // Reserve 48px inside outer panel for frame padding + eyebrow header bar.
+        let frame_chrome_h = 48.0_f32;
+        let ideal_for_personas = personas.len() as f32 * 102.0_f32 + 52.0_f32;
+        let ideal_for_rows = max_rows as f32 * 104.0_f32 + 52.0_f32;
+        let (canvas_h, scroll_viewport_h) = if let Some(budget) = stage_budget_h {
+            let inner_budget = (budget - frame_chrome_h).max(380.0_f32);
+            if personas.len() <= 5 {
+                // Guarantee 1..5 personas ALWAYS fit 100% unclipped above the fold!
+                (inner_budget, None)
+            } else {
+                let natural = ideal_for_personas.max(ideal_for_rows).max(inner_budget);
+                if natural > inner_budget + 8.0_f32 {
+                    (natural, Some(inner_budget))
+                } else {
+                    (inner_budget, None)
+                }
+            }
+        } else {
+            (
+                ideal_for_personas
+                    .max(ideal_for_rows)
+                    .clamp(380.0_f32, 680.0_f32.max(ideal_for_personas)),
+                None,
+            )
+        };
         let active_selected_act_idx: Option<usize> = self
             .home
             .ecosystem
@@ -3786,6 +4074,7 @@ impl App {
             .as_deref()
             .and_then(|aid| activities.iter().position(|a| a.id == aid));
         let mut picked_person: Option<String> = None;
+        let mut hovered_person_id: Option<String> = None;
         let mut toggled_activity: Option<Option<String>> = None;
         let mut clear_activity_from_bg = false;
 
@@ -3804,19 +4093,19 @@ impl App {
             .stroke(Stroke::new(1.0_f32, p.border))
             .shadow(outer_shadow)
             .corner_radius(10)
-            .inner_margin(12)
+            .inner_margin(egui::Margin::symmetric(11, 10))
             .show(ui, |ui| {
                 let header_w = ui.available_width();
                 let canvas_hint =
-                    "Hover persona for flows · Click activity for members · Double-click to open";
+                    "Hover persona to preview · Click to pin · Double-click for Mind Lab";
                 let single_row_header = if active_selected_act_idx.is_some() {
-                    header_w >= 860.0_f32
+                    header_w >= 660.0_f32
                 } else {
-                    header_w >= 940.0_f32
+                    header_w >= 720.0_f32
                 };
                 if single_row_header {
                     ui.horizontal(|ui| {
-                        eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · ACTIVE WORK · PRODUCTION");
+                        eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · WORK · FOLIOS");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(ai) = active_selected_act_idx {
                                 let act = activities[ai];
@@ -3824,7 +4113,7 @@ impl App {
                                     toggled_activity = Some(None);
                                 }
                                 if ui
-                                    .small_button("Open activity →")
+                                    .small_button("Open →")
                                     .on_hover_text(&act.title)
                                     .clicked()
                                 {
@@ -3834,7 +4123,7 @@ impl App {
                                     egui::Label::new(
                                         RichText::new(format!(
                                             "● {} · {}",
-                                            home::short_text(&act.title, 28),
+                                            home::short_text(&act.title, 24),
                                             counted(
                                                 act.members.len() as u64,
                                                 "member",
@@ -3850,7 +4139,7 @@ impl App {
                             } else {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(canvas_hint).small().color(p.muted),
+                                        RichText::new(canvas_hint).size(11.0_f32).color(p.muted),
                                     )
                                     .truncate(),
                                 )
@@ -3859,41 +4148,28 @@ impl App {
                         });
                     });
                 } else {
-                    eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · ACTIVE WORK · PRODUCTION");
-                    ui.add_space(2.0_f32);
-                    if let Some(ai) = active_selected_act_idx {
-                        let act = activities[ai];
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {} · {}",
-                                    home::short_text(&act.title, 28),
-                                    counted(act.members.len() as u64, "member", "members")
-                                ))
-                                .small()
-                                .color(p.ink(TEAL)),
-                            )
-                            .on_hover_text(&act.title);
-                            if ui
-                                .small_button("Open activity →")
-                                .on_hover_text(&act.title)
-                                .clicked()
-                            {
-                                *action = Some(EcoAction::OpenActivity(act.id.clone()));
-                            }
-                            if ui.small_button("Clear").clicked() {
-                                toggled_activity = Some(None);
-                            }
-                        });
-                    } else {
-                        ui.add(
-                            egui::Label::new(RichText::new(canvas_hint).small().color(p.muted))
-                                .wrap(),
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · WORK · FOLIOS");
+                        if let Some(ai) = active_selected_act_idx {
+                            let act = activities[ai];
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Clear").clicked() {
+                                    toggled_activity = Some(None);
+                                }
+                                if ui
+                                    .small_button("Open →")
+                                    .on_hover_text(&act.title)
+                                    .clicked()
+                                {
+                                    *action = Some(EcoAction::OpenActivity(act.id.clone()));
+                                }
+                            });
+                        }
+                    });
                 }
-                ui.add_space(7.0_f32);
+                ui.add_space(6.0_f32);
 
+                let mut paint_stage = |ui: &mut Ui| {
                 let width = ui.available_width();
                 let (rect, _) = ui.allocate_exact_size(vec2(width, canvas_h), Sense::hover());
                 let painter = ui.painter_at(rect);
@@ -3906,26 +4182,28 @@ impl App {
                 };
                 painter.rect_filled(rect, 9, stage_floor);
 
-                // Three horizontal spatial lanes (with generous left channel for reciprocal peer arcs)
-                let pad_x = 16.0_f32;
+                // Three horizontal spatial lanes (with generous left channel for peer harmony arcs)
+                let pad_x = 12.0_f32;
                 let peer_margin = if peer_links.is_empty() {
-                    10.0_f32
+                    8.0_f32
+                } else if personas.len() > 2 {
+                    54.0_f32
                 } else {
-                    52.0_f32
+                    46.0_f32
                 };
                 let usable_w = (rect.width() - pad_x * 2.0_f32 - peer_margin).max(320.0_f32);
                 let col1_x = rect.left() + pad_x + peer_margin;
-                let col1_w = (usable_w * 0.34_f32).clamp(204.0_f32, 336.0_f32);
-                let col3_w = (usable_w * 0.30_f32).clamp(184.0_f32, 306.0_f32);
+                let col1_w = (usable_w * 0.37_f32).clamp(192.0_f32, 316.0_f32);
+                let col3_w = (usable_w * 0.30_f32).clamp(172.0_f32, 286.0_f32);
                 let col3_x = rect.right() - pad_x - col3_w;
-                let mid_gap_avail = (col3_x - (col1_x + col1_w) - 28.0_f32).max(120.0_f32);
-                let col2_w = (usable_w * 0.25_f32)
-                    .clamp(155.0_f32, 265.0_f32)
+                let mid_gap_avail = (col3_x - (col1_x + col1_w) - 24.0_f32).max(115.0_f32);
+                let col2_w = (usable_w * 0.24_f32)
+                    .clamp(138.0_f32, 240.0_f32)
                     .min(mid_gap_avail);
                 let col2_x = ((col1_x + col1_w) + col3_x - col2_w) * 0.5_f32;
 
-                let top_y = rect.top() + 42.0_f32;
-                let body_h = (rect.bottom() - top_y - 14.0_f32).max(120.0_f32);
+                let top_y = rect.top() + 38.0_f32;
+                let body_h = (rect.bottom() - top_y - 12.0_f32).max(120.0_f32);
                 let slot_y = |idx: usize, count: usize| -> f32 {
                     if count <= 1 {
                         top_y + body_h * 0.5_f32
@@ -3934,12 +4212,13 @@ impl App {
                     }
                 };
 
-                // Precompute generous node rects (`84..118px` for persona minds)
+                // Precompute adaptive node rects so 1..5 personas always fit cleanly without clipping
                 let persona_rects: Vec<Rect> = (0..personas.len())
                     .map(|i| {
                         let cy = slot_y(i, personas.len());
-                        let h = (body_h / personas.len().max(1) as f32 - 10.0_f32)
-                            .clamp(84.0_f32, 118.0_f32);
+                        let gap_y = if personas.len() >= 5 { 7.0_f32 } else { 10.0_f32 };
+                        let h = (body_h / personas.len().max(1) as f32 - gap_y)
+                            .clamp(78.0_f32, 114.0_f32);
                         Rect::from_center_size(
                             pos2(col1_x + col1_w * 0.5_f32, cy),
                             vec2(col1_w, h),
@@ -3977,7 +4256,7 @@ impl App {
                         } else {
                             top_y + (i as f32 + 0.5_f32) * col3_body_h / output_total as f32
                         };
-                        let h = (col3_body_h / output_total.max(1) as f32 - 12.0_f32)
+                        let h = (col3_body_h / output_total.max(1) as f32 - 10.0_f32)
                             .clamp(64.0_f32, 86.0_f32);
                         Rect::from_center_size(
                             pos2(col3_x + col3_w * 0.5_f32, cy),
@@ -4012,6 +4291,9 @@ impl App {
                     .collect();
                 let hovered_person_idx: Option<usize> =
                     persona_resps.iter().position(|r| r.hovered());
+                if let Some(hp) = hovered_person_idx {
+                    hovered_person_id = Some(s(&personas[hp]["body"], "id").to_owned());
+                }
                 let hovered_activity_idx: Option<usize> =
                     activity_resps.iter().position(|r| r.hovered());
 
@@ -4111,12 +4393,12 @@ impl App {
                 );
 
                 // Numbered architectural lane plates
-                let plate_y = rect.top() + 11.0_f32;
+                let plate_y = rect.top() + 10.0_f32;
                 let plate_h = 20.0_f32;
                 for (x, w, num, heading, accent) in [
                     (col1_x, col1_w, "01", "PERSONA MINDS", PURPLE),
                     (col2_x, col2_w, "02", "ACTIVE WORK", TEAL),
-                    (col3_x, col3_w, "03", "DELIVERIES & OUTPUTS", theme::ACCENT),
+                    (col3_x, col3_w, "03", "FOLIOS & OUTPUTS", theme::ACCENT),
                 ] {
                     paint_lane_plate(
                         ui,
@@ -4133,97 +4415,242 @@ impl App {
                 let mut has_active_synapse = false;
                 let bead_phase = ((ui.input(|i| i.time) * 0.42_f64) % 1.0_f64) as f32;
 
-                // A) Paint Separated Inner/Outer Reciprocal Peer-to-Peer & Room Broadcast Arcs
-                for pass_highlighted in [false, true] {
-                    for ((a, b), link) in &peer_links {
-                        let id_a = s(&personas[*a]["body"], "id");
-                        let id_b = s(&personas[*b]["body"], "id");
+                // A) Paint Clean, Non-Overlapping Peer-Harmony Arcs (zero 5-persona spaghetti!)
+                if personas.len() <= 2 {
+                    // For 2-persona ensembles (e.g. Sage <-> Spark), separated forward/return arcs are crisp and clear.
+                    for pass_highlighted in [false, true] {
+                        for ((a, b), link) in &peer_links {
+                            let id_a = s(&personas[*a]["body"], "id");
+                            let id_b = s(&personas[*b]["body"], "id");
+                            let is_highlighted = match focus {
+                                CanvasFocus::HoverPerson(hp) => *a == hp || *b == hp,
+                                CanvasFocus::Activity(ai) => {
+                                    let members = &activities[ai].members;
+                                    members.iter().any(|m| m == id_a)
+                                        && members.iter().any(|m| m == id_b)
+                                }
+                                CanvasFocus::None => {
+                                    self.home.ecosystem.selected_person == id_a
+                                        || self.home.ecosystem.selected_person == id_b
+                                }
+                            };
+                            if is_highlighted != pass_highlighted {
+                                continue;
+                            }
+                            let ra = persona_rects[*a];
+                            let rb = persona_rects[*b];
+                            let has_reciprocal = peer_links.contains_key(&(*b, *a));
+                            let (p0, p3, bow) = if has_reciprocal {
+                                if *a > *b {
+                                    (
+                                        pos2(ra.left(), ra.center().y + 10.0_f32),
+                                        pos2(rb.left(), rb.center().y + 10.0_f32),
+                                        34.0_f32,
+                                    )
+                                } else {
+                                    (
+                                        pos2(ra.left(), ra.center().y - 10.0_f32),
+                                        pos2(rb.left(), rb.center().y - 10.0_f32),
+                                        17.0_f32,
+                                    )
+                                }
+                            } else {
+                                (
+                                    pos2(ra.left(), ra.center().y - 5.0_f32),
+                                    pos2(rb.left(), rb.center().y + 5.0_f32),
+                                    26.0_f32,
+                                )
+                            };
+                            let cx = (p0.x - bow).max(rect.left() + 8.0_f32);
+                            let ctrl = [p0, pos2(cx, p0.y), pos2(cx, p3.y), p3];
+                            let src_hue = p.ink(persona_color(id_a));
+                            let dst_hue = p.ink(persona_color(id_b));
+                            let count = link.total();
+                            let broadcast_only = link.is_broadcast_only();
+                            let base_w = if broadcast_only {
+                                (1.1_f32 + (count as f32).log2() * 0.42_f32).min(2.4_f32)
+                            } else {
+                                (1.3_f32 + (count as f32).log2() * 0.60_f32).min(3.0_f32)
+                            };
+                            let (line_w, alpha, bloom_alpha) = if is_highlighted {
+                                (
+                                    (base_w + 0.4_f32).min(3.3_f32),
+                                    if broadcast_only { 0.80_f32 } else { 0.92_f32 },
+                                    if broadcast_only { 0.12_f32 } else { 0.16_f32 },
+                                )
+                            } else {
+                                (base_w, 0.48_f32, 0.0_f32)
+                            };
+                            paint_synaptic_curve(
+                                &painter,
+                                ctrl,
+                                SynapticStyle {
+                                    src_color: src_hue,
+                                    dst_color: dst_hue,
+                                    width: line_w,
+                                    alpha,
+                                    bloom_alpha,
+                                    dashed: broadcast_only,
+                                    chevron: true,
+                                    active_phase: None,
+                                    dark,
+                                    port_bg: stage_floor,
+                                },
+                            );
+                            let apex = cubic_bezier_pt(ctrl, 0.5_f32);
+                            let hit =
+                                paint_arc_count_pill(ui, &painter, apex, count, src_hue, alpha, p)
+                                    .expand(3.0_f32);
+                            let summary = match (link.direct, link.broadcast) {
+                                (0, b_cnt) => {
+                                    counted(b_cnt as u64, "room broadcast", "room broadcasts")
+                                }
+                                (d_cnt, 0) => {
+                                    counted(d_cnt as u64, "peer exchange", "peer exchanges")
+                                }
+                                (d_cnt, b_cnt) => format!(
+                                    "{} · {}",
+                                    counted(d_cnt as u64, "peer exchange", "peer exchanges"),
+                                    counted(b_cnt as u64, "room broadcast", "room broadcasts"),
+                                ),
+                            };
+                            let tip = if link.preview.is_empty() {
+                                format!("{} → {} · {summary}", self.label(id_a), self.label(id_b))
+                            } else {
+                                format!(
+                                    "{} → {} · {summary}\n{}",
+                                    self.label(id_a),
+                                    self.label(id_b),
+                                    home::short_text(&link.preview, 110)
+                                )
+                            };
+                            ui.interact(hit, ui.id().with(("eco-arc", *a, *b)), Sense::hover())
+                                .on_hover_text(tip);
+                        }
+                    }
+                } else {
+                    // For 3+ personas (e.g. 5-persona exodus-copy), aggregate bidirectional pairs into
+                    // serene background trellis filaments and spotlight ONLY the focused persona's direct
+                    // chords with collision-avoided count pills so arcs NEVER overlap or slice labels!
+                    struct PairBundle {
+                        ab_total: usize,
+                        ba_total: usize,
+                        direct_total: usize,
+                        broadcast_total: usize,
+                        preview: String,
+                    }
+                    let mut pairs: BTreeMap<(usize, usize), PairBundle> = BTreeMap::new();
+                    for (&(a, b), link) in &peer_links {
+                        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                        let entry = pairs.entry((lo, hi)).or_insert_with(|| PairBundle {
+                            ab_total: 0,
+                            ba_total: 0,
+                            direct_total: 0,
+                            broadcast_total: 0,
+                            preview: String::new(),
+                        });
+                        if a < b {
+                            entry.ab_total += link.total();
+                        } else {
+                            entry.ba_total += link.total();
+                        }
+                        entry.direct_total += link.direct;
+                        entry.broadcast_total += link.broadcast;
+                        if !link.preview.is_empty() {
+                            entry.preview = link.preview.clone();
+                        }
+                    }
+
+                    // Pass 1: subtle architectural whisper filaments for non-highlighted pairs
+                    for (&(a, b), bundle) in &pairs {
                         let is_highlighted = match focus {
-                            CanvasFocus::HoverPerson(hp) => *a == hp || *b == hp,
+                            CanvasFocus::HoverPerson(hp) => a == hp || b == hp,
                             CanvasFocus::Activity(ai) => {
                                 let members = &activities[ai].members;
+                                let id_a = s(&personas[a]["body"], "id");
+                                let id_b = s(&personas[b]["body"], "id");
                                 members.iter().any(|m| m == id_a)
                                     && members.iter().any(|m| m == id_b)
                             }
-                            CanvasFocus::None => {
-                                self.home.ecosystem.selected_person == id_a
-                                    || self.home.ecosystem.selected_person == id_b
-                            }
+                            CanvasFocus::None => focal_person_idx.is_some_and(|fp| a == fp || b == fp),
                         };
-                        if is_highlighted != pass_highlighted {
+                        if is_highlighted {
                             continue;
                         }
-                        let ra = persona_rects[*a];
-                        let rb = persona_rects[*b];
-                        let has_reciprocal = peer_links.contains_key(&(*b, *a));
-                        let dist = (*a as isize - *b as isize).abs() as f32;
-                        let (p0, p3, bow) = if has_reciprocal {
-                            if *a > *b {
-                                // Outer return arc
-                                (
-                                    pos2(ra.left(), ra.center().y + 11.0_f32),
-                                    pos2(rb.left(), rb.center().y + 11.0_f32),
-                                    36.0_f32 + (dist * 7.0_f32).min(22.0_f32),
-                                )
-                            } else {
-                                // Inner forward arc
-                                (
-                                    pos2(ra.left(), ra.center().y - 11.0_f32),
-                                    pos2(rb.left(), rb.center().y - 11.0_f32),
-                                    18.0_f32 + (dist * 5.0_f32).min(16.0_f32),
-                                )
+                        let ra = persona_rects[a];
+                        let rb = persona_rects[b];
+                        let dist = (b - a) as f32;
+                        let bow = 12.0_f32 + (dist * 8.5_f32).min(36.0_f32);
+                        let p0 = pos2(ra.left(), ra.center().y);
+                        let p3 = pos2(rb.left(), rb.center().y);
+                        let cx = (p0.x - bow).max(rect.left() + 8.0_f32);
+                        let ctrl = [p0, pos2(cx, p0.y), pos2(cx, p3.y), p3];
+                        let id_a = s(&personas[a]["body"], "id");
+                        let id_b = s(&personas[b]["body"], "id");
+                        paint_synaptic_curve(
+                            &painter,
+                            ctrl,
+                            SynapticStyle {
+                                src_color: p.ink(persona_color(id_a)),
+                                dst_color: p.ink(persona_color(id_b)),
+                                width: 0.9_f32,
+                                alpha: if dark { 0.16_f32 } else { 0.14_f32 },
+                                bloom_alpha: 0.0_f32,
+                                dashed: bundle.direct_total == 0 && bundle.broadcast_total > 0,
+                                chevron: false,
+                                active_phase: None,
+                                dark,
+                                port_bg: stage_floor,
+                            },
+                        );
+                    }
+
+                    // Pass 2: spotlight ONLY the focused persona's/activity's peer arcs with staggered non-overlapping pills
+                    let mut placed_pills: Vec<Rect> = Vec::new();
+                    let mut highlight_rank = 0usize;
+                    let mut lit_arcs: Vec<(usize, usize, &PairBundle)> = pairs
+                        .iter()
+                        .filter(|(&(a, b), _)| match focus {
+                            CanvasFocus::HoverPerson(hp) => a == hp || b == hp,
+                            CanvasFocus::Activity(ai) => {
+                                let members = &activities[ai].members;
+                                let id_a = s(&personas[a]["body"], "id");
+                                let id_b = s(&personas[b]["body"], "id");
+                                members.iter().any(|m| m == id_a)
+                                    && members.iter().any(|m| m == id_b)
                             }
+                            CanvasFocus::None => focal_person_idx.is_some_and(|fp| a == fp || b == fp),
+                        })
+                        .map(|(&(a, b), bundle)| (a, b, bundle))
+                        .collect();
+                    // Sort shortest vertical span inner-most, longest outer-most so arcs fan cleanly like concentric harp strings!
+                    lit_arcs.sort_by_key(|(a, b, _)| b.saturating_sub(*a));
+
+                    let show_pills = !matches!(focus, CanvasFocus::Activity(_)) || lit_arcs.len() <= 4;
+                    let total_lit = lit_arcs.len().max(1);
+                    for (a, b, bundle) in lit_arcs {
+                        let id_a = s(&personas[a]["body"], "id");
+                        let id_b = s(&personas[b]["body"], "id");
+                        let ra = persona_rects[a];
+                        let rb = persona_rects[b];
+                        let span_frac = if total_lit <= 1 {
+                            0.5_f32
                         } else {
-                            (
-                                pos2(ra.left(), ra.center().y - 5.0_f32),
-                                pos2(rb.left(), rb.center().y + 5.0_f32),
-                                26.0_f32 + (dist * 7.0_f32).min(24.0_f32),
-                            )
+                            highlight_rank as f32 / (total_lit - 1) as f32
                         };
+                        let bow = 16.0_f32 + span_frac * 32.0_f32;
+                        let port_off = (span_frac - 0.5_f32) * 14.0_f32;
+                        let p0 = pos2(ra.left(), ra.center().y + port_off);
+                        let p3 = pos2(rb.left(), rb.center().y - port_off);
                         let cx = (p0.x - bow).max(rect.left() + 8.0_f32);
                         let ctrl = [p0, pos2(cx, p0.y), pos2(cx, p3.y), p3];
                         let src_hue = p.ink(persona_color(id_a));
                         let dst_hue = p.ink(persona_color(id_b));
-                        let count = link.total();
-                        let broadcast_only = link.is_broadcast_only();
-                        let base_w = if broadcast_only {
-                            (1.1_f32 + (count as f32).log2() * 0.42_f32).min(2.4_f32)
-                        } else {
-                            (1.3_f32 + (count as f32).log2() * 0.60_f32).min(3.3_f32)
-                        };
-                        let (line_w, alpha, bloom_alpha, show_pill) = match focus {
-                            CanvasFocus::HoverPerson(_) | CanvasFocus::Activity(_) => {
-                                if is_highlighted {
-                                    (
-                                        (base_w + 0.6_f32).min(3.6_f32),
-                                        if broadcast_only { 0.84_f32 } else { 0.96_f32 },
-                                        if broadcast_only { 0.14_f32 } else { 0.20_f32 },
-                                        true,
-                                    )
-                                } else {
-                                    (0.95_f32, if broadcast_only { 0.11_f32 } else { 0.15_f32 }, 0.0_f32, false)
-                                }
-                            }
-                            CanvasFocus::None => {
-                                let a_val = if broadcast_only {
-                                    if is_highlighted { 0.68_f32 } else { 0.36_f32 }
-                                } else if is_highlighted {
-                                    0.86_f32
-                                } else {
-                                    0.58_f32
-                                };
-                                (
-                                    if is_highlighted {
-                                        (base_w + 0.25_f32).min(3.5_f32)
-                                    } else {
-                                        base_w
-                                    },
-                                    a_val,
-                                    if is_highlighted { 0.12_f32 } else { 0.0_f32 },
-                                    true,
-                                )
-                            }
-                        };
+                        let total = bundle.ab_total + bundle.ba_total;
+                        let broadcast_only =
+                            bundle.direct_total == 0 && bundle.broadcast_total > 0;
+                        let line_w = (1.5_f32 + (total as f32).log2() * 0.38_f32).min(2.8_f32);
+                        let alpha = if broadcast_only { 0.78_f32 } else { 0.90_f32 };
                         paint_synaptic_curve(
                             &painter,
                             ctrl,
@@ -4232,47 +4659,75 @@ impl App {
                                 dst_color: dst_hue,
                                 width: line_w,
                                 alpha,
-                                bloom_alpha,
+                                bloom_alpha: 0.14_f32,
                                 dashed: broadcast_only,
-                                chevron: true,
+                                chevron: false,
                                 active_phase: None,
                                 dark,
                                 port_bg: stage_floor,
                             },
                         );
 
-                        let apex = cubic_bezier_pt(ctrl, 0.5_f32);
-                        let hit = if show_pill {
-                            paint_arc_count_pill(ui, &painter, apex, count, src_hue, alpha, p)
-                                .expand(3.0_f32)
-                        } else {
-                            Rect::from_center_size(apex, vec2(16.0_f32, 16.0_f32))
-                        };
-                        let summary = match (link.direct, link.broadcast) {
-                            (0, b_cnt) => {
-                                counted(b_cnt as u64, "room broadcast", "room broadcasts")
+                        // Place pill near the non-focal peer endpoint (so pills naturally spread across each peer row!)
+                        let pill_t = if let Some(fp) = focal_person_idx {
+                            if fp == a {
+                                0.64_f32
+                            } else if fp == b {
+                                0.36_f32
+                            } else {
+                                0.5_f32
                             }
-                            (d_cnt, 0) => {
-                                counted(d_cnt as u64, "peer exchange", "peer exchanges")
-                            }
-                            (d_cnt, b_cnt) => format!(
-                                "{} · {}",
-                                counted(d_cnt as u64, "peer exchange", "peer exchanges"),
-                                counted(b_cnt as u64, "room broadcast", "room broadcasts"),
-                            ),
-                        };
-                        let tip = if link.preview.is_empty() {
-                            format!("{} → {} · {summary}", self.label(id_a), self.label(id_b))
                         } else {
-                            format!(
-                                "{} → {} · {summary}\n{}",
-                                self.label(id_a),
-                                self.label(id_b),
-                                home::short_text(&link.preview, 110)
-                            )
+                            0.5_f32
                         };
-                        ui.interact(hit, ui.id().with(("eco-arc", *a, *b)), Sense::hover())
+                        let mut anchor = cubic_bezier_pt(ctrl, pill_t);
+                        anchor.x = anchor.x.clamp(rect.left() + 18.0_f32, col1_x - 16.0_f32);
+                        // Nudge vertically if overlapping an already-placed pill
+                        for _ in 0..4 {
+                            let test = Rect::from_center_size(anchor, vec2(26.0_f32, 15.0_f32));
+                            if let Some(prev) = placed_pills.iter().find(|r| r.intersects(test)) {
+                                if anchor.y >= prev.center().y {
+                                    anchor.y = prev.bottom() + 9.0_f32;
+                                } else {
+                                    anchor.y = prev.top() - 9.0_f32;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        anchor.y = anchor.y.clamp(top_y + 10.0_f32, rect.bottom() - 12.0_f32);
+                        let pill_tint = if focal_person_idx == Some(a) {
+                            dst_hue
+                        } else {
+                            src_hue
+                        };
+                        let hit = if show_pills {
+                            let pr = paint_arc_count_pill(
+                                ui, &painter, anchor, total, pill_tint, alpha, p,
+                            );
+                            placed_pills.push(pr.expand(1.5_f32));
+                            pr.expand(3.0_f32)
+                        } else {
+                            Rect::from_center_size(anchor, vec2(16.0_f32, 16.0_f32))
+                        };
+                        let mut tip = format!(
+                            "{} ↔ {} · {} total ({} → {}: {} · {} → {}: {})",
+                            self.label(id_a),
+                            self.label(id_b),
+                            total,
+                            self.label(id_a),
+                            self.label(id_b),
+                            bundle.ab_total,
+                            self.label(id_b),
+                            self.label(id_a),
+                            bundle.ba_total,
+                        );
+                        if !bundle.preview.is_empty() {
+                            tip.push_str(&format!("\n{}", home::short_text(&bundle.preview, 110)));
+                        }
+                        ui.interact(hit, ui.id().with(("eco-pair-arc", a, b)), Sense::hover())
                             .on_hover_text(tip);
+                        highlight_rank += 1;
                     }
                 }
 
@@ -4467,8 +4922,7 @@ impl App {
                         .request_repaint_after(std::time::Duration::from_millis(50));
                 }
 
-                // D) Render Living Persona Mind Nodes (Optical Astrolabe sigil + real-data VAD arc + italic Instrument Serif pull-quote)
-                let scope_is_none = scope.is_none();
+                // D) Render Living Persona Mind Nodes (Optical Astrolabe + VAD arc + Live Status + Inline Wake/Enable + Discretionary Voice)
                 for (i, (person, resp)) in personas
                     .iter()
                     .zip(persona_resps.into_iter())
@@ -4482,12 +4936,6 @@ impl App {
                     let ink = p.ink(hue);
                     let r = persona_rects[i];
                     let selected = self.home.ecosystem.selected_person == pid;
-                    let working = self.snapshot.active.iter().any(|c| c["actor"] == pid)
-                        || self
-                            .snapshot
-                            .active_effects
-                            .iter()
-                            .any(|e| e["actor"] == pid && e["state"] == "dispatched");
                     let is_member_of_pinned_act = active_selected_act_idx
                         .is_some_and(|ai| activities[ai].members.iter().any(|m| m == pid));
                     let is_member_of_hovered_act = hovered_activity_idx
@@ -4506,7 +4954,14 @@ impl App {
                             .filter(|&ai| activities[ai].members.iter().any(|m| m == pid))
                             .map(|ai| activities[ai].id.as_str())
                     });
-                    let (live_eval, base_eval, basis_code, basis_label) = {
+                    let liveness = self.ecosystem_persona_liveness(pid, eval_scope);
+                    let working = matches!(
+                        liveness,
+                        PersonaLiveness::Thinking | PersonaLiveness::RunningTool
+                    );
+                    let is_paused = matches!(liveness, PersonaLiveness::Paused { .. });
+
+                    let (live_eval, _base_eval, basis_code, basis_label) = {
                         let res = persona_live_eval(self, pid, eval_scope);
                         if res.2 == "contextual" || eval_scope == scope.as_deref() {
                             res
@@ -4515,9 +4970,6 @@ impl App {
                         }
                     };
                     let vad = ContextualVad::from_eval(live_eval, basis_code);
-                    let intention = eval_scope
-                        .and_then(|w| persona_latest_intention(self, pid, Some(w)))
-                        .or_else(|| persona_latest_intention(self, pid, scope.as_deref()));
                     let live_stance = eval_scope
                         .and_then(|w| self.home.ecosystem.stance_data.for_scope(pid, Some(w)))
                         .or_else(|| {
@@ -4531,7 +4983,6 @@ impl App {
                         .and_then(|ls| ls.stance.as_ref())
                         .map(|st| st.discretionary_effect.as_str())
                         .filter(|t| !t.is_empty());
-                    let card_tensions = resolve_profile_tensions(live_stance, live_eval, 1);
 
                     let bg = if selected {
                         p.panel.lerp_to_gamma(p.selection, 0.72_f32)
@@ -4550,6 +5001,13 @@ impl App {
                             Stroke::new(1.5_f32, p.ink(TEAL).gamma_multiply(0.55_f32)),
                             egui::StrokeKind::Outside,
                         );
+                    } else if is_paused {
+                        painter.rect_stroke(
+                            r.expand(2.0_f32),
+                            11,
+                            Stroke::new(1.4_f32, p.ink(PULSE_CORAL).gamma_multiply(0.50_f32)),
+                            egui::StrokeKind::Outside,
+                        );
                     } else if is_member_of_pinned_act {
                         painter.rect_stroke(
                             r.expand(2.0_f32),
@@ -4565,6 +5023,8 @@ impl App {
                         9.0_f32,
                         if selected || is_member_of_pinned_act {
                             Some(hue)
+                        } else if is_paused {
+                            Some(PULSE_CORAL)
                         } else {
                             None
                         },
@@ -4573,6 +5033,8 @@ impl App {
                     );
                     let border_stroke = if selected || is_member_of_pinned_act {
                         Stroke::new(1.7_f32, ink)
+                    } else if is_paused {
+                        Stroke::new(1.4_f32, p.ink(PULSE_CORAL))
                     } else if resp.hovered() || is_member_of_hovered_act || is_peer_of_hovered {
                         Stroke::new(1.4_f32, p.border.lerp_to_gamma(ink, 0.65_f32))
                     } else if dimmed_by_activity {
@@ -4596,18 +5058,18 @@ impl App {
                     );
 
                     // Upper content zone leaves full card width at bottom for Inner Stance pull-quote
-                    let has_quote = stance_effect.is_some();
-                    let quote_h = 21.5_f32;
+                    let has_quote = stance_effect.is_some() && r.height() >= 86.0_f32;
+                    let quote_h = 20.0_f32;
                     let top_zone_h = if has_quote {
-                        (r.height() - quote_h - 6.0_f32).max(52.0_f32)
+                        (r.height() - quote_h - 5.0_f32).max(52.0_f32)
                     } else {
                         r.height()
                     };
 
                     // Optical Astrolabe Persona Sigil + real-data-only VAD Emotional Weather bezel
-                    let sigil_size = (top_zone_h * 0.72_f32).clamp(42.0_f32, 54.0_f32);
+                    let sigil_size = (top_zone_h * 0.72_f32).clamp(38.0_f32, 50.0_f32);
                     let sigil_center = pos2(
-                        r.left() + 14.0_f32 + sigil_size * 0.5_f32,
+                        r.left() + 13.0_f32 + sigil_size * 0.5_f32,
                         r.top() + top_zone_h * 0.5_f32,
                     );
                     let sigil_rect =
@@ -4621,21 +5083,111 @@ impl App {
                         paint_vad_weather_arc(
                             &painter,
                             sigil_center,
-                            sigil_size * 0.5_f32 + 2.8_f32,
+                            sigil_size * 0.5_f32 + 2.6_f32,
                             vad_data,
                             dimmed_by_activity,
                             p,
                         );
                     }
 
-                    // Identity, Epoch Capsule (`epoch > 0`), Basis & Poles right of sigil
-                    let tx = sigil_rect.right() + 11.0_f32;
-                    let max_x = r.right() - 9.0_f32;
+                    // Identity, Epoch Capsule (`epoch > 0`), Liveness + Inline Action & Poles
+                    let tx = sigil_rect.right() + 10.0_f32;
+                    let max_x = r.right() - 8.0_f32;
                     let tw = (max_x - tx).max(40.0_f32);
-                    let block_top = r.top() + ((top_zone_h - 50.0_f32) * 0.5_f32).max(5.0_f32);
+                    let block_top = r.top() + ((top_zone_h - 48.0_f32) * 0.5_f32).max(4.0_f32);
                     let name_y = block_top;
-                    let status_y = name_y + 17.5_f32;
-                    let pills_y = status_y + 15.0_f32;
+                    let status_y = name_y + 16.5_f32;
+                    let pills_y = status_y + 14.5_f32;
+
+                    // Optional inline 1-click Enable / Wake micro-button on Paused or Waiting cards
+                    let mut inline_action_clicked = false;
+                    let inline_btn_spec: Option<(&str, Color32, EcoAction, String)> = match &liveness
+                    {
+                        PersonaLiveness::Paused { scope: ctrl_scope, reason } => Some((
+                            "Enable",
+                            PULSE_CORAL,
+                            EcoAction::EnableControl(ctrl_scope.clone()),
+                            if reason.is_empty() {
+                                format!("Re-enable paused scheduling for {name}")
+                            } else {
+                                format!("Paused: {reason}\nClick to re-enable scheduling")
+                            },
+                        )),
+                        PersonaLiveness::Waiting(work_id) if !self.busy && self.dialog.is_none() => {
+                            Some((
+                                "Wake",
+                                p.amber,
+                                EcoAction::WakePersona(work_id.clone(), pid.to_owned()),
+                                format!("Review {name}'s wait and request another decision"),
+                            ))
+                        }
+                        _ => None,
+                    };
+
+                    let mut right_reserve = 0.0_f32;
+                    if let Some((btn_label, btn_tint, btn_act, btn_tip)) = inline_btn_spec {
+                        let btn_ink = p.ink(btn_tint);
+                        let bgal = egui::WidgetText::from(
+                            RichText::new(btn_label).monospace().size(9.5_f32).strong(),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            60.0_f32,
+                            egui::TextStyle::Small,
+                        );
+                        let bw = bgal.size().x + 10.0_f32;
+                        let bh = 15.5_f32;
+                        let brect = Rect::from_min_size(
+                            pos2(max_x - bw, name_y),
+                            vec2(bw, bh),
+                        );
+                        let bresp = ui
+                            .interact(brect, ui.id().with(("eco-inline-act", pid)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(btn_tip);
+                        let bfill = btn_ink.gamma_multiply(if bresp.hovered() {
+                            0.24_f32
+                        } else {
+                            0.13_f32
+                        });
+                        painter.rect_filled(brect, 4.0_f32, bfill);
+                        painter.rect_stroke(
+                            brect,
+                            4.0_f32,
+                            Stroke::new(
+                                0.85_f32,
+                                btn_ink.gamma_multiply(if bresp.hovered() {
+                                    0.80_f32
+                                } else {
+                                    0.46_f32
+                                }),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pos2(
+                                brect.center().x - bgal.size().x * 0.5_f32,
+                                brect.center().y - bgal.size().y * 0.5_f32,
+                            ),
+                            bgal,
+                            btn_ink,
+                        );
+                        if bresp.clicked() {
+                            inline_action_clicked = true;
+                            *action = Some(btn_act);
+                        }
+                        right_reserve = bw + 6.0_f32;
+                    } else if is_member_of_pinned_act && tw >= 112.0_f32 {
+                        painter.text(
+                            pos2(max_x, name_y + 2.0_f32),
+                            egui::Align2::RIGHT_TOP,
+                            "MEMBER",
+                            FontId::monospace(9.0_f32),
+                            ink,
+                        );
+                        right_reserve = 48.0_f32;
+                    }
 
                     let epoch_galley = (epoch > 0).then(|| {
                         egui::WidgetText::from(
@@ -4650,15 +5202,14 @@ impl App {
                     });
                     let epoch_pill_w = epoch_galley
                         .as_ref()
-                        .map_or(0.0_f32, |g| g.size().x + 8.5_f32);
-                    let show_member_tag = is_member_of_pinned_act && tw >= 112.0_f32;
-                    let reserve_right = (if show_member_tag { 48.0_f32 } else { 0.0_f32 })
-                        + (if epoch > 0 {
+                        .map_or(0.0_f32, |g| g.size().x + 8.0_f32);
+                    let total_reserve = right_reserve
+                        + if epoch > 0 {
                             epoch_pill_w + 5.0_f32
                         } else {
                             0.0_f32
-                        });
-                    let name_w = (tw - reserve_right).max(36.0_f32);
+                        };
+                    let name_w = (tw - total_reserve).max(34.0_f32);
                     let name_galley = egui::WidgetText::from(
                         RichText::new(name).size(13.5_f32).strong(),
                     )
@@ -4701,44 +5252,70 @@ impl App {
                             ep_fg,
                         );
                     }
-                    if show_member_tag {
-                        painter.text(
-                            pos2(max_x, name_y + 2.0_f32),
-                            egui::Align2::RIGHT_TOP,
-                            "MEMBER",
-                            FontId::monospace(9.0_f32),
-                            ink,
-                        );
-                    }
 
-                    // Basis & working pill line (explicitly aligned with live_eval basis)
+                    // Truthful liveness + basis line
                     let node_basis_txt = if basis_code == "contextual" {
                         if basis_label == "Pre-decision appraisal" {
-                            "Contextual · Pre-decision"
-                        } else {
                             "Contextual"
+                        } else {
+                            basis_label
                         }
                     } else {
                         basis_label
                     };
-                    let status_txt = if working {
-                        format!("● Active · {node_basis_txt}")
-                    } else if basis_code == "contextual" {
-                        format!("◆ {node_basis_txt}")
-                    } else {
-                        node_basis_txt.to_owned()
+                    let (status_txt, status_col) = match &liveness {
+                        PersonaLiveness::RunningTool => (
+                            format!("● Running tool · {node_basis_txt}"),
+                            p.ink(TEAL),
+                        ),
+                        PersonaLiveness::Thinking => (
+                            format!("● Active · {node_basis_txt}"),
+                            p.ink(TEAL),
+                        ),
+                        PersonaLiveness::Paused { .. } => (
+                            format!("▪ Paused · {node_basis_txt}"),
+                            p.ink(PULSE_CORAL),
+                        ),
+                        PersonaLiveness::Waiting(_) => (
+                            format!("○ Waiting · {node_basis_txt}"),
+                            p.ink(p.amber),
+                        ),
+                        PersonaLiveness::Ready => (
+                            format!("● Ready · {node_basis_txt}"),
+                            p.ink(TEAL),
+                        ),
+                        PersonaLiveness::Stopped => (
+                            if basis_code == "contextual" {
+                                format!("◆ {node_basis_txt} · Stopped")
+                            } else {
+                                format!("Stopped · {node_basis_txt}")
+                            },
+                            if basis_code == "contextual" {
+                                ink
+                            } else {
+                                p.muted
+                            },
+                        ),
+                        PersonaLiveness::Idle => (
+                            if basis_code == "contextual" {
+                                format!("◆ {node_basis_txt}")
+                            } else {
+                                node_basis_txt.to_owned()
+                            },
+                            if basis_code == "contextual" {
+                                ink
+                            } else {
+                                p.muted
+                            },
+                        ),
                     };
                     let status_col = if dimmed_by_activity {
                         p.muted.gamma_multiply(0.75_f32)
-                    } else if working {
-                        p.ink(TEAL)
-                    } else if basis_code == "contextual" {
-                        ink
                     } else {
-                        p.muted
+                        status_col
                     };
                     let status_galley =
-                        egui::WidgetText::from(RichText::new(status_txt).size(10.5_f32))
+                        egui::WidgetText::from(RichText::new(&status_txt).size(10.5_f32))
                             .into_galley(
                                 ui,
                                 Some(egui::TextWrapMode::Truncate),
@@ -4786,299 +5363,81 @@ impl App {
                     }
 
                     // Always-visible italic `Instrument Serif` Inner Stance pull-quote (`discretionary_effect`)
-                    if let Some(effect) = stance_effect {
-                        let emphasized = selected || resp.hovered();
-                        let strip_bg = if dimmed_by_activity {
-                            ink.gamma_multiply(0.04_f32)
-                        } else if emphasized {
-                            ink.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 })
-                        } else {
-                            ink.gamma_multiply(if dark { 0.08_f32 } else { 0.06_f32 })
-                        };
-                        let bar_col = if dimmed_by_activity {
-                            ink.gamma_multiply(0.32_f32)
-                        } else if emphasized {
-                            ink.gamma_multiply(0.92_f32)
-                        } else {
-                            ink.gamma_multiply(0.68_f32)
-                        };
-                        let quote_col = if dimmed_by_activity {
-                            p.muted.gamma_multiply(0.78_f32)
-                        } else if emphasized {
-                            p.text.lerp_to_gamma(ink, 0.14_f32)
-                        } else {
-                            p.text.lerp_to_gamma(p.muted, 0.16_f32)
-                        };
-                        let strip = Rect::from_min_max(
-                            pos2(r.left() + 10.0_f32, r.bottom() - quote_h - 4.5_f32),
-                            pos2(r.right() - 8.0_f32, r.bottom() - 4.5_f32),
-                        );
-                        painter.rect_filled(strip, 4.0_f32, strip_bg);
-                        painter.rect_filled(
-                            Rect::from_min_max(
-                                pos2(strip.left() + 1.5_f32, strip.top() + 3.0_f32),
-                                pos2(strip.left() + 3.5_f32, strip.bottom() - 3.0_f32),
-                            ),
-                            1,
-                            bar_col,
-                        );
-                        let quote = format!("“{effect}”");
-                        let qg = egui::WidgetText::from(
-                            design::display(quote, 12.5_f32).italics(),
-                        )
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Truncate),
-                            (strip.width() - 12.0_f32).max(24.0_f32),
-                            egui::TextStyle::Body,
-                        );
-                        painter.galley(
-                            pos2(
-                                strip.left() + 7.5_f32,
-                                strip.center().y - qg.size().y * 0.5_f32,
-                            ),
-                            qg,
-                            quote_col,
-                        );
+                    if has_quote {
+                        if let Some(effect) = stance_effect {
+                            let emphasized = selected || resp.hovered();
+                            let strip_bg = if dimmed_by_activity {
+                                ink.gamma_multiply(0.04_f32)
+                            } else if emphasized {
+                                ink.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 })
+                            } else {
+                                ink.gamma_multiply(if dark { 0.08_f32 } else { 0.06_f32 })
+                            };
+                            let bar_col = if dimmed_by_activity {
+                                ink.gamma_multiply(0.32_f32)
+                            } else if emphasized {
+                                ink.gamma_multiply(0.92_f32)
+                            } else {
+                                ink.gamma_multiply(0.68_f32)
+                            };
+                            let quote_col = if dimmed_by_activity {
+                                p.muted.gamma_multiply(0.78_f32)
+                            } else if emphasized {
+                                p.text.lerp_to_gamma(ink, 0.14_f32)
+                            } else {
+                                p.text.lerp_to_gamma(p.muted, 0.16_f32)
+                            };
+                            let strip = Rect::from_min_max(
+                                pos2(r.left() + 9.0_f32, r.bottom() - quote_h - 4.0_f32),
+                                pos2(r.right() - 8.0_f32, r.bottom() - 4.0_f32),
+                            );
+                            painter.rect_filled(strip, 4.0_f32, strip_bg);
+                            painter.rect_filled(
+                                Rect::from_min_max(
+                                    pos2(strip.left() + 1.5_f32, strip.top() + 3.0_f32),
+                                    pos2(strip.left() + 3.5_f32, strip.bottom() - 3.0_f32),
+                                ),
+                                1,
+                                bar_col,
+                            );
+                            let quote = format!("“{effect}”");
+                            let qg = egui::WidgetText::from(
+                                design::display(quote, 12.0_f32).italics(),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Truncate),
+                                (strip.width() - 12.0_f32).max(24.0_f32),
+                                egui::TextStyle::Body,
+                            );
+                            painter.galley(
+                                pos2(
+                                    strip.left() + 7.5_f32,
+                                    strip.center().y - qg.size().y * 0.5_f32,
+                                ),
+                                qg,
+                                quote_col,
+                            );
+                        }
                     }
 
-                    if resp.double_clicked() {
-                        *action = Some(EcoAction::OpenCharacter(pid.to_owned()));
-                    } else if resp.clicked() {
-                        picked_person = Some(pid.to_owned());
+                    if !inline_action_clicked {
+                        if resp.double_clicked() {
+                            *action = Some(EcoAction::OpenCharacter(pid.to_owned()));
+                        } else if resp.clicked() {
+                            picked_person = Some(pid.to_owned());
+                        }
                     }
+                    // Compact 2-line hover cue (full mind inspection lives cleanly in the Docked Right Lens!)
+                    let ep_txt = if epoch > 0 {
+                        format!("Epoch {epoch}")
+                    } else {
+                        "Pending".to_owned()
+                    };
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_ui(|ui| {
-                            ui.set_max_width(315.0_f32);
-                            let basis_short = basis_short_label(basis_code, basis_label);
-                            let basis_pill = basis_pill_text(basis_code, basis_label);
-                            let basis_tint = if basis_code == "contextual" {
-                                p.ink(TEAL)
-                            } else {
-                                p.muted
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(name).strong().color(ink));
-                                let epoch_meta = if epoch > 0 {
-                                    format!("({pid}) · Epoch {epoch}")
-                                } else {
-                                    format!("({pid}) · Pending")
-                                };
-                                ui.label(RichText::new(epoch_meta).small().color(p.muted));
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(5.0_f32, 3.0_f32);
-                                ui.label(
-                                    RichText::new(if working { "● Active" } else { "Basis" })
-                                        .small()
-                                        .color(if working { p.ink(TEAL) } else { p.muted }),
-                                );
-                                ui_atomic_pill(
-                                    ui,
-                                    &basis_pill,
-                                    basis_tint,
-                                    basis_tint.gamma_multiply(0.11_f32),
-                                    basis_tint.gamma_multiply(0.30_f32),
-                                    10.5_f32,
-                                    None,
-                                );
-                            });
-                            if let Some(vad_data) = vad {
-                                ui.add_space(3.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0_f32, 2.0_f32);
-                                    ui.label(design::caption("VAD", p.muted));
-                                    if let Some(v) = vad_data.valence {
-                                        ui.label(
-                                            RichText::new(format!("V {v:+.2}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(vad_polarity_color(
-                                                    v,
-                                                    VAD_VALENCE_NEG,
-                                                    VAD_VALENCE_POS,
-                                                    p,
-                                                )),
-                                        );
-                                    }
-                                    if let Some(a) = vad_data.arousal {
-                                        ui.label(
-                                            RichText::new(format!("A {a:+.2}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(vad_polarity_color(
-                                                    a,
-                                                    VAD_AROUSAL_NEG,
-                                                    VAD_AROUSAL_POS,
-                                                    p,
-                                                )),
-                                        );
-                                    }
-                                    if let Some(d) = vad_data.dominance {
-                                        ui.label(
-                                            RichText::new(format!("D {d:+.2}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(vad_polarity_color(
-                                                    d,
-                                                    VAD_DOMINANCE_NEG,
-                                                    VAD_DOMINANCE_POS,
-                                                    p,
-                                                )),
-                                        );
-                                    }
-                                });
-                            }
-                            if !card_dom.is_empty() || !card_rest.is_empty() {
-                                ui.add_space(4.0_f32);
-                                ui.label(design::caption(&format!("{basis_short} poles"), p.muted));
-                                ui.add_space(2.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
-                                    for chip in &card_dom {
-                                        ui_pole_pill(ui, chip, p);
-                                    }
-                                    for chip in &card_rest {
-                                        ui_pole_pill(ui, chip, p);
-                                    }
-                                });
-                            }
-                            if let Some(t) = card_tensions.first() {
-                                ui.add_space(2.0_f32);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{basis_short} tension: {} {:+.2} ↔ {} {:+.2} (Δ{:.2})",
-                                        title(&t.top_axis),
-                                        t.top_value,
-                                        title(&t.bottom_axis),
-                                        t.bottom_value,
-                                        t.spread
-                                    ))
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(p.ink(PURPLE)),
-                                );
-                            }
-                            if let Some(effect) = stance_effect {
-                                ui.add_space(4.0_f32);
-                                egui::Frame::new()
-                                    .fill(p.field.lerp_to_gamma(ink, 0.08_f32))
-                                    .stroke(Stroke::new(
-                                        0.8_f32,
-                                        p.border.lerp_to_gamma(ink, 0.42_f32),
-                                    ))
-                                    .corner_radius(5)
-                                    .inner_margin(egui::Margin::symmetric(7, 5))
-                                    .show(ui, |ui| {
-                                        ui.label(design::caption("Active stance", ink));
-                                        ui.add(
-                                            egui::Label::new(
-                                                design::display(
-                                                    format!("“{}”", home::short_text(effect, 200)),
-                                                    13.5_f32,
-                                                )
-                                                .italics()
-                                                .color(p.text),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                            }
-                            if let Some(ev) = live_eval {
-                                let shifts = contextual_shifts(ev, base_eval, 4);
-                                if !shifts.is_empty() {
-                                    let has_deltas = shifts.iter().any(|(_, _, d)| d.is_some());
-                                    ui.add_space(4.0_f32);
-                                    ui.label(design::caption(
-                                        if basis_code == "contextual" && has_deltas {
-                                            "Live contextual shifts vs baseline"
-                                        } else if basis_code == "contextual" {
-                                            "Contextual drives"
-                                        } else {
-                                            "Top baseline drives"
-                                        },
-                                        p.muted,
-                                    ));
-                                    egui::Grid::new(("eco-tip-shifts", pid))
-                                        .spacing([10.0_f32, 2.0_f32])
-                                        .show(ui, |ui| {
-                                            for (axis, val, delta) in shifts {
-                                                ui.label(
-                                                    RichText::new(title(&axis))
-                                                        .size(12.0_f32)
-                                                        .color(p.text),
-                                                );
-                                                if let Some(d) = delta {
-                                                    let d_col = if d >= 0.0_f64 {
-                                                        p.ink(TEAL)
-                                                    } else {
-                                                        p.ink(theme::ACCENT)
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(format!("{:+.2}", val))
-                                                            .monospace()
-                                                            .size(11.5_f32)
-                                                            .color(p.text),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!("({:+.2})", d))
-                                                            .monospace()
-                                                            .size(11.5_f32)
-                                                            .color(d_col),
-                                                    );
-                                                } else {
-                                                    ui.label(
-                                                        RichText::new(format!("{:+.2}", val))
-                                                            .monospace()
-                                                            .size(11.5_f32)
-                                                            .color(p.muted),
-                                                    );
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                }
-                            }
-                            if let Some((state, field_label, note, work_title)) = intention {
-                                ui.add_space(4.0_f32);
-                                ui.separator();
-                                ui.add_space(2.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(design::caption(field_label, p.muted));
-                                    ui.label(
-                                        RichText::new(format!("· {state}"))
-                                            .small()
-                                            .color(p.ink(TEAL)),
-                                    );
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(home::short_text(note, 180))
-                                            .size(12.0_f32)
-                                            .color(p.text),
-                                    )
-                                    .wrap(),
-                                );
-                                if scope_is_none && !work_title.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "in {}",
-                                            home::short_text(work_title, 44)
-                                        ))
-                                        .small()
-                                        .color(p.muted),
-                                    );
-                                }
-                            }
-                            ui.add_space(3.0_f32);
-                            ui.label(
-                                RichText::new(
-                                    "Click to inspect mind below · Double-click for Character Lab",
-                                )
-                                .small()
-                                .color(p.muted),
-                            );
-                        });
+                        .on_hover_text(format!(
+                            "{name} ({pid}) · {ep_txt} · {status_txt}\nClick to pin in Mind Lens · Double-click for Character Lab"
+                        ));
                 }
 
                 // E) Render Interactive Activity Hub Nodes
@@ -5745,9 +6104,20 @@ impl App {
                         );
                     }
                 }
+                };
+                if let Some(vh) = scroll_viewport_h {
+                    egui::ScrollArea::vertical()
+                        .id_salt("eco-canvas-scroll")
+                        .max_height(vh)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| paint_stage(ui));
+                } else {
+                    paint_stage(ui);
+                }
             })
             .response;
         design::specimen_card_chrome(ui.painter(), outer_resp.rect, 10.0_f32, None, p, dark);
+        self.home.ecosystem.hovered_person = hovered_person_id;
         if let Some(new_act) = toggled_activity {
             if let Some(ref aid) = new_act {
                 if let Some(act) = self.home_index.activity(aid) {
@@ -5779,21 +6149,33 @@ impl App {
         }
     }
 
-    fn ecosystem_mind_inspector(
+    fn ecosystem_mind_lens(
         &self,
         ui: &mut Ui,
         contract: &FeatureContract,
         action: &mut Option<EcoAction>,
     ) {
         let p = theme::palette(ui);
-        let pid = &self.home.ecosystem.selected_person;
+        let dark = ui.visuals().dark_mode;
+        let previewing = self
+            .home
+            .ecosystem
+            .hovered_person
+            .as_deref()
+            .is_some_and(|hp| hp != self.home.ecosystem.selected_person);
+        let pid = self
+            .home
+            .ecosystem
+            .hovered_person
+            .as_deref()
+            .unwrap_or(self.home.ecosystem.selected_person.as_str());
         let person = self
             .records("personas")
             .iter()
             .find(|pr| s(&pr["body"], "id") == pid);
         let Some(person) = person else {
             card(ui).show(ui, |ui| {
-                ui.weak("Select a persona on the ecosystem map to inspect its live mind.");
+                ui.weak("Select a persona on the observatory stage to inspect its live mind.");
             });
             return;
         };
@@ -5828,9 +6210,8 @@ impl App {
         let live_stance = effective_scope
             .and_then(|w| self.home.ecosystem.stance_data.for_scope(pid, Some(w)))
             .or_else(|| self.home.ecosystem.stance_data.for_scope(pid, scope));
-        let (dom_poles, rest_poles) = resolve_pole_chips(live_stance, live_eval, 3, 3);
-        let tensions = resolve_profile_tensions(live_stance, live_eval, 2);
-        let state_summary = live_stance.and_then(|ls| ls.state.as_ref());
+        let (dom_poles, rest_poles) = resolve_pole_chips(live_stance, live_eval, 2, 2);
+        let tensions = resolve_profile_tensions(live_stance, live_eval, 1);
         let stance_summary = live_stance.and_then(|ls| ls.stance.as_ref());
         let basis_short = basis_short_label(basis_code, basis_label);
         let basis_pill = basis_pill_text(basis_code, basis_label);
@@ -5839,28 +6220,19 @@ impl App {
             .snapshot
             .assets
             .iter()
-            .filter(|a| a["current"] != false && a["body"]["retired"] != true && a["body"]["owner"] == pid.as_str())
+            .filter(|a| a["current"] != false && a["body"]["retired"] != true && a["body"]["owner"] == pid)
             .count();
         let authored_deliveries = self
             .records("deliveries")
             .iter()
             .filter(|d| s(&d["body"], "owner") == pid)
             .count();
-        let open_questions = self
-            .records("development")
-            .iter()
-            .filter(|q| {
-                s(&q["body"], "owner") == pid
-                    && !matches!(s(&q["body"]["interpretation"], "disposition"), "closed" | "rejected")
-            })
-            .count();
         let trials_count = self
             .character_decisions
             .iter()
-            .filter(|d| d["actor"] == pid.as_str() && d["maintenance"]["kind"] == "trial")
+            .filter(|d| d["actor"] == pid && d["maintenance"]["kind"] == "trial")
             .count();
 
-        let dark = ui.visuals().dark_mode;
         let vad = ContextualVad::from_eval(live_eval, basis_code);
         let deck_shadow = if dark {
             egui::Shadow::NONE
@@ -5877,51 +6249,72 @@ impl App {
             .stroke(Stroke::new(1.0_f32, p.border))
             .shadow(deck_shadow)
             .corner_radius(10)
-            .inner_margin(14)
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
+
+                // Header bar: Optical Astrolabe + Name + Epoch + Basis + Preview cue
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 11.0_f32;
+                    ui.spacing_mut().item_spacing.x = 9.0_f32;
                     let (av_r, _) =
-                        ui.allocate_exact_size(vec2(52.0_f32, 52.0_f32), Sense::hover());
+                        ui.allocate_exact_size(vec2(42.0_f32, 42.0_f32), Sense::hover());
                     self.paint_persona_sigil(ui, av_r, pid, effective_scope);
                     ui.vertical(|ui| {
-                        ui.set_max_width((inner_w - 64.0_f32).max(120.0_f32));
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
+                        ui.set_max_width((inner_w - 52.0_f32).max(120.0_f32));
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(design::display(name, 24.0_f32).color(ink));
+                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
+                            ui.label(design::display(name, 21.0_f32).color(ink));
                             if epoch > 0 {
                                 theme::badge(
                                     ui,
-                                    &format!("Epoch {epoch}"),
+                                    &format!("E{epoch}"),
                                     if epoch > 1 { p.amber } else { ink },
                                 );
                             }
                             theme::badge(
                                 ui,
-                                &basis_pill,
+                                if basis_code == "contextual" {
+                                    "Contextual"
+                                } else {
+                                    &basis_pill
+                                },
                                 if basis_code == "contextual" { TEAL } else { p.muted },
                             );
+                            if previewing {
+                                ui_atomic_pill(
+                                    ui,
+                                    "PREVIEW",
+                                    p.ink(PURPLE),
+                                    p.ink(PURPLE).gamma_multiply(0.12_f32),
+                                    p.ink(PURPLE).gamma_multiply(0.32_f32),
+                                    9.0_f32,
+                                    Some("Hovering on observatory stage · click to pin"),
+                                );
+                            }
                         });
-                        ui.small(format!(
-                            "{} · {} · {} · {}",
-                            counted(authored_files as u64, "file", "files"),
-                            counted(authored_deliveries as u64, "delivery", "deliveries"),
-                            counted(open_questions as u64, "open question", "open questions"),
-                            counted(trials_count as u64, "trial", "trials"),
-                        ));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                counted(authored_files as u64, "file", "files"),
+                                counted(authored_deliveries as u64, "folio", "folios"),
+                                counted(trials_count as u64, "trial", "trials"),
+                            ))
+                            .size(11.0_f32)
+                            .color(p.muted),
+                        );
                     });
                 });
-                ui.add_space(8.0_f32);
+                ui.add_space(6.0_f32);
 
-                // Full 12-axis Radar + Top Drives side-by-side (strictly bounded inside inner_w)
-                // Keep radius + label_pad (8px) + 5-char 9pt mono ("Verif" ~27px) strictly inside radar_px / 2.
-                let radar_px = 174.0_f32;
-                let radar_h = 154.0_f32;
-                let radar_radius = 48.0_f32;
-                let col_gap = 10.0_f32;
-                let wide = inner_w >= radar_px + col_gap + 220.0_f32;
+                // Unclipped 12-axis Mini Compass + Top 5 Contextual/Baseline Drives side-by-side
+                let radar_px = 148.0_f32;
+                let radar_h = 132.0_f32;
+                let radar_radius = 40.0_f32;
+                let col_gap = 8.0_f32;
+                let side_by_side = inner_w >= radar_px + col_gap + 178.0_f32;
                 let draw_radar_widget = |ui: &mut Ui| {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(radar_px, radar_h), Sense::hover());
@@ -5940,63 +6333,53 @@ impl App {
                 let draw_drive_bars = |ui: &mut Ui, col_w: f32| {
                     ui.label(design::caption(
                         if basis_code == "contextual" {
-                            "Active contextual drives"
-                        } else if basis_code == "baseline" {
-                            "Baseline drives"
+                            "Contextual shifts"
                         } else {
-                            "Active drives"
+                            "Baseline drives"
                         },
                         p.muted,
                     ));
+                    ui.add_space(2.0_f32);
                     if let Some(ev) = live_eval {
-                        let drives = top_drives(ev, 5);
+                        let shifts = contextual_shifts(ev, base_eval, 5);
                         let any_delta = basis_code == "contextual"
-                            && drives.iter().any(|(axis, val)| {
-                                base_eval
-                                    .and_then(|b| b.outputs.get(axis))
-                                    .is_some_and(|o| (*val - o.value).abs() >= 0.01_f64)
-                            });
-                        let row_gap = 5.0_f32;
-                        let label_w = if col_w >= 260.0_f32 {
-                            76.0_f32
-                        } else {
-                            66.0_f32
-                        };
+                            && shifts
+                                .iter()
+                                .any(|(_, _, d)| d.is_some_and(|v| v.abs() >= 0.01_f64));
+                        let row_gap = 4.0_f32;
+                        let label_w = if col_w >= 210.0_f32 { 64.0_f32 } else { 54.0_f32 };
                         let val_w = if any_delta {
-                            92.0_f32.min(
-                                (col_w - label_w - row_gap * 2.0_f32 - 16.0_f32).max(36.0_f32),
+                            82.0_f32.min(
+                                (col_w - label_w - row_gap * 2.0_f32 - 22.0_f32).max(38.0_f32),
                             )
                         } else {
-                            42.0_f32
+                            38.0_f32
                         };
                         let bar_w = (col_w - label_w - val_w - row_gap * 2.0_f32)
-                            .clamp(16.0_f32, 124.0_f32);
-                        for (axis, val) in drives {
-                            let base_val = base_eval
-                                .and_then(|b| b.outputs.get(&axis))
-                                .map(|o| o.value);
-                            let delta = base_val.map(|b| val - b).unwrap_or(0.0_f64);
+                            .clamp(18.0_f32, 92.0_f32);
+                        for (axis, val, delta_opt) in shifts {
+                            let delta = delta_opt.unwrap_or(0.0_f64);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = row_gap;
                                 ui.allocate_ui_with_layout(
-                                    vec2(label_w, 16.0_f32),
+                                    vec2(label_w, 15.0_f32),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.set_max_width(label_w);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(title(&axis)).size(11.5_f32),
+                                                RichText::new(title(&axis)).size(11.0_f32),
                                             )
                                             .truncate(),
                                         );
                                     },
                                 );
                                 let (br, _) = ui.allocate_exact_size(
-                                    vec2(bar_w, 8.0_f32),
+                                    vec2(bar_w, 7.0_f32),
                                     Sense::hover(),
                                 );
                                 let bp = ui.painter();
-                                bp.rect_filled(br, 4, p.field);
+                                bp.rect_filled(br, 3.5_f32, p.field);
                                 let mid = br.center().x;
                                 let frac = (val as f32).clamp(-1.0_f32, 1.0_f32);
                                 let fill_r = if frac >= 0.0_f32 {
@@ -6012,12 +6395,12 @@ impl App {
                                 };
                                 bp.rect_filled(
                                     fill_r,
-                                    4,
+                                    3.5_f32,
                                     if frac >= 0.0_f32 { ink } else { p.muted },
                                 );
                                 bp.vline(mid, br.y_range(), Stroke::new(1.0_f32, p.border));
                                 ui.allocate_ui_with_layout(
-                                    vec2(val_w, 16.0_f32),
+                                    vec2(val_w, 15.0_f32),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.set_max_width(val_w);
@@ -6028,7 +6411,7 @@ impl App {
                                                 p.ink(theme::ACCENT)
                                             };
                                             let mut job = egui::text::LayoutJob::default();
-                                            let mono = FontId::monospace(10.5_f32);
+                                            let mono = FontId::monospace(10.0_f32);
                                             job.append(
                                                 &format!("{:+.2}", val),
                                                 0.0_f32,
@@ -6045,7 +6428,7 @@ impl App {
                                                 egui::Label::new(
                                                     RichText::new(format!("{:+.2}", val))
                                                         .monospace()
-                                                        .size(10.5_f32)
+                                                        .size(10.0_f32)
                                                         .color(p.muted),
                                                 )
                                                 .truncate(),
@@ -6062,8 +6445,8 @@ impl App {
                     }
                 };
 
-                if wide {
-                    let bars_w = (inner_w - radar_px - col_gap).max(180.0_f32);
+                if side_by_side {
+                    let bars_w = (inner_w - radar_px - col_gap).max(160.0_f32);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = col_gap;
                         draw_radar_widget(ui);
@@ -6075,233 +6458,143 @@ impl App {
                     });
                 } else {
                     draw_radar_widget(ui);
-                    ui.add_space(6.0_f32);
+                    ui.add_space(5.0_f32);
                     draw_drive_bars(ui, inner_w);
                 }
 
-                // Real-data-only contextual VAD Emotional Weather strip
+                // Real-data-only compact VAD Emotional Weather tri-meter (strictly omitted when unrecorded)
                 if let Some(vad_data) = vad {
-                    ui.add_space(7.0_f32);
+                    ui.add_space(5.0_f32);
                     ui_mind_vad_strip(ui, vad_data, p, dark);
                 }
 
-                // v1.0 Character Network Poles, Profile Tensions & Recent Shifts (gracefully optional)
-                let has_poles = !dom_poles.is_empty() || !rest_poles.is_empty();
+                // Compact Poles, Tension & Recent Shift row
+                let state_summary = live_stance.and_then(|ls| ls.state.as_ref());
                 let recent_shifts = state_summary
                     .map(|st| st.recent_shifts.as_slice())
                     .unwrap_or(&[]);
-
-                if has_poles || !tensions.is_empty() || !recent_shifts.is_empty() {
-                    ui.add_space(8.0_f32);
-                    if has_poles {
-                        ui.label(design::caption(&format!("{basis_short} poles"), p.muted));
-                        ui.add_space(3.0_f32);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
-                            for chip in &dom_poles {
-                                ui_pole_pill(ui, chip, p);
-                            }
-                            for chip in &rest_poles {
-                                ui_pole_pill(ui, chip, p);
-                            }
-                        });
-                    }
-                    if !tensions.is_empty() {
-                        ui.add_space(5.0_f32);
-                        let purple_ink = p.ink(PURPLE);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-                            ui.label(design::caption(
-                                &format!("{basis_short} tension"),
+                if !dom_poles.is_empty()
+                    || !rest_poles.is_empty()
+                    || !tensions.is_empty()
+                    || !recent_shifts.is_empty()
+                {
+                    ui.add_space(5.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                        for chip in &dom_poles {
+                            ui_pole_pill(ui, chip, p);
+                        }
+                        for chip in &rest_poles {
+                            ui_pole_pill(ui, chip, p);
+                        }
+                        if let Some(t) = tensions.first() {
+                            let purple_ink = p.ink(PURPLE);
+                            let tip = format!(
+                                "{basis_short} profile tension: {} ({:+.2}) vs {} ({:+.2})",
+                                title(&t.top_axis),
+                                t.top_value,
+                                title(&t.bottom_axis),
+                                t.bottom_value,
+                            );
+                            ui_atomic_pill(
+                                ui,
+                                &format!("Δ{:.2}", t.spread),
                                 purple_ink,
-                            ));
-                            for t in tensions.iter().take(2) {
-                                let label = format!(
-                                    "{} {:+.2} ↔ {} {:+.2} · Δ{:.2}",
-                                    title(&t.top_axis),
-                                    t.top_value,
-                                    title(&t.bottom_axis),
-                                    t.bottom_value,
-                                    t.spread,
-                                );
-                                let tip = format!(
-                                    "Profile spread between {} ({:+.2}) and {} ({:+.2})",
-                                    title(&t.top_axis),
-                                    t.top_value,
-                                    title(&t.bottom_axis),
-                                    t.bottom_value,
-                                );
-                                ui_atomic_pill(
-                                    ui,
-                                    &label,
-                                    purple_ink,
-                                    purple_ink.gamma_multiply(0.09_f32),
-                                    purple_ink.gamma_multiply(0.28_f32),
-                                    10.5_f32,
-                                    Some(&tip),
-                                );
-                            }
-                        });
-                    }
-                    if !recent_shifts.is_empty() {
-                        ui.add_space(5.0_f32);
-                        let shifts_basis_matches = state_summary
-                            .map(|st| st.basis.is_empty() || st.basis == basis_code)
-                            .unwrap_or(true);
-                        let shifts_label = if shifts_basis_matches {
-                            "Recent shift"
-                        } else {
-                            "Last decision shift"
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-                            ui.label(design::caption(shifts_label, p.muted));
-                            for sh in recent_shifts.iter().take(3) {
-                                let col = if sh.delta >= 0.0_f64 {
-                                    p.ink(TEAL)
-                                } else {
-                                    p.ink(theme::ACCENT)
-                                };
-                                let rev = if sh.reversed_from_previous {
-                                    " ↺"
+                                purple_ink.gamma_multiply(0.10_f32),
+                                purple_ink.gamma_multiply(0.30_f32),
+                                10.0_f32,
+                                Some(&tip),
+                            );
+                        }
+                        if let Some(sh) = recent_shifts.first() {
+                            let shift_col = if sh.delta >= 0.0_f64 {
+                                p.ink(TEAL)
+                            } else {
+                                p.ink(theme::ACCENT)
+                            };
+                            let rev = if sh.reversed_from_previous { " ↺" } else { "" };
+                            let basis_note = state_summary
+                                .map(|st| st.basis.as_str())
+                                .filter(|b| !b.is_empty())
+                                .unwrap_or(basis_code);
+                            let tip = format!(
+                                "Recent shift ({basis_note}) · {}: {:+.2} → {:+.2} ({:+.2}){}",
+                                title(&sh.axis),
+                                sh.previous,
+                                sh.current,
+                                sh.delta,
+                                if sh.reversed_from_previous {
+                                    " · sign reversed"
                                 } else {
                                     ""
-                                };
-                                let txt = format!("{} {:+.2}{rev}", title(&sh.axis), sh.delta);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(txt)
-                                            .monospace()
-                                            .size(11.0_f32)
-                                            .color(col),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                )
-                                .on_hover_text(format!(
-                                    "{}: {:+.2} → {:+.2} ({:+.2}){}",
-                                    title(&sh.axis),
-                                    sh.previous,
-                                    sh.current,
-                                    sh.delta,
-                                    if sh.reversed_from_previous {
-                                        " · sign reversed"
-                                    } else {
-                                        ""
-                                    }
-                                ));
-                            }
-                        });
-                    }
+                                }
+                            );
+                            ui_atomic_pill(
+                                ui,
+                                &format!("{} {:+.2}{rev}", short_axis_label(&sh.axis), sh.delta),
+                                shift_col,
+                                shift_col.gamma_multiply(0.10_f32),
+                                shift_col.gamma_multiply(0.30_f32),
+                                10.0_f32,
+                                Some(&tip),
+                            );
+                        }
+                    });
                 }
 
-                // Tinted "Active stance" editorial pull-quote (`15.5px` italic serif)
-                if let Some(stance) = stance_summary.filter(|st| !st.discretionary_effect.is_empty())
+                // Active Stance Editorial Voice Quote (or recorded intention fallback)
+                if let Some(stance) =
+                    stance_summary.filter(|st| !st.discretionary_effect.is_empty())
                 {
-                    ui.add_space(7.0_f32);
-                    let stance_work_title = live_stance
+                    ui.add_space(6.0_f32);
+                    let quote_txt = home::short_text(&stance.discretionary_effect, 140);
+                    let stance_work_tip = live_stance
                         .map(|ls| ls.work.as_str())
                         .filter(|w| !w.is_empty())
                         .and_then(|w| self.home_index.activity(w))
-                        .map(|a| a.title.as_str())
-                        .unwrap_or("");
+                        .map(|a| format!("{}\n\nActivity: {}", stance.discretionary_effect, a.title))
+                        .unwrap_or_else(|| stance.discretionary_effect.clone());
                     let frame_resp = egui::Frame::new()
                         .fill(p.field.lerp_to_gamma(ink, 0.08_f32))
-                        .stroke(Stroke::new(1.0_f32, p.border.lerp_to_gamma(ink, 0.40_f32)))
-                        .corner_radius(7)
+                        .stroke(Stroke::new(0.9_f32, p.border.lerp_to_gamma(ink, 0.38_f32)))
+                        .corner_radius(6)
                         .inner_margin(egui::Margin {
-                            left: 13,
-                            right: 10,
-                            top: 8,
-                            bottom: 8,
+                            left: 11,
+                            right: 8,
+                            top: 6,
+                            bottom: 6,
                         })
                         .show(ui, |ui| {
                             let box_w = ui.available_width();
                             ui.set_width(box_w);
                             ui.set_max_width(box_w);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(design::caption("Active stance", ink));
-                                if scope.is_none() && !stance_work_title.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "· {}",
-                                            home::short_text(stance_work_title, 34)
-                                        ))
-                                        .small()
-                                        .color(p.muted),
-                                    );
-                                }
-                            });
-                            ui.add_space(3.0_f32);
                             ui.add(
                                 egui::Label::new(
-                                    design::display(
-                                        format!("“{}”", stance.discretionary_effect),
-                                        15.5_f32,
-                                    )
-                                    .italics()
-                                    .color(p.text),
+                                    design::display(format!("“{quote_txt}”"), 13.5_f32)
+                                        .italics()
+                                        .color(p.text),
                                 )
                                 .wrap(),
-                            );
-                            if !stance.leading_drives.is_empty()
-                                || !stance.restrained_axes.is_empty()
-                            {
-                                ui.add_space(4.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8.0_f32, 2.0_f32);
-                                    if !stance.leading_drives.is_empty() {
-                                        let leads = stance
-                                            .leading_drives
-                                            .iter()
-                                            .take(3)
-                                            .map(|a| title(&axis_lookup_key(a)))
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        ui.label(
-                                            RichText::new(format!("↑ {leads}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(p.ink(TEAL)),
-                                        );
-                                    }
-                                    if !stance.restrained_axes.is_empty() {
-                                        let rests = stance
-                                            .restrained_axes
-                                            .iter()
-                                            .take(3)
-                                            .map(|a| title(&axis_lookup_key(a)))
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        ui.label(
-                                            RichText::new(format!("↓ {rests}"))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(p.ink(theme::ACCENT)),
-                                        );
-                                    }
-                                });
-                            }
+                            )
+                            .on_hover_text(stance_work_tip);
                         })
                         .response;
                     let sr = frame_resp.rect;
-                    design::specimen_card_chrome(ui.painter(), sr, 7.0_f32, None, p, dark);
                     ui.painter().rect_filled(
                         Rect::from_min_max(
-                            pos2(sr.left() + 4.0_f32, sr.top() + 7.0_f32),
-                            pos2(sr.left() + 6.5_f32, sr.bottom() - 7.0_f32),
+                            pos2(sr.left() + 3.0_f32, sr.top() + 5.0_f32),
+                            pos2(sr.left() + 5.5_f32, sr.bottom() - 5.0_f32),
                         ),
                         2,
                         ink,
                     );
-                }
-
-                if let Some((state, field_label, note, work_title)) = intention {
+                } else if let Some((state, field_label, note, _work_title)) = intention {
                     ui.add_space(6.0_f32);
                     egui::Frame::new()
                         .fill(p.field)
-                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .stroke(Stroke::new(0.9_f32, p.border))
                         .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(9, 7))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             let ibox_w = ui.available_width();
                             ui.set_width(ibox_w);
@@ -6310,24 +6603,14 @@ impl App {
                                 ui.label(design::caption(field_label, p.muted));
                                 ui.label(
                                     RichText::new(format!("· {state}"))
-                                        .small()
+                                        .size(11.0_f32)
                                         .color(p.ink(TEAL)),
                                 );
-                                if scope.is_none() && !work_title.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "· {}",
-                                            home::short_text(work_title, 34)
-                                        ))
-                                        .small()
-                                        .color(p.muted),
-                                    );
-                                }
                             });
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(home::short_text(note, 220))
-                                        .size(12.5_f32)
+                                    RichText::new(home::short_text(note, 130))
+                                        .size(11.5_f32)
                                         .color(p.text),
                                 )
                                 .wrap(),
@@ -6336,19 +6619,33 @@ impl App {
                         });
                 }
 
-                ui.add_space(8.0_f32);
-                ui.separator();
-                ui.add_space(6.0_f32);
+                ui.add_space(7.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add(theme::primary("Character Lab →")).clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if ui
+                        .add(
+                            theme::primary("Mind Lab →").min_size(vec2(0.0_f32, 24.0_f32)),
+                        )
+                        .clicked()
+                    {
                         *action = Some(EcoAction::OpenCharacter(pid.to_owned()));
                     }
-                    if ui.button("Full profile →").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Profile").size(12.0_f32))
+                                .min_size(vec2(0.0_f32, 24.0_f32)),
+                        )
+                        .clicked()
+                    {
                         *action = Some(EcoAction::OpenProfile(pid.to_owned()));
                     }
                     let can_message = self.ecosystem_message_target_work().is_some();
                     if ui
-                        .add_enabled(can_message, egui::Button::new("Message…"))
+                        .add_enabled(
+                            can_message,
+                            egui::Button::new(RichText::new("Message…").size(12.0_f32))
+                                .min_size(vec2(0.0_f32, 24.0_f32)),
+                        )
                         .on_disabled_hover_text(
                             "Create an activity first to message this persona",
                         )
@@ -6359,10 +6656,22 @@ impl App {
                 });
             })
             .response;
-        design::specimen_card_chrome(ui.painter(), inspector_resp.rect, 10.0_f32, Some(hue), p, dark);
+        design::specimen_card_chrome(
+            ui.painter(),
+            inspector_resp.rect,
+            10.0_f32,
+            Some(hue),
+            p,
+            dark,
+        );
     }
 
-    fn ecosystem_deliverables_and_pulse(&self, ui: &mut Ui, action: &mut Option<EcoAction>) {
+    fn ecosystem_focal_stack(
+        &mut self,
+        ui: &mut Ui,
+        panel_h: f32,
+        action: &mut Option<EcoAction>,
+    ) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let deck_shadow = if dark {
@@ -6375,244 +6684,574 @@ impl App {
                 color: Color32::from_black_alpha(10),
             }
         };
-        let scope = self.home.ecosystem.activity_filter.as_deref();
+        let scope = self.home.ecosystem.activity_filter.clone();
+        let scope_ref = scope.as_deref();
+
+        // Gather real data for all three focal tabs
+        let paused_items: Vec<(String, String, String)> = self
+            .records("controls")
+            .iter()
+            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+            .map(|c| {
+                let ctrl_scope = s(c, "scope").to_owned();
+                let label = ctrl_scope
+                    .strip_prefix("persona:")
+                    .map(|id| self.label(id).to_owned())
+                    .unwrap_or_else(|| ctrl_scope.clone());
+                let reason = s(c, "reason").to_owned();
+                (ctrl_scope, label, reason)
+            })
+            .collect();
+
+        let all_requests = self.records("human_requests");
+        let open_request_indices: Vec<usize> = self
+            .home_index
+            .requests
+            .iter()
+            .copied()
+            .filter(|&i| {
+                all_requests
+                    .get(i)
+                    .is_some_and(|r| scope_ref.is_none_or(|w| s(&r["body"], "work") == w))
+            })
+            .collect();
+
+        let waiting_items: Vec<(String, String, String)> = self
+            .records("personas")
+            .iter()
+            .filter_map(|pr| {
+                let pid = s(&pr["body"], "id");
+                if let PersonaLiveness::Waiting(work_id) =
+                    self.ecosystem_persona_liveness(pid, scope_ref)
+                {
+                    let wtitle = self
+                        .home_index
+                        .activity(&work_id)
+                        .map(|a| a.title.clone())
+                        .unwrap_or_else(|| work_id.clone());
+                    Some((work_id, pid.to_owned(), wtitle))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
         let all_deliveries = self.records("deliveries");
-        let scoped_deliveries: Vec<&Value> = self
+        let scoped_delivery_indices: Vec<usize> = self
             .home_index
             .deliveries
             .iter()
-            .filter_map(|&i| all_deliveries.get(i))
-            .filter(|d| scope.is_none_or(|w| s(&d["body"], "work") == w))
+            .copied()
+            .filter(|&i| {
+                all_deliveries
+                    .get(i)
+                    .is_some_and(|d| scope_ref.is_none_or(|w| s(&d["body"], "work") == w))
+            })
             .collect();
-        let total_scoped_deliveries = scoped_deliveries.len();
-        let deliveries: Vec<&Value> = scoped_deliveries.into_iter().take(3).collect();
-        let more_deliveries = total_scoped_deliveries.saturating_sub(deliveries.len());
+        let unreviewed_count = scoped_delivery_indices
+            .iter()
+            .filter(|&&i| {
+                all_deliveries
+                    .get(i)
+                    .is_some_and(|d| self.ecosystem_delivery_unreviewed(&inbox::handle(d)))
+            })
+            .count();
 
-        // A) Latest Deliverables Showcase
-        let deliv_panel_resp = egui::Frame::new()
+        let urgent_count = paused_items.len() + open_request_indices.len();
+        let needs_badge_count = urgent_count + waiting_items.len();
+
+        let default_tab = if urgent_count > 0 {
+            FocalTab::NeedsHuman
+        } else if !scoped_delivery_indices.is_empty() {
+            FocalTab::Created
+        } else {
+            FocalTab::LiveStream
+        };
+        let active_tab = self.home.ecosystem.focal_tab.unwrap_or(default_tab);
+        let mut next_tab = self.home.ecosystem.focal_tab;
+
+        let panel_resp = egui::Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .shadow(deck_shadow)
             .corner_radius(10)
-            .inner_margin(14)
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                // Segmented Focal Tabs header
                 ui.horizontal(|ui| {
-                    eyebrow(ui, "LATEST DELIVERABLES");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(4.0_f32);
-                        if ui.link("All deliveries →").clicked() {
-                            *action = Some(EcoAction::OpenDeliveries);
-                        }
-                    });
+                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                    let needs_lbl = if needs_badge_count > 0 {
+                        format!("Needs human · {needs_badge_count}")
+                    } else {
+                        "Needs human".to_owned()
+                    };
+                    if focal_tab_chip(
+                        ui,
+                        &needs_lbl,
+                        active_tab == FocalTab::NeedsHuman,
+                        if urgent_count > 0 {
+                            PULSE_CORAL
+                        } else if !waiting_items.is_empty() {
+                            p.amber
+                        } else {
+                            p.muted
+                        },
+                        p,
+                    ) {
+                        next_tab = Some(FocalTab::NeedsHuman);
+                    }
+                    let created_lbl = format!("Created · {}", scoped_delivery_indices.len());
+                    if focal_tab_chip(
+                        ui,
+                        &created_lbl,
+                        active_tab == FocalTab::Created,
+                        TEAL,
+                        p,
+                    ) {
+                        next_tab = Some(FocalTab::Created);
+                    }
+                    if focal_tab_chip(
+                        ui,
+                        "Live stream",
+                        active_tab == FocalTab::LiveStream,
+                        PURPLE,
+                        p,
+                    ) {
+                        next_tab = Some(FocalTab::LiveStream);
+                    }
                 });
+
                 ui.add_space(6.0_f32);
-                if deliveries.is_empty() {
-                    ui.weak("No formal delivery packages issued yet. Deliverables will appear here as personas publish verified work.");
-                } else {
-                    let asset_paths: BTreeMap<&str, &str> = self
-                        .snapshot
-                        .assets
-                        .iter()
-                        .map(|a| (s(a, "reference"), s(&a["body"], "path")))
-                        .collect();
-                    for deliv in &deliveries {
-                        let b = &deliv["body"];
-                        let href = inbox::handle(deliv);
-                        let owner = s(b, "owner");
-                        let work = s(b, "work");
-                        let hue = p.ink(persona_color(owner));
-                        let check_summary = self.ecosystem_delivery_checks(&href);
-                        let files = b["artifacts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-
-                        let mut counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
-                        for f in files.iter().filter_map(Value::as_str) {
-                            let path = asset_paths.get(f).copied().unwrap_or(f);
-                            let (tag, col) = format_pill(path);
-                            counts.entry(tag).or_insert((0, col)).0 += 1;
-                        }
-
-                        egui::Frame::new()
-                            .fill(p.field)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(7)
-                            .inner_margin(10)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .link(RichText::new(home::short_text(s(b, "title"), 68)).strong())
-                                        .on_hover_text(&href)
-                                        .clicked()
-                                    {
-                                        *action = Some(EcoAction::OpenDelivery(href.clone(), work.to_owned()));
-                                    }
-                                    if let Some(cs) = &check_summary {
-                                        let (badge_txt, badge_tint) = if cs.all_passed() {
-                                            (
-                                                if cs.total == 1 {
-                                                    "✓ Check passed".to_owned()
-                                                } else {
-                                                    format!("✓ {} checks passed", cs.total)
-                                                },
-                                                theme::GREEN,
-                                            )
-                                        } else if cs.passed > 0 && cs.failed > 0 {
-                                            (
-                                                format!("! {}/{} passed", cs.passed, cs.total),
-                                                theme::ACCENT,
-                                            )
-                                        } else if cs.failed > 0 {
-                                            let txt = if cs.total == 1 {
-                                                match &cs.latest_status {
-                                                    Some(st) => format!("! Check · {st}"),
-                                                    None => "! Check issue".to_owned(),
-                                                }
-                                            } else {
-                                                format!(
-                                                    "! {}",
-                                                    counted(
-                                                        cs.failed as u64,
-                                                        "check issue",
-                                                        "check issues",
-                                                    )
-                                                )
-                                            };
-                                            (txt, theme::ACCENT)
-                                        } else {
-                                            (
-                                                counted(cs.total as u64, "check", "checks"),
-                                                TEAL,
-                                            )
-                                        };
-                                        let ink = p.ink(badge_tint);
-                                        let tip = cs.hover_line();
-                                        ui_atomic_pill(
-                                            ui,
-                                            &badge_txt,
-                                            ink,
-                                            ink.gamma_multiply(0.11_f32),
-                                            ink.gamma_multiply(0.32_f32),
-                                            10.5_f32,
-                                            Some(&tip),
-                                        );
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
+                let scroll_h = (panel_h - 52.0_f32).max(120.0_f32);
+                egui::ScrollArea::vertical()
+                    .id_salt(("eco-focal-stack", active_tab as u8))
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match active_tab {
+                            FocalTab::NeedsHuman => {
+                                if paused_items.is_empty()
+                                    && open_request_indices.is_empty()
+                                    && waiting_items.is_empty()
+                                    && unreviewed_count == 0
+                                {
+                                    ui.add_space(6.0_f32);
                                     ui.label(
-                                        RichText::new(self.label(owner))
+                                        RichText::new("✓ All clear — no paused personas, open human requests, or unreviewed deliveries.")
                                             .size(12.0_f32)
-                                            .color(hue),
+                                            .color(p.ink(theme::GREEN)),
                                     );
-                                    ui.weak("·");
-                                    for (tag, (n, col)) in &counts {
-                                        theme::badge(ui, &format!("{n} {tag}"), *col);
+                                } else {
+                                    // 1) Paused controls (highest urgency)
+                                    for (ctrl_scope, label, reason) in &paused_items {
+                                        let coral = p.ink(PULSE_CORAL);
+                                        egui::Frame::new()
+                                            .fill(p.field.lerp_to_gamma(coral, 0.08_f32))
+                                            .stroke(Stroke::new(0.9_f32, coral.gamma_multiply(0.45_f32)))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    if let Some(pid) = ctrl_scope.strip_prefix("persona:") {
+                                                        let (sr, _) = ui.allocate_exact_size(
+                                                            vec2(20.0_f32, 20.0_f32),
+                                                            Sense::hover(),
+                                                        );
+                                                        self.paint_persona_sigil(ui, sr, pid, scope_ref);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("Paused · {label}"))
+                                                            .size(12.0_f32)
+                                                            .strong()
+                                                            .color(coral),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !self.busy,
+                                                                    egui::Button::new(
+                                                                        RichText::new("Enable")
+                                                                            .size(11.0_f32)
+                                                                            .strong(),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *action = Some(EcoAction::EnableControl(
+                                                                    ctrl_scope.clone(),
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                if !reason.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(home::short_text(reason, 96))
+                                                            .size(11.0_f32)
+                                                            .color(p.muted),
+                                                    )
+                                                    .on_hover_text(reason);
+                                                }
+                                            });
+                                        ui.add_space(5.0_f32);
                                     }
-                                });
-                            });
+
+                                    // 2) Open human requests
+                                    for &idx in open_request_indices.iter().take(4) {
+                                        let Some(req) = all_requests.get(idx) else {
+                                            continue;
+                                        };
+                                        let rb = &req["body"];
+                                        let req_id = s(&req["reference"], "id");
+                                        let requester = s(rb, "requester");
+                                        let rtitle = s(rb, "title");
+                                        let state_str = if rb["state"] == "in_progress" {
+                                            "In progress"
+                                        } else {
+                                            "Open request"
+                                        };
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.9_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (sr, _) = ui.allocate_exact_size(
+                                                        vec2(20.0_f32, 20.0_f32),
+                                                        Sense::hover(),
+                                                    );
+                                                    self.paint_persona_sigil(ui, sr, requester, scope_ref);
+                                                    theme::badge(ui, state_str, theme::ACCENT);
+                                                    ui.label(
+                                                        RichText::new(self.label(requester))
+                                                            .size(11.5_f32)
+                                                            .color(p.ink(persona_color(requester))),
+                                                    );
+                                                });
+                                                if ui
+                                                    .link(
+                                                        RichText::new(home::short_text(rtitle, 64))
+                                                            .size(12.0_f32)
+                                                            .strong(),
+                                                    )
+                                                    .on_hover_text(rtitle)
+                                                    .clicked()
+                                                {
+                                                    *action = Some(EcoAction::OpenRequest(req_id.to_owned()));
+                                                }
+                                            });
+                                        ui.add_space(5.0_f32);
+                                    }
+
+                                    // 3) Waiting personas on open activities
+                                    for (work_id, wpid, wtitle) in waiting_items.iter().take(4) {
+                                        let amber = p.ink(p.amber);
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.9_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(8, 5))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (sr, _) = ui.allocate_exact_size(
+                                                        vec2(20.0_f32, 20.0_f32),
+                                                        Sense::hover(),
+                                                    );
+                                                    self.paint_persona_sigil(ui, sr, wpid, Some(work_id));
+                                                    ui.label(
+                                                        RichText::new(self.label(wpid))
+                                                            .size(12.0_f32)
+                                                            .strong()
+                                                            .color(p.ink(persona_color(wpid))),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new("○ Chose to wait")
+                                                            .size(11.0_f32)
+                                                            .color(amber),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !self.busy && self.dialog.is_none(),
+                                                                    egui::Button::new(
+                                                                        RichText::new("Wake…").size(11.0_f32),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                *action = Some(EcoAction::WakePersona(
+                                                                    work_id.clone(),
+                                                                    wpid.clone(),
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                ui.label(
+                                                    RichText::new(home::short_text(wtitle, 54))
+                                                        .size(11.0_f32)
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                        ui.add_space(5.0_f32);
+                                    }
+
+                                    // 4) Unreviewed deliveries summary link
+                                    if unreviewed_count > 0 {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .link(
+                                                    RichText::new(format!(
+                                                        "{} awaiting review → Needs you",
+                                                        counted(
+                                                            unreviewed_count as u64,
+                                                            "delivery",
+                                                            "deliveries"
+                                                        )
+                                                    ))
+                                                    .size(11.5_f32)
+                                                    .color(p.ink(theme::ACCENT)),
+                                                )
+                                                .clicked()
+                                            {
+                                                *action = Some(EcoAction::OpenInbox);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            FocalTab::Created => {
+                                if scoped_delivery_indices.is_empty() {
+                                    ui.add_space(6.0_f32);
+                                    ui.weak("No formal delivery folios issued yet. Verified work will appear here.");
+                                } else {
+                                    let asset_paths: BTreeMap<&str, &str> = self
+                                        .snapshot
+                                        .assets
+                                        .iter()
+                                        .map(|a| (s(a, "reference"), s(&a["body"], "path")))
+                                        .collect();
+                                    for &idx in scoped_delivery_indices.iter().take(6) {
+                                        let Some(deliv) = all_deliveries.get(idx) else {
+                                            continue;
+                                        };
+                                        let b = &deliv["body"];
+                                        let href = inbox::handle(deliv);
+                                        let owner = s(b, "owner");
+                                        let work = s(b, "work");
+                                        let owner_ink = p.ink(persona_color(owner));
+                                        let check_summary = self.ecosystem_delivery_checks(&href);
+                                        let files =
+                                            b["artifacts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                                        let mut counts: BTreeMap<&'static str, (usize, Color32)> =
+                                            BTreeMap::new();
+                                        for f in files.iter().filter_map(Value::as_str) {
+                                            let path = asset_paths.get(f).copied().unwrap_or(f);
+                                            let (tag, col) = format_pill(path);
+                                            counts.entry(tag).or_insert((0, col)).0 += 1;
+                                        }
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.9_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                if ui
+                                                    .link(
+                                                        RichText::new(home::short_text(
+                                                            s(b, "title"),
+                                                            58,
+                                                        ))
+                                                        .size(12.0_f32)
+                                                        .strong(),
+                                                    )
+                                                    .on_hover_text(&href)
+                                                    .clicked()
+                                                {
+                                                    *action = Some(EcoAction::OpenDelivery(
+                                                        href.clone(),
+                                                        work.to_owned(),
+                                                    ));
+                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        vec2(5.0_f32, 3.0_f32);
+                                                    let (sr, _) = ui.allocate_exact_size(
+                                                        vec2(18.0_f32, 18.0_f32),
+                                                        Sense::hover(),
+                                                    );
+                                                    self.paint_persona_sigil(ui, sr, owner, Some(work));
+                                                    ui.label(
+                                                        RichText::new(self.label(owner))
+                                                            .size(11.0_f32)
+                                                            .color(owner_ink),
+                                                    );
+                                                    if let Some(cs) = &check_summary {
+                                                        let (badge_txt, badge_tint) =
+                                                            if cs.all_passed() {
+                                                                (
+                                                                    if cs.total == 1 {
+                                                                        "✓ Verified".to_owned()
+                                                                    } else {
+                                                                        format!("✓ {} passed", cs.total)
+                                                                    },
+                                                                    theme::GREEN,
+                                                                )
+                                                            } else if cs.passed > 0 && cs.failed > 0 {
+                                                                (
+                                                                    format!(
+                                                                        "! {}/{} passed",
+                                                                        cs.passed, cs.total
+                                                                    ),
+                                                                    theme::ACCENT,
+                                                                )
+                                                            } else if cs.failed > 0 {
+                                                                let lbl = if cs.total == 1 {
+                                                                    match &cs.latest_status {
+                                                                        Some(st) => format!("! {st}"),
+                                                                        None => "! Check issue".to_owned(),
+                                                                    }
+                                                                } else {
+                                                                    format!(
+                                                                        "! {}",
+                                                                        counted(
+                                                                            cs.failed as u64,
+                                                                            "issue",
+                                                                            "issues"
+                                                                        )
+                                                                    )
+                                                                };
+                                                                (lbl, theme::ACCENT)
+                                                            } else {
+                                                                (
+                                                                    counted(
+                                                                        cs.total as u64,
+                                                                        "check",
+                                                                        "checks",
+                                                                    ),
+                                                                    TEAL,
+                                                                )
+                                                            };
+                                                        let bink = p.ink(badge_tint);
+                                                        let tip = cs.hover_line();
+                                                        ui_atomic_pill(
+                                                            ui,
+                                                            &badge_txt,
+                                                            bink,
+                                                            bink.gamma_multiply(0.11_f32),
+                                                            bink.gamma_multiply(0.32_f32),
+                                                            10.0_f32,
+                                                            Some(&tip),
+                                                        );
+                                                    }
+                                                    for (tag, (n, col)) in counts.iter().take(3) {
+                                                        theme::badge(ui, &format!("{n} {tag}"), *col);
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(5.0_f32);
+                                    }
+                                    if scoped_delivery_indices.len() > 6 {
+                                        if ui
+                                            .link(
+                                                RichText::new(format!(
+                                                    "+{} more in Deliveries →",
+                                                    scoped_delivery_indices.len() - 6
+                                                ))
+                                                .size(11.5_f32)
+                                                .color(p.ink(theme::ACCENT)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *action = Some(EcoAction::OpenDeliveries);
+                                        }
+                                    }
+                                }
+                            }
+                            FocalTab::LiveStream => {
+                                let highlights: Vec<&Value> = self
+                                    .events
+                                    .iter()
+                                    .rev()
+                                    .filter(|e| scope_ref.is_none_or(|w| s(e, "work") == w))
+                                    .filter(|e| is_pulse_highlight(e, scope_ref.is_some()))
+                                    .take(12)
+                                    .collect();
+                                if highlights.is_empty() {
+                                    ui.add_space(6.0_f32);
+                                    ui.weak("Ecosystem events will stream here as personas collaborate and build.");
+                                } else {
+                                    for ev in highlights {
+                                        let actor = s(ev, "actor");
+                                        let work = s(ev, "work");
+                                        let seq = ev["event"].as_i64().unwrap_or(0);
+                                        let entry = self.classify_pulse_event(ev);
+                                        let (actor_label, actor_color) =
+                                            self.pulse_actor_display(ev, actor, p);
+                                        let short_actor = home::short_text(&actor_label, 14);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                            ui.label(
+                                                RichText::new(
+                                                    time_label(ev["created"].as_i64().unwrap_or(0))
+                                                        .trim_end_matches(" UTC"),
+                                                )
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted),
+                                            );
+                                            theme::badge(ui, entry.tag, p.ink(entry.tint));
+                                            ui.label(
+                                                RichText::new(short_actor)
+                                                    .size(11.5_f32)
+                                                    .strong()
+                                                    .color(actor_color),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(entry.detail)
+                                                            .size(11.5_f32)
+                                                            .color(p.muted),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(entry.hover)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                *action =
+                                                    Some(EcoAction::OpenEvent(work.to_owned(), seq));
+                                            }
+                                        });
+                                        ui.add_space(2.0_f32);
+                                    }
+                                }
+                            }
+                        }
                         ui.add_space(6.0_f32);
-                    }
-                    if more_deliveries > 0 {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .link(
-                                    RichText::new(format!(
-                                        "+{more_deliveries} more in Deliveries →"
-                                    ))
-                                    .small()
-                                    .color(p.ink(theme::ACCENT)),
-                                )
-                                .on_hover_text(format!(
-                                    "Showing {} of {} in scope · Click to view all in Deliveries",
-                                    deliveries.len(),
-                                    counted(
-                                        total_scoped_deliveries as u64,
-                                        "delivery",
-                                        "deliveries",
-                                    ),
-                                ))
-                                .clicked()
-                            {
-                                *action = Some(EcoAction::OpenDeliveries);
-                            }
-                        });
-                    }
-                }
+                    });
             })
             .response;
-        design::specimen_card_chrome(ui.painter(), deliv_panel_resp.rect, 10.0_f32, None, p, dark);
-
-        ui.add_space(10.0_f32);
-
-        // B) Live Ecosystem Activity Pulse
-        let pulse_panel_resp = egui::Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0_f32, p.border))
-            .shadow(deck_shadow)
-            .corner_radius(10)
-            .inner_margin(14)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                eyebrow(ui, "RECENT ECOSYSTEM PULSE");
-                ui.add_space(6.0_f32);
-                let highlights: Vec<&Value> = self
-                    .events
-                    .iter()
-                    .rev()
-                    .filter(|e| scope.is_none_or(|w| s(e, "work") == w))
-                    .filter(|e| is_pulse_highlight(e, scope.is_some()))
-                    .take(8)
-                    .collect();
-
-                if highlights.is_empty() {
-                    ui.weak("Ecosystem events will stream here as personas collaborate and build.");
-                } else {
-                    for ev in highlights {
-                        let actor = s(ev, "actor");
-                        let work = s(ev, "work");
-                        let seq = ev["event"].as_i64().unwrap_or(0);
-                        let entry = self.classify_pulse_event(ev);
-                        let (actor_label, actor_color) = self.pulse_actor_display(ev, actor, p);
-                        let short_actor = home::short_text(&actor_label, 20);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(time_label(ev["created"].as_i64().unwrap_or(0)))
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .weak(),
-                            );
-                            theme::badge(ui, entry.tag, p.ink(entry.tint));
-                            let actor_resp = ui.label(
-                                RichText::new(short_actor)
-                                    .size(12.0_f32)
-                                    .strong()
-                                    .color(actor_color),
-                            );
-                            if actor_label.chars().count() > 20 {
-                                actor_resp.on_hover_text(&actor_label);
-                            }
-                            if ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(entry.detail)
-                                            .size(12.0_f32)
-                                            .color(p.muted),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_text(entry.hover)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                *action = Some(EcoAction::OpenEvent(work.to_owned(), seq));
-                            }
-                        });
-                    }
-                }
-            })
-            .response;
-        design::specimen_card_chrome(ui.painter(), pulse_panel_resp.rect, 10.0_f32, None, p, dark);
+        design::specimen_card_chrome(ui.painter(), panel_resp.rect, 10.0_f32, None, p, dark);
+        self.home.ecosystem.focal_tab = next_tab;
     }
 
     fn pulse_actor_display(

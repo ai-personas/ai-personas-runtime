@@ -398,15 +398,29 @@ impl App {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if let Some(owner) = b["owner"].as_str() {
-                            if ui
+                            let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                egui::Vec2::splat(18.0_f32),
+                                egui::Sense::click(),
+                            );
+                            self.paint_persona_sigil(
+                                ui,
+                                sig_rect,
+                                owner,
+                                Some(self.work.as_str()),
+                            );
+                            let sig_clicked = sig_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Open {}", self.label(owner)))
+                                .clicked();
+                            let name_clicked = ui
                                 .link(
                                     RichText::new(self.label(owner))
                                         .strong()
                                         .color(p.ink(persona_color(owner))),
                                 )
                                 .on_hover_text(format!("Open {}", self.label(owner)))
-                                .clicked()
-                            {
+                                .clicked();
+                            if sig_clicked || name_clicked {
                                 open_person = Some(owner.to_owned());
                             }
                         } else {
@@ -427,15 +441,29 @@ impl App {
                         let b=&r["body"];
                         let requester = s(b, "requester");
                         ui.horizontal_wrapped(|ui| {
-                            if ui
+                            let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                egui::Vec2::splat(18.0_f32),
+                                egui::Sense::click(),
+                            );
+                            self.paint_persona_sigil(
+                                ui,
+                                sig_rect,
+                                requester,
+                                Some(self.work.as_str()),
+                            );
+                            let sig_clicked = sig_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Open {}", self.label(requester)))
+                                .clicked();
+                            let name_clicked = ui
                                 .link(
                                     RichText::new(self.label(requester))
                                         .strong()
                                         .color(p.ink(persona_color(requester))),
                                 )
                                 .on_hover_text(format!("Open {}", self.label(requester)))
-                                .clicked()
-                            {
+                                .clicked();
+                            if sig_clicked || name_clicked {
                                 open_person = Some(requester.to_owned());
                             }
                             if ui.link(s(b,"title")).on_hover_text(s(b,"action")).clicked() { request=Some(s(&r["reference"],"id").to_owned()); }
@@ -507,7 +535,18 @@ impl App {
                             ui.set_width(w);
                             ui.set_max_width(w);
                             ui.horizontal_wrapped(|ui| {
-                                if avatar(ui, name, hue, 26.0_f32)
+                                let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(32.0_f32),
+                                    egui::Sense::click(),
+                                );
+                                self.paint_persona_sigil(
+                                    ui,
+                                    sig_rect,
+                                    person,
+                                    Some(self.work.as_str()),
+                                );
+                                if sig_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(format!("Open {name}"))
                                     .clicked()
                                 {

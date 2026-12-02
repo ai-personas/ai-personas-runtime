@@ -135,12 +135,17 @@ impl VisualHistory {
             if let Some(answer) = answer { self.result = Some(answer); self.pending = None; }
         }
         section(ui, "Visual history", label);
-        ui.label(format!("Images supplied to {label}’s accepted decisions, in their original input order. Open a decision to read the judgment separately."));
-        let field = ui.add(egui::TextEdit::singleline(&mut self.term).desired_width(f32::INFINITY)
-            .hint_text("Filename, page, tool or exact reference…"));
-        let mut submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.small(format!("Images supplied to {label}’s accepted decisions, in their original input order. Open a decision to read the judgment separately."));
+        let mut submit = false;
         ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut self.regex, "Regular expression").changed() || field.changed() {
+            let input_w = (ui.available_width() - 210.0_f32).clamp(160.0_f32, 620.0_f32);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.term)
+                    .desired_width(input_w)
+                    .hint_text("Filename, page, tool or exact reference…"),
+            );
+            submit |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.checkbox(&mut self.regex, "Regex").changed() || field.changed() {
                 self.result = None;
                 self.pending = None;
             }

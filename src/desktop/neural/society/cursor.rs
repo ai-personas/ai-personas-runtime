@@ -13,7 +13,7 @@ impl View {
             .fill(p.panel)
             .corner_radius(8)
             .stroke(Stroke::new(1.0_f32, p.border))
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .inner_margin(egui::Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut end = timeline.end(self.held);
@@ -123,10 +123,10 @@ impl View {
                 if total == 0 {
                     return 0;
                 }
-                ui.add_space(6.0_f32);
+                ui.add_space(4.0_f32);
                 end = timeline.end(self.held);
                 let (rect, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 32.0_f32),
+                    egui::vec2(ui.available_width(), 24.0_f32),
                     egui::Sense::click_and_drag(),
                 );
                 response.widget_info(|| {

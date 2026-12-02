@@ -3,22 +3,7 @@ use std::collections::BTreeMap;
 
 impl App {
     pub(super) fn life_history(&mut self, ui: &mut Ui) {
-        ui.heading(format!("{}’s life history", self.label(&self.persona)));
-        ui.horizontal_wrapped(|ui| {
-            for (i, title) in [
-                "All",
-                "Tasks",
-                "Social",
-                "Character",
-                "Feedback",
-                "Participation",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ui.selectable_value(&mut self.life_filter, i, title);
-            }
-        });
+        let p = theme::palette(ui);
         let activities: BTreeMap<_, _> = self
             .records("work")
             .iter()
@@ -125,6 +110,29 @@ impl App {
                     }
             })
             .collect();
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in [
+                "All",
+                "Tasks",
+                "Social",
+                "Character",
+                "Feedback",
+                "Participation",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.selectable_value(&mut self.life_filter, i, label);
+            }
+            ui.add_space(6.0_f32);
+            ui.label(
+                RichText::new(counted(events.len() as u64, "event", "events"))
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
+        });
+        ui.add_space(6.0_f32);
         if events.is_empty() {
             ui.weak("No recorded experiences in this view.");
             return;

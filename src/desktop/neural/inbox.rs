@@ -7,6 +7,83 @@ mod packet;
 
 const ALERT_RED: Color32 = Color32::from_rgb(237, 133, 130);
 
+fn is_display_safe(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(
+                c,
+                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·'
+                    | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
+            )
+    })
+}
+
+pub(super) fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
+    if is_display_safe(text) {
+        design::display(text, size).color(color)
+    } else {
+        RichText::new(text)
+            .size((size * 0.88_f32).max(13.0_f32))
+            .strong()
+            .color(color)
+    }
+}
+
+/// Interactive self-measured pill button for the compact Field Triage Command Bar.
+fn clickable_triage_pill(
+    ui: &mut Ui,
+    text: &str,
+    color: Color32,
+    selected: bool,
+    hover: &str,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let ink = p.ink(color);
+    let max_text_w = (ui.max_rect().width() - 18.0_f32).max(48.0_f32);
+    let mut rt = RichText::new(text).size(12.0_f32);
+    if selected {
+        rt = rt.strong();
+    }
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(8.0_f32, 3.5_f32);
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(48.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let fill = if selected {
+        ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
+    } else if resp.hovered() {
+        ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
+    } else {
+        ink.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 })
+    };
+    let stroke_w = if selected { 1.1_f32 } else { 0.8_f32 };
+    let stroke_col = ink.gamma_multiply(if selected { 0.72_f32 } else { 0.38_f32 });
+    ui.painter()
+        .rect(rect, 6, fill, Stroke::new(stroke_w, stroke_col), egui::StrokeKind::Inside);
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !hover.is_empty() {
+        resp.on_hover_text(hover)
+    } else {
+        resp
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Inbox {
     tab: InboxTab,
@@ -420,6 +497,60 @@ impl App {
         self.receiving_check_summary_badge(href, None, false)
     }
 
+    fn resume_all_paused_controls(&mut self, ctx: &egui::Context, paused_controls: &[Value]) {
+        if self.busy || paused_controls.is_empty() {
+            return;
+        }
+        let scopes: Vec<String> = paused_controls
+            .iter()
+            .filter_map(|c| {
+                let scope = s(c, "scope");
+                (!scope.is_empty()).then(|| scope.to_owned())
+            })
+            .collect();
+        if scopes.is_empty() {
+            return;
+        }
+        if scopes.len() == 1 {
+            let scope = scopes[0].clone();
+            self.command(
+                ctx,
+                Command::Control {
+                    reason: format!("Operator resumed scheduling for {scope} in Needs you"),
+                    scope,
+                    state: "running".into(),
+                },
+            );
+            return;
+        }
+        let operator = self.operator.trim().to_owned();
+        self.busy = true;
+        self.error = None;
+        let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut last = Ok(Value::Null);
+            for scope in scopes {
+                let cmd = Command::Control {
+                    reason: format!("Operator resumed scheduling for {scope} in Needs you"),
+                    scope,
+                    state: "running".into(),
+                };
+                match operator_call(&root, &operator, cmd, None) {
+                    Ok(v) => last = Ok(v),
+                    Err(e) => {
+                        last = Err(e);
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(Update::Done {
+                result: last,
+                start_workspace: false,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn human_inbox(&mut self, ui: &mut Ui) {
         let tab = (ui.available_width() < 870.0_f32)
             .then_some(self.inbox.detail_tab)
@@ -550,33 +681,37 @@ impl App {
                         c["origin"]["kind"] == "runtime" || c["last_failed_call"].is_object()
                     })
                     .count();
-                let total_triage =
-                    active_count + unreviewed_deliveries.len() + paused_controls.len();
+                let urgent_count = active_count + paused_controls.len();
+                let mut resume_all_clicked = false;
+                let command_accent = if runtime_error_count > 0 {
+                    ALERT_RED
+                } else if urgent_count > 0 {
+                    theme::ACCENT
+                } else if !unreviewed_deliveries.is_empty() {
+                    PURPLE
+                } else {
+                    theme::GREEN
+                };
 
-                egui::Frame::new()
+                let bar_resp = egui::Frame::new()
                     .fill(palette.header)
                     .stroke(Stroke::new(1.0_f32, palette.border))
                     .corner_radius(8)
-                    .inner_margin(16)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 12,
+                        top: 9,
+                        bottom: 9,
+                    })
                     .show(ui, |ui| {
                         let inner_w = ui.available_width().max(120.0_f32);
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
-                        eyebrow(ui, "Persona Studio  /  Field desk");
-                        ui.label(design::display("Needs you", 28.0_f32).color(palette.text));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Triage operator requests, pending deliveries awaiting review, and paused personas.",
-                                )
-                                .color(palette.muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(6.0_f32);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                            if total_triage == 0 {
+                            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 5.0_f32);
+                            ui.label(design::display("Needs you", 24.0_f32).color(palette.text));
+                            ui.separator();
+                            if urgent_count == 0 && unreviewed_deliveries.is_empty() {
                                 pill_badge(
                                     ui,
                                     "✓ All clear",
@@ -585,285 +720,192 @@ impl App {
                                 );
                             } else {
                                 if !paused_controls.is_empty() {
-                                    let pause_pill = if paused_persona_count == paused_controls.len()
-                                    {
+                                    let pause_lbl = if paused_persona_count == paused_controls.len() {
                                         counted(
                                             paused_persona_count as u64,
                                             "paused persona",
                                             "paused personas",
                                         )
-                                    } else if paused_persona_count > 0 {
-                                        format!(
-                                            "{} · {}",
-                                            counted(
-                                                paused_persona_count as u64,
-                                                "paused persona",
-                                                "paused personas",
-                                            ),
-                                            counted(
-                                                (paused_controls.len() - paused_persona_count)
-                                                    as u64,
-                                                "hold",
-                                                "holds",
-                                            )
-                                        )
                                     } else {
                                         counted(
                                             paused_controls.len() as u64,
-                                            "scheduling hold",
-                                            "scheduling holds",
+                                            "paused hold",
+                                            "paused holds",
                                         )
                                     };
-                                    pill_badge(
+                                    let pause_tint = if runtime_error_count > 0 {
+                                        ALERT_RED
+                                    } else {
+                                        theme::ACCENT
+                                    };
+                                    if clickable_triage_pill(
                                         ui,
-                                        &pause_pill,
-                                        if runtime_error_count > 0 {
-                                            ALERT_RED
-                                        } else {
-                                            theme::ACCENT
-                                        },
-                                        "Paused personas or scheduling holds awaiting operator action",
-                                    );
+                                        &pause_lbl,
+                                        pause_tint,
+                                        self.inbox.tab == InboxTab::Paused,
+                                        "View paused personas and scheduling holds",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.inbox.tab = InboxTab::Paused;
+                                    }
                                 }
                                 if active_count > 0 {
-                                    pill_badge(
-                                        ui,
-                                        &counted(
-                                            active_count as u64,
-                                            "active request",
-                                            "active requests",
-                                        ),
-                                        theme::ACCENT,
-                                        "Open or in-progress operator requests",
+                                    let req_lbl = counted(
+                                        active_count as u64,
+                                        "operator request",
+                                        "operator requests",
                                     );
+                                    let req_target = if open == 0 && in_progress > 0 {
+                                        InboxTab::InProgress
+                                    } else {
+                                        InboxTab::Open
+                                    };
+                                    if clickable_triage_pill(
+                                        ui,
+                                        &req_lbl,
+                                        theme::ACCENT,
+                                        matches!(
+                                            self.inbox.tab,
+                                            InboxTab::Open | InboxTab::InProgress
+                                        ),
+                                        &format!("{open} open · {in_progress} in progress"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.inbox.tab = req_target;
+                                    }
                                 }
                                 if !unreviewed_deliveries.is_empty() {
-                                    pill_badge(
-                                        ui,
-                                        &counted(
-                                            unreviewed_deliveries.len() as u64,
-                                            "delivery to review",
-                                            "deliveries to review",
-                                        ),
-                                        PURPLE,
-                                        "Issued delivery packages without a recorded operator verdict",
+                                    let deliv_lbl = counted(
+                                        unreviewed_deliveries.len() as u64,
+                                        "unreviewed delivery",
+                                        "unreviewed deliveries",
                                     );
+                                    if clickable_triage_pill(
+                                        ui,
+                                        &deliv_lbl,
+                                        PURPLE,
+                                        self.inbox.tab == InboxTab::Deliveries,
+                                        "Issued deliveries awaiting an operator review verdict",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.inbox.tab = InboxTab::Deliveries;
+                                    }
                                 }
+                            }
+                            if messages_count > 0 {
+                                if clickable_triage_pill(
+                                    ui,
+                                    &format!("{messages_count} inbox"),
+                                    TEAL,
+                                    self.inbox.tab == InboxTab::Messages,
+                                    "Messages addressed to the shared workspace inbox",
+                                )
+                                .clicked()
+                                {
+                                    self.inbox.tab = InboxTab::Messages;
+                                }
+                            }
+                            if !paused_controls.is_empty() {
+                                let resume_all_lbl = if paused_controls.len() == 1 {
+                                    let first_scope = s(&paused_controls[0], "scope");
+                                    if let Some(pid) = first_scope.strip_prefix("persona:") {
+                                        format!("Resume {}", self.label(pid))
+                                    } else {
+                                        "Resume paused".to_owned()
+                                    }
+                                } else {
+                                    format!("Resume all paused ({})", paused_controls.len())
+                                };
+                                if ui
+                                    .add_enabled(!self.busy, theme::primary(&resume_all_lbl))
+                                    .on_hover_text(
+                                        "Set all paused personas and scheduling holds back to running",
+                                    )
+                                    .clicked()
+                                {
+                                    resume_all_clicked = true;
+                                }
+                            }
+                            if total_deliveries > 0
+                                && ui
+                                    .add(
+                                        egui::Button::new("Deliveries →")
+                                            .small()
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                    .on_hover_text("Open the Engineering Folios showcase")
+                                    .clicked()
+                            {
+                                self.layout.editor = Editor::Deliveries;
                             }
                         });
                     });
-                ui.add_space(10.0_f32);
-
-                let paused_eyebrow = if paused_persona_count > 0 || paused_controls.is_empty() {
-                    "PAUSED PERSONAS"
-                } else {
-                    "SCHEDULING HOLDS"
-                };
-                let paused_sub = if paused_controls.is_empty() {
-                    "No paused personas".to_owned()
-                } else if runtime_error_count > 0 {
-                    format!(
-                        "{runtime_error_count} paused after {}",
-                        if runtime_error_count == 1 {
-                            "error"
-                        } else {
-                            "errors"
-                        }
-                    )
-                } else {
-                    "Paused — resume when ready".to_owned()
-                };
-                let paused_tint = if runtime_error_count > 0 {
-                    ALERT_RED
-                } else if !paused_controls.is_empty() {
-                    theme::ACCENT
-                } else {
-                    theme::GREEN
-                };
-
-                let kpi_cards = [
-                    (
-                        if open == 0 && in_progress > 0 {
-                            InboxTab::InProgress
-                        } else {
-                            InboxTab::Open
-                        },
-                        "OPERATOR REQUESTS",
-                        active_count.to_string(),
-                        if active_count > 0 {
-                            format!("{open} open · {in_progress} in progress")
-                        } else {
-                            "All clear".to_owned()
-                        },
-                        if active_count > 0 {
-                            theme::ACCENT
-                        } else {
-                            theme::GREEN
-                        },
-                    ),
-                    (
-                        InboxTab::Deliveries,
-                        "DELIVERIES TO REVIEW",
-                        unreviewed_deliveries.len().to_string(),
-                        if total_deliveries == 0 {
-                            "No deliveries yet".to_owned()
-                        } else if unreviewed_deliveries.is_empty() {
-                            "All reviewed".to_owned()
-                        } else {
-                            "Awaiting operator review".to_owned()
-                        },
-                        if total_deliveries == 0 {
-                            palette.muted
-                        } else if unreviewed_deliveries.is_empty() {
-                            TEAL
-                        } else {
-                            PURPLE
-                        },
-                    ),
-                    (
-                        InboxTab::Paused,
-                        paused_eyebrow,
-                        paused_controls.len().to_string(),
-                        paused_sub,
-                        paused_tint,
-                    ),
-                    (
-                        InboxTab::Messages,
-                        "MESSAGES TO YOU",
-                        messages_count.to_string(),
-                        if messages_count == 0 {
-                            "Inbox quiet".to_owned()
-                        } else {
-                            "Shared workspace inbox".to_owned()
-                        },
-                        if messages_count == 0 {
-                            palette.muted
-                        } else {
-                            TEAL
-                        },
-                    ),
-                ];
-                let kpi_cols = if content_w >= 760.0_f32 {
-                    4
-                } else if content_w >= 400.0_f32 {
-                    2
-                } else {
-                    1
-                };
-                let kpi_gap = 10.0_f32;
-                let avail_kpi = (content_w - 2.0_f32).max(160.0_f32);
-                let tile_w = ((avail_kpi - kpi_gap * (kpi_cols - 1) as f32) / kpi_cols as f32)
-                    .max(120.0_f32)
-                    .floor();
-                let dark = ui.visuals().dark_mode;
-                for (row_idx, row) in kpi_cards.chunks(kpi_cols).enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = kpi_gap;
-                        for (col_idx, (target, eyebrow_txt, big, sub, tint)) in
-                            row.iter().enumerate()
-                        {
-                            let ink = palette.ink(*tint);
-                            let selected = match *target {
-                                InboxTab::Open | InboxTab::InProgress => {
-                                    matches!(self.inbox.tab, InboxTab::Open | InboxTab::InProgress)
-                                }
-                                other => self.inbox.tab == other,
-                            };
-                            let hover_id = ui.id().with(("inbox-kpi-hover", row_idx, col_idx));
-                            let hovered =
-                                ui.ctx().data(|d| d.get_temp::<bool>(hover_id).unwrap_or(false));
-                            let fill = if selected {
-                                palette
-                                    .panel
-                                    .lerp_to_gamma(*tint, if dark { 0.14_f32 } else { 0.10_f32 })
-                            } else if hovered {
-                                palette.hover
-                            } else {
-                                palette.panel
-                            };
-                            let tile_inner = (tile_w - 24.0_f32).max(96.0_f32);
-                            let resp = egui::Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if selected { ink } else { palette.border },
-                                ))
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::symmetric(12, 10))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(tile_inner);
-                                        ui.set_max_width(tile_inner);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(*eyebrow_txt)
-                                                    .monospace()
-                                                    .size(10.5_f32)
-                                                    .color(palette.muted)
-                                                    .extra_letter_spacing(0.9_f32),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.add_space(2.0_f32);
-                                        ui.label(
-                                            RichText::new(big)
-                                                .size(24.0_f32)
-                                                .strong()
-                                                .color(ink),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(sub)
-                                                    .size(12.0_f32)
-                                                    .color(palette.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                })
-                                .response;
-                            let r = resp.rect;
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(r.left() + 8.0_f32, r.top() + 1.5_f32),
-                                    egui::pos2(r.right() - 8.0_f32, r.top() + 1.5_f32),
-                                ],
-                                Stroke::new(if selected { 3.0_f32 } else { 2.0_f32 }, ink),
-                            );
-                            let click = resp
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!("Switch to {}", eyebrow_txt.to_lowercase()));
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(hover_id, click.hovered()));
-                            if click.clicked() {
-                                self.inbox.tab = *target;
-                            }
-                        }
-                    });
-                    ui.add_space(6.0_f32);
+                let bar_rect = bar_resp.response.rect.shrink(1.0_f32);
+                if bar_rect.height() > 14.0_f32 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bar_rect.left() + 1.5_f32, bar_rect.top() + 6.0_f32),
+                            egui::pos2(bar_rect.left() + 4.0_f32, bar_rect.bottom() - 6.0_f32),
+                        ),
+                        1.5_f32,
+                        palette.ink(command_accent),
+                    );
                 }
-                ui.add_space(4.0_f32);
+                if resume_all_clicked {
+                    self.resume_all_paused_controls(ui.ctx(), &paused_controls);
+                }
+                ui.add_space(7.0_f32);
+
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
-                    for (tab, label, count) in [
-                        (InboxTab::Active, "Needs you", total_triage),
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
+                    for (tab, label, count, tip) in [
+                        (
+                            InboxTab::Active,
+                            "Action required",
+                            urgent_count,
+                            "Urgent blockers (paused personas & scheduling holds) plus open/in-progress operator requests — matches left rail Needs you count",
+                        ),
                         (
                             InboxTab::Deliveries,
                             "Deliveries to review",
                             unreviewed_deliveries.len(),
+                            "Issued delivery packages without a recorded operator verdict yet",
                         ),
-                        (InboxTab::Paused, "Paused personas", paused_controls.len()),
-                        (InboxTab::Open, "Open", open),
-                        (InboxTab::InProgress, "In progress", in_progress),
-                        (InboxTab::Closed, "Closed", closed),
-                        (InboxTab::Messages, "Messages", messages_count),
+                        (
+                            InboxTab::Paused,
+                            "Paused",
+                            paused_controls.len(),
+                            "Paused personas and scheduling holds",
+                        ),
+                        (InboxTab::Open, "Open", open, "Unclaimed operator requests"),
+                        (
+                            InboxTab::InProgress,
+                            "In progress",
+                            in_progress,
+                            "Operator requests currently claimed and in progress",
+                        ),
+                        (
+                            InboxTab::Closed,
+                            "Closed",
+                            closed,
+                            "Completed, unable, or withdrawn requests",
+                        ),
+                        (
+                            InboxTab::Messages,
+                            "Workspace inbox",
+                            messages_count,
+                            "Messages personas addressed to the shared workspace inbox",
+                        ),
                     ] {
                         ui.selectable_value(&mut self.inbox.tab, tab, format!("{label}  {count}"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip);
                     }
                 });
-                ui.add_space(12.0_f32);
+                ui.add_space(9.0_f32);
 
                 if self.inbox.tab == InboxTab::Deliveries {
                     ui.horizontal_wrapped(|ui| {
@@ -1180,6 +1222,24 @@ impl App {
                         }
                     }
 
+                    if urgent_count == 0 && !unreviewed_deliveries.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            pill_badge(
+                                ui,
+                                "✓ No urgent blockers",
+                                theme::GREEN,
+                                "No paused personas or open operator requests right now",
+                            );
+                            ui.label(
+                                RichText::new("No paused personas or open operator requests — deliveries awaiting review are listed below.")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(palette.muted),
+                            );
+                        });
+                        ui.add_space(8.0_f32);
+                    }
+
                     if !unreviewed_deliveries.is_empty() {
                         triage_section(
                             ui,
@@ -1290,6 +1350,7 @@ impl App {
                         ui.add_space(8.0_f32);
                     }
                 }
+                ui.add_space(14.0_f32);
             });
     }
 
@@ -1379,10 +1440,10 @@ impl App {
                     if let (Some(pid), Some(ref pname)) = (persona_id, &persona_name) {
                         let hue = persona_color(pid);
                         let (mark, mark_resp) = ui.allocate_exact_size(
-                            egui::Vec2::splat(26.0_f32),
+                            egui::Vec2::splat(30.0_f32),
                             egui::Sense::click(),
                         );
-                        design::persona_mark(ui, mark, pname, hue);
+                        self.paint_persona_sigil(ui, mark, pid, associated_work.as_deref());
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(format!("Open {pname} profile ({pid})"))
@@ -1676,14 +1737,24 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     let (mark, mark_resp) = ui.allocate_exact_size(
-                        egui::Vec2::splat(26.0_f32),
+                        egui::Vec2::splat(30.0_f32),
                         if owner.is_empty() {
                             egui::Sense::hover()
                         } else {
                             egui::Sense::click()
                         },
                     );
-                    design::persona_mark(ui, mark, &owner_label, owner_hue);
+                    if owner.is_empty() {
+                        ui.painter().circle_filled(mark.center(), 15.0_f32, palette.header);
+                        theme::paint_icon(ui.painter(), mark.shrink(6.0_f32), Icon::People, palette.muted);
+                    } else {
+                        self.paint_persona_sigil(
+                            ui,
+                            mark,
+                            owner,
+                            (!work.is_empty()).then_some(work),
+                        );
+                    }
                     if !owner.is_empty() {
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2014,14 +2085,24 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     let clickable_person = !requester.is_empty() && !from_people;
                     let (mark, mark_resp) = ui.allocate_exact_size(
-                        egui::Vec2::splat(26.0_f32),
+                        egui::Vec2::splat(30.0_f32),
                         if clickable_person {
                             egui::Sense::click()
                         } else {
                             egui::Sense::hover()
                         },
                     );
-                    design::persona_mark(ui, mark, &requester_name, requester_hue);
+                    if requester.is_empty() {
+                        ui.painter().circle_filled(mark.center(), 15.0_f32, palette.header);
+                        theme::paint_icon(ui.painter(), mark.shrink(6.0_f32), Icon::People, palette.muted);
+                    } else {
+                        self.paint_persona_sigil(
+                            ui,
+                            mark,
+                            requester,
+                            (!work_id.is_empty()).then_some(work_id),
+                        );
+                    }
                     if clickable_person {
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2257,7 +2338,7 @@ impl App {
                     ui.small(context.join("  ·  ")).on_hover_text(&reference);
                 });
                 ui.add_space(3.0_f32);
-                ui.add(egui::Label::new(design::display(s(body, "title"), 29.0_f32)).wrap());
+                ui.add(egui::Label::new(safe_display(s(body, "title"), 27.0_f32, p.text)).wrap());
                 self.requester_continuation(ui, &reference, requester, work);
                 if ended {
                     ui.add(
@@ -2464,8 +2545,8 @@ impl App {
         ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
             let (portrait, _) =
-                ui.allocate_exact_size(egui::vec2(24.0_f32, 24.0_f32), egui::Sense::hover());
-            design::persona_mark(ui, portrait, name, persona_color(actor));
+                ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
+            self.paint_persona_sigil(ui, portrait, actor, Some(work));
             ui.strong(format!("Requested by {name}")).on_hover_text(actor);
             if tracks_request {
                 ui.small("Following updates on this request");

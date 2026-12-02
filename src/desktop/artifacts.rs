@@ -329,6 +329,32 @@ impl Viewer {
         self.poll(ui.ctx());
         self.preview(ui, false);
     }
+    pub(super) fn preview_kind_label(&self) -> &str {
+        self.preview_kind()
+    }
+    pub(super) fn current_source_name(&self) -> Option<String> {
+        self.source.as_ref().map(|s| s.name())
+    }
+    pub(super) fn can_open_external(&self) -> bool {
+        self.source.is_some() && self.external_pending.is_none()
+    }
+    pub(super) fn open_current_external(&mut self, ctx: &egui::Context, choose: bool) {
+        if self.external_pending.is_none() {
+            if let Some(source) = self.source.clone() {
+                self.open_external(ctx, source, choose);
+            }
+        }
+    }
+    pub(super) fn reload_current(&mut self) {
+        if let Some(source) = self.source.clone() {
+            self.load(source);
+        }
+    }
+    pub(super) fn inspect_current_bytes(&mut self) {
+        if let Some(source) = self.source.clone() {
+            self.open_bytes(source);
+        }
+    }
     pub fn workspace_mode(&mut self) {
         if self.recorded {
             self.recorded = false;

@@ -381,14 +381,15 @@ impl App {
                                         let display_name =
                                             author_label.as_deref().unwrap_or(author);
                                         let (av, _) = ui.allocate_exact_size(
-                                            egui::vec2(18.0_f32, 18.0_f32),
+                                            egui::vec2(20.0_f32, 20.0_f32),
                                             egui::Sense::hover(),
                                         );
-                                        design::persona_mark(
+                                        let work_id = s(&p.body, "work");
+                                        self.paint_persona_sigil(
                                             ui,
                                             av,
-                                            display_name,
-                                            persona_color(author),
+                                            author,
+                                            (!work_id.is_empty()).then_some(work_id),
                                         );
                                         ui.strong(display_name).on_hover_text(author);
                                     }
@@ -524,14 +525,15 @@ impl App {
                                     );
                                     let display_name = issuer_label.as_deref().unwrap_or(issuer);
                                     let (av, _) = ui.allocate_exact_size(
-                                        egui::vec2(18.0_f32, 18.0_f32),
+                                        egui::vec2(20.0_f32, 20.0_f32),
                                         egui::Sense::hover(),
                                     );
-                                    design::persona_mark(
+                                    let work_id = s(&p.body, "work");
+                                    self.paint_persona_sigil(
                                         ui,
                                         av,
-                                        display_name,
-                                        persona_color(issuer),
+                                        issuer,
+                                        (!work_id.is_empty()).then_some(work_id),
                                     );
                                     ui.strong(display_name).on_hover_text(issuer);
                                     ui.weak(match (in_evidence, in_review_inputs) {

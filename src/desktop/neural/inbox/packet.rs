@@ -32,10 +32,26 @@ impl App {
                     if let Some((_, n)) = edition.rsplit_once('@') {
                         ui.small(format!("Issue {n}")).on_hover_text(edition);
                     }
+                    if !issuer.is_empty() {
+                        let (sig_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(20.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        let pkt_work = s(b, "work");
+                        self.paint_persona_sigil(
+                            ui,
+                            sig_rect,
+                            issuer,
+                            (!pkt_work.is_empty()).then_some(pkt_work),
+                        );
+                    }
                     ui.small(format!("Prepared by {}", self.label(issuer)));
                 });
                 if let Some(summary) = package {
-                    ui.add(egui::Label::new(design::display(s(summary, "title"), 26.0_f32)).wrap());
+                    ui.add(
+                        egui::Label::new(safe_display(s(summary, "title"), 24.0_f32, p.text))
+                            .wrap(),
+                    );
                     ui.label(s(summary, "supported_use"));
                     ui.horizontal_wrapped(|ui| {
                         theme::badge(

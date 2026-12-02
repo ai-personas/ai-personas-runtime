@@ -422,12 +422,8 @@ fn folder_of(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(dir, _)| dir)
 }
 
-fn display_name(path: &str, single_folder: bool) -> &str {
-    if single_folder {
-        path.rsplit('/').next().unwrap_or(path)
-    } else {
-        path
-    }
+fn smart_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn extent([[l, b], [r, t]]: Bounds) -> String {
@@ -745,7 +741,7 @@ impl Overlay {
                     ui.label(RichText::new("Layers").strong().color(p.text));
                     active_layers_badge(ui, visible, total);
                 });
-                ui.add_space(5.0_f32);
+                ui.add_space(4.0_f32);
                 if let Some(action) = preset_chips_bar(ui, &kinds, &states, "None") {
                     match action {
                         Some(preset) => {
@@ -765,12 +761,16 @@ impl Overlay {
                 ui.add_space(4.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt("cam-legend")
-                    .max_height(list_max_height.max(120.0_f32))
+                    .max_height(list_max_height.max(160.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         for l in self.layers.iter_mut().rev() {
                             let desc = layer_description(&l.info, l.kind);
-                            let short_name = display_name(&l.info.path, single_folder);
+                            let short_name = smart_basename(&l.info.path);
+                            let parent_dir = (!single_folder)
+                                .then(|| folder_of(&l.info.path))
+                                .flatten();
                             let hover = format!(
                                 "{}\n{desc} · {}\n{}\nSHA-256: {}",
                                 l.info.path,
@@ -790,11 +790,11 @@ impl Overlay {
                                     },
                                 ))
                                 .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                .inner_margin(egui::Margin::symmetric(6, 3))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
                                         ui.checkbox(&mut l.visible, "")
                                             .on_hover_text(&hover);
                                         if layer_swatch(ui, l.color, l.visible, &hover) {
@@ -805,7 +805,7 @@ impl Overlay {
                                                 egui::Label::new(
                                                     RichText::new(short_name)
                                                         .monospace()
-                                                        .size(12.0_f32)
+                                                        .size(11.5_f32)
                                                         .color(if l.visible {
                                                             p.text
                                                         } else {
@@ -830,11 +830,16 @@ impl Overlay {
                                         format!("Round hits: {}", round_drills(&l.info))
                                     };
                                     ui.horizontal(|ui| {
-                                        ui.add_space(24.0_f32);
+                                        ui.add_space(22.0_f32);
+                                        let line = if let Some(dir) = parent_dir {
+                                            format!("{detail} · {dir}/")
+                                        } else {
+                                            detail
+                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(detail)
-                                                    .size(11.0_f32)
+                                                RichText::new(line)
+                                                    .size(10.5_f32)
                                                     .color(if l.visible {
                                                         p.muted
                                                     } else {
@@ -842,11 +847,13 @@ impl Overlay {
                                                     }),
                                             )
                                             .truncate(),
-                                        );
+                                        )
+                                        .on_hover_text(&hover);
                                     });
                                 });
-                            ui.add_space(3.0_f32);
+                            ui.add_space(2.0_f32);
                         }
+                        ui.add_space(6.0_f32);
                     });
             });
     }
@@ -855,8 +862,8 @@ impl Overlay {
         if ui.available_width() >= 735.0_f32 {
             let width = ui.available_width();
             let gap = 10.0_f32;
-            let canvas_w = ((width - gap) * 0.62_f32).max(260.0_f32);
-            let panel_w = (width - gap - canvas_w).max(220.0_f32);
+            let panel_w = (width * 0.30_f32).clamp(278.0_f32, 344.0_f32);
+            let canvas_w = (width - gap - panel_w).max(320.0_f32);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
@@ -865,7 +872,7 @@ impl Overlay {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(panel_w);
-                    self.controls(ui, height - 24.0_f32);
+                    self.controls(ui, height - 34.0_f32);
                 });
             });
         } else {
@@ -1122,39 +1129,125 @@ impl Window {
         ui: &mut Ui,
         issuer: &str,
         owner_color: Color32,
+        owner_sigil: Option<design::PersonaSigilSpec>,
         title: &str,
         height: f32,
+        open: &mut bool,
     ) -> bool {
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let issuer_ink = p.ink(owner_color);
-        egui::Frame::new()
+        let mut choose = false;
+        let mut feedback = false;
+        let mut copy_details = false;
+
+        let header_resp = egui::Frame::new()
             .fill(p.header)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    cam_pill(ui, "Local inspection", TEAL, false);
-                    ui.label(RichText::new(&self.name).strong().color(p.text))
-                        .on_hover_text(&self.file);
-                    if let Some(a) = &self.archive {
-                        cam_pill(
-                            ui,
-                            &counted(a.paths.len() as u64, "CAM file", "CAM files"),
-                            theme::BLUE,
-                            false,
-                        );
-                    }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(15.0_f32).strong().color(p.text),
+                                )
+                                .small()
+                                .min_size(egui::vec2(24.0_f32, 22.0_f32)),
+                            )
+                            .on_hover_text("Close CAM layer overlay")
+                            .clicked()
+                        {
+                            *open = false;
+                        }
+                        if self.overlay.is_some() {
+                            if let Some(a) = &self.archive {
+                                let n = self.chosen.iter().filter(|on| **on).count();
+                                let total = a.paths.len();
+                                cam_pill(
+                                    ui,
+                                    &format!("{}/{} plotted", number(n as u64), number(total as u64)),
+                                    if n == total { theme::GREEN } else { TEAL },
+                                    true,
+                                );
+                            }
+                            feedback = ui
+                                .small_button(format!("Feedback to {issuer}…"))
+                                .on_hover_text("Open an unsent message about this exact edition")
+                                .clicked();
+                            copy_details = ui
+                                .small_button("Copy details")
+                                .on_hover_text("Copy layer hashes, bounds, and view metadata")
+                                .clicked();
+                            choose = ui
+                                .small_button("Choose files…")
+                                .on_hover_text("Select the layers for one board within this ZIP")
+                                .clicked();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            cam_pill(ui, "CAM OVERLAY", TOP_COPPER_HUE, true);
+                            cam_pill(ui, "Local inspection", TEAL, false);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.name)
+                                        .monospace()
+                                        .size(12.5_f32)
+                                        .strong()
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!("{}\n{}", self.name, self.file));
+                        });
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
+                ui.add_space(3.0_f32);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    if let Some(spec) = owner_sigil {
+                        let (av, _) = ui.allocate_exact_size(
+                            egui::vec2(18.0_f32, 18.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        design::persona_sigil(ui, av, issuer, owner_color, &spec);
+                    }
                     ui.label(RichText::new("Issued by").small().color(p.muted));
                     ui.label(RichText::new(issuer).small().strong().color(issuer_ink));
                     ui.label(RichText::new("·").small().color(p.muted));
-                    ui.label(RichText::new(title).small().color(p.text))
-                        .on_hover_text(&self.edition);
+                    ui.add(
+                        egui::Label::new(RichText::new(title).small().color(p.text)).truncate(),
+                    )
+                    .on_hover_text(format!("{title}\n{}", self.edition));
                 });
-            });
+            })
+            .response;
+
+        // Subtle CAD copper-to-teal accent hairline along the top edge of the precision header.
+        let hr = header_resp.rect;
+        if hr.width() > 36.0_f32 {
+            let mid_x = hr.left() + hr.width() * 0.42_f32;
+            let y = hr.top() + 1.0_f32;
+            let copper = p
+                .ink(TOP_COPPER_HUE)
+                .gamma_multiply(if dark { 0.80_f32 } else { 0.68_f32 });
+            let teal = p
+                .ink(TEAL)
+                .gamma_multiply(if dark { 0.68_f32 } else { 0.58_f32 });
+            ui.painter().line_segment(
+                [egui::pos2(hr.left() + 8.0_f32, y), egui::pos2(mid_x, y)],
+                Stroke::new(1.75_f32, copper),
+            );
+            ui.painter().line_segment(
+                [egui::pos2(mid_x, y), egui::pos2(hr.right() - 8.0_f32, y)],
+                Stroke::new(1.75_f32, teal),
+            );
+        }
+
         ui.add_space(6.0_f32);
         if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
@@ -1178,34 +1271,9 @@ impl Window {
             self.picker(ui);
             return false;
         };
-        let mut choose = false;
-        let mut feedback = false;
-        ui.horizontal_wrapped(|ui| {
-            choose = ui
-                .button("Choose files…")
-                .on_hover_text("Select the layers for one board within this ZIP")
-                .clicked();
-            if ui.button("Copy view details").clicked() {
-                ui.ctx().copy_text(overlay.details(a));
-            }
-            feedback = ui
-                .button(format!("Feedback to {issuer}…"))
-                .on_hover_text("Open an unsent message about this exact edition")
-                .clicked();
-            let n = self.chosen.iter().filter(|on| **on).count();
-            let total = a.paths.len();
-            cam_pill(
-                ui,
-                &format!(
-                    "{} of {} plotted",
-                    number(n as u64),
-                    counted(total as u64, "CAM file", "CAM files"),
-                ),
-                if n == total { theme::GREEN } else { TEAL },
-                false,
-            );
-        });
-        ui.add_space(4.0_f32);
+        if copy_details {
+            ui.ctx().copy_text(overlay.details(a));
+        }
         if choose {
             self.overlay = None;
         } else {
@@ -1443,18 +1511,37 @@ impl App {
         w.receive(ctx);
         let mut open = true;
         let mut feedback = false;
-        let rect = ctx.content_rect().shrink(6.0_f32);
-        let bounds = (rect.size() - egui::vec2(32.0_f32, 76.0_f32))
+        let rect = ctx.content_rect().shrink(12.0_f32);
+        let bounds = (rect.size() - egui::vec2(24.0_f32, 24.0_f32))
             .max(egui::vec2(1.0_f32, 1.0_f32));
         let owner = s(&p.body, "owner");
+        let work = s(&p.body, "work");
         let owner_color = persona_color(owner);
+        let owner_sigil = (!owner.is_empty() && !owner.starts_with("operator:"))
+            .then(|| self.persona_sigil_spec(owner, (!work.is_empty()).then_some(work)));
         let title = s(&p.body, "title");
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let default_size = egui::vec2(1180.0_f32, 760.0_f32).min(bounds);
+        let canvas_h = (default_size.y - 172.0_f32).clamp(240.0_f32, 540.0_f32);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(1.0_f32, pal.border.lerp_to_gamma(pal.muted, 0.25_f32)))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(10))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode { 140 } else { 48 }),
+            });
         egui::Window::new("CAM layer overlay")
             .id(egui::Id::new(("issued-cam", &w.edition, &w.file)))
-            .open(&mut open)
-            .min_size(egui::vec2(200.0_f32, 160.0_f32).min(bounds))
+            .title_bar(false)
+            .frame(modal_frame)
+            .default_pos(rect.center() - default_size * 0.5_f32)
+            .min_size(egui::vec2(260.0_f32, 220.0_f32).min(bounds))
             .max_size(bounds)
-            .default_size(egui::vec2(980.0_f32, 660.0_f32).min(bounds))
+            .default_size(default_size)
             .constrain_to(rect)
             .resizable(true)
             .vscroll(true)
@@ -1464,10 +1551,15 @@ impl App {
                     ui,
                     self.label(owner),
                     owner_color,
+                    owner_sigil,
                     title,
-                    (bounds.y * 0.48_f32).clamp(160.0_f32, 420.0_f32),
+                    canvas_h,
+                    &mut open,
                 );
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
         if feedback {
             self.open_delivery_feedback(&p.reference, s(&p.body, "work"), owner, title);
         } else if open {

@@ -239,6 +239,7 @@ impl Finder {
                         let active = position == self.cursor;
                         if result_row(
                             ui,
+                            app,
                             entry.kind,
                             &entry.reference,
                             &entry.title,
@@ -326,6 +327,7 @@ impl Finder {
 
 fn result_row(
     ui: &mut Ui,
+    app: &App,
     kind: Kind,
     reference: &str,
     heading: &str,
@@ -334,23 +336,30 @@ fn result_row(
 ) -> egui::Response {
     let p = theme::palette(ui);
     let width = ui.available_width();
-    let narrow = width < 235.;
-    let inset = if narrow { 5. } else { 33. };
+    let narrow = width < 235.0_f32;
+    let is_persona_row = kind == Kind::Person && app.is_persona(reference);
+    let inset = if narrow {
+        5.0_f32
+    } else if is_persona_row {
+        40.0_f32
+    } else {
+        33.0_f32
+    };
     let line = |text: &str, font_size, color, rows| {
         let mut job = egui::text::LayoutJob::simple_singleline(
             text.to_owned(),
             FontId::proportional(font_size),
             color,
         );
-        job.wrap.max_width = (width - inset - 5.).max(1.);
+        job.wrap.max_width = (width - inset - 5.0_f32).max(1.0_f32);
         job.wrap.max_rows = rows;
         job.wrap.break_anywhere = rows == 1;
         ui.painter().layout_job(job)
     };
-    let title = line(heading, 16., p.text, if narrow { 3 } else { 1 });
-    let subtitle = line(detail, 13., p.muted, if narrow { 2 } else { 1 });
+    let title = line(heading, 15.5_f32, p.text, if narrow { 3 } else { 1 });
+    let subtitle = line(detail, 12.5_f32, p.muted, if narrow { 2 } else { 1 });
     let clipped = title.elided || subtitle.elided;
-    let height = (title.size().y + subtitle.size().y + 10.).max(47.);
+    let height = (title.size().y + subtitle.size().y + 10.0_f32).max(46.0_f32);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if selected || response.hovered() || response.has_focus() {
         ui.painter()
@@ -361,14 +370,22 @@ fn result_row(
             .rect_stroke(rect, 5, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
     }
     if !narrow {
-        let icon = egui::Rect::from_center_size(
-            rect.left_center() + egui::vec2(16., 0.),
-            egui::vec2(17., 17.),
-        );
-        theme::paint_icon(ui.painter(), icon, kind.icon(), p.accent);
+        if is_persona_row {
+            let sigil_rect = egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(19.0_f32, 0.0_f32),
+                egui::Vec2::splat(26.0_f32),
+            );
+            app.paint_persona_sigil(ui, sigil_rect, reference, None);
+        } else {
+            let icon = egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(16.0_f32, 0.0_f32),
+                egui::vec2(17.0_f32, 17.0_f32),
+            );
+            theme::paint_icon(ui.painter(), icon, kind.icon(), p.accent);
+        }
     }
-    let top = rect.left_top() + egui::vec2(inset, 4.);
-    let second = top + egui::vec2(0., title.size().y + 2.);
+    let top = rect.left_top() + egui::vec2(inset, 4.0_f32);
+    let second = top + egui::vec2(0.0_f32, title.size().y + 2.0_f32);
     ui.painter().galley(top, title, p.text);
     ui.painter().galley(second, subtitle, p.muted);
     response.widget_info(|| {

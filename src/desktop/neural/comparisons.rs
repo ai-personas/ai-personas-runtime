@@ -94,7 +94,19 @@ impl Encounter {
                         eyebrow(ui, "Decision journal  /  Comparison preview");
                         ui.horizontal_wrapped(|ui| {
                             let who = persona_label(status, owner);
-                            avatar(ui, who, persona_color(owner), 24.0_f32);
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(26.0_f32, 26.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            let mut spec = design::PersonaSigilSpec::seeded(owner);
+                            spec.epoch = status["personas"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|p| p["body"]["id"] == *owner)
+                                .and_then(|p| p["body"]["epoch"].as_u64())
+                                .unwrap_or(0);
+                            design::persona_sigil(ui, sig_rect, who, persona_color(owner), &spec);
                             ui.heading(format!("{who}’s encounter"));
                             ui.small(accepted);
                             if let Some(proj) = replay_projection_of(report) {
@@ -1714,23 +1726,7 @@ impl App {
             &format!("{} recorded", records.len()),
         );
         if records.is_empty() {
-            let p = theme::palette(ui);
-            card(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                eyebrow(ui, "Matched comparisons");
-                ui.add_space(4.0_f32);
-                ui.strong("This persona has no recorded behavioral comparison yet.");
-                ui.add_space(4.0_f32);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Matched comparisons run two character conditions side by side on the exact same retained encounter or hypothetical situation—checking an active character against a proposed candidate, a contextual response against own baseline, or active inclinations against unassisted reasoning—so geometric inclination shifts and behavioral differences can be verified directly before adoption.",
-                        )
-                        .color(p.muted),
-                    )
-                    .wrap(),
-                );
-            });
+            self.comparisons_empty_card(ui);
             return;
         }
         let current = records
@@ -1751,20 +1747,74 @@ impl App {
             );
         });
         ui.add_space(8.0_f32);
-        let contract = FeatureContract::standard();
-        let adoptions = collect_adoptions(&self.events, &self.persona);
-        let mut index = 0;
         egui::ScrollArea::vertical()
             .id_salt(("comparisons", &self.persona))
             .show(ui, |ui| {
-                for record in records {
-                    let contextual = record["kind"] == "contextual_response";
-                    let current = contextual || record["kind"] == "current_character";
-                    if (self.comparison_filter == 1 && !current)
-                        || (self.comparison_filter == 2 && current)
-                    {
-                        continue;
-                    }
+                self.comparisons_cards(ui, records, false, None);
+            });
+    }
+
+    /// Render the latest / adopted behavioral comparison inline (without a nested
+    /// scroll area) inside the unified `Evolution & Maturation` causal overview.
+    pub(super) fn comparisons_featured(&mut self, ui: &mut Ui, limit: usize) {
+        let records: Vec<_> = self
+            .snapshot
+            .assessments
+            .iter()
+            .filter(|r| r["owner"] == self.persona)
+            .cloned()
+            .collect();
+        if records.is_empty() {
+            self.comparisons_empty_card(ui);
+            return;
+        }
+        self.comparisons_cards(ui, records, true, Some(limit));
+    }
+
+    fn comparisons_empty_card(&self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        card(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            eyebrow(ui, "Matched comparisons");
+            ui.add_space(4.0_f32);
+            ui.strong("This persona has no recorded behavioral comparison yet.");
+            ui.add_space(4.0_f32);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Matched comparisons run two character conditions side by side on the exact same retained encounter or hypothetical situation—checking an active character against a proposed candidate, a contextual response against own baseline, or active inclinations against unassisted reasoning—so geometric inclination shifts and behavioral differences can be verified directly before adoption.",
+                    )
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+        });
+    }
+
+    fn comparisons_cards(
+        &mut self,
+        ui: &mut Ui,
+        records: Vec<Value>,
+        ignore_filter: bool,
+        limit: Option<usize>,
+    ) {
+        let contract = FeatureContract::standard();
+        let adoptions = collect_adoptions(&self.events, &self.persona);
+        let mut index = 0usize;
+        for record in records {
+            if let Some(max) = limit {
+                if index >= max {
+                    break;
+                }
+            }
+            let contextual = record["kind"] == "contextual_response";
+            let current = contextual || record["kind"] == "current_character";
+            if !ignore_filter
+                && ((self.comparison_filter == 1 && !current)
+                    || (self.comparison_filter == 2 && current))
+            {
+                continue;
+            }
                     let (kind_label, kind_color) = if contextual {
                         ("Contextual", TEAL)
                     } else if current {
@@ -2348,7 +2398,6 @@ impl App {
                         ui.weak("No recorded comparisons match this filter.");
                     });
                 }
-            });
     }
 
     fn comparison_arm(

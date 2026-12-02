@@ -77,7 +77,6 @@ mod command_bench;
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
-const COMPACT_BROWSER_WIDTH: f32 = 820.0_f32;
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 enum Editor {
     #[default]
@@ -119,6 +118,7 @@ struct Layout {
     outliner: bool,
     inspector: bool,
     activity: bool,
+    #[allow(dead_code)]
     left_width: f32,
     right_width: f32,
     bottom_height: f32,
@@ -130,7 +130,7 @@ impl Default for Layout {
         Self {
             editor: Editor::Home,
             delivery: String::new(),
-            outliner: true,
+            outliner: false,
             inspector: false,
             activity: false,
             left_width: 210.0_f32,
@@ -255,6 +255,7 @@ pub struct App {
     parameter_filter: String,
     tensor_filter: String,
     inspector_window: bool,
+    #[allow(dead_code)]
     compact_browser: bool,
     export_dialog: Option<export::Dialog>,
     export_generation: u64,
@@ -841,6 +842,9 @@ impl App {
         spec.active = has_worker || has_active_call || has_active_effect;
         spec
     }
+    pub(super) fn is_persona(&self, id: &str) -> bool {
+        !id.is_empty() && self.records("personas").iter().any(|p| p["body"]["id"] == id)
+    }
     pub(super) fn paint_persona_sigil(
         &self,
         ui: &egui::Ui,
@@ -916,10 +920,7 @@ impl eframe::App for App {
         if has_snapshot && self.layout.inspector && wide && !workspace_view {
             self.inspector_panel(ctx);
         }
-        let show_browser = if ctx.content_rect().width() < COMPACT_BROWSER_WIDTH { self.compact_browser } else { self.layout.outliner };
-        if has_snapshot && show_browser && !workspace_view {
-            self.outliner(ctx);
-        }
+        // Single unified Left Studio Rail across 100% of views — no redundant secondary WORKSPACE BROWSER.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -985,6 +986,16 @@ impl eframe::App for App {
                         .iter()
                         .map(|a| (a.id.clone(), a.title.clone()))
                         .collect();
+                    let wf = (!self.work.is_empty()).then_some(self.work.as_str());
+                    let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
+                        .records("personas")
+                        .iter()
+                        .filter_map(|p| {
+                            let id = s(&p["body"], "id");
+                            (!id.is_empty()).then(|| (id.to_owned(), self.persona_sigil_spec(id, wf)))
+                        })
+                        .collect();
+                    let workspace_assessments = self.snapshot.assessments.len();
                     let prev_work = self.work.clone();
                     if let Some(reference) = self.usage.show(
                         ui,
@@ -992,6 +1003,8 @@ impl eframe::App for App {
                         &mut self.work,
                         &activities,
                         &self.snapshot.status,
+                        &sigils,
+                        workspace_assessments,
                     ) {
                         self.open_resource(ctx, reference);
                     }
@@ -1206,6 +1219,7 @@ fn card(ui: &Ui) -> egui::Frame {
         .corner_radius(6)
         .inner_margin(12)
 }
+#[allow(dead_code)]
 fn avatar(ui: &mut Ui, label: &str, color: Color32, diameter: f32) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());

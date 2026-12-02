@@ -328,24 +328,677 @@ fn workspace_display_name(path: &std::path::Path) -> String {
     }
 }
 
+struct EnsemblePulse {
+    streaming: usize,
+    active_calls: usize,
+    active_tools: usize,
+    paused: usize,
+    waiting: usize,
+    stopped: usize,
+    ready: usize,
+    resumable_work: Option<String>,
+    has_open_work: bool,
+    paused_scopes: Vec<(String, String, Option<String>)>,
+}
+
+fn ribbon_divider(ui: &mut Ui, p: theme::Palette) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 18.0_f32), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(r.center().x, r.top() + 2.0_f32),
+            egui::pos2(r.center().x, r.bottom() - 2.0_f32),
+        ],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+}
+
 impl App {
+    fn ensemble_pulse(&self) -> EnsemblePulse {
+        let mut streaming_actors: BTreeSet<String> = BTreeSet::new();
+        let mut active_calls = 0usize;
+        let mut active_tools = 0usize;
+        if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } =
+            &self.runner_observation
+        {
+            for actor in workers.keys() {
+                streaming_actors.insert(actor.clone());
+            }
+        }
+        for call in &self.snapshot.active {
+            if matches!(
+                call["state"].as_str(),
+                Some("dispatched" | "probe_dispatched" | "prepared" | "probe_prepared" | "responded")
+            ) {
+                active_calls += 1;
+                let actor = s(call, "actor");
+                if !actor.is_empty() {
+                    streaming_actors.insert(actor.to_owned());
+                }
+            }
+        }
+        for effect in &self.snapshot.active_effects {
+            if effect["state"] == "dispatched" {
+                active_tools += 1;
+                let actor = s(effect, "actor");
+                if !actor.is_empty() {
+                    streaming_actors.insert(actor.to_owned());
+                }
+            }
+        }
+        let open_works: BTreeSet<&str> = self
+            .records("work")
+            .iter()
+            .filter(|w| w["body"]["phase"] == "open")
+            .map(|w| s(&w["body"], "id"))
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut waiting_actors: BTreeSet<String> = BTreeSet::new();
+        let mut stopped_actors: BTreeSet<String> = BTreeSet::new();
+        let mut ready_actors: BTreeSet<String> = BTreeSet::new();
+        let mut current_work_resumable = false;
+        let mut first_resumable_work: Option<String> = None;
+        for record in self.records("participation") {
+            let b = &record["body"];
+            let work = s(b, "work");
+            if !open_works.contains(work) {
+                continue;
+            }
+            if b["declined"] != false
+                || !b["departure"].is_null()
+                || !b["closed_by_activity"].is_null()
+                || !b["pending_resume"].is_null()
+                || b["accepted"] != true
+            {
+                continue;
+            }
+            let actor = s(b, "persona");
+            if actor.is_empty() || streaming_actors.contains(actor) {
+                continue;
+            }
+            match s(&b["continuation"], "kind") {
+                "wait" | "waiting" => {
+                    waiting_actors.insert(actor.to_owned());
+                    if work == self.work {
+                        current_work_resumable = true;
+                    } else if first_resumable_work.is_none() {
+                        first_resumable_work = Some(work.to_owned());
+                    }
+                }
+                "stop" | "stopped" => {
+                    stopped_actors.insert(actor.to_owned());
+                    if work == self.work {
+                        current_work_resumable = true;
+                    } else if first_resumable_work.is_none() {
+                        first_resumable_work = Some(work.to_owned());
+                    }
+                }
+                "ready" => {
+                    ready_actors.insert(actor.to_owned());
+                }
+                _ => {}
+            }
+        }
+        let mut paused_scopes: Vec<(String, String, Option<String>)> = Vec::new();
+        for control in self
+            .records("controls")
+            .iter()
+            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+        {
+            let scope = s(control, "scope").to_owned();
+            let last = &control["last_failed_call"];
+            let summary = last["summary"]
+                .as_str()
+                .map(|t| format!("{scope} · {t}"))
+                .unwrap_or_else(|| format!("{scope} · {}", s(control, "reason")));
+            let receipt = last["receipt"].as_str().map(str::to_owned);
+            paused_scopes.push((scope, summary, receipt));
+        }
+        let resumable_work = if current_work_resumable && !self.work.is_empty() {
+            Some(self.work.clone())
+        } else {
+            first_resumable_work
+        };
+        EnsemblePulse {
+            streaming: streaming_actors.len(),
+            active_calls,
+            active_tools,
+            paused: paused_scopes.len(),
+            waiting: waiting_actors.len(),
+            stopped: stopped_actors.len(),
+            ready: ready_actors.len(),
+            resumable_work,
+            has_open_work: !open_works.is_empty(),
+            paused_scopes,
+        }
+    }
+
+    fn unreviewed_deliveries_count(&self) -> usize {
+        self.records("deliveries")
+            .iter()
+            .filter(|d| {
+                let href = inbox::handle(d);
+                let review = &self.snapshot.status["delivery_reviews"][&href];
+                review["decision_count"].as_u64().unwrap_or(0) == 0
+                    && review["accepted"].as_bool().is_none()
+            })
+            .count()
+    }
+
+    fn activity_scope_switcher(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let ended = self
+            .home_index
+            .activity(&self.work)
+            .is_some_and(|a| a.phase == "dissolved");
+        let label_raw = if self.work.is_empty() {
+            "Select activity".to_owned()
+        } else {
+            home::short_text(self.task_title(), 28)
+        };
+        let pill_text = if ended {
+            format!("{label_raw} (ended) ▾")
+        } else {
+            format!("{label_raw} ▾")
+        };
+        let mut selected: Option<String> = None;
+        let mut jump_agreements = false;
+        let mut jump_roles = false;
+        let mut open_requested = false;
+        let fill = p.field.lerp_to_gamma(p.header, if dark { 0.45_f32 } else { 0.35_f32 });
+        let button_ui = egui::containers::menu::MenuButton::new(
+            RichText::new(pill_text).size(12.5_f32).color(p.text),
+        )
+        .config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        );
+        let scope_hover = format!("Active scope: {}\nClick to switch activity", self.task_title());
+        ui.scope(|ui| {
+            let v = &mut ui.visuals_mut().widgets;
+            v.inactive.weak_bg_fill = fill;
+            v.inactive.bg_stroke = Stroke::new(0.85_f32, p.border);
+            v.hovered.weak_bg_fill = p.hover;
+            v.hovered.bg_stroke = Stroke::new(0.85_f32, p.accent.gamma_multiply(0.65_f32));
+            ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
+            let (resp, _) = button_ui.ui(ui, |ui| {
+                ui.set_min_width(280.0_f32);
+                ui.set_max_width(360.0_f32);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ACTIVITIES")
+                            .monospace()
+                            .size(10.0_f32)
+                            .extra_letter_spacing(1.0_f32)
+                            .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.small(counted(
+                            self.home_index.activities.len() as u64,
+                            "activity",
+                            "activities",
+                        ));
+                    });
+                });
+                ui.add_space(3.0_f32);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.activity_filter_text)
+                        .hint_text("Filter activities…")
+                        .desired_width(f32::INFINITY),
+                );
+                let query = self.activity_filter_text.trim().to_lowercase();
+                ui.add_space(4.0_f32);
+                egui::ScrollArea::vertical()
+                    .id_salt("ribbon-activity-switcher")
+                    .max_height(240.0_f32)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let mut shown = 0usize;
+                        for activity in self
+                            .home_index
+                            .activities
+                            .iter()
+                            .filter(|a| query.is_empty() || a.title.to_lowercase().contains(&query))
+                        {
+                            shown += 1;
+                            let is_current = activity.id == self.work;
+                            let suffix = if activity.phase == "dissolved" {
+                                "  ·  ended"
+                            } else {
+                                ""
+                            };
+                            let text = format!("{}{suffix}", excerpt(&activity.title, 44));
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 26.0_f32],
+                                    egui::Button::new(text).selected(is_current).truncate(),
+                                )
+                                .on_hover_text(&activity.title)
+                                .clicked()
+                            {
+                                selected = Some(activity.id.clone());
+                                ui.close_kind(egui::UiKind::Menu);
+                            }
+                        }
+                        if shown == 0 {
+                            ui.weak("No matching activities.");
+                        }
+                    });
+                if !self.work.is_empty() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Agreement book").clicked() {
+                            jump_agreements = true;
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                        if ui.small_button("Responsibility board").clicked() {
+                            jump_roles = true;
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                        if ui.small_button("Requested…").clicked() {
+                            open_requested = true;
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                    });
+                }
+            });
+            resp.on_hover_text(scope_hover);
+        });
+        if let Some(id) = selected {
+            if matches!(
+                self.layout.editor,
+                Editor::Inbox | Editor::Delivery | Editor::Responsibilities
+            ) {
+                self.open_home_activity(&id);
+            } else {
+                self.select_activity(&id);
+            }
+        }
+        if jump_agreements {
+            self.show_agreements(None);
+        } else if jump_roles {
+            self.layout.editor = Editor::Responsibilities;
+        } else if open_requested {
+            self.requested_activities
+                .open(ui.ctx(), &self.root, &self.work, self.cursor);
+        }
+    }
+
+    fn ribbon_heartbeat_and_actions(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let pulse = self.ensemble_pulse();
+
+        // 1. Primary 1-click Wake / Resume / Run pill (right-most in this group under RTL).
+        let mut enable_scope: Option<String> = None;
+        let mut open_inbox_triage = false;
+        let mut open_receipt: Option<String> = None;
+        let mut trigger_resume_all: Option<String> = None;
+        let mut start_workspace_run = false;
+
+        if pulse.paused > 0 {
+            let coral = p.ink(Color32::from_rgb(237, 133, 130));
+            let fill = coral.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
+            if pulse.paused == 1 {
+                let (scope, summary, _) = &pulse.paused_scopes[0];
+                let btn_label = scope
+                    .strip_prefix("persona:")
+                    .map(|id| format!("Resume {}", self.label(id)))
+                    .unwrap_or_else(|| "Resume paused".to_owned());
+                let btn = egui::Button::new(
+                    RichText::new(btn_label).size(12.0_f32).strong().color(coral),
+                )
+                .fill(fill)
+                .stroke(Stroke::new(0.9_f32, coral.gamma_multiply(0.55_f32)))
+                .corner_radius(6)
+                .small()
+                .wrap_mode(egui::TextWrapMode::Extend);
+                if ui
+                    .add_enabled(!self.busy, btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{summary}\nClick to re-enable scheduling"))
+                    .clicked()
+                {
+                    enable_scope = Some(scope.clone());
+                }
+            } else {
+                ui.scope(|ui| {
+                    let v = &mut ui.visuals_mut().widgets;
+                    v.inactive.weak_bg_fill = fill;
+                    v.inactive.bg_stroke = Stroke::new(0.9_f32, coral.gamma_multiply(0.55_f32));
+                    v.inactive.fg_stroke.color = coral;
+                    ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
+                    ui.menu_button(
+                        RichText::new(format!("Resume ({}) ▾", pulse.paused))
+                            .size(12.0_f32)
+                            .strong()
+                            .color(coral),
+                        |ui| {
+                            ui.set_min_width(240.0_f32);
+                            if ui.button("Open Needs you triage…").clicked() {
+                                open_inbox_triage = true;
+                                ui.close_kind(egui::UiKind::Menu);
+                            }
+                            ui.separator();
+                            for (scope, summary, receipt) in &pulse.paused_scopes {
+                                ui.horizontal(|ui| {
+                                    let name = scope
+                                        .strip_prefix("persona:")
+                                        .map(|id| format!("Enable {}", self.label(id)))
+                                        .unwrap_or_else(|| format!("Enable {scope}"));
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new(name).small())
+                                        .on_hover_text(summary)
+                                        .clicked()
+                                    {
+                                        enable_scope = Some(scope.clone());
+                                        ui.close_kind(egui::UiKind::Menu);
+                                    }
+                                    if let Some(r) = receipt {
+                                        if ui.small_button("Receipt").on_hover_text(r).clicked() {
+                                            open_receipt = Some(r.clone());
+                                            ui.close_kind(egui::UiKind::Menu);
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
+            }
+        } else if let Some(res_work) = pulse.resumable_work.clone() {
+            let amber = p.ink(p.amber);
+            let label = if pulse.waiting > 0 {
+                "Wake / Resume"
+            } else {
+                "Resume"
+            };
+            let btn = egui::Button::new(RichText::new(label).size(12.0_f32).strong().color(amber))
+                .fill(amber.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 }))
+                .stroke(Stroke::new(0.9_f32, amber.gamma_multiply(0.55_f32)))
+                .corner_radius(6)
+                .small()
+                .wrap_mode(egui::TextWrapMode::Extend);
+            let enabled = !self.busy && self.dialog.is_none();
+            if ui
+                .add_enabled(enabled, btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(
+                    "Review waiting or stopped personas and request fresh decisions (Wake / Resume All)",
+                )
+                .clicked()
+            {
+                trigger_resume_all = Some(res_work);
+            }
+        } else if self.can_start_run() && pulse.ready > 0 {
+            let teal = p.ink(TEAL);
+            let btn = egui::Button::new(RichText::new("Run").size(12.0_f32).strong().color(teal))
+                .fill(teal.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 }))
+                .stroke(Stroke::new(0.9_f32, teal.gamma_multiply(0.50_f32)))
+                .corner_radius(6)
+                .small()
+                .wrap_mode(egui::TextWrapMode::Extend);
+            if ui
+                .add(btn)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Start following and scheduling eligible workspace work")
+                .clicked()
+            {
+                start_workspace_run = true;
+            }
+        }
+
+        // 2. Painted Live Ensemble Heartbeat Capsule.
+        let (capsule_text, tone, pulsing, hollow_beacon) = if pulse.streaming > 0 {
+            let text = if pulse.active_tools > 0 {
+                format!(
+                    "Streaming · {} active · {} tool",
+                    pulse.streaming, pulse.active_tools
+                )
+            } else {
+                format!("Streaming · {} active", pulse.streaming)
+            };
+            (text, TEAL, true, false)
+        } else if pulse.paused > 0 {
+            (
+                format!("Paused · {} blocked", pulse.paused),
+                Color32::from_rgb(237, 133, 130),
+                false,
+                false,
+            )
+        } else if pulse.waiting > 0 {
+            (
+                format!("Quiescent · {} waiting", pulse.waiting),
+                p.amber,
+                false,
+                true,
+            )
+        } else if pulse.ready > 0 {
+            (format!("Ready · {}", pulse.ready), TEAL, false, false)
+        } else if self.running {
+            ("Starting…".to_owned(), p.amber, true, false)
+        } else if pulse.stopped > 0 && pulse.has_open_work {
+            (
+                format!("Stopped · {}", pulse.stopped),
+                p.muted,
+                false,
+                true,
+            )
+        } else {
+            ("Connected".to_owned(), p.muted, false, false)
+        };
+
+        let ink = p.ink(tone);
+        let text_galley = ui.painter().layout_no_wrap(
+            capsule_text,
+            FontId::monospace(10.8_f32),
+            ink,
+        );
+        let capsule_w = text_galley.size().x + 28.0_f32;
+        let capsule_h = 22.0_f32;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(capsule_w, capsule_h), egui::Sense::hover());
+        let bg = if tone == p.muted {
+            p.field
+        } else {
+            p.panel
+                .lerp_to_gamma(tone, if dark { 0.11_f32 } else { 0.08_f32 })
+        };
+        let border = if tone == p.muted {
+            p.border
+        } else {
+            ink.gamma_multiply(if dark { 0.42_f32 } else { 0.34_f32 })
+        };
+        ui.painter().rect_filled(rect, 11, bg);
+        ui.painter()
+            .rect_stroke(rect, 11, Stroke::new(0.85_f32, border), egui::StrokeKind::Inside);
+
+        let beacon = egui::pos2(rect.left() + 11.0_f32, rect.center().y);
+        if pulsing {
+            // Calm breathing pulse ONLY while genuinely streaming (strict 0Hz when static).
+            let phase = ((ui.input(|i| i.time) * 2.4_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            ui.painter().circle_filled(
+                beacon,
+                4.2_f32 + 1.8_f32 * phase,
+                ink.gamma_multiply(0.16_f32 + 0.16_f32 * phase),
+            );
+            ui.painter().circle_filled(beacon, 3.0_f32, ink);
+        } else if hollow_beacon {
+            ui.painter()
+                .circle_stroke(beacon, 3.0_f32, Stroke::new(1.3_f32, ink));
+        } else {
+            ui.painter().circle_filled(beacon, 3.0_f32, ink);
+        }
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + 19.0_f32,
+                rect.center().y - text_galley.size().y * 0.5_f32,
+            ),
+            text_galley,
+            ink,
+        );
+
+        let runner_note = self.runner_status_text();
+        let hover = format!(
+            "Live Ensemble Heartbeat\n{runner_note}\nStreaming: {} (calls {}, tools {})\nWaiting: {} · Ready: {} · Stopped: {} · Paused: {}",
+            pulse.streaming,
+            pulse.active_calls,
+            pulse.active_tools,
+            pulse.waiting,
+            pulse.ready,
+            pulse.stopped,
+            pulse.paused,
+        );
+        resp.on_hover_text(hover);
+
+        if open_inbox_triage {
+            self.layout.editor = Editor::Inbox;
+            self.inbox.active_list();
+        }
+        if let Some(receipt) = open_receipt {
+            self.open_resource(ctx, receipt);
+        }
+        if let Some(scope) = enable_scope {
+            self.command(
+                ctx,
+                Command::Control {
+                    reason: format!("Operator enabled scheduling for {scope} from Studio header"),
+                    scope,
+                    state: "running".into(),
+                },
+            );
+        } else if let Some(res_work) = trigger_resume_all {
+            if self.work != res_work {
+                self.select_activity(&res_work);
+            }
+            self.review_resume_all();
+        } else if start_workspace_run {
+            self.start_follow(ctx, None);
+        }
+    }
+
     pub(super) fn header(&mut self, ctx: &egui::Context) {
         let p = theme::Palette::new(self.layout.dark);
         let tight = ctx.content_rect().width() < 340.0_f32;
         let short_toolbar = tight && ctx.content_rect().height() < 260.0_f32;
+        let workspace = self.layout.editor.is_workspace_view();
         if self.wide_navigation(ctx) {
-            egui::TopBottomPanel::top("studio-topbar")
-                .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(20, 7)))
+            let topbar = egui::TopBottomPanel::top("studio-topbar")
+                .min_height(38.0_f32)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .inner_margin(egui::Margin::symmetric(14, 5)),
+                )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
                         let parent = workspace_display_name(&self.root);
-                        let width = (ui.available_width() - 236.0_f32).clamp(80.0_f32, 420.0_f32);
-                        ui.allocate_ui(egui::vec2(width, 30.0_f32), |ui| design::breadcrumb(ui, &parent, self.editor_name()));
+                        let crumb_w = (ui.available_width() * 0.22_f32).clamp(140.0_f32, 235.0_f32);
+                        ui.allocate_ui(egui::vec2(crumb_w, 26.0_f32), |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                design::breadcrumb(ui, &parent, self.editor_name());
+                            });
+                        });
+                        if !self.home_index.activities.is_empty() {
+                            ribbon_divider(ui, p);
+                            self.activity_scope_switcher(ui);
+                        }
+                        if !workspace {
+                            let ended = self
+                                .home_index
+                                .activity(&self.work)
+                                .is_some_and(|a| a.phase == "dissolved");
+                            ribbon_divider(ui, p);
+                            ui.add_enabled_ui(!self.work.is_empty(), |ui| {
+                                ui.menu_button("Participate", |ui| {
+                                    self.activity_participation_options(ui, ended);
+                                });
+                            });
+                            ui.menu_button("Run", |ui| {
+                                self.activity_run_options(ui, ctx);
+                            });
+                            if theme::icon_button(ui, Icon::People, "Toggle inspector").clicked() {
+                                if ctx.content_rect().width() > 1100.0_f32 {
+                                    self.layout.inspector = !self.layout.inspector;
+                                } else {
+                                    self.inspector_window = !self.inspector_window;
+                                }
+                            }
+                        }
                         design::action_at_right(ui, |ui| {
-                            ui.horizontal(|ui| self.header_actions(ui, ctx, false, false));
+                            // Inside right_to_left: Find… (rightmost), + New, Settings gear (left of + New),
+                            // Theme pill, Wake/Resume pill, Live Heartbeat capsule.
+                            self.header_actions(ui, ctx, false, false);
+                            let theme_label = if self.layout.dark { "Graphite" } else { "Paper" };
+                            let theme_btn = egui::Button::new(
+                                RichText::new(theme_label)
+                                    .monospace()
+                                    .size(10.8_f32)
+                                    .color(p.muted),
+                            )
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.8_f32, p.border))
+                            .corner_radius(6)
+                            .small()
+                            .wrap_mode(egui::TextWrapMode::Extend);
+                            if ui
+                                .add(theme_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if self.layout.dark {
+                                    "Switch appearance to Paper (light)"
+                                } else {
+                                    "Switch appearance to Graphite (dark)"
+                                })
+                                .clicked()
+                            {
+                                self.layout.dark = !self.layout.dark;
+                                theme::apply(ctx, self.layout.dark, self.layout.scale);
+                                self.save_layout();
+                            }
+                            if !self.snapshot.status.is_null() {
+                                ribbon_divider(ui, p);
+                                self.ribbon_heartbeat_and_actions(ui, ctx);
+                            }
                         });
                     });
                 });
+            let r = topbar.response.rect;
+            ctx.layer_painter(topbar.response.layer_id).line_segment(
+                [egui::pos2(r.left(), r.bottom() - 0.5_f32), egui::pos2(r.right(), r.bottom() - 0.5_f32)],
+                Stroke::new(1.0_f32, p.border),
+            );
+            // Only show a slim notice strip when an explicit transient error or notice exists.
+            // Paused controls are surfaced directly inside the 38px Top Ribbon (zero stolen vertical space).
+            if self.error.is_some() || !self.notice.is_empty() {
+                egui::TopBottomPanel::top("studio-notice")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.header)
+                            .inner_margin(egui::Margin::symmetric(14, 3)),
+                    )
+                    .show(ctx, |ui| {
+                        if let Some(error) = self.error.clone() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.error = None;
+                                }
+                            });
+                        }
+                        if !self.notice.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(p.ink(TEAL), &self.notice);
+                                if ui.small_button("×").clicked() {
+                                    self.notice.clear();
+                                }
+                            });
+                        }
+                    });
+            }
+            return;
         } else {
         egui::TopBottomPanel::top("studio-menu")
             .frame(egui::Frame::new().fill(p.field).inner_margin(if tight {
@@ -526,7 +1179,6 @@ impl App {
                 });
             });
         }
-        let workspace = self.layout.editor.is_workspace_view();
         let compact = Self::constrained_activity_layout(ctx);
         if workspace && (compact || !self.has_workspace_notices()) {
             return;
@@ -535,7 +1187,7 @@ impl App {
             .frame(egui::Frame::new().fill(p.header).inner_margin(if compact {
                 egui::Margin::symmetric(5, 2)
             } else {
-                egui::Margin::symmetric(14, 6)
+                egui::Margin::symmetric(14, 5)
             }))
             .show(ctx, |ui| {
                 if !workspace {
@@ -543,7 +1195,6 @@ impl App {
                         .home_index
                         .activity(&self.work)
                         .is_some_and(|a| a.phase == "dissolved");
-                    let mut browser = false;
                     let mut inspector = false;
                     if compact {
                         let screen = ctx.content_rect().size();
@@ -578,10 +1229,6 @@ impl App {
                                                     .show_unindented(ui, |ui| {
                                                         self.activity_run_options(ui, ctx);
                                                     });
-                                                if ui.button("Workspace browser").clicked() {
-                                                    browser = true;
-                                                    ui.close_kind(egui::UiKind::Menu);
-                                                }
                                                 if ui.button("Inspector").clicked() {
                                                     inspector = true;
                                                     ui.close_kind(egui::UiKind::Menu);
@@ -597,13 +1244,14 @@ impl App {
                             }
                         });
                     } else {
-                        let title_row = ui.available_width() < 720.0_f32;
-                        if title_row {
-                            ui.horizontal(|ui| self.context_title(ui, ended, false));
-                        }
                         ui.horizontal(|ui| {
+                            if !self.home_index.activities.is_empty() {
+                                self.activity_scope_switcher(ui);
+                            } else {
+                                self.context_title(ui, ended, false);
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.menu_button("Run controls", |ui| {
+                                ui.menu_button("Run", |ui| {
                                     self.activity_run_options(ui, ctx)
                                 });
                                 ui.add_enabled_ui(!self.work.is_empty(), |ui| {
@@ -614,15 +1262,10 @@ impl App {
                                 inspector =
                                     theme::icon_button(ui, Icon::People, "Toggle inspector")
                                         .clicked();
-                                browser = theme::icon_button(ui, Icon::Folder, "Workspace browser")
-                                    .clicked();
-                                if !title_row {
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| self.context_title(ui, ended, false),
-                                    );
+                                if !self.snapshot.status.is_null() {
+                                    self.ribbon_heartbeat_and_actions(ui, ctx);
                                 }
-                            })
+                            });
                         });
                     }
                     if inspector {
@@ -630,13 +1273,6 @@ impl App {
                             self.layout.inspector = !self.layout.inspector;
                         } else {
                             self.inspector_window = !self.inspector_window;
-                        }
-                    }
-                    if browser {
-                        if ctx.content_rect().width() < COMPACT_BROWSER_WIDTH {
-                            self.compact_browser = !self.compact_browser;
-                        } else {
-                            self.layout.outliner = !self.layout.outliner;
                         }
                     }
                 }
@@ -671,31 +1307,91 @@ impl App {
         let operator = self.operator.clone();
         design::rail(ctx, "workspace-rail", &operator, "Workspace operator", |ui| {
             design::rail_group(ui, "Studio");
-            if design::rail_link(ui, Icon::Folder, "Workspace library", false).clicked() { self.open_library(); }
-            let waiting = self.home_index.requests.len() + self.paused_control_count();
-            let inbox = if waiting == 0 { "Needs you".into() } else { format!("Needs you  ·  {waiting}") };
+            if design::rail_link(ui, Icon::Folder, "Workspace library", false).clicked() {
+                self.open_library();
+            }
+            let paused = self.paused_control_count();
+            let requests = self.home_index.requests.len();
+            let urgent = requests + paused;
+            let unreviewed = self.unreviewed_deliveries_count();
+            let inbox = if urgent == 0 {
+                "Needs you".into()
+            } else {
+                format!("Needs you  ·  {urgent}")
+            };
+            let inbox_hover = match (urgent, unreviewed) {
+                (0, 0) => "No paused personas, open operator requests, or unreviewed deliveries"
+                    .to_owned(),
+                (0, r) => format!(
+                    "No urgent blockers · {} awaiting review",
+                    counted(r as u64, "delivery", "deliveries")
+                ),
+                (u, 0) => format!(
+                    "{} action required ({} paused · {})",
+                    u,
+                    paused,
+                    counted(requests as u64, "open request", "open requests")
+                ),
+                (u, r) => format!(
+                    "{} action required ({} paused · {})\n+ {} awaiting review",
+                    u,
+                    paused,
+                    counted(requests as u64, "open request", "open requests"),
+                    counted(r as u64, "delivery", "deliveries")
+                ),
+            };
             let deliv = self.home_index.deliveries.len();
-            let deliveries = if deliv == 0 { "Deliveries".into() } else { format!("Deliveries  ·  {deliv}") };
+            let deliveries = if deliv == 0 {
+                "Deliveries".into()
+            } else {
+                format!("Deliveries  ·  {deliv}")
+            };
             for (group, pages) in [
-                ("Workspace", &[(Editor::Home, Icon::Workspaces, "Overview"), (Editor::Deliveries, Icon::Files, deliveries.as_str()),
-                    (Editor::People, Icon::People, "Personas"),
-                    (Editor::Studio, Icon::Activity, "Activity"), (Editor::Conversations, Icon::Conversation, "Conversations"),
-                    (Editor::Inbox, Icon::Questions, inbox.as_str())][..]),
-                ("Explore", &[(Editor::Artifacts, Icon::Folder, "Artifacts"), (Editor::Character, Icon::Settings, "Character Lab"),
-                    (Editor::Atlas, Icon::Map, "Character Atlas"), (Editor::Usage, Icon::Sessions, "Usage")][..]),
+                (
+                    "Workspace",
+                    &[
+                        (Editor::Home, Icon::Workspaces, "Overview"),
+                        (Editor::Deliveries, Icon::Files, deliveries.as_str()),
+                        (Editor::People, Icon::People, "Personas"),
+                        (Editor::Studio, Icon::Activity, "Activity"),
+                        (Editor::Conversations, Icon::Conversation, "Conversations"),
+                        (Editor::Inbox, Icon::Questions, inbox.as_str()),
+                    ][..],
+                ),
+                (
+                    "Explore",
+                    &[
+                        (Editor::Artifacts, Icon::Folder, "Artifacts"),
+                        (Editor::Character, Icon::Settings, "Character Lab"),
+                        (Editor::Atlas, Icon::Map, "Character Atlas"),
+                        (Editor::Usage, Icon::Sessions, "Usage"),
+                    ][..],
+                ),
             ] {
                 design::rail_group(ui, group);
                 for &(page, icon, label) in pages {
                     let selected = self.layout.editor == page
-                        || (page == Editor::Studio && matches!(self.layout.editor, Editor::Responsibilities | Editor::Agreements))
+                        || (page == Editor::Studio
+                            && matches!(
+                                self.layout.editor,
+                                Editor::Responsibilities | Editor::Agreements
+                            ))
                         || (page == Editor::Deliveries && self.layout.editor == Editor::Delivery);
-                    if design::rail_link(ui, icon, label, selected).clicked() {
+                    let mut resp = design::rail_link(ui, icon, label, selected);
+                    if page == Editor::Inbox {
+                        resp = resp.on_hover_text(&inbox_hover);
+                    }
+                    if resp.clicked() {
                         self.layout.editor = page;
-                        if page == Editor::Inbox { self.inbox.active_list(); }
+                        if page == Editor::Inbox {
+                            self.inbox.active_list();
+                        }
                     }
                 }
             }
-            if design::rail_link(ui, Icon::Files, "File viewer", false).clicked() { file_desk::request(ctx, false); }
+            if design::rail_link(ui, Icon::Files, "File viewer", false).clicked() {
+                file_desk::request(ctx, false);
+            }
             self.ensemble_shortcuts(ui, false);
         });
     }
@@ -1021,14 +1717,84 @@ impl App {
             ui.add(title.truncate()).on_hover_text(self.task_title());
         }
     }
+    fn latest_ticker_event(&self) -> Option<(String, Color32, String, String)> {
+        let ev = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| !self.work.is_empty() && e["work"] == self.work)
+            .or_else(|| self.events.last())?;
+        let actor = s(ev, "actor");
+        let actor_label = if let Some(op) = operator_desk::author(ev) {
+            op.to_owned()
+        } else if actor == "runtime" || actor.is_empty() {
+            "Runtime".to_owned()
+        } else {
+            self.label(actor).to_owned()
+        };
+        let actor_color = if self.is_persona(actor) {
+            self.color(actor)
+        } else if operator_desk::author(ev).is_some() {
+            theme::ACCENT
+        } else {
+            TEAL
+        };
+        let stamp = time_label(ev["created"].as_i64().unwrap_or(0));
+        let hhmm = stamp.get(..5).unwrap_or(stamp.as_str());
+        let kind = s(ev, "kind");
+        let target = Self::message_recipient(ev);
+        let headline = if kind == "tool_result" {
+            let tool = s(&ev["body"], "tool");
+            let outcome = s(&ev["tool_outcome"], "label");
+            if outcome.is_empty() {
+                format!("{tool} completed")
+            } else {
+                format!("{tool} · {}", excerpt(outcome, 72))
+            }
+        } else if kind == "delivery" {
+            let title_str = s(&ev["body"]["record"], "title");
+            format!("Issued delivery · {}", excerpt(title_str, 72))
+        } else if let Some(text) = ev["body"]["text"]
+            .as_str()
+            .or_else(|| ev["body"]["reason"].as_str())
+            .or_else(|| ev["body"]["contribution"].as_str())
+            .filter(|t| !t.trim().is_empty())
+        {
+            let dir = if Self::is_room_broadcast(ev) {
+                " → room".to_owned()
+            } else if target == "user" {
+                " → you".to_owned()
+            } else if !target.is_empty() && target != actor {
+                format!(" → {}", self.label(target))
+            } else {
+                String::new()
+            };
+            format!("{dir}  {}", excerpt(text, 84))
+        } else {
+            title(kind)
+        };
+        let seq = ev["event"].as_i64().unwrap_or(0);
+        let full_hover = format!(
+            "Latest event #{seq} · {stamp}\n{actor_label}: {headline}\nClick to toggle Event log dock"
+        );
+        Some((
+            actor_label,
+            actor_color,
+            format!("{hhmm} UTC · {headline}"),
+            full_hover,
+        ))
+    }
+
     pub(super) fn status_bar(&mut self, ctx: &egui::Context) {
         let p = theme::Palette::new(self.layout.dark);
         let compact = Self::constrained_activity_layout(ctx);
-        egui::TopBottomPanel::bottom("studio-status")
+        let bar = egui::TopBottomPanel::bottom("studio-status")
+            .min_height(if compact { 24.0_f32 } else { 26.0_f32 })
+            .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.field).inner_margin(if compact {
                 egui::Margin::symmetric(5, 2)
             } else {
-                egui::Margin::symmetric(12, 4)
+                egui::Margin::symmetric(12, 3)
             }))
             .show(ctx, |ui| {
                 let status = self.runner_status_text();
@@ -1037,14 +1803,12 @@ impl App {
                         .as_u64()
                         .unwrap_or(0);
                     [
-                        counted(accepted, "accepted decision", "accepted decisions"),
+                        counted(accepted, "decision", "decisions"),
                         counted(self.records("personas").len() as u64, "persona", "personas"),
                         counted(self.snapshot.assets.len() as u64, "artifact", "artifacts"),
                     ]
                 });
                 if compact {
-                    // Keep the scrollable work area in view when several physical pixels
-                    // represent one interface point. The menu retains the full observed scope.
                     let state = match status.as_str() {
                         "Workspace connected" => "Connected",
                         "Opening workspace…" => "Opening…",
@@ -1092,241 +1856,115 @@ impl App {
                     .on_hover_text(&status);
                     return;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let (rect, _) =
+                let ticker = self.latest_ticker_event();
+                let working = matches!(
+                    &self.runner_observation,
+                    ai_personas::neural::live::RunnerObservation::Observed { workers, .. }
+                        if !workers.is_empty()
+                );
+                let mut toggle_log = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0_f32;
+                    let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(8.0_f32, 8.0_f32), egui::Sense::hover());
-                    let working = matches!(
-                        &self.runner_observation,
-                        ai_personas::neural::live::RunnerObservation::Observed { workers, .. }
-                            if !workers.is_empty()
-                    );
                     ui.painter().circle_filled(
-                        rect.center(),
+                        dot_rect.center(),
                         3.0_f32,
                         if working { p.ink(TEAL) } else { p.muted },
                     );
-                    let mut label = egui::WidgetText::from(RichText::new(&status).small())
-                        .into_layout_job(
-                            ui.style(),
-                            egui::FontSelection::Default,
-                            egui::Align::Center,
-                        );
-                    Arc::make_mut(&mut label).wrap.max_rows = 2;
-                    ui.add(egui::Label::new(label).wrap())
-                        .on_hover_text(&status);
-                    let summary = counts.as_ref().map(|items| items.join("  ·  "));
-                    let measure = |text: &str, style| {
-                        egui::WidgetText::from(text)
-                            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
-                            .size()
-                            .x
-                    };
-                    let button_width = |text| {
-                        measure(text, egui::TextStyle::Button)
-                            + 2.0_f32 * ui.spacing().button_padding.x
-                    };
-                    let remaining = ui.available_size_before_wrap().x;
-                    let log_width = button_width("Event log") + 2.0_f32;
-                    let gap = ui.spacing().item_spacing.x;
-                    let inline_width = summary
-                        .as_deref()
-                        .map(|text| measure(text, egui::TextStyle::Small) + gap);
-                    let inline = inline_width.is_some_and(|w| w + log_width <= remaining);
-                    let controls_width = log_width
-                        + match inline_width {
-                            Some(width) if inline => width,
-                            Some(_) => button_width("Counts") + gap,
-                            None => 0.0_f32,
-                        };
-                    if controls_width <= remaining {
-                        ui.add_space(remaining - controls_width);
-                    } else {
-                        ui.end_row();
-                    }
-                    if let (Some(values), Some(summary)) = (counts, summary) {
-                        if inline {
-                            ui.small(summary);
-                        } else {
-                            ui.menu_button("Counts", |ui| {
-                                ui.set_max_width(
-                                    (ctx.content_rect().width() - 26.0_f32)
-                                        .clamp(1.0_f32, 240.0_f32),
-                                );
-                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                    ui.label(&status);
-                                    ui.separator();
-                                    for value in values {
-                                        ui.label(value);
-                                    }
-                                });
-                            });
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.layout.activity, "Event log")
-                        .clicked()
-                    {
-                        self.layout.activity = !self.layout.activity;
-                    }
-                });
-            });
-    }
-    pub(super) fn outliner(&mut self, ctx: &egui::Context) {
-        let p = theme::Palette::new(self.layout.dark);
-        let compact = ctx.content_rect().width() < COMPACT_BROWSER_WIDTH;
-        let left_width = self.layout.left_width;
-        let contents = |ui: &mut Ui| {
-                if !compact { eyebrow(ui, "Workspace browser"); ui.add_space(12.0_f32); }
-                egui::ScrollArea::vertical()
-                    .id_salt("outliner-scroll")
-                    .show(ui, |ui| {
-                        section(ui, "Activities", &self.records("work").len().to_string());
-                        ui.add(egui::TextEdit::singleline(&mut self.activity_filter_text).hint_text("Find an activity…").desired_width(f32::INFINITY));
-                        let query=self.activity_filter_text.to_lowercase();
-                        let mut selected = None;
-                        egui::ScrollArea::vertical().id_salt("browser-activities").max_height(176.0_f32).auto_shrink([false,true]).show(ui,|ui|{
-                            for activity in self.home_index.activities.iter().filter(|a|query.is_empty() || a.title.to_lowercase().contains(&query)) {
-                                if ui.add_sized([ui.available_width(),28.0_f32],egui::Button::new(excerpt(&activity.title,36)).selected(activity.id==self.work).truncate())
-                                    .on_hover_text(&activity.title).clicked() {
-                                    selected = Some(activity.id.clone());
-                                }
-                            }
-                        });
-                        if let Some(id) = selected {
-                            self.compact_browser = false;
-                            if matches!(self.layout.editor, Editor::Inbox | Editor::Delivery | Editor::Responsibilities) { self.open_home_activity(&id); }
-                            else { self.select_activity(&id); }
-                        }
-                        if self.records("work").is_empty() {
-                            ui.weak("Create a task to begin.");
-                        }
-                        ui.add_space(20.0_f32);
-                        section(ui, "Personas", &self.records("personas").len().to_string());
-                        for record in self.records("personas").to_vec() {
-                            let b = &record["body"];
-                            let id = s(b, "id");
-                            let label = s(b, "label");
-                            let color = self.color(id);
-                            let state = self.persona_state(id);
-                            let response = egui::Frame::new()
-                                .fill(if self.persona == id {
-                                    p.selection.gamma_multiply(0.65_f32)
-                                } else {
-                                    p.panel
-                                })
-                                .corner_radius(5)
-                                .inner_margin(6)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        if avatar(ui, label, color, 28.0_f32).clicked() {
-                                            self.show_person(id);
-                                        }
-                                        ui.vertical(|ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(label).strong(),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.show_person(id);
-                                            }
-                                            ui.label(RichText::new(state).size(11.0_f32).color(p.muted));
-                                        });
-                                    });
-                                })
-                                .response;
-                            let response = response.interact(egui::Sense::click());
-                            if response.clicked() {
-                                self.show_person(id);
-                            }
-                            if response.double_clicked() {
-                                self.show_person(id);
-                                self.layout.editor = Editor::Character;
-                            }
-                            ui.add_space(4.0_f32);
-                        }
-                        ui.add_space(20.0_f32);
-                        section(ui, "Library", "");
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 30.0_f32],
-                                egui::Button::new(format!(
-                                    "Retained artifacts   {}",
-                                    self.snapshot.assets.len()
-                                ))
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.layout.editor = Editor::Artifacts;
-                            self.artifact_mode = ArtifactView::Retained;
-                            self.retired_assets = false;
-                            self.reset_library_view();
-                            self.compact_browser = false;
-                        }
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 30.0_f32],
-                                egui::Button::new(format!(
-                                    "Deliveries   {}",
-                                    self.records("deliveries")
-                                        .iter()
-                                        .filter(|d| d["body"]["work"] == self.work)
-                                        .count()
-                                ))
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.browse_editions();
-                            self.compact_browser = false;
-                        }
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 30.0_f32],
-                                egui::Button::new("Workspace files").frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.layout.editor = Editor::Artifacts;
-                            self.artifact_mode = ArtifactView::Workspace;
-                            self.files.workspace_mode();
-                            self.compact_browser = false;
-                        }
-                        ui.add_space(20.0_f32);
-                        ui.separator();
-                        ui.add_space(7.0_f32);
-                        eyebrow(ui, "Saved workspace");
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(workspace_display_name(&self.root))
-                                    .small()
-                                    .weak(),
-                            )
-                            .truncate(),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status)
+                                .size(11.5_f32)
+                                .color(if working { p.text } else { p.muted }),
                         )
-                        .on_hover_text(self.root.display().to_string());
-                        if ui.small_button("Copy location").clicked() {
-                            ctx.copy_text(self.root.display().to_string());
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text(&status);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .selectable_label(
+                                self.layout.activity,
+                                RichText::new("Event log").size(11.5_f32),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            toggle_log = true;
+                        }
+                        if let Some(items) = &counts {
+                            let summary = items.join("  ·  ");
+                            if ui.available_width() > 260.0_f32 {
+                                ui.label(
+                                    RichText::new(summary)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        }
+                        // Center single-line Live Activity Ticker (click to expand Event log dock).
+                        let ticker_w = (ui.available_width() - 12.0_f32).max(0.0_f32);
+                        if ticker_w >= 160.0_f32 {
+                            if let Some((actor_label, actor_color, line_text, full_hover)) = ticker {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ticker_w, 20.0_f32),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ribbon_divider(ui, p);
+                                        let pill_ink = p.ink(if working { TEAL } else { p.muted });
+                                        let mut job = egui::text::LayoutJob::default();
+                                        job.append(
+                                            if working { "LIVE " } else { "LAST " },
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::monospace(9.5_f32),
+                                                pill_ink,
+                                            ),
+                                        );
+                                        job.append(
+                                            &actor_label,
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(11.5_f32),
+                                                p.ink(actor_color),
+                                            ),
+                                        );
+                                        job.append(
+                                            &format!("  {line_text}"),
+                                            0.0_f32,
+                                            egui::TextFormat::simple(
+                                                FontId::proportional(11.5_f32),
+                                                p.muted,
+                                            ),
+                                        );
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(job)
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(full_hover);
+                                        if resp.clicked() {
+                                            toggle_log = true;
+                                        }
+                                    },
+                                );
+                            }
                         }
                     });
-        };
-        if compact {
-            let mut open = true;
-            egui::Window::new("Workspace browser").id(egui::Id::new("compact-workspace-browser"))
-                .open(&mut open).default_width(260.0_f32).default_height(400.0_f32).collapsible(false)
-                .show(ctx, contents);
-            self.compact_browser &= open;
-        } else {
-            let panel = egui::SidePanel::left("studio-outliner").resizable(true)
-                .default_width(left_width).width_range(170.0_f32..=360.0_f32)
-                .frame(egui::Frame::new().fill(p.panel).inner_margin(12)).show(ctx, contents);
-            self.layout.left_width = panel.response.rect.width();
-        }
+                });
+                if toggle_log {
+                    self.layout.activity = !self.layout.activity;
+                }
+            });
+        let r = bar.response.rect;
+        ctx.layer_painter(bar.response.layer_id).line_segment(
+            [egui::pos2(r.left(), r.top() + 0.5_f32), egui::pos2(r.right(), r.top() + 0.5_f32)],
+            Stroke::new(1.0_f32, p.border),
+        );
     }
     pub(super) fn persona_state(&self, id: &str) -> String {
         self.persona_state_in(id, &self.work)
@@ -1648,7 +2286,7 @@ impl App {
             let label = s(b, "label");
             let color = colors.ink(self.color(id));
             let box_rect =
-                egui::Rect::from_center_size(positions[i], egui::vec2(120.0_f32, 50.0_f32));
+                egui::Rect::from_center_size(positions[i], egui::vec2(138.0_f32, 50.0_f32));
             let response = ui.interact(
                 box_rect,
                 ui.id().with(("persona-node", id)),
@@ -1676,17 +2314,21 @@ impl App {
                 ),
                 egui::StrokeKind::Inside,
             );
-            let dot = box_rect.left_center() + egui::vec2(17.0_f32, 0.0_f32);
-            p.circle_filled(dot, 5.0_f32, color);
+            let sigil_rect = egui::Rect::from_center_size(
+                box_rect.left_center() + egui::vec2(21.0_f32, 0.0_f32),
+                egui::Vec2::splat(28.0_f32),
+            );
+            let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+            self.paint_persona_sigil(ui, sigil_rect, id, work_filter);
             p.text(
-                box_rect.min + egui::vec2(30.0_f32, 10.0_f32),
+                box_rect.min + egui::vec2(42.0_f32, 10.0_f32),
                 egui::Align2::LEFT_TOP,
                 label,
-                FontId::proportional(15.0_f32),
+                FontId::proportional(14.5_f32),
                 colors.text,
             );
             p.text(
-                box_rect.min + egui::vec2(30.0_f32, 30.0_f32),
+                box_rect.min + egui::vec2(42.0_f32, 30.0_f32),
                 egui::Align2::LEFT_TOP,
                 if self.snapshot.active.iter().any(|a| a["actor"] == id && a["work"] == self.work) {
                     "INFERENCE"
@@ -1749,18 +2391,43 @@ impl App {
             && !target.is_empty())
         .then(|| palette.ink(self.color(target)));
         let mut select_actor = false;
+        let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+        let actor_is_persona = operator.is_none() && self.is_persona(actor);
+        let target_is_persona = !broadcast
+            && !published_to_operator
+            && target != "user"
+            && self.is_persona(target);
         ui.horizontal_wrapped(|ui| {
             let ink = if operator.is_some() {
                 let ink = palette.ink(theme::ACCENT);
                 theme::glyph(ui, Icon::People, ink);
                 ink
+            } else if actor_is_persona {
+                let (av_rect, av_resp) =
+                    ui.allocate_exact_size(egui::Vec2::splat(30.0_f32), egui::Sense::click());
+                self.paint_persona_sigil(ui, av_rect, actor, work_filter);
+                if av_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{from} · {}", self.persona_state(actor)))
+                    .clicked()
+                {
+                    select_actor = true;
+                }
+                palette.ink(actor_color)
             } else {
-                if avatar(ui, &from, actor_color, 24.0_f32).clicked() {
+                let (av_rect, av_resp) =
+                    ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::click());
+                design::persona_mark(ui, av_rect, &from, actor_color);
+                if av_resp.clicked() {
                     select_actor = true;
                 }
                 palette.ink(actor_color)
             };
-            ui.label(design::display(&from, 19.5_f32).color(ink));
+            if operator.is_some() {
+                ui.label(RichText::new(&from).size(15.5_f32).strong().color(ink));
+            } else {
+                ui.label(design::display(&from, 20.0_f32).color(ink));
+            }
             if broadcast || to == "*" {
                 ui.weak("→");
                 room_broadcast_badge(ui);
@@ -1771,6 +2438,15 @@ impl App {
                         RichText::new(&to)
                             .strong()
                             .color(palette.ink(theme::ACCENT)),
+                    );
+                } else if target_is_persona {
+                    let (t_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                    self.paint_persona_sigil(ui, t_rect, target, work_filter);
+                    ui.label(
+                        RichText::new(&to)
+                            .strong()
+                            .color(target_color.unwrap_or(palette.text)),
                     );
                 } else if let Some(color) = target_color {
                     ui.label(RichText::new(&to).strong().color(color));
@@ -1808,11 +2484,41 @@ impl App {
         }
     }
     pub(super) fn conversations(&mut self, ui: &mut Ui) {
-        eyebrow(ui, "Conversations");
+        let p = theme::palette(ui);
         ui.horizontal(|ui| {
-            ui.heading("Ideas, questions & handoffs");
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0_f32;
+                eyebrow(ui, "Ensemble discourse studio");
+                ui.label(design::display("Conversations", 26.0_f32).color(p.text));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.work.is_empty() {
+                    let msg_btn = egui::Button::new(
+                        RichText::new("Write message")
+                            .size(12.5_f32)
+                            .strong()
+                            .color(p.ink(TEAL)),
+                    )
+                    .fill(p.ink(TEAL).gamma_multiply(if ui.visuals().dark_mode {
+                        0.12_f32
+                    } else {
+                        0.09_f32
+                    }))
+                    .stroke(Stroke::new(0.9_f32, p.ink(TEAL).gamma_multiply(0.45_f32)))
+                    .corner_radius(6)
+                    .wrap_mode(egui::TextWrapMode::Extend);
+                    if ui
+                        .add(msg_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Send a message to the room or a specific persona")
+                        .clicked()
+                    {
+                        self.dialog = Some(self.participation_dialog(dialogs::Action::Message));
+                    }
+                }
+            });
         });
-        ui.add_space(10.0_f32);
+        ui.add_space(6.0_f32);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
@@ -2476,6 +3182,14 @@ impl App {
                             egui::pos2(rect.left() + 6.0_f32, bar_bottom),
                         );
                         ui.painter().rect_filled(bar_rect, 1.5_f32, accent_ink);
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            frame.response.rect,
+                            6.0_f32,
+                            None,
+                            palette,
+                            dark,
+                        );
                     });
                     ui.add_space(12.0_f32);
                 }
@@ -2605,6 +3319,14 @@ impl App {
                                         .truncate(),
                                     );
                                 }
+                                if !compact && self.is_persona(author) {
+                                    let (a_rect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    let wf = (!self.work.is_empty()).then_some(self.work.as_str());
+                                    self.paint_persona_sigil(ui, a_rect, author, wf);
+                                }
                                 ui.add(
                                     egui::Label::new(RichText::new(&credit).small()).truncate(),
                                 )
@@ -2640,59 +3362,24 @@ impl App {
                 }
             });
         } else {
-            let split_row = {
-                let measure = |text: &str, style| {
-                    egui::WidgetText::from(text)
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            style,
-                        )
-                        .size()
-                        .x
-                        .ceil()
-                };
-                let btn_pad = 2.0_f32 * ui.spacing().button_padding.x + 2.0_f32;
-                let gap = ui.spacing().item_spacing.x;
-                let heading_w = measure("Artifacts", egui::TextStyle::Heading);
-                let utility_labels = [
-                    "Package reviews…",
-                    "Search library…",
-                    "Open reference",
-                    "Command bench…",
-                    "Export deliveries…",
-                ];
-                let tools_w: f32 = utility_labels
-                    .iter()
-                    .map(|&label| measure(label, egui::TextStyle::Button) + btn_pad)
-                    .sum::<f32>()
-                    + gap * (utility_labels.len().saturating_sub(1)) as f32;
-                heading_w + 24.0_f32 + tools_w <= ui.available_width()
-            };
-            if split_row {
-                ui.horizontal(|ui| {
-                    ui.heading("Artifacts");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.artifact_utility_buttons(ui, true);
+            let p = theme::palette(ui);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.label(design::display("Artifacts", 24.0_f32).color(p.text));
+                ribbon_divider(ui, p);
+                self.artifact_mode_tabs(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("Tools ▾", |ui| {
+                        ui.set_min_width(185.0_f32);
+                        self.artifact_utility_button(ui, 0);
+                        self.artifact_utility_button(ui, 2);
+                        self.artifact_utility_button(ui, 3);
+                        self.artifact_utility_button(ui, 4);
                     });
+                    self.artifact_utility_button(ui, 1);
                 });
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    self.artifact_mode_tabs(ui);
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.heading("Artifacts");
-                    ui.add_space(10.0_f32);
-                    self.artifact_mode_tabs(ui);
-                });
-                ui.add_space(4.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    self.artifact_utility_buttons(ui, false);
-                });
-            }
-            ui.add_space(2.0_f32);
+            });
+            ui.add_space(3.0_f32);
             ui.separator();
         }
         self.artifact_body(ui, compact);
@@ -2800,21 +3487,12 @@ impl App {
             _ => {}
         }
     }
-    fn artifact_utility_buttons(&mut self, ui: &mut Ui, reverse: bool) {
-        if reverse {
-            for index in (0..5).rev() {
-                self.artifact_utility_button(ui, index);
-            }
-        } else {
-            for index in 0..5 {
-                self.artifact_utility_button(ui, index);
-            }
-        }
-    }
     fn artifact_tools(&mut self, ui: &mut Ui) {
         self.artifact_mode_tabs(ui);
         ui.separator();
-        self.artifact_utility_buttons(ui, false);
+        for index in 0..5 {
+            self.artifact_utility_button(ui, index);
+        }
     }
     fn artifact_body(&mut self, ui: &mut Ui, compact: bool) {
         ui.add_space(if compact { 2.0_f32 } else { 4.0_f32 });
@@ -2832,106 +3510,467 @@ impl App {
             }
             return;
         }
-        if !compact {
-            ui.small("Folders follow the paths chosen by the personas. Retained files may be intermediate; open an issued package to browse its contents.");
-            ui.add_space(8.0_f32);
-        }
         if compact {
             if self.selected_reference.is_empty() {
                 self.retained_library(ui);
                 return;
             }
         } else {
-            egui::SidePanel::left("retained-artifact-list").resizable(true).default_width(255.0_f32).width_range(180.0_f32..=420.0_f32).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0,4))).show_inside(ui,|ui| self.retained_library(ui));
+            egui::SidePanel::left("retained-artifact-list")
+                .resizable(true)
+                .default_width(255.0_f32)
+                .width_range(190.0_f32..=420.0_f32)
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    left: 0,
+                    right: 6,
+                    top: 2,
+                    bottom: 6,
+                }))
+                .show_inside(ui, |ui| self.retained_library(ui));
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme::palette(ui).field)
-                    .inner_margin(12),
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 10,
+                    }),
             )
             .show_inside(ui, |ui| {
                 if self.preview_pending {
                     ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
                         ui.label("Loading exact retained bytes…");
-                        if self.selected_reference.starts_with("asset:") && ui.small_button("File history…").clicked() {
+                        if self.selected_reference.starts_with("asset:")
+                            && ui.small_button("File history…").clicked()
+                        {
                             self.open_file_history(ui.ctx(), &self.selected_reference.clone());
                         }
                     });
                 } else if self.selected_reference.is_empty() {
                     self.artifact_empty_breakdown(ui);
                 } else {
-                    if let Some(edition) = self.preview_metadata["package_edition"].as_str() {
-                        let revision = self.selected_reference.rsplit_once('@').map_or("?", |(_, n)| n);
-                        ui.small(format!("Verified attachment · File revision {revision} · {edition}"))
-                            .on_hover_text(&self.selected_reference);
-                    }
+                    let p = theme::palette(ui);
+                    let dark = ui.visuals().dark_mode;
                     let member = self.viewer.viewed_member();
                     let enclosing = member.is_some();
-                    let actions = |ui: &mut Ui| {
-                        let projected=self.preview_metadata["view"]=="provider_receipt_metadata";
-                        if !projected && (self.selected_reference.starts_with("asset:") || self.selected_reference.starts_with("object:"))
-                            && print_preview::is_html(s(&self.preview_metadata,"path"), s(&self.preview_metadata, "media")) {
-                            let print = ui.button("Print preview").on_hover_text("Render the print layout of this retained HTML");
-                            if print.clicked() {
-                                let path = self.preview_metadata["path"].as_str().unwrap_or("document.html").to_owned();
-                                let reference = self.selected_reference.clone();
-                                let package = self.preview_package.clone();
-                                self.open_print_preview(ui.ctx(), &reference, &path, package, Some(print.id));
-                            }
-                        }
-                        let label = if enclosing { "Save whole archive…" } else if projected { "Save metadata…" } else { "Save file…" };
-                        if ui.add_enabled(!self.preview_metadata.is_null(), egui::Button::new(label)).clicked() {
-                            self.save_artifact(None);
-                        }
-                        if ui.small_button("Copy reference").clicked() {
-                            ui.ctx().copy_text(self.selected_reference.clone());
-                        }
-                        if self.selected_reference.starts_with("asset:") && ui.small_button("File history…").clicked() {
-                            self.open_file_history(ui.ctx(), &self.selected_reference.clone());
-                        }
-                        if self.selected_reference.starts_with("asset:") && ui.small_button("Feedback…").clicked() {
-                            self.asset_feedback.open(ui.ctx(), &self.root, &self.selected_reference, &self.work);
-                        }
-                        let path=s(&self.preview_metadata,"path");
-                        if (path.to_ascii_lowercase().ends_with(".stl") || self.preview_metadata["format"]=="stl") && ui.small_button("Measure mesh…").clicked() {
-                            self.mesh_profile.open(ui.ctx(),&self.root,&self.operator,&self.selected_reference,&self.work,None,
-                                self.preview_package.clone());
-                        }
-                        if self.selected_reference.starts_with("asset:") && path.to_ascii_lowercase().ends_with(".scad") && ui.button("Render model…").clicked() {
-                            self.dialog=Some(Dialog::Render(super::render::RenderDialog::new(path,&self.selected_reference)));
-                        }
-                        if !projected && (self.selected_reference.starts_with("asset:") || self.selected_reference.starts_with("object:")) {
-                            if ui.small_button("Use in command…").clicked() {
-                                self.command_bench.mount(&self.selected_reference,path);
-                            }
-                            if ui.small_button("Find in this version…").clicked() {
-                                self.library_search.document(self.selected_reference.clone());
-                            }
-                            if ui.add_enabled(!self.busy,egui::Button::new("Command receipts…").small()).clicked() {
-                                let command=self.command_bench.locate(self.selected_reference.clone());
-                                self.command(ui.ctx(),command);
-                            }
-                            if ui.small_button("Matching registrations…").clicked() {
-                                self.library_search.registrations(ui.ctx(),&self.root,self.selected_reference.clone());
-                            }
-                        }
-                    };
-                    if let Some(entry) = member {
-                        let save = ui.horizontal_wrapped(|ui| {
-                            let save = ui.button("Save member…")
-                                .on_hover_text(format!("Save the original bytes of {}", entry.name())).clicked();
-                            ui.menu_button("Original archive", actions);
-                            save
-                        }).inner;
-                        if save { self.save_artifact(Some(entry)); }
-                    } else if compact {
-                        ui.menu_button("File actions", actions);
-                    } else {
-                        ui.horizontal_wrapped(actions);
+                    let projected = self.preview_metadata["view"] == "provider_receipt_metadata";
+                    let meta_path = s(&self.preview_metadata, "path").to_owned();
+                    let display_name = member
+                        .as_ref()
+                        .map(|m| m.name().to_owned())
+                        .or_else(|| self.viewer.current_source_name())
+                        .unwrap_or_else(|| {
+                            meta_path
+                                .rsplit('/')
+                                .next()
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or(&self.selected_reference)
+                                .to_owned()
+                        });
+                    let ext_lower = std::path::Path::new(&display_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .unwrap_or_default();
+                    let (tag, tag_col) = artifact_cam_eda_badge(&ext_lower)
+                        .unwrap_or_else(|| ecosystem::format_pill(&display_name));
+
+                    // Resolve author & version/SHA from retained asset index or metadata
+                    let asset_record = self
+                        .snapshot
+                        .assets
+                        .iter()
+                        .find(|a| a["reference"] == self.selected_reference);
+                    let author_id: String = asset_record
+                        .and_then(|a| {
+                            a["body"]["last_content_author"]
+                                .as_str()
+                                .or_else(|| a["body"]["owner"].as_str())
+                        })
+                        .or_else(|| self.preview_metadata["author"].as_str())
+                        .or_else(|| self.preview_metadata["owner"].as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let version_pill: Option<String> = asset_record
+                        .and_then(|a| a["revision"].as_u64())
+                        .map(|rev| format!("v{rev}"))
+                        .or_else(|| {
+                            self.selected_reference
+                                .rsplit_once('@')
+                                .map(|(_, rev)| format!("v{rev}"))
+                        });
+                    let short_sha: Option<String> = self.preview_metadata["sha256"]
+                        .as_str()
+                        .or_else(|| asset_record.and_then(|a| a["body"]["sha256"].as_str()))
+                        .filter(|h| h.len() >= 8)
+                        .map(|h| h[..8].to_owned());
+                    let preview_kind = self.viewer.preview_kind_label().to_owned();
+                    let can_external = self.viewer.can_open_external();
+                    let edition_note = self.preview_metadata["package_edition"]
+                        .as_str()
+                        .map(str::to_owned);
+
+                    // Single crisp Blender-style 36px Viewport Header Bar
+                    let mut do_save_member = false;
+                    let mut do_save_root = false;
+                    let mut do_external: Option<bool> = None;
+                    let mut do_reload = false;
+                    let mut do_bytes = false;
+                    let mut do_print: Option<egui::Id> = None;
+                    let mut do_copy_ref = false;
+                    let mut do_history = false;
+                    let mut do_feedback = false;
+                    let mut do_measure_mesh = false;
+                    let mut do_render_scad = false;
+                    let mut do_mount_cmd = false;
+                    let mut do_find_doc = false;
+                    let mut do_cmd_receipts = false;
+                    let mut do_registrations = false;
+                    let mut do_pkg_reviews = false;
+
+                    let header_frame = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 5));
+                    let header_resp = header_frame.show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            compact_artifact_badge(ui, tag, tag_col, &preview_kind);
+                            let name_hover = if meta_path.is_empty() {
+                                format!("{display_name}\n{preview_kind}\n{}", self.selected_reference)
+                            } else {
+                                format!("{meta_path}\n{preview_kind}\n{}", self.selected_reference)
+                            };
+                            let right_reserve = if compact { 120.0_f32 } else { 315.0_f32 };
+                            let left_budget = (ui.available_width() - right_reserve).max(90.0_f32);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_budget, 24.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&display_name).strong().size(13.5_f32),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&name_hover);
+                                    if !author_id.is_empty() && !compact {
+                                        ribbon_divider(ui, p);
+                                        if self.is_persona(&author_id) {
+                                            let (av_rect, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(20.0_f32),
+                                                egui::Sense::hover(),
+                                            );
+                                            let wf = (!self.work.is_empty())
+                                                .then_some(self.work.as_str());
+                                            self.paint_persona_sigil(ui, av_rect, &author_id, wf);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(self.label(&author_id))
+                                                    .size(12.0_f32)
+                                                    .color(p.ink(self.color(&author_id))),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    if let Some(ref ver) = version_pill {
+                                        let badge_str = match &short_sha {
+                                            Some(sha) => format!("{ver} · {sha}"),
+                                            None => ver.clone(),
+                                        };
+                                        ui.label(
+                                            RichText::new(badge_str)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .on_hover_text(&self.selected_reference);
+                                    }
+                                },
+                            );
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.menu_button("More actions ▾", |ui| {
+                                        ui.set_min_width(195.0_f32);
+                                        if ui.button("Copy reference").clicked() {
+                                            do_copy_ref = true;
+                                            ui.close();
+                                        }
+                                        if self.selected_reference.starts_with("asset:") {
+                                            if ui.button("File history…").clicked() {
+                                                do_history = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Send feedback…").clicked() {
+                                                do_feedback = true;
+                                                ui.close();
+                                            }
+                                        }
+                                        if !projected
+                                            && (self.selected_reference.starts_with("asset:")
+                                                || self.selected_reference.starts_with("object:"))
+                                            && print_preview::is_html(
+                                                &meta_path,
+                                                s(&self.preview_metadata, "media"),
+                                            )
+                                        {
+                                            let print = ui.button("Print preview…");
+                                            if print.clicked() {
+                                                do_print = Some(print.id);
+                                                ui.close();
+                                            }
+                                        }
+                                        if meta_path.to_ascii_lowercase().ends_with(".stl")
+                                            || self.preview_metadata["format"] == "stl"
+                                        {
+                                            if ui.button("Measure mesh…").clicked() {
+                                                do_measure_mesh = true;
+                                                ui.close();
+                                            }
+                                        }
+                                        if self.selected_reference.starts_with("asset:")
+                                            && meta_path.to_ascii_lowercase().ends_with(".scad")
+                                            && ui.button("Render model…").clicked()
+                                        {
+                                            do_render_scad = true;
+                                            ui.close();
+                                        }
+                                        if enclosing
+                                            && ui
+                                                .add_enabled(
+                                                    !self.preview_metadata.is_null(),
+                                                    egui::Button::new("Save whole archive…"),
+                                                )
+                                                .clicked()
+                                        {
+                                            do_save_root = true;
+                                            ui.close();
+                                        }
+                                        if !projected
+                                            && (self.selected_reference.starts_with("asset:")
+                                                || self.selected_reference.starts_with("object:"))
+                                        {
+                                            ui.separator();
+                                            if ui.button("Use in command bench…").clicked() {
+                                                do_mount_cmd = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Find in this version…").clicked() {
+                                                do_find_doc = true;
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new("Command receipts…"),
+                                                )
+                                                .clicked()
+                                            {
+                                                do_cmd_receipts = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Matching registrations…").clicked() {
+                                                do_registrations = true;
+                                                ui.close();
+                                            }
+                                            if ui.button("Package reviews…").clicked() {
+                                                do_pkg_reviews = true;
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if ui.button("Reload preview").clicked() {
+                                            do_reload = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("Inspect raw bytes").clicked() {
+                                            do_bytes = true;
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_external,
+                                                egui::Button::new("Open with…"),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_external = Some(true);
+                                            ui.close();
+                                        }
+                                    });
+                                    if !compact {
+                                        if ui
+                                            .add_enabled(
+                                                can_external,
+                                                egui::Button::new("Open external")
+                                                    .small()
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                            )
+                                            .clicked()
+                                        {
+                                            do_external = Some(false);
+                                        }
+                                    }
+                                    let save_label = if enclosing {
+                                        "Save member…"
+                                    } else if projected {
+                                        "Save metadata…"
+                                    } else {
+                                        "Save file…"
+                                    };
+                                    let save_btn = egui::Button::new(
+                                        RichText::new(save_label)
+                                            .size(12.0_f32)
+                                            .strong()
+                                            .color(p.ink(TEAL)),
+                                    )
+                                    .fill(p.ink(TEAL).gamma_multiply(if dark {
+                                        0.12_f32
+                                    } else {
+                                        0.09_f32
+                                    }))
+                                    .stroke(Stroke::new(
+                                        0.85_f32,
+                                        p.ink(TEAL).gamma_multiply(0.45_f32),
+                                    ))
+                                    .corner_radius(5)
+                                    .small()
+                                    .wrap_mode(egui::TextWrapMode::Extend);
+                                    if ui
+                                        .add_enabled(
+                                            enclosing || !self.preview_metadata.is_null(),
+                                            save_btn,
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if enclosing {
+                                            do_save_member = true;
+                                        } else {
+                                            do_save_root = true;
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    design::specimen_card_chrome(
+                        ui.painter(),
+                        header_resp.response.rect,
+                        6.0_f32,
+                        Some(tag_col),
+                        p,
+                        dark,
+                    );
+
+                    if let Some(edition) = edition_note {
+                        let revision = self
+                            .selected_reference
+                            .rsplit_once('@')
+                            .map_or("?", |(_, n)| n);
+                        ui.add_space(3.0_f32);
+                        ui.small(format!(
+                            "Verified attachment · File revision {revision} · {edition}"
+                        ))
+                        .on_hover_text(&self.selected_reference);
                     }
-                    ui.separator();
-                    self.viewer.preview_ui(ui);
+
+                    // Dispatch any header actions cleanly
+                    if do_save_member {
+                        if let Some(entry) = member {
+                            self.save_artifact(Some(entry));
+                        }
+                    } else if do_save_root {
+                        self.save_artifact(None);
+                    }
+                    if let Some(choose) = do_external {
+                        self.viewer.open_current_external(ui.ctx(), choose);
+                    }
+                    if do_reload {
+                        self.viewer.reload_current();
+                    }
+                    if do_bytes {
+                        self.viewer.inspect_current_bytes();
+                    }
+                    if let Some(btn_id) = do_print {
+                        let path = self.preview_metadata["path"]
+                            .as_str()
+                            .unwrap_or("document.html")
+                            .to_owned();
+                        let reference = self.selected_reference.clone();
+                        let package = self.preview_package.clone();
+                        self.open_print_preview(ui.ctx(), &reference, &path, package, Some(btn_id));
+                    }
+                    if do_copy_ref {
+                        ui.ctx().copy_text(self.selected_reference.clone());
+                        self.notice = "Reference copied".into();
+                    }
+                    if do_history {
+                        let r = self.selected_reference.clone();
+                        self.open_file_history(ui.ctx(), &r);
+                    }
+                    if do_feedback {
+                        self.asset_feedback.open(
+                            ui.ctx(),
+                            &self.root,
+                            &self.selected_reference,
+                            &self.work,
+                        );
+                    }
+                    if do_measure_mesh {
+                        self.mesh_profile.open(
+                            ui.ctx(),
+                            &self.root,
+                            &self.operator,
+                            &self.selected_reference,
+                            &self.work,
+                            None,
+                            self.preview_package.clone(),
+                        );
+                    }
+                    if do_render_scad {
+                        self.dialog = Some(Dialog::Render(super::render::RenderDialog::new(
+                            &meta_path,
+                            &self.selected_reference,
+                        )));
+                    }
+                    if do_mount_cmd {
+                        self.command_bench.mount(&self.selected_reference, &meta_path);
+                    }
+                    if do_find_doc {
+                        self.library_search.document(self.selected_reference.clone());
+                    }
+                    if do_cmd_receipts {
+                        let command = self.command_bench.locate(self.selected_reference.clone());
+                        self.command(ui.ctx(), command);
+                    }
+                    if do_registrations {
+                        self.library_search.registrations(
+                            ui.ctx(),
+                            &self.root,
+                            self.selected_reference.clone(),
+                        );
+                    }
+                    if do_pkg_reviews {
+                        let delivery = self
+                            .selected_reference
+                            .starts_with("delivery:")
+                            .then_some(self.selected_reference.as_str());
+                        self.package_reviews
+                            .open(ui.ctx(), &self.root, &self.work, delivery);
+                    }
+
+                    ui.add_space(6.0_f32);
+                    self.viewer.embedded_ui(ui);
                 }
             });
     }
@@ -3315,10 +4354,19 @@ impl App {
                                         .size(11.0_f32)
                                         .weak(),
                                 );
+                                let ev_actor = s(e, "actor");
+                                if self.is_persona(ev_actor) {
+                                    let (s_rect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    let wf = (!self.work.is_empty()).then_some(self.work.as_str());
+                                    self.paint_persona_sigil(ui, s_rect, ev_actor, wf);
+                                }
                                 ui.label(
-                                    RichText::new(self.label(s(e, "actor")))
+                                    RichText::new(self.label(ev_actor))
                                         .size(12.0_f32)
-                                        .color(p.ink(self.color(s(e, "actor")))),
+                                        .color(p.ink(self.color(ev_actor))),
                                 );
                                 if e["kind"] == "tool_result" {
                                     ui.label(RichText::new(s(&e["body"], "tool")).size(12.0_f32));

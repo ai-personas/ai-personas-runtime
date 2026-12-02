@@ -1,18 +1,44 @@
 use super::*;
 use egui::{pos2, vec2, Pos2, Rect, Sense};
+use std::f32::consts::{FRAC_PI_2, TAU};
 
-const PAGE: usize = 6;
+const MAX_RING_NODES: usize = 10;
+const CORAL_PAUSED: Color32 = Color32::from_rgb(237, 133, 130);
 
-struct Sender {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeStatus {
+    Live,
+    Paused,
+    Waiting,
+    Idle,
+    Anchor,
+}
+
+struct OrbitalNode {
     node: usize,
     state: String,
+    short_state: String,
+    status: NodeStatus,
     work: String,
     note: String,
     detail: String,
-    live_worker: bool,
     epoch: Option<u64>,
+    sent: usize,
+    received: usize,
     broadcast_messages: usize,
-    broadcast_works: BTreeSet<String>,
+}
+
+struct Chord {
+    from_idx: usize,
+    to_idx: usize,
+    from_node: usize,
+    to_node: usize,
+    count: usize,
+    broadcast_messages: usize,
+    last_entry: usize,
+    is_broadcast: bool,
+    sender_live: bool,
+    points: Vec<Pos2>,
 }
 
 fn is_broadcast_identity(identity: &Identity) -> bool {
@@ -32,24 +58,6 @@ fn is_room_broadcast_message(event: &Value) -> bool {
         )
 }
 
-fn is_broadcast_peer(app: &App, works: &BTreeSet<String>, peer_id: &str) -> bool {
-    if works.is_empty() {
-        return false;
-    }
-    let parts = app.records("participation");
-    if let Some(indices) = app.home_index.participations.get(peer_id) {
-        return indices.iter().any(|&idx| {
-            let body = &parts[idx]["body"];
-            works.contains(s(body, "work")) && body["declined"] != true
-        });
-    }
-    works.iter().any(|w| {
-        app.home_index
-            .activity(w)
-            .is_some_and(|a| a.members.iter().any(|m| m == peer_id))
-    })
-}
-
 fn count_broadcast_messages(app: &App, history: &History, indices: &[usize]) -> usize {
     indices
         .iter()
@@ -57,7 +65,7 @@ fn count_broadcast_messages(app: &App, history: &History, indices: &[usize]) -> 
         .count()
 }
 
-impl Sender {
+impl OrbitalNode {
     fn read(
         app: &App,
         history: &History,
@@ -76,43 +84,93 @@ impl Sender {
                 .filter(|&e| e > 0),
             _ => None,
         };
-        let mut broadcast_messages = 0_usize;
-        let mut broadcast_works = BTreeSet::new();
-        if let Some(sent) = history.time.sent.get(&node) {
-            for &entry_idx in through(sent, end) {
-                let event = &app.events[history.time.entries[entry_idx].event];
-                if is_room_broadcast_message(event) {
-                    broadcast_messages += 1;
-                    let work = s(event, "work");
-                    if !work.is_empty() {
-                        broadcast_works.insert(work.to_owned());
-                    }
-                }
-            }
-        }
+        let sent_list = history
+            .time
+            .sent
+            .get(&node)
+            .map_or(&[][..], |v| through(v, end));
+        let recv_list = history
+            .time
+            .received
+            .get(&node)
+            .map_or(&[][..], |v| through(v, end));
+        let sent = sent_list.len();
+        let received = recv_list.len();
+        let broadcast_messages = count_broadcast_messages(app, history, sent_list);
+
         let last = history
             .time
             .last_by(node, end)
             .map(|entry| &app.events[entry.event]);
+
         let mut row = Self {
             node,
             state: String::new(),
+            short_state: String::new(),
+            status: match identity {
+                Identity::Persona(_) => NodeStatus::Idle,
+                _ => NodeStatus::Anchor,
+            },
             work: String::new(),
             note: String::new(),
             detail: String::new(),
-            live_worker: false,
             epoch,
+            sent,
+            received,
             broadcast_messages,
-            broadcast_works,
         };
+
         if live {
             if let Identity::Persona(id) = identity {
+                let paused_scope = format!("persona:{id}");
+                let is_paused = app
+                    .records("controls")
+                    .iter()
+                    .find(|c| s(c, "scope") == paused_scope && c["state"] != "running");
                 let lines = current_work(app, id, activity);
+                let has_live_worker = lines
+                    .first()
+                    .is_some_and(|first| app.runner_observation.has_worker(&first.work, id))
+                    || app.snapshot.active.iter().any(|c| {
+                        c["actor"] == id.as_str() && activity.is_none_or(|w| c["work"] == w)
+                    })
+                    || app.snapshot.active_effects.iter().any(|e| {
+                        e["actor"] == id.as_str()
+                            && e["state"] == "dispatched"
+                            && activity.is_none_or(|w| e["work"] == w)
+                    });
+
+                if has_live_worker {
+                    row.status = NodeStatus::Live;
+                    row.short_state = "Active".into();
+                } else if let Some(ctrl) = is_paused {
+                    row.status = NodeStatus::Paused;
+                    row.short_state = "Paused".into();
+                    let reason = s(ctrl, "reason");
+                    if !reason.is_empty() {
+                        row.detail = format!("Paused — {reason}");
+                    }
+                }
+
                 if let Some(first) = lines.first() {
-                    row.live_worker = app.runner_observation.has_worker(&first.work, id);
                     row.state = first.state.clone();
                     row.note = short_text(&first.note, 140);
                     row.work = work_title(app, &first.work).into();
+                    if row.status == NodeStatus::Idle {
+                        if first.state.starts_with("Chose to wait") {
+                            row.status = NodeStatus::Waiting;
+                            row.short_state = "Waiting".into();
+                        } else if first.state.starts_with("Ready to continue")
+                            || first.state.starts_with("Resume requested")
+                        {
+                            row.status = NodeStatus::Waiting;
+                            row.short_state = "Ready".into();
+                        } else if first.state.starts_with("Stopped") {
+                            row.short_state = "Stopped".into();
+                        } else if !first.state.is_empty() {
+                            row.short_state = short_text(&first.state, 16);
+                        }
+                    }
                     let extra = lines
                         .iter()
                         .map(|line| &line.work)
@@ -125,55 +183,64 @@ impl Sender {
                             counted(extra as u64, "activity", "activities")
                         ));
                     }
-                    row.detail = lines
+                    let work_summary = lines
                         .iter()
                         .take(3)
                         .map(|line| {
                             let note = if line.note.is_empty() {
                                 String::new()
                             } else {
-                                format!(" · {}", short_text(&line.note, 160))
+                                format!(" · {}", short_text(&line.note, 140))
                             };
                             format!(
                                 "{} · {}{note}",
                                 line.state,
-                                short_text(work_title(app, &line.work), 100)
+                                short_text(work_title(app, &line.work), 90)
                             )
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    if lines.len() > 3 {
-                        row.detail
-                            .push_str("\nSelect this sender for all participation records.");
+                    if !work_summary.is_empty() {
+                        if !row.detail.is_empty() {
+                            row.detail.push('\n');
+                        }
+                        row.detail.push_str(&work_summary);
                     }
                 }
             }
         }
+
         if let Some(event) = last {
             let action = app.event_heading(event);
             if row.state.is_empty() {
                 row.state = format!("Last · {action}");
                 row.work = work_title(app, s(event, "work")).into();
-                row.note = document::excerpt(&short_text(event_detail(event), 360), 140);
+                row.note = document::excerpt(&short_text(event_detail(event), 280), 120);
             }
             if !row.detail.is_empty() {
                 row.detail.push('\n');
             }
-            if activity.is_some() && row.note.is_empty() {
-                row.note = format!("Last · {action}");
-            }
             row.detail.push_str(&format!(
                 "#{} · {action} · {}",
                 event["event"],
-                short_text(event_detail(event), 180)
+                short_text(event_detail(event), 160)
             ));
         } else if row.state.is_empty() {
-            row.state = if live {
-                "No recorded work yet"
-            } else {
-                "No action by this point"
-            }
-            .into();
+            row.state = match identity {
+                Identity::Inbox => "Human desk".into(),
+                Identity::Shared => "Room broadcast".into(),
+                _ if live => "No recorded work yet".into(),
+                _ => "No action by this point".into(),
+            };
+        }
+
+        if row.short_state.is_empty() {
+            row.short_state = match identity {
+                Identity::Persona(_) => "Idle".into(),
+                Identity::Operator(_) => "Human".into(),
+                Identity::Inbox => "Inbox".into(),
+                Identity::Shared => "Room".into(),
+            };
         }
         row
     }
@@ -187,136 +254,117 @@ impl View {
         history: &History,
         end: usize,
         split: bool,
+        budget_h: Option<f32>,
     ) -> bool {
-        let mut authors = Vec::new();
-        let mut targets = Vec::new();
-        let mut shared = None;
         let activity = self
             .activity
             .as_deref()
             .and_then(|id| app.home_index.activity(id));
+
+        let mut personas = Vec::new();
+        let mut anchors = Vec::new();
         for (node, identity) in history.nodes.iter().enumerate() {
             let sent = history
                 .time
                 .sent
                 .get(&node)
-                .is_some_and(|v| v.first().is_some_and(|i| *i < end));
+                .map_or(0, |v| through(v, end).len());
             let received = history
                 .time
                 .received
                 .get(&node)
-                .is_some_and(|v| v.first().is_some_and(|i| *i < end));
-            if is_broadcast_identity(identity) {
-                if received {
-                    shared = Some(node);
+                .map_or(0, |v| through(v, end).len());
+            match identity {
+                Identity::Persona(id) => {
+                    if self.person_visible(history, node, id, activity, end)
+                        || sent > 0
+                        || received > 0
+                    {
+                        personas.push(node);
+                    }
                 }
-                continue;
-            }
-            if matches!(identity, Identity::Persona(id) if self.person_visible(history, node, id, activity, end))
-                || sent
-            {
-                authors.push(node);
-            }
-            if received {
-                targets.push(node);
+                _ => {
+                    if sent > 0 || received > 0 {
+                        anchors.push((node, sent + received));
+                    }
+                }
             }
         }
-        let order = |&a: &usize, &b: &usize| {
-            let (first, second) = (&history.nodes[a], &history.nodes[b]);
-            let rank = |n: &Identity| match n {
-                Identity::Persona(_) => 0,
-                Identity::Operator(_) => 1,
-                Identity::Inbox => 2,
-                Identity::Shared => 3,
+
+        personas.sort_by(|a, b| history.name(*a).cmp(history.name(*b)));
+        anchors.sort_by(|(a, va), (b, vb)| {
+            let rank = |n: usize| match &history.nodes[n] {
+                Identity::Operator(_) => 0,
+                Identity::Inbox => 1,
+                Identity::Shared => 2,
+                Identity::Persona(_) => 3,
             };
-            rank(first)
-                .cmp(&rank(second))
-                .then_with(|| history.name(a).cmp(history.name(b)))
-                .then_with(|| first.cmp(second))
-        };
-        authors.sort_by(order);
-        if self.held.is_none() {
-            if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } =
-                &app.runner_observation
-            {
-                authors.sort_by_key(|&node| !matches!(&history.nodes[node], Identity::Persona(id) if workers.get(id).is_some_and(|work| self.activity.as_ref().is_none_or(|a| a == work))));
+            rank(*a)
+                .cmp(&rank(*b))
+                .then_with(|| vb.cmp(va))
+                .then_with(|| history.name(*a).cmp(history.name(*b)))
+        });
+
+        let mut ring_ids: Vec<usize> = personas;
+        let anchor_budget = MAX_RING_NODES.saturating_sub(ring_ids.len()).max(2);
+        // Always include Shared & Inbox if active when space permits; prioritize top operators.
+        for (node, _) in anchors.into_iter().take(anchor_budget) {
+            if !ring_ids.contains(&node) {
+                ring_ids.push(node);
             }
         }
-        targets.sort_by(order);
-        if authors.is_empty() {
+
+        if ring_ids.is_empty() {
             ui.weak(if self.activity.is_some() && self.held.is_some() {
                 "This activity has no contributions by this point."
             } else if self.activity.is_some() {
                 "No participants or contributions are recorded in this activity."
             } else {
-                "Add a persona or invite someone to an activity to start the map."
+                "Add a persona or invite someone to an activity to start the harmonic map."
             });
             return false;
         }
-        let compact = ui.available_width() < 525.0_f32;
-        let size = if compact { 3 } else { PAGE };
-        self.sender_page = self.sender_page.min((authors.len() - 1) / size);
-        self.recipient_page = self
-            .recipient_page
-            .min(targets.len().saturating_sub(1) / PAGE);
-        let sources: Vec<_> = authors
+
+        let nodes: Vec<OrbitalNode> = ring_ids
             .iter()
-            .skip(self.sender_page * size)
-            .take(size)
-            .map(|node| {
-                Sender::read(
+            .map(|&n| {
+                OrbitalNode::read(
                     app,
                     history,
-                    *node,
+                    n,
                     end,
                     self.held.is_none(),
                     self.activity.as_deref(),
                 )
             })
             .collect();
-        let destinations: Vec<_> = if compact {
-            targets.iter().copied().chain(shared).collect()
-        } else {
-            targets
-                .iter()
-                .skip(self.recipient_page * PAGE)
-                .take(PAGE)
-                .copied()
-                .chain(shared)
-                .collect()
-        };
+
         let previous_scope = self.scope;
+        let compact = ui.available_width() < 460.0_f32;
         let picked_route = if compact {
-            self.list_map(ui, app, history, end, &sources, &destinations)
+            self.list_map(ui, app, history, end, &nodes)
         } else {
-            self.draw_map(ui, app, history, end, &sources, &destinations)
+            self.draw_orbital_map(ui, app, history, end, &nodes, budget_h)
         };
-        if authors.len() > size || !compact && targets.len() > PAGE {
-            ui.horizontal_wrapped(|ui| {
-                page(ui, "Senders", &mut self.sender_page, authors.len(), size);
-                if !compact {
-                    page(
-                        ui,
-                        "Recipients",
-                        &mut self.recipient_page,
-                        targets.len(),
-                        PAGE,
-                    );
-                }
-            });
-        }
+
         let mut read = picked_route
-            || self.scope != previous_scope
+            || (self.scope != previous_scope
                 && self.scope != Scope::default()
-                && (compact || self.scope.from.is_some() && self.scope.to.is_some());
+                && (compact || (self.scope.from.is_some() && self.scope.to.is_some())));
+
+        ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
-            if destinations.is_empty() {
-                ui.small("Select a persona to inspect their work.");
-            } else if compact {
-                ui.small("Select a name or an address to read its history.");
-            } else {
-                ui.small("Line width shows volume. Dashed lines and arcs show room broadcasts & shared posts.");
-            }
+            ui.spacing_mut().item_spacing.x = 10.0_f32;
+            let p = theme::palette(ui);
+            ui.label(
+                RichText::new(if compact {
+                    "Select a participant or route to filter the chronicle."
+                } else {
+                    "Solid chords = direct exchanges · Dashed = room broadcasts · Click node or chord (Shift+click pairs)"
+                })
+                .size(11.0_f32)
+                .color(p.muted),
+            );
             if !split && self.scope != Scope::default() {
                 if ui.small_button("Read selection").clicked() {
                     read = true;
@@ -329,34 +377,777 @@ impl View {
         read
     }
 
-    fn toggle_from(&mut self, node: usize) {
-        self.select(Scope {
-            from: (self.scope.from != Some(node)).then_some(node),
-            ..self.scope
-        });
-    }
-
-    fn toggle_to(&mut self, node: usize) {
-        self.select(Scope {
-            to: (self.scope.to != Some(node)).then_some(node),
-            ..self.scope
-        });
-    }
-
-    fn selected_endpoint(&self, h: &History, node: usize, sender: bool) -> bool {
-        let (primary, other) = if sender {
-            (self.scope.from, self.scope.to)
+    fn selected_node(&self, h: &History, node: usize) -> bool {
+        if h.is_pair(self.scope) {
+            match self.direction {
+                Direction::Both => self.scope.from == Some(node) || self.scope.to == Some(node),
+                Direction::Forward => self.scope.from == Some(node),
+                Direction::Reverse => self.scope.to == Some(node),
+            }
         } else {
-            (self.scope.to, self.scope.from)
+            self.scope.from == Some(node) || self.scope.to == Some(node)
+        }
+    }
+
+    fn toggle_orbital_node(&mut self, node: usize, has_sent: bool, shift: bool) {
+        if shift {
+            if let Some(first) = self.scope.from.or(self.scope.to) {
+                if first != node {
+                    self.select(Scope {
+                        from: Some(first),
+                        to: Some(node),
+                    });
+                    return;
+                }
+            }
+        }
+        if self.scope == (Scope { from: Some(node), to: None })
+            || self.scope == (Scope { from: None, to: Some(node) })
+        {
+            self.select(Scope::default());
+        } else if has_sent {
+            self.select(Scope {
+                from: Some(node),
+                to: None,
+            });
+        } else {
+            self.select(Scope {
+                from: None,
+                to: Some(node),
+            });
+        }
+    }
+
+    fn draw_orbital_map(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        h: &History,
+        end: usize,
+        nodes: &[OrbitalNode],
+        budget_h: Option<f32>,
+    ) -> bool {
+        let mut picked = false;
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let broadcast_hue = p.ink(PURPLE);
+        let width = ui.available_width().max(420.0_f32);
+        let stage_h = budget_h
+            .map(|b| (b - 92.0_f32).clamp(380.0_f32, 640.0_f32))
+            .unwrap_or(500.0_f32);
+
+        let (stage, _) = ui.allocate_exact_size(vec2(width, stage_h), Sense::hover());
+        let painter = ui.painter_at(stage);
+
+        // Recessed Dark Basalt / Archival Vellum orbital stage floor
+        let stage_floor = if dark {
+            Color32::from_rgb(19, 21, 24)
+        } else {
+            Color32::from_rgb(241, 237, 228)
         };
-        if !h.is_pair(self.scope) {
-            return primary == Some(node);
+        painter.rect_filled(stage, 9, stage_floor);
+        painter.rect_stroke(
+            stage,
+            9,
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let center = stage.center();
+        let n_nodes = nodes.len();
+        let sigil_d = if n_nodes <= 7 {
+            44.0_f32
+        } else if n_nodes <= 9 {
+            40.0_f32
+        } else {
+            36.0_f32
+        };
+        let node_r = sigil_d * 0.5_f32;
+        let margin_x = if width >= 620.0_f32 {
+            136.0_f32
+        } else {
+            114.0_f32
+        };
+        let margin_y = 66.0_f32;
+        let rx_max = (stage.width() * 0.5_f32 - margin_x).max(88.0_f32);
+        let ry_max = (stage.height() * 0.5_f32 - margin_y).max(88.0_f32);
+        let rx = rx_max.min(ry_max * 1.18_f32);
+        let ry = ry_max.min(rx * 1.12_f32);
+
+        // Precision orbital calibration reticle (degree ticks, main orbit, inner horizon, corner fiducials)
+        paint_orbital_reticle(&painter, stage, center, rx, ry, p, dark);
+
+        // Compute angular positions around the harmonic ring starting at top (-PI/2) clockwise
+        let mut node_angles = Vec::with_capacity(n_nodes);
+        let mut node_centers = Vec::with_capacity(n_nodes);
+        let mut node_hit_rects = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let theta = if n_nodes == 1 {
+                -FRAC_PI_2
+            } else {
+                -FRAC_PI_2 + TAU * (i as f32 / n_nodes as f32)
+            };
+            let pos = pos2(center.x + rx * theta.cos(), center.y + ry * theta.sin());
+            node_angles.push(theta);
+            node_centers.push(pos);
+            node_hit_rects.push(Rect::from_center_size(
+                pos,
+                vec2(sigil_d + 14.0_f32, sigil_d + 14.0_f32),
+            ));
         }
-        match self.direction {
-            Direction::Both => primary == Some(node) || other == Some(node),
-            Direction::Forward => primary == Some(node),
-            Direction::Reverse => other == Some(node),
+
+        // Compute label box rects outside the orbit so clicks on labels also select the node!
+        let label_rects: Vec<Rect> = (0..n_nodes)
+            .map(|i| {
+                let pos = node_centers[i];
+                let theta = node_angles[i];
+                let cos_a = theta.cos();
+                let sin_a = theta.sin();
+                let box_h = 34.0_f32;
+                if sin_a < -0.78_f32 {
+                    let w = 160.0_f32.min(stage.width() - 24.0_f32);
+                    Rect::from_center_size(pos2(pos.x, pos.y - node_r - 22.0_f32), vec2(w, box_h))
+                } else if sin_a > 0.78_f32 {
+                    let w = 160.0_f32.min(stage.width() - 24.0_f32);
+                    Rect::from_center_size(pos2(pos.x, pos.y + node_r + 22.0_f32), vec2(w, box_h))
+                } else if cos_a >= 0.0_f32 {
+                    let left = pos.x + node_r + 10.0_f32;
+                    let right = (stage.right() - 8.0_f32).max(left + 44.0_f32);
+                    Rect::from_min_max(
+                        pos2(left, pos.y - box_h * 0.5_f32),
+                        pos2(right, pos.y + box_h * 0.5_f32),
+                    )
+                } else {
+                    let right = pos.x - node_r - 10.0_f32;
+                    let left = (stage.left() + 8.0_f32).min(right - 44.0_f32);
+                    Rect::from_min_max(
+                        pos2(left, pos.y - box_h * 0.5_f32),
+                        pos2(right, pos.y + box_h * 0.5_f32),
+                    )
+                }
+            })
+            .collect();
+
+        // Register background chord surface FIRST so foreground node medallions & labels take hit-test priority
+        let chord_surface = ui.interact(
+            stage.shrink(4.0_f32),
+            ui.id().with("orbital-chord-surface"),
+            Sense::click(),
+        );
+
+        // Register foreground node interactions on top of the chord basin
+        let mut node_resps = Vec::with_capacity(n_nodes);
+        for (i, n) in nodes.iter().enumerate() {
+            let union_rect = node_hit_rects[i].union(label_rects[i]);
+            let r = ui.interact(union_rect, ui.id().with(("orbital-node", n.node)), Sense::click());
+            node_resps.push(r);
         }
+        let hovered_node_idx: Option<usize> = node_resps.iter().position(|r| r.hovered());
+
+        // Build all active directional harmonic chords between ring members
+        let mut chords: Vec<Chord> = Vec::new();
+        let mut max_vol: usize = 1;
+        for (i, src) in nodes.iter().enumerate() {
+            for (j, dst) in nodes.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let Some(events) = h.time.routes.get(&(src.node, dst.node)) else {
+                    continue;
+                };
+                let visible = through(events, end);
+                let Some(&last_entry) = visible.last() else {
+                    continue;
+                };
+                let is_bcast = is_broadcast_identity(&h.nodes[dst.node]);
+                let broadcast_messages = if is_bcast {
+                    count_broadcast_messages(app, h, visible)
+                } else {
+                    0
+                };
+                let has_reverse = h
+                    .time
+                    .routes
+                    .get(&(dst.node, src.node))
+                    .is_some_and(|v| !through(v, end).is_empty());
+                let p0_center = node_centers[i];
+                let p3_center = node_centers[j];
+                let points = orbital_chord_points(
+                    p0_center,
+                    p3_center,
+                    center,
+                    node_r + 5.0_f32,
+                    has_reverse,
+                );
+                max_vol = max_vol.max(visible.len());
+                chords.push(Chord {
+                    from_idx: i,
+                    to_idx: j,
+                    from_node: src.node,
+                    to_node: dst.node,
+                    count: visible.len(),
+                    broadcast_messages,
+                    last_entry,
+                    is_broadcast: is_bcast,
+                    sender_live: src.status == NodeStatus::Live,
+                    points,
+                });
+            }
+        }
+
+        let hovered_chord_idx: Option<usize> = if hovered_node_idx.is_some() {
+            None
+        } else {
+            chord_surface.hover_pos().and_then(|pos| {
+                chords
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ch)| (idx, distance(&ch.points, pos)))
+                    .filter(|(_, d)| *d <= 7.5_f32)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(idx, _)| idx)
+            })
+        };
+
+        // Soft GPU radial focal glow behind hovered or selected node
+        let focal_node_idx = hovered_node_idx.or_else(|| {
+            nodes
+                .iter()
+                .position(|n| self.scope.from == Some(n.node) || self.scope.to == Some(n.node))
+        });
+        if let Some(fi) = focal_node_idx {
+            let tint = h.nodes[nodes[fi].node].color(ui);
+            paint_radial_glow(
+                &painter,
+                node_centers[fi],
+                128.0_f32,
+                tint.gamma_multiply(if dark { 0.16_f32 } else { 0.09_f32 }),
+            );
+        }
+
+        // Subtle center hub watermark (sits behind chords so chords glide cleanly over it)
+        let hub_title = if let Some(ci) = hovered_chord_idx {
+            let ch = &chords[ci];
+            format!("{} → {}", h.name(ch.from_node), h.name(ch.to_node))
+        } else if let (Some(a), Some(b)) = (self.scope.from, self.scope.to) {
+            if h.is_pair(self.scope) {
+                format!("{} ↔ {}", h.name(a), h.name(b))
+            } else {
+                format!("{} → {}", h.name(a), h.name(b))
+            }
+        } else if let Some(fi) = focal_node_idx {
+            h.name(nodes[fi].node).to_owned()
+        } else {
+            let p_count = nodes
+                .iter()
+                .filter(|n| matches!(h.nodes[n.node], Identity::Persona(_)))
+                .count();
+            counted(p_count as u64, "MIND", "MINDS").to_uppercase()
+        };
+        let hub_sub = if let Some(ci) = hovered_chord_idx {
+            counted(chords[ci].count as u64, "exchange", "exchanges")
+        } else if let (Some(a), Some(b)) = (self.scope.from, self.scope.to) {
+            let cnt = if h.is_pair(self.scope) {
+                h.time.between(a, b, end).len()
+            } else {
+                h.time
+                    .routes
+                    .get(&(a, b))
+                    .map_or(0, |v| through(v, end).len())
+            };
+            counted(cnt as u64, "exchange", "exchanges")
+        } else if let Some(fi) = focal_node_idx {
+            format!("↑{} · ↓{}", nodes[fi].sent, nodes[fi].received)
+        } else {
+            format!("{end} records")
+        };
+        painter.text(
+            pos2(center.x, center.y - 6.0_f32),
+            egui::Align2::CENTER_CENTER,
+            short_text(&hub_title, 26),
+            FontId::monospace(10.0_f32),
+            p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.65_f32 }),
+        );
+        painter.text(
+            pos2(center.x, center.y + 8.0_f32),
+            egui::Align2::CENTER_CENTER,
+            hub_sub,
+            FontId::monospace(9.5_f32),
+            p.muted.gamma_multiply(if dark { 0.42_f32 } else { 0.52_f32 }),
+        );
+
+        let any_focus =
+            hovered_node_idx.is_some() || hovered_chord_idx.is_some() || self.scope != Scope::default();
+        let chord_is_lit = |idx: usize, ch: &Chord| -> bool {
+            if let Some(hi) = hovered_node_idx {
+                ch.from_idx == hi || ch.to_idx == hi
+            } else if let Some(ci) = hovered_chord_idx {
+                idx == ci
+                    || (chords[ci].from_idx == ch.to_idx && chords[ci].to_idx == ch.from_idx)
+            } else if self.scope != Scope::default() {
+                self.shows_route(h, ch.from_node, ch.to_node)
+            } else {
+                false
+            }
+        };
+
+        let mut has_live_pulse = false;
+        let pulse_phase = ((ui.input(|i| i.time) * 0.40_f64) % 1.0_f64) as f32;
+        let mut lit_pills: Vec<(Pos2, usize, Color32)> = Vec::new();
+
+        // Paint chords in 2 crisp tiers: serene background filaments first, luminous focused chords on top!
+        for pass_lit in [false, true] {
+            for (idx, ch) in chords.iter().enumerate() {
+                let lit = chord_is_lit(idx, ch);
+                if lit != pass_lit {
+                    continue;
+                }
+                let base_src = if ch.is_broadcast && ch.broadcast_messages > 0 {
+                    h.nodes[ch.from_node]
+                        .color(ui)
+                        .lerp_to_gamma(broadcast_hue, 0.40_f32)
+                } else {
+                    h.nodes[ch.from_node].color(ui)
+                };
+                let base_dst = if ch.is_broadcast {
+                    broadcast_hue
+                } else {
+                    h.nodes[ch.to_node].color(ui)
+                };
+                let rel = ((ch.count as f32) / (max_vol as f32)).sqrt().clamp(0.15_f32, 1.0_f32);
+                let (width_px, alpha, aura_alpha) = if lit {
+                    (
+                        (1.6_f32 + rel * 2.2_f32).min(3.8_f32),
+                        if ch.is_broadcast { 0.88_f32 } else { 0.95_f32 },
+                        if dark { 0.22_f32 } else { 0.14_f32 },
+                    )
+                } else if any_focus {
+                    (0.85_f32, if dark { 0.09_f32 } else { 0.11_f32 }, 0.0_f32)
+                } else {
+                    (
+                        1.0_f32 + rel * 1.9_f32,
+                        if ch.is_broadcast {
+                            0.18_f32 + rel * 0.28_f32
+                        } else {
+                            0.20_f32 + rel * 0.44_f32
+                        },
+                        if rel > 0.65_f32 { 0.07_f32 } else { 0.0_f32 },
+                    )
+                };
+
+                if ch.is_broadcast {
+                    if aura_alpha > 0.0_f32 {
+                        painter.extend(egui::Shape::dashed_line(
+                            &ch.points,
+                            Stroke::new(width_px + 4.0_f32, base_src.gamma_multiply(aura_alpha)),
+                            6.0_f32,
+                            4.5_f32,
+                        ));
+                    }
+                    painter.extend(egui::Shape::dashed_line(
+                        &ch.points,
+                        Stroke::new(width_px, base_src.gamma_multiply(alpha)),
+                        6.0_f32,
+                        4.5_f32,
+                    ));
+                } else {
+                    paint_gradient_chord(
+                        &painter,
+                        &ch.points,
+                        base_src,
+                        base_dst,
+                        width_px,
+                        alpha,
+                        aura_alpha,
+                        lit,
+                        dark,
+                        p.text,
+                    );
+                }
+
+                // Directional chevron & terminal arrowhead on lit or prominent chords
+                if (lit || (!any_focus && rel >= 0.45_f32)) && ch.points.len() >= 18 {
+                    let mid_i = (ch.points.len() * 55) / 100;
+                    let pt = ch.points[mid_i];
+                    let tan = ch.points[mid_i + 1] - ch.points[mid_i - 1];
+                    let len = tan.length();
+                    if len > 0.001_f32 {
+                        let dir = tan / len;
+                        let perp = vec2(-dir.y, dir.x);
+                        let chev_col = base_src.lerp_to_gamma(base_dst, 0.55_f32).gamma_multiply(
+                            if lit { 0.96_f32 } else { 0.70_f32 },
+                        );
+                        let back = if lit { 5.2_f32 } else { 4.0_f32 };
+                        let wing = if lit { 3.3_f32 } else { 2.5_f32 };
+                        let apex = pt + dir * 1.8_f32;
+                        painter.add(egui::Shape::line(
+                            vec![
+                                apex - dir * back + perp * wing,
+                                apex,
+                                apex - dir * back - perp * wing,
+                            ],
+                            Stroke::new(if lit { 1.45_f32 } else { 1.1_f32 }, chev_col),
+                        ));
+                    }
+                }
+
+                // Terminal arrowhead at destination port for lit chords
+                if lit && ch.points.len() >= 4 {
+                    let tip = ch.points[ch.points.len() - 1];
+                    let prev = ch.points[ch.points.len() - 3];
+                    let tan = tip - prev;
+                    let len = tan.length();
+                    if len > 0.001_f32 {
+                        let dir = tan / len;
+                        let perp = vec2(-dir.y, dir.x);
+                        let arrow_col = base_dst.gamma_multiply(0.95_f32);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                tip,
+                                tip - dir * 6.5_f32 + perp * 3.1_f32,
+                                tip - dir * 6.5_f32 - perp * 3.1_f32,
+                            ],
+                            arrow_col,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+
+                // Animated live flow bead STRICTLY ONLY when sender has an active worker (0Hz idle!)
+                if ch.sender_live && (lit || !any_focus) && ch.points.len() >= 8 {
+                    has_live_pulse = true;
+                    let f_idx = ((pulse_phase * (ch.points.len() - 1) as f32) as usize)
+                        .min(ch.points.len() - 1);
+                    let bp = ch.points[f_idx];
+                    let bead_col = base_src.lerp_to_gamma(base_dst, pulse_phase);
+                    painter.circle_filled(bp, 5.2_f32, bead_col.gamma_multiply(0.26_f32));
+                    painter.circle_filled(bp, 2.5_f32, bead_col);
+                    painter.circle_filled(
+                        bp,
+                        1.0_f32,
+                        if dark { p.text } else { Color32::WHITE },
+                    );
+                }
+
+                if lit {
+                    let pill_idx = (ch.points.len() * 44) / 100;
+                    if let Some(&pt) = ch.points.get(pill_idx) {
+                        lit_pills.push((pt, ch.count, base_src));
+                    }
+                }
+            }
+        }
+
+        if has_live_pulse {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        // Paint collision-avoided count pills on lit chords (top 8 max so never cluttered)
+        let mut placed_pills: Vec<Rect> = Vec::new();
+        for (mut pt, count, ink) in lit_pills.into_iter().take(8) {
+            let galley = egui::WidgetText::from(
+                RichText::new(format!("×{count}"))
+                    .monospace()
+                    .size(9.5_f32)
+                    .strong(),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                48.0_f32,
+                egui::TextStyle::Small,
+            );
+            let sz = vec2((galley.size().x + 9.0_f32).max(20.0_f32), 15.0_f32);
+            for _ in 0..5 {
+                let test = Rect::from_center_size(pt, sz);
+                if let Some(prev) = placed_pills.iter().find(|r| r.intersects(test)) {
+                    if pt.y >= prev.center().y {
+                        pt.y = prev.bottom() + sz.y * 0.5_f32 + 2.0_f32;
+                    } else {
+                        pt.y = prev.top() - sz.y * 0.5_f32 - 2.0_f32;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let pr = Rect::from_center_size(pt, sz);
+            placed_pills.push(pr.expand(1.5_f32));
+            painter.rect(
+                pr,
+                5,
+                p.panel,
+                Stroke::new(0.95_f32, ink),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pr.center() - galley.size() * 0.5_f32, galley, ink);
+        }
+
+        // Chord click & hover feedback
+        if let Some(ci) = hovered_chord_idx {
+            let ch = &chords[ci];
+            let event = &app.events[h.time.entries[ch.last_entry].event];
+            if chord_surface.clicked() {
+                picked = true;
+                self.select(Scope {
+                    from: Some(ch.from_node),
+                    to: Some(ch.to_node),
+                });
+            }
+            chord_surface
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    if ch.is_broadcast && ch.broadcast_messages > 0 {
+                        ui.strong(format!(
+                            "{} → Room broadcast (all peers)",
+                            h.name(ch.from_node)
+                        ));
+                        ui.label(counted(
+                            ch.broadcast_messages as u64,
+                            "room broadcast",
+                            "room broadcasts",
+                        ));
+                    } else {
+                        ui.strong(format!(
+                            "{} → {}",
+                            h.name(ch.from_node),
+                            h.name(ch.to_node)
+                        ));
+                        ui.label(counted(ch.count as u64, "contribution", "contributions"));
+                    }
+                    ui.small(format!(
+                        "Latest #{} · {}",
+                        event["event"],
+                        short_text(event_detail(event), 110)
+                    ));
+                });
+        } else {
+            if chord_surface.clicked() && self.scope != Scope::default() {
+                self.select(Scope::default());
+            }
+            if chords.is_empty() {
+                painter.text(
+                    pos2(center.x, center.y + 24.0_f32),
+                    egui::Align2::CENTER_CENTER,
+                    "No exchanges recorded yet",
+                    FontId::proportional(11.5_f32),
+                    p.muted,
+                );
+            }
+        }
+
+        // Paint Orbital Astrolabe Nodes + Quadrant-Aligned Outer Identity Plates
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        for (i, (row, resp)) in nodes.iter().zip(node_resps.into_iter()).enumerate() {
+            let identity = &h.nodes[row.node];
+            let node_ink = identity.color(ui);
+            let pos = node_centers[i];
+            let theta = node_angles[i];
+            let selected = self.selected_node(h, row.node);
+            let hovered = resp.hovered();
+            let connected_to_hover = hovered_node_idx.is_some_and(|hi| {
+                hi == i
+                    || chords
+                        .iter()
+                        .any(|c| (c.from_idx == hi && c.to_idx == i) || (c.to_idx == hi && c.from_idx == i))
+            }) || hovered_chord_idx.is_some_and(|ci| {
+                chords[ci].from_idx == i || chords[ci].to_idx == i
+            });
+            let dimmed = (hovered_node_idx.is_some() || hovered_chord_idx.is_some())
+                && !connected_to_hover;
+
+            // Live / Selection status bezel behind the medallion
+            let halo_col = match row.status {
+                NodeStatus::Live => p.ink(TEAL),
+                NodeStatus::Paused => p.ink(CORAL_PAUSED),
+                NodeStatus::Waiting => p.ink(p.amber),
+                NodeStatus::Idle | NodeStatus::Anchor => node_ink,
+            };
+            // Clean backdrop disc so orbital ring & chords terminate cleanly at medallion edge
+            painter.circle_filled(pos, node_r + 4.5_f32, stage_floor);
+            if selected || hovered {
+                painter.circle_filled(
+                    pos,
+                    node_r + 7.5_f32,
+                    node_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 }),
+                );
+                painter.circle_stroke(
+                    pos,
+                    node_r + 4.0_f32,
+                    Stroke::new(2.0_f32, node_ink),
+                );
+            } else if matches!(
+                row.status,
+                NodeStatus::Live | NodeStatus::Paused | NodeStatus::Waiting
+            ) {
+                painter.circle_stroke(
+                    pos,
+                    node_r + 3.5_f32,
+                    Stroke::new(
+                        1.6_f32,
+                        halo_col.gamma_multiply(if dimmed { 0.30_f32 } else { 0.85_f32 }),
+                    ),
+                );
+            } else {
+                painter.circle_stroke(
+                    pos,
+                    node_r + 2.5_f32,
+                    Stroke::new(
+                        1.0_f32,
+                        p.border.gamma_multiply(if dimmed { 0.35_f32 } else { 0.80_f32 }),
+                    ),
+                );
+            }
+
+            let sigil_rect = Rect::from_center_size(pos, vec2(sigil_d, sigil_d));
+            mark(ui, app, sigil_rect, h, row.node, self.activity.as_deref());
+            if dimmed {
+                painter.circle_filled(
+                    pos,
+                    node_r + 1.0_f32,
+                    stage_floor.gamma_multiply(0.45_f32),
+                );
+            }
+
+            // Outer Identity Plate (quadrant-aligned, guaranteed zero overlap!)
+            let lrect = label_rects[i];
+            if selected || hovered {
+                painter.rect(
+                    lrect.expand2(vec2(4.0_f32, 2.0_f32)),
+                    6,
+                    if selected {
+                        p.panel.lerp_to_gamma(node_ink, 0.14_f32)
+                    } else {
+                        p.panel.lerp_to_gamma(p.hover, 0.70_f32)
+                    },
+                    Stroke::new(
+                        1.0_f32,
+                        if selected {
+                            node_ink.gamma_multiply(0.65_f32)
+                        } else {
+                            p.border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            let sin_a = theta.sin();
+            let cos_a = theta.cos();
+            let align_center = sin_a < -0.78_f32 || sin_a > 0.78_f32;
+            let align_right = !align_center && cos_a < 0.0_f32;
+
+            let display_name = if is_broadcast_identity(identity) {
+                "Shared room"
+            } else if matches!(identity, Identity::Inbox) {
+                "Human desk"
+            } else {
+                h.name(row.node)
+            };
+            let name_txt = if let Some(ep) = row.epoch {
+                format!("{display_name} E{ep}")
+            } else {
+                display_name.to_owned()
+            };
+            let name_col = if dimmed {
+                p.muted.gamma_multiply(0.75_f32)
+            } else if matches!(identity, Identity::Persona(_)) {
+                p.text
+            } else {
+                p.text.lerp_to_gamma(p.muted, 0.15_f32)
+            };
+            let name_galley = egui::WidgetText::from(
+                RichText::new(&name_txt).size(12.5_f32).strong(),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                lrect.width().max(36.0_f32),
+                egui::TextStyle::Body,
+            );
+
+            let (state_dot, state_col) = match row.status {
+                NodeStatus::Live => ("● ", p.ink(TEAL)),
+                NodeStatus::Paused => ("▪ ", p.ink(CORAL_PAUSED)),
+                NodeStatus::Waiting => ("○ ", p.ink(p.amber)),
+                NodeStatus::Idle => ("", p.muted),
+                NodeStatus::Anchor => ("", p.muted),
+            };
+            let sub_txt = format!(
+                "{state_dot}{} · ↑{} ↓{}",
+                row.short_state, row.sent, row.received
+            );
+            let sub_col = if dimmed {
+                p.muted.gamma_multiply(0.60_f32)
+            } else {
+                state_col
+            };
+            let sub_galley = egui::WidgetText::from(RichText::new(sub_txt).size(10.5_f32))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    lrect.width().max(36.0_f32),
+                    egui::TextStyle::Small,
+                );
+
+            let line1_y = lrect.top() + 2.0_f32;
+            let line2_y = line1_y + 16.0_f32;
+            let line1_x = if align_center {
+                lrect.center().x - name_galley.size().x * 0.5_f32
+            } else if align_right {
+                lrect.right() - name_galley.size().x
+            } else {
+                lrect.left()
+            };
+            let line2_x = if align_center {
+                lrect.center().x - sub_galley.size().x * 0.5_f32
+            } else if align_right {
+                lrect.right() - sub_galley.size().x
+            } else {
+                lrect.left()
+            };
+            painter.galley(pos2(line1_x, line1_y), name_galley, name_col);
+            painter.galley(pos2(line2_x, line2_y), sub_galley, sub_col);
+
+            if resp.clicked() {
+                self.toggle_orbital_node(row.node, row.sent > 0, shift_held);
+            }
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(300.0_f32);
+                    if let Some(ep) = row.epoch {
+                        ui.strong(format!(
+                            "{} · {} · Epoch {ep}",
+                            h.name(row.node),
+                            identity.role()
+                        ));
+                    } else {
+                        ui.strong(format!("{} · {}", h.name(row.node), identity.role()));
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "↑ {} sent · ↓ {} received{}",
+                            row.sent,
+                            row.received,
+                            if row.broadcast_messages > 0 {
+                                format!(" · {} room broadcasts", row.broadcast_messages)
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .small()
+                        .color(p.muted),
+                    );
+                    if !row.detail.is_empty() {
+                        ui.label(RichText::new(&row.detail).small());
+                    } else if !row.state.is_empty() {
+                        ui.label(RichText::new(&row.state).small());
+                    }
+                    ui.small("Click to focus · Shift+click second node to inspect bilateral pair");
+                });
+        }
+
+        picked
     }
 
     fn list_map(
@@ -365,158 +1156,79 @@ impl View {
         app: &App,
         h: &History,
         end: usize,
-        sources: &[Sender],
-        targets: &[usize],
+        nodes: &[OrbitalNode],
     ) -> bool {
         let mut picked = false;
         let p = theme::palette(ui);
-        let label = self.scope.to.map_or("All recipients", |n| {
-            if is_broadcast_identity(&h.nodes[n]) {
-                "Room broadcast (all peers)"
-            } else {
-                h.name(n)
-            }
-        });
-        egui::ComboBox::from_id_salt("society-list-recipients")
-            .selected_text(short_text(label, 30))
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(self.scope.to.is_none(), "All recipients")
-                    .clicked()
-                {
-                    self.select(Scope {
-                        to: None,
-                        ..self.scope
-                    });
-                }
-                for &to in targets {
-                    let who = &h.nodes[to];
-                    let item_label = if is_broadcast_identity(who) {
-                        let bcast = h
-                            .time
-                            .received
-                            .get(&to)
-                            .map_or(0, |v| count_broadcast_messages(app, h, through(v, end)));
-                        if bcast > 0 {
-                            "Room broadcast (all peers)".to_owned()
-                        } else {
-                            format!("{} · {}", h.name(to), who.role())
-                        }
-                    } else {
-                        format!("{} · {}", h.name(to), who.role())
-                    };
-                    if ui
-                        .selectable_label(self.scope.to == Some(to), item_label)
-                        .clicked()
-                    {
-                        self.select(Scope {
-                            to: Some(to),
-                            ..self.scope
-                        });
-                    }
-                }
-            });
-        for row in sources {
+        for row in nodes {
             ui.separator();
             let who = &h.nodes[row.node];
             ui.horizontal_wrapped(|ui| {
                 let (r, _) =
-                    ui.allocate_exact_size(vec2(29.0_f32, 29.0_f32), Sense::hover());
-                mark(ui, r, h, row.node);
+                    ui.allocate_exact_size(vec2(28.0_f32, 28.0_f32), Sense::hover());
+                mark(ui, app, r, h, row.node, self.activity.as_deref());
                 if ui
                     .selectable_label(
-                        self.selected_endpoint(h, row.node, true),
+                        self.selected_node(h, row.node),
                         RichText::new(h.name(row.node)).strong(),
                     )
                     .clicked()
                 {
-                    self.toggle_from(row.node);
+                    self.toggle_orbital_node(row.node, row.sent > 0, false);
                 }
                 if let Some(epoch) = row.epoch {
                     theme::badge(ui, &format!("E{epoch}"), who.color(ui));
                 }
-                if row.broadcast_messages > 0 {
-                    broadcast_badge(ui, row.broadcast_messages);
-                }
-                if row.live_worker {
-                    let (dot, dot_response) =
-                        ui.allocate_exact_size(vec2(9.0_f32, 9.0_f32), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot.center(), 3.5_f32, p.ink(TEAL));
-                    dot_response.on_hover_text("Active worker");
-                }
-                if matches!(who, Identity::Operator(_)) {
-                    ui.small("Human");
-                }
+                ui.small(format!("↑{} ↓{}", row.sent, row.received));
             });
-            ui.label(RichText::new(&row.state).small().color(if row.live_worker {
-                p.ink(TEAL)
-            } else {
-                p.text
-            }))
-            .on_hover_text(&row.detail);
+            if !row.state.is_empty() {
+                ui.label(
+                    RichText::new(&row.state)
+                        .small()
+                        .color(match row.status {
+                            NodeStatus::Live => p.ink(TEAL),
+                            NodeStatus::Paused => p.ink(CORAL_PAUSED),
+                            NodeStatus::Waiting => p.ink(p.amber),
+                            _ => p.muted,
+                        }),
+                );
+            }
             if !row.note.is_empty() {
-                ui.label(short_text(&row.note, 90))
-                    .on_hover_text(&row.detail);
+                ui.label(RichText::new(&row.note).small().color(p.text));
             }
             if self.activity.is_none() && !row.work.is_empty() {
                 ui.add(
                     egui::Label::new(RichText::new(&row.work).small().color(p.muted)).truncate(),
-                )
-                .on_hover_text(&row.work);
+                );
             }
             ui.horizontal_wrapped(|ui| {
-                for &to in targets {
-                    let Some(indices) = h.time.routes.get(&(row.node, to)) else {
+                for dst in nodes {
+                    if dst.node == row.node {
+                        continue;
+                    }
+                    let Some(indices) = h.time.routes.get(&(row.node, dst.node)) else {
                         continue;
                     };
-                    let visible = through(indices, end);
-                    let count = visible.len();
+                    let count = through(indices, end).len();
                     if count == 0 {
                         continue;
                     }
-                    let is_bcast = is_broadcast_identity(&h.nodes[to]);
-                    let bcast_msgs = if is_bcast {
-                        count_broadcast_messages(app, h, visible)
-                    } else {
-                        0
-                    };
-                    let route_label = if is_bcast && bcast_msgs > 0 {
-                        format!("→ All peers · {count}")
-                    } else {
-                        format!("→ {} · {count}", h.name(to))
-                    };
-                    let hover_label = if is_bcast && bcast_msgs > 0 {
-                        format!(
-                            "{} → Room broadcast (all peers) · {} ({count} total)",
-                            h.name(row.node),
-                            counted(bcast_msgs as u64, "broadcast", "broadcasts")
-                        )
-                    } else {
-                        format!(
-                            "{} to {} · {}",
-                            h.name(row.node),
-                            h.name(to),
-                            counted(count as u64, "record", "records")
-                        )
-                    };
-
-                    let pair = Scope {
-                        from: Some(row.node),
-                        to: Some(to),
-                    };
+                    let label = format!("→ {} · {count}", h.name(dst.node));
                     if ui
                         .add(
                             egui::Button::selectable(
-                                self.scope != Scope::default() && self.shows_route(h, row.node, to),
-                                route_label,
+                                self.scope != Scope::default()
+                                    && self.shows_route(h, row.node, dst.node),
+                                label,
                             )
                             .small(),
                         )
-                        .on_hover_text(hover_label)
                         .clicked()
                     {
-                        self.select(pair);
+                        self.select(Scope {
+                            from: Some(row.node),
+                            to: Some(dst.node),
+                        });
                         picked = true;
                     }
                 }
@@ -524,972 +1236,173 @@ impl View {
         }
         picked
     }
+}
 
-    fn draw_map(
-        &mut self,
-        ui: &mut Ui,
-        app: &App,
-        h: &History,
-        end: usize,
-        sources: &[Sender],
-        targets: &[usize],
-    ) -> bool {
-        let mut picked = false;
-        let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-        let broadcast_hue = p.ink(PURPLE);
-        let width = ui.available_width();
-        let left = (width * if width < 780.0_f32 { 0.39_f32 } else { 0.35_f32 })
-            .clamp(180.0_f32, 430.0_f32);
-        let right = (width * 0.21_f32).clamp(118.0_f32, 240.0_f32);
-        let lean = width < 780.0_f32;
-        let rows = sources.len().max(targets.len()).max(1);
-        let row_height = if lean { 52.0_f32 } else { 61.0_f32 };
-        let height = rows as f32 * row_height;
-        let (area, _) =
-            ui.allocate_exact_size(vec2(width, height + 27.0_f32), Sense::hover());
-        let body = Rect::from_min_max(area.min + vec2(0.0_f32, 24.0_f32), area.max);
-        let x1 = body.left() + left;
-        let x2 = body.right() - right;
-        let draw = ui.painter().clone();
-        let heading = if self.held.is_some() {
-            "SENDER  /  LAST ACTION"
-        } else {
-            "SENDER  /  CURRENT WORK"
-        };
-        draw.text(
-            area.min + vec2(3.0_f32, 3.0_f32),
-            egui::Align2::LEFT_TOP,
-            heading,
-            FontId::monospace(11.0_f32),
-            p.muted,
+fn paint_orbital_reticle(
+    painter: &egui::Painter,
+    stage: Rect,
+    center: Pos2,
+    rx: f32,
+    ry: f32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let fine = p.border.gamma_multiply(if dark { 0.34_f32 } else { 0.42_f32 });
+    let faint = p.border.gamma_multiply(if dark { 0.18_f32 } else { 0.24_f32 });
+
+    // Subtle orthogonal crosshairs through center
+    painter.line_segment(
+        [pos2(center.x - rx * 0.42_f32, center.y), pos2(center.x + rx * 0.42_f32, center.y)],
+        Stroke::new(0.6_f32, faint),
+    );
+    painter.line_segment(
+        [pos2(center.x, center.y - ry * 0.42_f32), pos2(center.x, center.y + ry * 0.42_f32)],
+        Stroke::new(0.6_f32, faint),
+    );
+
+    // Main orbital ellipse & inner harmonic basin ring
+    let steps = 72_usize;
+    let ellipse_pts = |erx: f32, ery: f32| -> Vec<Pos2> {
+        (0..=steps)
+            .map(|k| {
+                let a = TAU * (k as f32 / steps as f32);
+                pos2(center.x + erx * a.cos(), center.y + ery * a.sin())
+            })
+            .collect()
+    };
+    painter.add(egui::Shape::line(
+        ellipse_pts(rx, ry),
+        Stroke::new(0.9_f32, fine),
+    ));
+    let inner_pts = ellipse_pts(rx * 0.54_f32, ry * 0.54_f32);
+    painter.extend(egui::Shape::dashed_line(
+        &inner_pts,
+        Stroke::new(0.75_f32, faint),
+        4.0_f32,
+        5.0_f32,
+    ));
+
+    // Subtle calibration ticks around the orbital track (every 15 degrees)
+    for k in 0..24 {
+        let a = TAU * (k as f32 / 24.0_f32);
+        let major = k % 6 == 0;
+        let len = if major { 6.5_f32 } else { 3.5_f32 };
+        let cos_a = a.cos();
+        let sin_a = a.sin();
+        let p0 = pos2(center.x + rx * cos_a, center.y + ry * sin_a);
+        let p1 = pos2(
+            center.x + (rx + len) * cos_a,
+            center.y + (ry + len) * sin_a,
         );
-        draw.text(
-            pos2(x2 + 12.0_f32, area.top() + 3.0_f32),
-            egui::Align2::LEFT_TOP,
-            "RECIPIENT",
-            FontId::monospace(11.0_f32),
-            p.muted,
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(
+                if major { 0.9_f32 } else { 0.6_f32 },
+                if major { fine } else { faint },
+            ),
         );
-        let mut center = body;
-        center.set_left(x1);
-        center.set_right(x2);
-        draw.rect_filled(center, 6, p.field);
-        draw.rect_stroke(
-            center,
-            6,
-            Stroke::new(1.0_f32, p.border),
-            egui::StrokeKind::Inside,
+    }
+
+    // Four crisp architectural corner fiducial marks
+    let fid = 9.0_f32;
+    let ins = 7.0_f32;
+    let corners = [
+        (pos2(stage.left() + ins, stage.top() + ins), 1.0_f32, 1.0_f32),
+        (pos2(stage.right() - ins, stage.top() + ins), -1.0_f32, 1.0_f32),
+        (pos2(stage.left() + ins, stage.bottom() - ins), 1.0_f32, -1.0_f32),
+        (pos2(stage.right() - ins, stage.bottom() - ins), -1.0_f32, -1.0_f32),
+    ];
+    for (pt, dx, dy) in corners {
+        painter.line_segment(
+            [pt, pos2(pt.x + dx * fid, pt.y)],
+            Stroke::new(1.0_f32, fine),
         );
-        let y =
-            |i: usize, count: usize| body.top() + (i as f32 + 0.5_f32) * height / count as f32;
-        let from_y = |i| y(i, sources.len());
-        let to_y = |i| y(i, targets.len());
-        let stage_draw = draw.with_clip_rect(draw.clip_rect().intersect(center.shrink(0.5_f32)));
-        for t in [0.25_f32, 0.5_f32, 0.75_f32] {
-            let alpha = if (t - 0.5_f32).abs() < 0.01_f32 {
-                if dark { 0.55_f32 } else { 0.68_f32 }
-            } else if dark {
-                0.36_f32
-            } else {
-                0.48_f32
-            };
-            stage_draw.vline(
-                egui::lerp(x1..=x2, t),
-                center.y_range(),
-                Stroke::new(0.6_f32, p.field.lerp_to_gamma(p.border, alpha)),
-            );
-        }
-        // Subtle horizontal lane guides aligned to sender and recipient ports.
-        let lane_stroke = Stroke::new(
-            0.5_f32,
-            p.border.gamma_multiply(if dark { 0.22_f32 } else { 0.28_f32 }),
+        painter.line_segment(
+            [pt, pos2(pt.x, pt.y + dy * fid)],
+            Stroke::new(1.0_f32, fine),
         );
-        let mid_x = egui::lerp(x1..=x2, 0.5_f32);
-        if targets.is_empty() {
-            for i in 0..sources.len() {
-                stage_draw.hline(x1..=x2, from_y(i), lane_stroke);
-            }
-        } else {
-            for i in 0..sources.len() {
-                stage_draw.hline(x1..=mid_x, from_y(i), lane_stroke);
-            }
-            for j in 0..targets.len() {
-                stage_draw.hline(mid_x..=x2, to_y(j), lane_stroke);
-            }
-        }
-        // Spread the endpoints of a busy persona's lines so nearby paths remain traceable.
-        let port = |slot: usize, slots: usize| {
-            if slots <= 1 {
-                0.0_f32
-            } else {
-                (slot as f32 / (slots - 1) as f32 - 0.5_f32) * 22.0_f32
-            }
-        };
-        let mut paths = Vec::new();
-        for (i, row) in sources.iter().enumerate() {
-            for (j, &to) in targets.iter().enumerate() {
-                let Some(events) = h.time.routes.get(&(row.node, to)) else {
-                    continue;
-                };
-                let visible = through(events, end);
-                if let Some(&last) = visible.last() {
-                    let broadcast_messages = if is_broadcast_identity(&h.nodes[to]) {
-                        count_broadcast_messages(app, h, visible)
-                    } else {
-                        0
-                    };
-                    paths.push(Path {
-                        from: row.node,
-                        to,
-                        count: visible.len(),
-                        broadcast_messages,
-                        last,
-                        points: curve(
-                            pos2(x1, from_y(i) + port(j, targets.len())),
-                            pos2(x2, to_y(j) + port(i, sources.len())),
-                        ),
-                    });
-                }
-            }
-        }
-        let surface = ui.interact(center, ui.id().with("society-connections"), Sense::click());
-        let hovered = surface.hover_pos().and_then(|pos| {
-            paths
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (i, distance(&path.points, pos)))
-                .filter(|(_, d)| *d <= 7.0_f32)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-        });
-        // Paint subtle room-broadcast wave rings and peer fan arcs behind direct routes.
-        for (i, row) in sources.iter().enumerate() {
-            if row.broadcast_messages == 0 {
-                continue;
-            }
-            let origin = pos2(x1 + 1.0_f32, from_y(i));
-            let broadcast_hovered = hovered.is_some_and(|idx| {
-                paths[idx].from == row.node && is_broadcast_identity(&h.nodes[paths[idx].to])
-            });
-            let broadcast_selected = self
-                .scope
-                .to
-                .is_some_and(|to| is_broadcast_identity(&h.nodes[to]))
-                && self.scope.from.is_none_or(|from| from == row.node);
-            let sender_only = self.scope.from == Some(row.node) && self.scope.to.is_none();
-            let lit = broadcast_hovered
-                || (hovered.is_none() && (broadcast_selected || sender_only));
-            let faded = !lit && (hovered.is_some() || self.scope != Scope::default());
-            let tint = h.nodes[row.node]
-                .color(ui)
-                .lerp_to_gamma(broadcast_hue, 0.45_f32);
-            let fan_alpha = if lit {
-                0.52_f32
-            } else if faded {
-                0.08_f32
-            } else {
-                0.22_f32
-            };
-            let fan_color = p.field.lerp_to_gamma(tint, fan_alpha);
-            let fan_width = if lit { 1.4_f32 } else { 0.9_f32 };
-            for (j, &to) in targets.iter().enumerate() {
-                if to == row.node || is_broadcast_identity(&h.nodes[to]) {
-                    continue;
-                }
-                let Identity::Persona(peer_id) = &h.nodes[to] else {
-                    continue;
-                };
-                if !is_broadcast_peer(app, &row.broadcast_works, peer_id) {
-                    continue;
-                }
-                let fan_points = curve(
-                    pos2(x1, from_y(i)),
-                    pos2(x2, to_y(j) + port(i, sources.len())),
-                );
-                stage_draw.extend(egui::Shape::dashed_line(
-                    &fan_points,
-                    Stroke::new(fan_width, fan_color),
-                    3.0_f32,
-                    5.0_f32,
-                ));
-                if lit {
-                    if let Some(&end_pt) = fan_points.last() {
-                        stage_draw.circle_filled(
-                            end_pt + vec2(-3.0_f32, 0.0_f32),
-                            2.4_f32,
-                            fan_color,
-                        );
-                    }
-                }
-            }
-            if center.width() >= 28.0_f32 {
-                let scale = if lit {
-                    1.0_f32
-                } else if faded {
-                    0.26_f32
-                } else {
-                    0.70_f32
-                };
-                for (radius, weight, alpha) in [
-                    (8.0_f32, 1.3_f32, 0.72_f32),
-                    (12.5_f32, 1.1_f32, 0.46_f32),
-                    (17.0_f32, 0.9_f32, 0.24_f32),
-                ] {
-                    let ring_color = p.field.lerp_to_gamma(tint, alpha * scale);
-                    stage_draw.add(egui::Shape::line(
-                        broadcast_arc(origin, radius),
-                        Stroke::new(weight, ring_color),
-                    ));
-                }
-            }
-        }
-        let matches = |path: &Path| self.shows_route(h, path.from, path.to);
-        let mut lit_pills = Vec::new();
-        for highlight in [false, true] {
-            // Pass 1: outer aura ribbons behind every satin core of this tier.
-            for (i, path) in paths.iter().enumerate() {
-                let lit = hovered.map_or_else(
-                    || self.scope != Scope::default() && matches(path),
-                    |n| n == i,
-                );
-                if lit != highlight {
-                    continue;
-                }
-                let faded = !lit && (hovered.is_some() || self.scope != Scope::default());
-                let base_ink = if path.broadcast_messages > 0 {
-                    h.nodes[path.from]
-                        .color(ui)
-                        .lerp_to_gamma(broadcast_hue, 0.35_f32)
-                } else {
-                    h.nodes[path.from].color(ui)
-                };
-                let ink = p.field.lerp_to_gamma(
-                    base_ink,
-                    if faded {
-                        0.19_f32
-                    } else if lit {
-                        1.0_f32
-                    } else {
-                        0.74_f32
-                    },
-                );
-                let weight = (1.0_f32 + (path.count as f32).log2() * 0.64_f32).min(5.0_f32)
-                    + if lit { 1.2_f32 } else { 0.0_f32 };
-                let aura_color = if dark {
-                    base_ink.gamma_multiply(if lit {
-                        0.24_f32
-                    } else if faded {
-                        0.03_f32
-                    } else {
-                        0.11_f32
-                    })
-                } else {
-                    p.field.lerp_to_gamma(
-                        ink,
-                        if lit {
-                            0.26_f32
-                        } else if faded {
-                            0.04_f32
-                        } else {
-                            0.12_f32
-                        },
-                    )
-                };
-                let aura_stroke = Stroke::new(weight + 5.0_f32, aura_color);
-                if is_broadcast_identity(&h.nodes[path.to]) {
-                    stage_draw.extend(egui::Shape::dashed_line(
-                        &path.points,
-                        aura_stroke,
-                        6.0_f32,
-                        4.0_f32,
-                    ));
-                } else {
-                    stage_draw.add(egui::Shape::line(path.points.clone(), aura_stroke));
-                }
-            }
-            // Pass 2: satin core ribbons, specular filaments, mid-span chevrons and terminal arrowheads.
-            for (i, path) in paths.iter().enumerate() {
-                let lit = hovered.map_or_else(
-                    || self.scope != Scope::default() && matches(path),
-                    |n| n == i,
-                );
-                if lit != highlight {
-                    continue;
-                }
-                let faded = !lit && (hovered.is_some() || self.scope != Scope::default());
-                let is_bcast_path = is_broadcast_identity(&h.nodes[path.to]);
-                let base_ink = if path.broadcast_messages > 0 {
-                    h.nodes[path.from]
-                        .color(ui)
-                        .lerp_to_gamma(broadcast_hue, 0.35_f32)
-                } else {
-                    h.nodes[path.from].color(ui)
-                };
-                let ink = p.field.lerp_to_gamma(
-                    base_ink,
-                    if faded {
-                        0.19_f32
-                    } else if lit {
-                        1.0_f32
-                    } else {
-                        0.74_f32
-                    },
-                );
-                let weight = (1.0_f32 + (path.count as f32).log2() * 0.64_f32).min(5.0_f32)
-                    + if lit { 1.2_f32 } else { 0.0_f32 };
-                let core_stroke = Stroke::new(weight, ink);
-                if is_bcast_path {
-                    stage_draw.extend(egui::Shape::dashed_line(
-                        &path.points,
-                        core_stroke,
-                        6.0_f32,
-                        4.0_f32,
-                    ));
-                } else {
-                    stage_draw.add(egui::Shape::line(path.points.clone(), core_stroke));
-                    if !faded && (lit || path.count >= 5) {
-                        let specular = ink.lerp_to_gamma(
-                            if dark { p.text } else { Color32::WHITE },
-                            0.42_f32,
-                        );
-                        stage_draw.add(egui::Shape::line(
-                            path.points.clone(),
-                            Stroke::new(1.0_f32, specular),
-                        ));
-                    }
-                }
-                if !faded && center.width() >= 64.0_f32 && path.points.len() > 25 {
-                    let chevron_ink = if lit && dark {
-                        ink.lerp_to_gamma(p.text, 0.25_f32)
-                    } else {
-                        ink
-                    };
-                    let back = if lit { 5.0_f32 } else { 4.2_f32 };
-                    let wing = if lit { 3.4_f32 } else { 2.8_f32 };
-                    for k in [13_usize, 24_usize] {
-                        let pt = path.points[k];
-                        let tangent = path.points[k + 1] - path.points[k - 1];
-                        let len = tangent.length();
-                        if len <= 0.001_f32 {
-                            continue;
-                        }
-                        let dir = tangent / len;
-                        let perp = vec2(-dir.y, dir.x);
-                        if lit {
-                            let bead = pt - dir * 1.8_f32;
-                            stage_draw.circle_filled(
-                                bead,
-                                4.0_f32,
-                                base_ink.gamma_multiply(if dark { 0.30_f32 } else { 0.20_f32 }),
-                            );
-                            stage_draw.circle_filled(bead, 2.0_f32, ink);
-                            stage_draw.circle_filled(
-                                bead,
-                                0.95_f32,
-                                if dark { p.text } else { Color32::WHITE },
-                            );
-                        }
-                        let apex = pt + dir * (back * 0.42_f32);
-                        stage_draw.add(egui::Shape::line(
-                            vec![
-                                apex - dir * back + perp * wing,
-                                apex,
-                                apex - dir * back - perp * wing,
-                            ],
-                            Stroke::new(1.3_f32, chevron_ink),
-                        ));
-                    }
-                }
-                let tip = path.points[path.points.len() - 1] + vec2(-3.0_f32, 0.0_f32);
-                stage_draw.add(egui::Shape::convex_polygon(
-                    vec![
-                        tip,
-                        tip + vec2(-6.0_f32, -3.0_f32),
-                        tip + vec2(-6.0_f32, 3.0_f32),
-                    ],
-                    ink,
-                    Stroke::NONE,
-                ));
-                if lit {
-                    if let Some(&mid) = path.points.get(path.points.len() / 2) {
-                        lit_pills.push((mid, path.count, ink));
-                    }
-                }
-            }
-        }
-        for (mid, count, ink) in lit_pills {
-            let galley = egui::WidgetText::from(
-                RichText::new(count.to_string())
-                    .monospace()
-                    .size(11.0_f32)
-                    .strong(),
-            )
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Extend),
-                f32::INFINITY,
-                egui::TextStyle::Small,
-            );
-            let size = vec2(
-                (galley.size().x + 12.0_f32).max(20.0_f32),
-                galley.size().y + 4.0_f32,
-            );
-            let center_pos =
-                if center.width() > size.x + 4.0_f32 && center.height() > size.y + 4.0_f32 {
-                    pos2(
-                        mid.x.clamp(
-                            center.left() + size.x * 0.5_f32 + 2.0_f32,
-                            center.right() - size.x * 0.5_f32 - 2.0_f32,
-                        ),
-                        mid.y.clamp(
-                            center.top() + size.y * 0.5_f32 + 2.0_f32,
-                            center.bottom() - size.y * 0.5_f32 - 2.0_f32,
-                        ),
-                    )
-                } else {
-                    mid
-                };
-            let pill = Rect::from_center_size(center_pos, size);
-            draw.rect_filled(
-                pill.expand(2.0_f32),
-                ((size.y + 4.0_f32) * 0.5_f32).round() as u8,
-                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 }),
-            );
-            draw.rect(
-                pill,
-                (size.y * 0.5_f32).round() as u8,
-                p.panel,
-                Stroke::new(1.0_f32, ink),
-                egui::StrokeKind::Inside,
-            );
-            draw.galley(pill.center() - galley.size() * 0.5_f32, galley, ink);
-        }
-        if let Some(i) = hovered {
-            let path = &paths[i];
-            let event = &app.events[h.time.entries[path.last].event];
-            if surface.clicked() {
-                picked = true;
-                self.select(Scope {
-                    from: Some(path.from),
-                    to: Some(path.to),
-                });
-            }
-            surface
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_ui(|ui| {
-                    if is_broadcast_identity(&h.nodes[path.to]) && path.broadcast_messages > 0 {
-                        ui.strong(format!(
-                            "{} → Room broadcast (all peers)",
-                            h.name(path.from)
-                        ));
-                        let other = path.count.saturating_sub(path.broadcast_messages);
-                        if other > 0 {
-                            ui.label(format!(
-                                "{} · {}",
-                                counted(
-                                    path.broadcast_messages as u64,
-                                    "room broadcast",
-                                    "room broadcasts"
-                                ),
-                                counted(other as u64, "shared post", "shared posts")
-                            ));
-                        } else {
-                            ui.label(counted(
-                                path.broadcast_messages as u64,
-                                "room broadcast",
-                                "room broadcasts",
-                            ));
-                        }
-                    } else {
-                        ui.strong(format!("{} → {}", h.name(path.from), h.name(path.to)));
-                        ui.label(counted(path.count as u64, "contribution", "contributions"));
-                    }
-                    ui.small(format!(
-                        "Latest #{} · {}",
-                        event["event"],
-                        short_text(event_detail(event), 120)
-                    ));
-                });
-        }
-        if paths.is_empty() {
-            let message = if targets.is_empty() {
-                "No exchanges yet"
-            } else {
-                "No connections on this page"
-            };
-            draw.text(
-                center.center(),
-                egui::Align2::CENTER_CENTER,
-                message,
-                FontId::proportional(12.0_f32),
-                p.muted,
-            );
-        }
-        for (i, row) in sources.iter().enumerate() {
-            let node = &h.nodes[row.node];
-            let node_ink = node.color(ui);
-            let mid = from_y(i);
-            let half = (row_height - 2.0_f32) * 0.5_f32;
-            let r = Rect::from_min_max(
-                pos2(body.left(), mid - half),
-                pos2(x1 - 5.0_f32, mid + half),
-            );
-            let selected = self.selected_endpoint(h, row.node, true);
-            let response = endpoint(
-                ui,
-                r,
-                ("from", row.node),
-                selected,
-                &format!("From {} · {}", h.name(row.node), row.state),
-            );
-            if response.clicked() {
-                self.toggle_from(row.node);
-            }
-            response.on_hover_ui(|ui| {
-                if let Some(epoch) = row.epoch {
-                    ui.strong(format!(
-                        "{} · {} · Epoch {epoch}",
-                        h.name(row.node),
-                        node.role()
-                    ));
-                } else {
-                    ui.strong(format!("{} · {}", h.name(row.node), node.role()));
-                }
-                if row.broadcast_messages > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "Room broadcasts to all peers · {}",
-                            counted(row.broadcast_messages as u64, "message", "messages")
-                        ))
-                        .small()
-                        .color(broadcast_hue),
-                    );
-                }
-                if !row.detail.is_empty() {
-                    ui.label(&row.detail);
-                } else {
-                    ui.label(&row.state);
-                }
-            });
-            mark(
-                ui,
-                Rect::from_center_size(pos2(r.left() + 22.0_f32, mid), vec2(38.0_f32, 42.0_f32)),
-                h,
-                row.node,
-            );
-            let x = r.left() + 49.0_f32;
-            let text_right = r.right() - 8.0_f32;
-            let room = (text_right - x).max(1.0_f32);
-            let epoch_tag = row.epoch.map(|e| epoch_galley(ui, e));
-            let tag_width = epoch_tag.as_ref().map_or(0.0_f32, |g| g.size().x + 8.0_f32);
-            let broadcast_tag = (row.broadcast_messages > 0).then(|| {
-                let label = if row.broadcast_messages == 1 {
-                    "All peers".to_owned()
-                } else {
-                    format!("All peers · {}", row.broadcast_messages)
-                };
-                tag_galley(ui, &label)
-            });
-            let tag_reserve = if epoch_tag.is_some() {
-                tag_width + 6.0_f32
-            } else {
-                0.0_f32
-            };
-            let name_size = if lean { 17.5_f32 } else { 19.5_f32 };
-            if lean {
-                let name_budget = (room - tag_reserve).max(20.0_f32).min(room);
-                let name_width = text_line(
-                    ui,
-                    pos2(x, mid - 25.0_f32),
-                    name_budget,
-                    design::display(h.name(row.node), name_size),
-                    p.text,
-                );
-                let mut after_name = x + name_width;
-                if let Some(galley) = epoch_tag {
-                    let tag_x = after_name + 6.0_f32;
-                    if tag_x + tag_width <= text_right {
-                        let tag_rect =
-                            paint_tag(&draw, pos2(tag_x, mid - 14.0_f32), galley, node_ink, p);
-                        after_name = tag_rect.right();
-                    }
-                }
-                if let Some(galley) = broadcast_tag {
-                    let bcast_width = galley.size().x + 8.0_f32;
-                    let tag_x = after_name + 6.0_f32;
-                    if tag_x + bcast_width <= text_right {
-                        paint_tag(&draw, pos2(tag_x, mid - 14.0_f32), galley, broadcast_hue, p);
-                    }
-                }
-                let mut state_x = x;
-                if row.live_worker {
-                    draw.circle_filled(
-                        pos2(state_x + 4.0_f32, mid + 3.5_f32),
-                        3.5_f32,
-                        p.ink(TEAL),
-                    );
-                    state_x += 11.0_f32;
-                }
-                text_line(
-                    ui,
-                    pos2(state_x, mid - 4.0_f32),
-                    (text_right - state_x).max(1.0_f32),
-                    RichText::new(&row.state).size(12.0_f32),
-                    if row.live_worker {
-                        p.ink(TEAL)
-                    } else {
-                        node_ink
-                    },
-                );
-                let detail = if self.activity.is_some() {
-                    &row.note
-                } else {
-                    &row.work
-                };
-                if !detail.is_empty() {
-                    text_line(
-                        ui,
-                        pos2(x, mid + 10.5_f32),
-                        room,
-                        RichText::new(short_text(detail, 100)).size(11.0_f32),
-                        p.muted,
-                    );
-                }
-                paint_terminal_orb(
-                    &draw,
-                    pos2(x1, mid),
-                    node_ink,
-                    p,
-                    dark,
-                    row.live_worker,
-                    selected,
-                );
-                continue;
-            }
-            let name_budget = if row.note.is_empty() {
-                (room - tag_reserve).max(20.0_f32).min(room)
-            } else {
-                (room * 0.56_f32 - tag_reserve).max(20.0_f32).min(room)
-            };
-            let name_width = text_line(
-                ui,
-                pos2(x, mid - 29.0_f32),
-                name_budget,
-                design::display(h.name(row.node), name_size),
-                p.text,
-            );
-            let mut after_name = x + name_width;
-            if let Some(galley) = epoch_tag {
-                let tag_x = after_name + 6.0_f32;
-                if tag_x + tag_width <= text_right {
-                    let tag_rect =
-                        paint_tag(&draw, pos2(tag_x, mid - 17.0_f32), galley, node_ink, p);
-                    after_name = tag_rect.right();
-                }
-            }
-            if let Some(galley) = broadcast_tag {
-                let bcast_width = galley.size().x + 8.0_f32;
-                let tag_x = after_name + 6.0_f32;
-                let min_trailing = if row.note.is_empty() {
-                    0.0_f32
-                } else {
-                    36.0_f32
-                };
-                if tag_x + bcast_width + min_trailing <= text_right {
-                    let tag_rect =
-                        paint_tag(&draw, pos2(tag_x, mid - 17.0_f32), galley, broadcast_hue, p);
-                    after_name = tag_rect.right();
-                }
-            }
-            let mut state = if row.note.is_empty() {
-                pos2(x, mid - 4.5_f32)
-            } else {
-                pos2(after_name + 9.0_f32, mid - 23.5_f32)
-            };
-            if row.live_worker && text_right - state.x >= 12.0_f32 {
-                draw.circle_filled(
-                    pos2(state.x + 4.0_f32, state.y + 7.5_f32),
-                    3.5_f32,
-                    p.ink(TEAL),
-                );
-                state.x += 11.0_f32;
-            }
-            if text_right > state.x + 4.0_f32 {
-                text_line(
-                    ui,
-                    state,
-                    (text_right - state.x).max(1.0_f32),
-                    RichText::new(&row.state).size(12.0_f32),
-                    if row.live_worker {
-                        p.ink(TEAL)
-                    } else {
-                        node_ink
-                    },
-                );
-            }
-            text_line(
-                ui,
-                pos2(x, mid - 4.5_f32),
-                room,
-                RichText::new(&row.note).size(13.0_f32),
-                p.text,
-            );
-            text_line(
-                ui,
-                pos2(x, mid + 12.5_f32),
-                room,
-                RichText::new(short_text(&row.work, 140)).size(12.0_f32),
-                p.muted,
-            );
-            paint_terminal_orb(
-                &draw,
-                pos2(x1, mid),
-                node_ink,
-                p,
-                dark,
-                row.live_worker,
-                selected,
-            );
-        }
-        for (i, &node) in targets.iter().enumerate() {
-            let identity = &h.nodes[node];
-            let mid = to_y(i);
-            let r = Rect::from_min_max(
-                pos2(x2 + 4.0_f32, mid - 21.0_f32),
-                pos2(body.right(), mid + 21.0_f32),
-            );
-            let visible_received = h
-                .time
-                .received
-                .get(&node)
-                .map_or(&[][..], |v| through(v, end));
-            let count = visible_received.len();
-            let is_bcast = is_broadcast_identity(identity);
-            let bcast_msgs = if is_bcast {
-                count_broadcast_messages(app, h, visible_received)
-            } else {
-                0
-            };
-            let display_name = if is_bcast && bcast_msgs > 0 {
-                "All peers"
-            } else {
-                h.name(node)
-            };
-            let selected = self.selected_endpoint(h, node, false);
-            let response = endpoint(
-                ui,
-                r,
-                ("to", node),
-                selected,
-                &format!(
-                    "To {display_name} · {}",
-                    counted(count as u64, "contribution", "contributions")
-                ),
-            );
-            if response.clicked() {
-                self.toggle_to(node);
-            }
-            let hover_detail = if is_bcast && bcast_msgs > 0 {
-                let other = count.saturating_sub(bcast_msgs);
-                if other > 0 {
-                    format!(
-                        "Room broadcast (all peers)\n{} · {} by this point",
-                        counted(bcast_msgs as u64, "room broadcast", "room broadcasts"),
-                        counted(other as u64, "shared post", "shared posts")
-                    )
-                } else {
-                    format!(
-                        "Room broadcast (all peers)\n{} received by this point",
-                        counted(bcast_msgs as u64, "room broadcast", "room broadcasts")
-                    )
-                }
-            } else {
-                format!(
-                    "{display_name} · {}\n{} received by this point",
-                    identity.role(),
-                    counted(count as u64, "contribution", "contributions")
-                )
-            };
-            response.on_hover_text(hover_detail);
-            let recipient_ink = if is_bcast && bcast_msgs > 0 {
-                broadcast_hue
-            } else {
-                identity.color(ui)
-            };
-            let x = r.left() + 10.0_f32;
-            let text_right = (r.right() - 4.0_f32).max(x + 1.0_f32);
-            let orb_center = pos2(x + 3.5_f32, mid - 7.0_f32);
-            draw.circle_filled(
-                orb_center,
-                5.0_f32,
-                recipient_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.15_f32 }),
-            );
-            draw.circle_filled(orb_center, 3.5_f32, recipient_ink);
-            draw.circle_filled(
-                orb_center,
-                1.15_f32,
-                if dark { p.text } else { Color32::WHITE },
-            );
-            let name_x = x + 13.0_f32;
-            let name_color = if is_bcast && bcast_msgs > 0 {
-                broadcast_hue
-            } else if matches!(identity, Identity::Persona(_)) {
-                identity.color(ui).lerp_to_gamma(p.text, 0.35_f32)
-            } else {
-                p.text
-            };
-            text_line(
-                ui,
-                pos2(name_x, mid - 16.0_f32),
-                (text_right - name_x).max(1.0_f32),
-                RichText::new(display_name).strong().size(15.0_f32),
-                name_color,
-            );
-            let pair = h.is_pair(self.scope);
-            let peer = if pair && self.scope.from == Some(node) {
-                self.scope.to
-            } else if !pair || self.scope.to == Some(node) {
-                self.scope.from
-            } else {
-                None
-            };
-            let summary = match peer {
-                Some(from) => {
-                    let route_visible = h
-                        .time
-                        .routes
-                        .get(&(from, node))
-                        .map_or(&[][..], |v| through(v, end));
-                    let sent = route_visible.len();
-                    if is_bcast {
-                        let sent_msgs = count_broadcast_messages(app, h, route_visible);
-                        if sent_msgs > 0 && sent_msgs < sent {
-                            format!(
-                                "{} · {sent} from {}",
-                                counted(sent_msgs as u64, "broadcast", "broadcasts"),
-                                h.name(from)
-                            )
-                        } else if sent_msgs > 0 {
-                            format!(
-                                "{} from {}",
-                                counted(sent_msgs as u64, "broadcast", "broadcasts"),
-                                h.name(from)
-                            )
-                        } else {
-                            format!("{sent} from {} · {count} total", h.name(from))
-                        }
-                    } else if pair {
-                        format!("{sent} from {}", h.name(from))
-                    } else {
-                        format!("{sent} from {} · {count} total", h.name(from))
-                    }
-                }
-                None => {
-                    if is_bcast && bcast_msgs > 0 {
-                        let other = count.saturating_sub(bcast_msgs);
-                        if other > 0 {
-                            format!(
-                                "{} · {other} shared",
-                                counted(bcast_msgs as u64, "broadcast", "broadcasts")
-                            )
-                        } else {
-                            format!("Room broadcast · {bcast_msgs}")
-                        }
-                    } else {
-                        match identity {
-                            Identity::Shared => {
-                                counted(count as u64, "shared post", "shared posts")
-                            }
-                            Identity::Operator(_) => format!("Human · {count} addressed"),
-                            _ => format!("{count} addressed"),
-                        }
-                    }
-                }
-            };
-            text_line(
-                ui,
-                pos2(x, mid + 3.0_f32),
-                (text_right - x).max(1.0_f32),
-                RichText::new(summary).size(12.0_f32),
-                p.muted,
-            );
-            paint_terminal_orb(&draw, pos2(x2, mid), recipient_ink, p, dark, false, selected);
-        }
-        picked
     }
 }
 
-struct Path {
-    from: usize,
-    to: usize,
-    count: usize,
-    broadcast_messages: usize,
-    last: usize,
-    points: Vec<Pos2>,
+fn paint_radial_glow(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let segments = 28_usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    for k in 0..=segments {
+        let a = TAU * (k as f32 / segments as f32);
+        let edge = pos2(center.x + radius * a.cos(), center.y + radius * a.sin());
+        mesh.colored_vertex(edge, Color32::TRANSPARENT);
+    }
+    for k in 0..segments {
+        mesh.add_triangle(0, (k + 1) as u32, (k + 2) as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
-fn broadcast_arc(origin: Pos2, radius: f32) -> Vec<Pos2> {
-    let steps = 10_usize;
-    let half_angle = 0.65_f32;
-    (0..=steps)
-        .map(|k| {
-            let t = k as f32 / steps as f32;
-            let angle = -half_angle + t * 2.0_f32 * half_angle;
-            pos2(
-                origin.x + radius * angle.cos(),
-                origin.y + radius * angle.sin(),
-            )
-        })
-        .collect()
-}
+fn orbital_chord_points(
+    src: Pos2,
+    dst: Pos2,
+    center: Pos2,
+    port_inset: f32,
+    has_reverse: bool,
+) -> Vec<Pos2> {
+    let dir_src = (center - src).normalized();
+    let dir_dst = (center - dst).normalized();
+    let chord_dir = (dst - src).normalized();
+    let perp = vec2(-chord_dir.y, chord_dir.x);
+    let side = if has_reverse { 1.0_f32 } else { 0.0_f32 };
 
-fn broadcast_badge(ui: &mut Ui, count: usize) {
-    let tint = theme::palette(ui).ink(PURPLE);
-    let text = if count == 1 {
-        "All peers".to_owned()
-    } else {
-        format!("All peers · {count}")
-    };
-    let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32).color(tint))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        );
-    let pad = vec2(6.0_f32, 1.5_f32);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0_f32, Sense::hover());
-    ui.painter().rect(
-        rect,
-        6,
-        tint.gamma_multiply(0.12_f32),
-        Stroke::new(0.75_f32, tint.gamma_multiply(0.32_f32)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        tint,
-    );
-    resp.on_hover_text(format!(
-        "Sent {} to all peers in the room",
-        counted(count as u64, "room broadcast", "room broadcasts")
-    ));
-}
+    let p0 = src + dir_src * port_inset + perp * (side * 4.5_f32);
+    let p3 = dst + dir_dst * port_inset + perp * (side * 4.5_f32);
+    let bend = if has_reverse { 16.0_f32 } else { 0.0_f32 };
+    let c1 = p0.lerp(center, 0.55_f32) + perp * bend;
+    let c2 = p3.lerp(center, 0.55_f32) + perp * bend;
 
-fn curve(start: Pos2, end: Pos2) -> Vec<Pos2> {
-    let middle = (start.x + end.x) * 0.5_f32;
-    let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-        [start, pos2(middle, start.y), pos2(middle, end.y), end],
+    let bez = egui::epaint::CubicBezierShape::from_points_stroke(
+        [p0, c1, c2, p3],
         false,
         Color32::TRANSPARENT,
         Stroke::NONE,
     );
-    (0..=36).map(|n| curve.sample(n as f32 / 36.0_f32)).collect()
+    const STEPS: usize = 26;
+    (0..=STEPS)
+        .map(|k| bez.sample(k as f32 / STEPS as f32))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gradient_chord(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    src_col: Color32,
+    dst_col: Color32,
+    width: f32,
+    alpha: f32,
+    aura_alpha: f32,
+    lit: bool,
+    dark: bool,
+    text_col: Color32,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let segs = (points.len() - 1) as f32;
+    if aura_alpha > 0.0_f32 {
+        for (k, w) in points.windows(2).enumerate() {
+            let t = (k as f32 + 0.5_f32) / segs;
+            let col = src_col.lerp_to_gamma(dst_col, t).gamma_multiply(aura_alpha);
+            painter.line_segment([w[0], w[1]], Stroke::new(width + 4.4_f32, col));
+        }
+    }
+    for (k, w) in points.windows(2).enumerate() {
+        let t = (k as f32 + 0.5_f32) / segs;
+        let col = src_col.lerp_to_gamma(dst_col, t).gamma_multiply(alpha);
+        painter.line_segment([w[0], w[1]], Stroke::new(width, col));
+        if lit {
+            let spec = col.lerp_to_gamma(if dark { text_col } else { Color32::WHITE }, 0.35_f32);
+            painter.line_segment([w[0], w[1]], Stroke::new(0.85_f32, spec));
+        }
+    }
 }
 
 fn distance(points: &[Pos2], pos: Pos2) -> f32 {
@@ -1502,116 +1415,6 @@ fn distance(points: &[Pos2], pos: Pos2) -> f32 {
             pos.distance(line[0] + delta * t)
         })
         .fold(f32::INFINITY, f32::min)
-}
-
-fn page(ui: &mut Ui, name: &str, page: &mut usize, total: usize, size: usize) {
-    if total <= size {
-        return;
-    }
-    let start = *page * size;
-    ui.push_id(name, |ui| {
-        ui.horizontal(|ui| {
-            ui.small(format!(
-                "{name} {}–{} of {total}",
-                start + 1,
-                (start + size).min(total)
-            ));
-            if ui
-                .add_enabled(*page > 0, egui::Button::new("‹").small())
-                .on_hover_text(format!("Previous {name}"))
-                .clicked()
-            {
-                *page -= 1;
-            }
-            if ui
-                .add_enabled(start + size < total, egui::Button::new("›").small())
-                .on_hover_text(format!("Next {name}"))
-                .clicked()
-            {
-                *page += 1;
-            }
-        })
-    });
-}
-
-fn endpoint(
-    ui: &mut Ui,
-    rect: Rect,
-    id: (&str, usize),
-    selected: bool,
-    label: &str,
-) -> egui::Response {
-    let r = ui.interact(rect, ui.id().with(id), Sense::click());
-    r.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
-    });
-    let p = theme::palette(ui);
-    if selected || r.has_focus() || r.hovered() {
-        ui.painter()
-            .rect_filled(rect, 4, if selected { p.selection } else { p.hover });
-    }
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn paint_terminal_orb(
-    painter: &egui::Painter,
-    center: Pos2,
-    ink: Color32,
-    p: theme::Palette,
-    dark: bool,
-    live_worker: bool,
-    selected: bool,
-) {
-    let bracket_ink = if selected {
-        ink.gamma_multiply(0.75_f32)
-    } else {
-        ink.gamma_multiply(if dark { 0.42_f32 } else { 0.48_f32 })
-    };
-    painter.vline(
-        center.x,
-        center.y - 9.0_f32..=center.y + 9.0_f32,
-        Stroke::new(1.25_f32, bracket_ink),
-    );
-    if live_worker {
-        painter.circle_stroke(
-            center,
-            8.8_f32,
-            Stroke::new(
-                1.1_f32,
-                p.ink(TEAL)
-                    .gamma_multiply(if dark { 0.68_f32 } else { 0.74_f32 }),
-            ),
-        );
-    }
-    painter.circle_filled(
-        center,
-        6.0_f32,
-        ink.gamma_multiply(if dark {
-            if selected { 0.34_f32 } else { 0.22_f32 }
-        } else if selected {
-            0.28_f32
-        } else {
-            0.18_f32
-        }),
-    );
-    if selected {
-        painter.circle_stroke(
-            center,
-            6.0_f32,
-            Stroke::new(0.9_f32, ink.gamma_multiply(0.65_f32)),
-        );
-    }
-    painter.circle_filled(center, 3.4_f32, ink);
-    painter.circle_filled(
-        center,
-        1.3_f32,
-        if dark { p.text } else { Color32::WHITE },
-    );
 }
 
 pub(super) fn text_line(ui: &Ui, pos: Pos2, width: f32, text: RichText, ink: Color32) -> f32 {
@@ -1632,54 +1435,52 @@ pub(super) fn text_line(ui: &Ui, pos: Pos2, width: f32, text: RichText, ink: Col
     rendered
 }
 
-fn epoch_galley(ui: &Ui, epoch: u64) -> Arc<egui::Galley> {
-    tag_galley(ui, &format!("E{epoch}"))
-}
-
-fn tag_galley(ui: &Ui, text: &str) -> Arc<egui::Galley> {
-    egui::WidgetText::from(RichText::new(text).monospace().size(10.5_f32)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Small,
-    )
-}
-
-fn paint_tag(
-    painter: &egui::Painter,
-    left_center: Pos2,
-    galley: Arc<egui::Galley>,
-    color: Color32,
-    p: theme::Palette,
-) -> Rect {
-    let size = vec2(galley.size().x + 8.0_f32, galley.size().y + 2.0_f32);
-    let rect = Rect::from_min_size(
-        pos2(left_center.x, left_center.y - size.y * 0.5_f32),
-        size,
-    );
-    painter.rect(
-        rect,
-        4,
-        p.panel.lerp_to_gamma(color, 0.10_f32),
-        Stroke::new(0.75_f32, color.gamma_multiply(0.30_f32)),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(rect.center() - galley.size() * 0.5_f32, galley, color);
-    rect
-}
-
-pub(super) fn mark(ui: &Ui, rect: Rect, history: &History<'_>, index: usize) {
+pub(super) fn mark(
+    ui: &Ui,
+    app: &App,
+    rect: Rect,
+    history: &History<'_>,
+    index: usize,
+    work_filter: Option<&str>,
+) {
     let node = &history.nodes[index];
-    if let Identity::Persona(id) = node {
-        design::persona_mark(ui, rect, history.name(index), persona_color(id));
-    } else {
-        let p = theme::palette(ui);
-        ui.painter().rect_filled(rect, 5, p.field);
-        theme::paint_icon(
-            ui.painter(),
-            rect.shrink(6.0_f32),
-            Icon::People,
-            node.color(ui),
-        );
+    match node {
+        Identity::Persona(id) => {
+            app.paint_persona_sigil(ui, rect, id, work_filter);
+        }
+        Identity::Shared => {
+            let p = theme::palette(ui);
+            let tint = p.ink(PURPLE);
+            let c = rect.center();
+            let r = rect.width().min(rect.height()) * 0.5_f32;
+            ui.painter().circle_filled(c, r, p.panel);
+            ui.painter().circle_stroke(c, r - 0.5_f32, Stroke::new(1.1_f32, tint.gamma_multiply(0.55_f32)));
+            ui.painter().circle_stroke(c, r * 0.62_f32, Stroke::new(1.0_f32, tint.gamma_multiply(0.75_f32)));
+            ui.painter().circle_filled(c, (r * 0.24_f32).max(2.0_f32), tint);
+        }
+        Identity::Inbox => {
+            let p = theme::palette(ui);
+            let tint = node.color(ui);
+            let r = rect.width().min(rect.height()) * 0.5_f32;
+            ui.painter().circle_filled(rect.center(), r, p.panel);
+            ui.painter().circle_stroke(
+                rect.center(),
+                r - 0.5_f32,
+                Stroke::new(1.0_f32, tint.gamma_multiply(0.50_f32)),
+            );
+            theme::paint_icon(ui.painter(), rect.shrink(r * 0.44_f32), Icon::Questions, tint);
+        }
+        Identity::Operator(_) => {
+            let p = theme::palette(ui);
+            let tint = node.color(ui);
+            let r = rect.width().min(rect.height()) * 0.5_f32;
+            ui.painter().circle_filled(rect.center(), r, p.panel);
+            ui.painter().circle_stroke(
+                rect.center(),
+                r - 0.5_f32,
+                Stroke::new(1.0_f32, tint.gamma_multiply(0.50_f32)),
+            );
+            theme::paint_icon(ui.painter(), rect.shrink(r * 0.44_f32), Icon::People, tint);
+        }
     }
 }

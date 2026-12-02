@@ -1,5 +1,27 @@
 use super::*;
 
+fn is_display_safe(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(
+                c,
+                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·'
+                    | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
+            )
+    })
+}
+
+fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
+    if is_display_safe(text) {
+        design::display(text, size).color(color)
+    } else {
+        RichText::new(text)
+            .size((size * 0.88_f32).max(13.0_f32))
+            .strong()
+            .color(color)
+    }
+}
+
 pub(super) fn repeated_file_names(files: &[Value]) -> BTreeSet<&str> {
     let mut seen = BTreeMap::new();
     let mut repeated = BTreeSet::new();
@@ -96,10 +118,10 @@ impl App {
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(10)
             .inner_margin(egui::Margin {
-                left: 20,
-                right: 18,
-                top: 15,
-                bottom: 15,
+                left: 18,
+                right: 16,
+                top: 12,
+                bottom: 12,
             })
             .shadow(deliveries_hub::folio_shadow(dark))
             .show(ui, |ui| {
@@ -128,12 +150,10 @@ impl App {
                         theme::badge(ui, &format!("{active} working now"), TEAL);
                     }
                 });
-                ui.add_space(6.0_f32);
+                ui.add_space(5.0_f32);
                 ui.add(
-                    egui::Label::new(
-                        design::display(excerpt(&brief, 210), 27.0_f32).color(p.text),
-                    )
-                    .wrap(),
+                    egui::Label::new(safe_display(&excerpt(&brief, 210), 24.0_f32, p.text))
+                        .wrap(),
                 );
                 if brief.chars().count() > 210 {
                     ui.collapsing("Read full brief", |ui| {
@@ -141,7 +161,7 @@ impl App {
                     });
                 }
                 if original_files {
-                    ui.add_space(8.0_f32);
+                    ui.add_space(7.0_f32);
                     if focus_files {
                         ui.scroll_to_cursor(Some(egui::Align::Min));
                     }
@@ -150,7 +170,7 @@ impl App {
                     let source = format!("work:{}@1", s(&record["reference"], "id"));
                     self.source_file_links(ui, &record["body"]["materials"], &source);
                 }
-                ui.add_space(10.0_f32);
+                ui.add_space(8.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
                     if self.running || matches!(self.runner_observation, ai_personas::neural::live::RunnerObservation::Observed { .. }) {
@@ -159,6 +179,9 @@ impl App {
                     } else if ui.add_enabled(!ended && self.can_start_run(), theme::primary("Run activity"))
                         .on_hover_text("Run this activity and its requests. Keep listening for the events each persona chose while Studio is open.").clicked() {
                         self.follow_activity(ui.ctx());
+                    }
+                    if self.resume_all_button(ui) {
+                        self.review_resume_all();
                     }
                     if ui.button("Intake record…").on_hover_text("Opening brief, setup observation and operator or host events").clicked() {
                         self.intake = Some(intake::Window::open(ui.ctx(), &self.root, &self.work));
@@ -173,6 +196,9 @@ impl App {
                     }
                     if ui.button("Responsibilities").clicked() {
                         self.layout.editor = Editor::Responsibilities;
+                    }
+                    if ui.button("Agreements").clicked() {
+                        self.show_agreements(None);
                     }
                 });
             });
@@ -207,9 +233,26 @@ impl App {
                     }
                     let b = &r["body"];
                     let req_title = s(b, "title");
+                    let requester = s(b, "requester");
                     ui.horizontal_wrapped(|ui| {
                         theme::glyph(ui, Icon::Questions, p.ink(theme::ACCENT));
-                        ui.strong(self.label(s(b, "requester")));
+                        if !requester.is_empty() {
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(20.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            self.paint_persona_sigil(
+                                ui,
+                                sig_rect,
+                                requester,
+                                Some(self.work.as_str()),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(self.label(requester))
+                                .strong()
+                                .color(p.ink(self.color(requester))),
+                        );
                         let prev_wrap = ui.style().wrap_mode;
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let link = ui.link(req_title).on_hover_text(req_title);
@@ -333,7 +376,7 @@ impl App {
                                         ui.style_mut().wrap_mode =
                                             Some(egui::TextWrapMode::Truncate);
                                         if ui
-                                            .link(design::display(&name, 19.5_f32).color(ink))
+                                            .link(safe_display(&name, 19.5_f32, ink))
                                             .on_hover_text(&name)
                                             .clicked()
                                         {
@@ -687,10 +730,7 @@ impl App {
                         );
                     }
                     ui.add(
-                        egui::Label::new(
-                            design::display(s(b, "title"), 20.0_f32).color(p.text),
-                        )
-                        .wrap(),
+                        egui::Label::new(safe_display(s(b, "title"), 20.0_f32, p.text)).wrap(),
                     );
                 });
                 ui.add_space(4.0_f32);
@@ -750,7 +790,28 @@ impl App {
                             "Operator accepted this edition",
                         );
                     }
-                    ui.weak(format!("by {}", self.label(s(b, "owner"))));
+                    let owner = s(b, "owner");
+                    if !owner.is_empty() {
+                        let (sig_rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(18.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        let deliv_work = s(b, "work");
+                        self.paint_persona_sigil(
+                            ui,
+                            sig_rect,
+                            owner,
+                            (!deliv_work.is_empty()).then_some(deliv_work),
+                        );
+                        ui.label(
+                            RichText::new(self.label(owner))
+                                .small()
+                                .strong()
+                                .color(p.ink(self.color(owner))),
+                        );
+                    } else {
+                        ui.weak("by unknown");
+                    }
                 });
                 if !format_counts.is_empty() {
                     ui.add_space(3.0_f32);

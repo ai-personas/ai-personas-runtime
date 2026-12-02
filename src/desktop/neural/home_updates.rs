@@ -489,14 +489,24 @@ impl App {
             p.ink(self.color(actor))
         };
         ui.horizontal_wrapped(|ui| {
-            theme::glyph(ui, ico, accent);
-            let who = if human {
-                format!("Human · {}", preview(actor_name, 60, 0))
+            if human {
+                theme::glyph(ui, ico, accent);
+                let who = format!("Human · {}", preview(actor_name, 60, 0));
+                ui.strong(who).on_hover_text(actor);
+                ui.label(verb);
             } else {
-                preview(actor_name, 60, 0)
-            };
-            ui.strong(who).on_hover_text(actor);
-            ui.label(verb);
+                let (sr, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                self.paint_persona_sigil(ui, sr, actor, Some(work));
+                ui.label(
+                    RichText::new(preview(actor_name, 60, 0))
+                        .strong()
+                        .color(accent),
+                )
+                .on_hover_text(actor);
+                theme::glyph(ui, ico, p.muted);
+                ui.label(verb);
+            }
         });
 
         let package = match row.kind {
@@ -638,6 +648,7 @@ impl App {
             }
             ui.small(preview(title, 52, 0)).on_hover_text(title);
         });
+        ui.add_space(3.0_f32);
         open
     }
 }

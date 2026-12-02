@@ -22,11 +22,16 @@ pub(super) fn show(
     if drafts.get(work).is_some_and(|d| d.operator != operator) {
         drafts.remove(work);
     }
+    let palette = theme::palette(ui);
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        eyebrow(ui, "Responsibility board  /  Human desk");
-        ui.label(RichText::new("People on this task").size(19.0_f32).strong());
-        if owner.is_none() && !ended { ui.weak("No human owner. Personas can work independently."); }
+        ui.horizontal_wrapped(|ui| {
+            eyebrow(ui, "Human desk");
+            ui.label(RichText::new("People on this task").size(16.0_f32).strong());
+            if owner.is_none() && !ended {
+                ui.weak("No human owner · Personas can work independently.");
+            }
+        });
         let mut active_count = 0usize;
         for (index, r) in owner
             .into_iter()
@@ -47,13 +52,28 @@ pub(super) fn show(
                 ("Contributor", theme::BLUE)
             };
             ui.horizontal_wrapped(|ui| {
+                let (crest, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(crest.center(), 10.0_f32, palette.header);
+                ui.painter().circle_stroke(
+                    crest.center(),
+                    9.5_f32,
+                    Stroke::new(0.8_f32, palette.ink(role_color).gamma_multiply(0.55_f32)),
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    crest.shrink(4.5_f32),
+                    Icon::People,
+                    palette.ink(role_color),
+                );
                 theme::badge(ui, role_label, role_color);
-                ui.strong(s(r,"operator"));
-                if ui.small_button("Role record ↗").on_hover_text(s(r,"reference")).clicked() {
-                    action = Some(Action::Inspect(s(r,"reference").into()));
+                ui.strong(s(r, "operator"));
+                if ui.small_button("Role record ↗").on_hover_text(s(r, "reference")).clicked() {
+                    action = Some(Action::Inspect(s(r, "reference").into()));
                 }
                 if ui.small_button("Who received this?").clicked() {
-                    action = Some(Action::RoleReceipts(s(r,"reference").into()));
+                    action = Some(Action::RoleReceipts(s(r, "reference").into()));
                 }
             });
             ui.add(egui::Label::new(s(r, "note")).wrap());

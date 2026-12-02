@@ -2,6 +2,7 @@ use super::*;
 
 fn activity_option(
     ui: &mut Ui,
+    app: &App,
     a: &home_index::Activity,
     h: &History,
     members: &[usize],
@@ -47,10 +48,13 @@ fn activity_option(
     for &n in members.iter().take(3) {
         map::mark(
             ui,
-            egui::Rect::from_min_size(egui::pos2(x, y - 1.0_f32), egui::Vec2::splat(15.0_f32)),
-            h, n,
+            app,
+            egui::Rect::from_min_size(egui::pos2(x, y - 1.0_f32), egui::Vec2::splat(16.0_f32)),
+            h,
+            n,
+            Some(&a.id),
         );
-        x += 12.0_f32;
+        x += 13.0_f32;
     }
     if !members.is_empty() {
         x += 8.0_f32;
@@ -96,18 +100,19 @@ impl View {
     pub(super) fn activity_picker(
         &mut self,
         ui: &mut Ui,
+        app: &App,
         archive: &Archive,
-        index: &home_index::Index,
     ) {
+        let index = &app.home_index;
         let selected = self.activity.as_deref().and_then(|id| index.activity(id));
         let title = selected.map_or("All activities", |a| a.title.as_str());
         let room = ui.available_size_before_wrap().x;
         let row = ui.max_rect().width();
         let width = if selected.is_some() {
             if room >= 146.0_f32 {
-                room.min(250.0_f32)
+                room.min(240.0_f32)
             } else {
-                row.min(250.0_f32)
+                row.min(240.0_f32)
             }
         } else {
             row.min(126.0_f32)
@@ -123,7 +128,7 @@ impl View {
                     .height(340.0_f32)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .selected_text(short_text(title, 100))
-                    .show_ui(ui, |ui| self.activity_options(ui, archive, index))
+                    .show_ui(ui, |ui| self.activity_options(ui, app, archive))
             })
             .inner;
         if popup.response.clicked() && popup.inner.is_some() {
@@ -138,9 +143,10 @@ impl View {
     fn activity_options(
         &mut self,
         ui: &mut Ui,
+        app: &App,
         archive: &Archive,
-        index: &home_index::Index,
     ) -> Option<Option<String>> {
+        let index = &app.home_index;
         let w = (ui.ctx().content_rect().width() - 44.0_f32).clamp(105.0_f32, 370.0_f32);
         ui.set_width(w);
         ui.add(
@@ -180,7 +186,7 @@ impl View {
             }
             found = true;
             let selected = self.activity.as_deref() == Some(&activity.id);
-            let r = activity_option(ui, activity, &history, &members, end, selected);
+            let r = activity_option(ui, app, activity, &history, &members, end, selected);
             if r.clicked() {
                 ui.close();
                 return Some(Some(activity.id.clone()));

@@ -170,7 +170,10 @@ pub(super) fn show(
     let ink = p.ink(hue);
     let mut action = None;
 
-    let mut prepared = card(ui).corner_radius(10).begin(ui);
+    let mut prepared = card(ui)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .begin(ui);
     let body_painter = prepared.content_ui.painter().clone();
     let wash_slot = body_painter.add(egui::Shape::Noop);
 
@@ -199,7 +202,7 @@ pub(super) fn show(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 let (mark_rect, mark_resp) =
-                    ui.allocate_exact_size(egui::vec2(36.0_f32, 36.0_f32), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::click());
                 let mut spec = design::PersonaSigilSpec::seeded(&entry.owner);
                 if let Some(chosen) = chosen_opt {
                     spec.inclinations = sigil_axes(&chosen.inclinations);
@@ -222,13 +225,13 @@ pub(super) fn show(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
                     ui.add(
-                        egui::Label::new(design::display(&profile.label, 28.0_f32).color(ink))
+                        egui::Label::new(design::display(&profile.label, 25.0_f32).color(ink))
                             .wrap(),
                     );
                     ui.label(
                         RichText::new(&entry.owner)
                             .monospace()
-                            .size(10.5_f32)
+                            .size(10.0_f32)
                             .color(p.muted),
                     );
                 });
@@ -240,7 +243,7 @@ pub(super) fn show(
                 egui::Sides::new()
                     .shrink_left()
                     .spacing(8.0_f32)
-                    .height(44.0_f32)
+                    .height(38.0_f32)
                     .show(
                         ui,
                         |ui| render_identity(ui, &mut action),
@@ -294,11 +297,11 @@ pub(super) fn show(
         let arch = cached_arch(ui, root, &chosen.package, &entry.owner, contract);
 
         // 2. Horizontal Dual-Stage Specimen Centerpiece (>= 380px fits 2-up at 1440×900)
-        ui.add_space(6.0_f32);
+        ui.add_space(5.0_f32);
         let avail = ui.available_width();
         let draw_medallion_col = |ui: &mut Ui, focus: &mut usize| {
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                ui.spacing_mut().item_spacing.y = 1.5_f32;
                 paint_specimen_radar_emblem(
                     ui,
                     contract,
@@ -309,7 +312,7 @@ pub(super) fn show(
                     focus,
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(122.0_f32, 13.0_f32),
+                    egui::vec2(124.0_f32, 12.0_f32),
                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                     |ui| {
                         if show_e1_baseline {
@@ -332,7 +335,7 @@ pub(super) fn show(
             });
         };
         let draw_stage_right = |ui: &mut Ui, focus: &mut usize, side_by_side: bool| {
-            if chosen.epoch > first.epoch {
+            if epochs.len() > 1 && chosen.epoch > first.epoch {
                 evolution_delta_strip(ui, contract, first, chosen, side_by_side, focus);
             } else {
                 origin_poles_strip(ui, contract, chosen, side_by_side, focus);
@@ -340,8 +343,8 @@ pub(super) fn show(
         };
 
         if avail >= 380.0_f32 {
-            let gap = 12.0_f32;
-            let left_w = 122.0_f32;
+            let gap = 11.0_f32;
+            let left_w = 124.0_f32;
             let right_w = (avail - left_w - gap).max(180.0_f32);
             let prev_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
@@ -359,26 +362,26 @@ pub(super) fn show(
             });
         } else {
             ui.horizontal(|ui| {
-                let pad = ((avail - 122.0_f32) * 0.5_f32).max(0.0_f32);
+                let pad = ((avail - 124.0_f32) * 0.5_f32).max(0.0_f32);
                 if pad > 0.0_f32 {
                     ui.add_space(pad);
                 }
                 draw_medallion_col(ui, focus);
             });
-            ui.add_space(6.0_f32);
+            ui.add_space(5.0_f32);
             draw_stage_right(ui, focus, false);
         }
 
-        // 3. Unified 26px Recessed Neural Anatomy Strip
+        // 3. Unified Recessed Neural Anatomy Strip
         if let Some(arch) = arch.as_ref() {
-            ui.add_space(6.0_f32);
+            ui.add_space(5.0_f32);
             neural_anatomy_strip(ui, chosen.epoch, arch, ink);
         }
 
-        // 4. Compact 66px 12-Axis Inclination Waveform Ribbon + Inline Footer
-        ui.add_space(6.0_f32);
-        chart(ui, contract, first, chosen, show_e1_baseline, ink, focus);
+        // 4. Compact 58px 12-Axis Inclination Waveform Ribbon + Inline Footer
         ui.add_space(5.0_f32);
+        chart(ui, contract, first, chosen, show_e1_baseline, ink, focus);
+        ui.add_space(4.0_f32);
 
         if let Some(axis) = contract.outputs.get(*focus) {
             let v_first = first.inclinations.get(&axis.id).copied().unwrap_or(0.0_f64);
@@ -680,41 +683,52 @@ fn paint_archival_crest(
         );
     }
 
-    // Subtle 4.0px corner registration ticks inside the archival plate corners
-    if inner.width() >= 36.0_f32 && inner.height() >= 36.0_f32 {
-        let tick_len = 4.0_f32;
-        let inset = 5.0_f32;
-        let tick_stroke = Stroke::new(
-            0.85_f32,
-            ink.gamma_multiply(if dark { 0.36_f32 } else { 0.30_f32 }),
+    // Collector-grade double-hairline registration corners inside the archival plate
+    if inner.width() >= 40.0_f32 && inner.height() >= 40.0_f32 {
+        let outer_len = 6.0_f32;
+        let outer_inset = 4.5_f32;
+        let outer_stroke = Stroke::new(
+            0.95_f32,
+            ink.gamma_multiply(if dark { 0.44_f32 } else { 0.36_f32 }),
         );
-        let corners = [
-            (inner.left_top() + egui::vec2(inset, inset), 1.0_f32, 1.0_f32),
-            (
-                inner.right_top() + egui::vec2(-inset, inset),
-                -1.0_f32,
-                1.0_f32,
-            ),
-            (
-                inner.left_bottom() + egui::vec2(inset, -inset),
-                1.0_f32,
-                -1.0_f32,
-            ),
-            (
-                inner.right_bottom() + egui::vec2(-inset, -inset),
-                -1.0_f32,
-                -1.0_f32,
-            ),
-        ];
-        for (origin, dx, dy) in corners {
-            top_painter.line_segment(
-                [origin, origin + egui::vec2(dx * tick_len, 0.0_f32)],
-                tick_stroke,
-            );
-            top_painter.line_segment(
-                [origin, origin + egui::vec2(0.0_f32, dy * tick_len)],
-                tick_stroke,
-            );
+        let inner_len = 3.5_f32;
+        let inner_inset = 7.5_f32;
+        let inner_stroke = Stroke::new(
+            0.7_f32,
+            p.muted.gamma_multiply(if dark { 0.34_f32 } else { 0.38_f32 }),
+        );
+        for &(inset, len, stroke) in &[
+            (outer_inset, outer_len, outer_stroke),
+            (inner_inset, inner_len, inner_stroke),
+        ] {
+            let corners = [
+                (inner.left_top() + egui::vec2(inset, inset), 1.0_f32, 1.0_f32),
+                (
+                    inner.right_top() + egui::vec2(-inset, inset),
+                    -1.0_f32,
+                    1.0_f32,
+                ),
+                (
+                    inner.left_bottom() + egui::vec2(inset, -inset),
+                    1.0_f32,
+                    -1.0_f32,
+                ),
+                (
+                    inner.right_bottom() + egui::vec2(-inset, -inset),
+                    -1.0_f32,
+                    -1.0_f32,
+                ),
+            ];
+            for (origin, dx, dy) in corners {
+                top_painter.line_segment(
+                    [origin, origin + egui::vec2(dx * len, 0.0_f32)],
+                    stroke,
+                );
+                top_painter.line_segment(
+                    [origin, origin + egui::vec2(0.0_f32, dy * len)],
+                    stroke,
+                );
+            }
         }
     }
 }
@@ -975,10 +989,10 @@ fn paint_specimen_radar_emblem(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(122.0_f32, 122.0_f32), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(124.0_f32, 124.0_f32), egui::Sense::click());
     let painter = ui.painter();
     let center = rect.center();
-    let radius = 38.0_f32;
+    let radius = 35.5_f32;
     let n = contract.outputs.len();
     if n == 0 {
         return;
@@ -1171,13 +1185,13 @@ fn paint_specimen_radar_emblem(
     painter.circle_stroke(focus_tip, 2.5_f32, Stroke::new(1.2_f32, accent_ink));
     painter.circle_stroke(cur_pts[focus_idx], 4.2_f32, Stroke::new(1.4_f32, accent_ink));
 
-    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm in 7.5px mono strictly inside 122×122
+    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with generous clearance inside 124×124
     if n >= 4 {
         let cardinals = [
-            (0usize, egui::Align2::CENTER_BOTTOM, 3.5_f32),
-            (n / 4, egui::Align2::LEFT_CENTER, 3.0_f32),
-            (n / 2, egui::Align2::CENTER_TOP, 3.5_f32),
-            ((3 * n) / 4, egui::Align2::RIGHT_CENTER, 3.0_f32),
+            (0usize, egui::Align2::CENTER_BOTTOM, 4.5_f32),
+            (n / 4, egui::Align2::LEFT_CENTER, 4.0_f32),
+            (n / 2, egui::Align2::CENTER_TOP, 4.5_f32),
+            ((3 * n) / 4, egui::Align2::RIGHT_CENTER, 4.0_f32),
         ];
         for (idx, align, pad) in cardinals {
             if let Some(axis) = contract.outputs.get(idx) {
@@ -1561,12 +1575,12 @@ fn evolution_delta_strip(
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(9, 7))
+        .inner_margin(egui::Margin::symmetric(9, 6))
         .show(ui, |ui| {
             let strip_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(strip_w);
             if side_by_side {
-                ui.set_min_height(120.0_f32);
+                ui.set_min_height(114.0_f32);
             }
             ui.spacing_mut().interact_size.y = 18.0_f32;
             ui.horizontal_wrapped(|ui| {
@@ -1945,12 +1959,12 @@ fn origin_poles_strip(
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(9, 7))
+        .inner_margin(egui::Margin::symmetric(9, 6))
         .show(ui, |ui| {
             let strip_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(strip_w);
             if side_by_side {
-                ui.set_min_height(120.0_f32);
+                ui.set_min_height(114.0_f32);
             }
             ui.spacing_mut().interact_size.y = 18.0_f32;
             ui.label(
@@ -2180,7 +2194,7 @@ fn chart(
     focus: &mut usize,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 66.0_f32),
+        egui::vec2(ui.available_width(), 58.0_f32),
         egui::Sense::click(),
     );
     let p = theme::palette(ui);

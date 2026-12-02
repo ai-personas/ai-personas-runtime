@@ -32,7 +32,12 @@ impl Board {
     }
 }
 
-fn status(ui: &mut Ui, members: &[Value], step: &Value) {
+fn status(
+    ui: &mut Ui,
+    members: &[Value],
+    sigils: Option<&BTreeMap<String, design::PersonaSigilSpec>>,
+    step: &Value,
+) {
     ui.horizontal_wrapped(|ui| {
         let (status, color) = inbox::phase(s(step, "state"));
         theme::badge(ui, status, color);
@@ -40,10 +45,16 @@ fn status(ui: &mut Ui, members: &[Value], step: &Value) {
             ui.small(format!("Edition {edition}"))
                 .on_hover_text(s(step, "reference"));
         }
-        ui.small(format!(
-            "Requested by {}",
-            person(members, s(step, "requester"))
-        ));
+        let requester = s(step, "requester");
+        let req_name = person(members, requester);
+        if let Some(sigils) = sigils {
+            if !requester.is_empty() {
+                let (sig_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                paint_member_sigil(ui, sig_rect, requester, req_name, sigils);
+            }
+        }
+        ui.small(format!("Requested by {req_name}"));
         if let Some(who) = step["claimed_by"].as_str() {
             let verb = if step["state"] == "in_progress" {
                 "Held by"
@@ -57,7 +68,12 @@ fn status(ui: &mut Ui, members: &[Value], step: &Value) {
     });
 }
 
-pub(super) fn current(ui: &mut Ui, members: &[Value], steps: &[Value]) -> Option<Action> {
+pub(super) fn current(
+    ui: &mut Ui,
+    members: &[Value],
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    steps: &[Value],
+) -> Option<Action> {
     if steps.is_empty() {
         return None;
     }
@@ -81,7 +97,7 @@ pub(super) fn current(ui: &mut Ui, members: &[Value], steps: &[Value]) -> Option
                 {
                     action = Some(Action::OpenRequest(id.into()));
                 }
-                status(ui, members, step);
+                status(ui, members, Some(sigils), step);
             });
         }
     });
@@ -96,6 +112,7 @@ fn unavailable(ui: &mut Ui, step: &Value, label: &str) {
 pub(super) fn at_end(
     ui: &mut Ui,
     members: &[Value],
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     closure: &Value,
     current: &[Value],
 ) -> Option<Action> {
@@ -123,7 +140,7 @@ pub(super) fn at_end(
                 };
                 ui.push_id(id, |ui| {
                     ui.strong(s(step, "title"));
-                    status(ui, members, step);
+                    status(ui, members, Some(sigils), step);
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .small_button(format!("Read edition {edition} at closure ↗"))
