@@ -213,9 +213,9 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         widget.corner_radius = egui::CornerRadius::same(5);
         widget.expansion = 0.0;
     }
-    v.widgets.open.weak_bg_fill = p.selection;
-    v.widgets.open.bg_fill = p.selection;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    v.widgets.open.weak_bg_fill = p.header;
+    v.widgets.open.bg_fill = p.hover;
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32));
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.collapsing_header_frame = false;
     v.indent_has_left_vline = true;

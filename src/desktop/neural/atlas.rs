@@ -459,7 +459,7 @@ impl Panel {
         }
 
         // Row 2: Compact Dual-Purpose Situation Synth Bar (<= 34px)
-        ui.add_space(4.0_f32);
+        ui.add_space(3.0_f32);
         self.controls(ui, &contract);
 
         let key = Key {
@@ -468,7 +468,7 @@ impl Panel {
             decision: self.decision.clone(),
         };
         self.ensure_loaded(ui.ctx(), root, key.clone());
-        ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
         // Never show the old chart under the label of a new situation.
         if self.loaded.as_ref() != Some(&key) {
             ui.horizontal(|ui| {
@@ -688,7 +688,7 @@ impl Panel {
 
             card(ui)
                 .corner_radius(10)
-                .inner_margin(egui::Margin::symmetric(10, 7))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -699,10 +699,10 @@ impl Panel {
                         }
                         if !report.inputs.is_empty() {
                             theme::badge(ui, "Contextual probe", TEAL);
-                            let active_inputs = input_label(&report.inputs);
+                            let active_inputs = input_label(&report.inputs).replace("  ·  ", " · ");
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(excerpt(&active_inputs, 48))
+                                    RichText::new(excerpt(&active_inputs, 96))
                                         .monospace()
                                         .size(10.5_f32)
                                         .color(p.muted),
@@ -713,11 +713,11 @@ impl Panel {
                             .on_hover_text(&active_inputs);
                         }
                     });
-                    ui.add_space(4.0_f32);
+                    ui.add_space(3.0_f32);
 
                     let draw_radar = |ui: &mut Ui, focus: &mut usize| {
                         let canvas_w = ui.available_width().min(368.0_f32);
-                        let canvas_h = 200.0_f32;
+                        let canvas_h = 184.0_f32;
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(canvas_w, canvas_h),
                             egui::Sense::click(),
@@ -725,8 +725,8 @@ impl Panel {
                         let painter = ui.painter_at(rect);
                         let center = egui::pos2(rect.center().x, rect.center().y + 1.0_f32);
                         let radius = ((canvas_w * 0.5_f32 - 48.0_f32)
-                            .min(canvas_h * 0.5_f32 - 26.0_f32))
-                            .clamp(50.0_f32, 74.0_f32);
+                            .min(canvas_h * 0.5_f32 - 24.0_f32))
+                            .clamp(48.0_f32, 68.0_f32);
                         let n = contract.outputs.len().max(1);
                         let axis_at = |pos: egui::Pos2| -> Option<usize> {
                             let delta = pos - center;
@@ -893,7 +893,7 @@ impl Panel {
                     };
                     let draw_spread = |ui: &mut Ui, focus: &mut usize| {
                         ui.scope(|ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0_f32;
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
                             ui.horizontal(|ui| {
                                 ui.strong("Widest trait separation on this situation");
                                 ui.with_layout(
@@ -933,15 +933,15 @@ impl Panel {
                                         .inner_margin(egui::Margin {
                                             left: 10,
                                             right: 10,
-                                            top: 3,
-                                            bottom: 3,
+                                            top: 2,
+                                            bottom: 2,
                                         })
                                         .show(ui, |ui| {
                                             let row_w =
                                                 (ui.available_width() - 2.0_f32).max(0.0_f32);
                                             ui.set_min_width(row_w);
-                                            ui.spacing_mut().item_spacing.y = 1.5_f32;
-                                            ui.spacing_mut().interact_size.y = 16.0_f32;
+                                            ui.spacing_mut().item_spacing.y = 1.0_f32;
+                                            ui.spacing_mut().interact_size.y = 15.0_f32;
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                                                 ui.add(
@@ -1046,9 +1046,9 @@ impl Panel {
                                                     .max(72.0_f32);
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = gap_x;
-                                                    ui.spacing_mut().interact_size.y = 16.0_f32;
+                                                    ui.spacing_mut().interact_size.y = 14.0_f32;
                                                     let (left_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(side_w, 16.0_f32),
+                                                        egui::vec2(side_w, 14.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_gauge_endpoint(
@@ -1060,7 +1060,7 @@ impl Panel {
                                                         true,
                                                     );
                                                     let (track_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(track_w, 16.0_f32),
+                                                        egui::vec2(track_w, 14.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_bipolar_tension_track(
@@ -1076,7 +1076,7 @@ impl Panel {
                                                         dark,
                                                     );
                                                     let (right_rect, _) = ui.allocate_exact_size(
-                                                        egui::vec2(side_w, 16.0_f32),
+                                                        egui::vec2(side_w, 14.0_f32),
                                                         egui::Sense::hover(),
                                                     );
                                                     paint_gauge_endpoint(
@@ -1260,7 +1260,7 @@ impl Panel {
                     }
                 });
             self.focus = focus;
-            ui.add_space(5.0_f32);
+            ui.add_space(3.0_f32);
         }
         ui.horizontal_wrapped(|ui| {
             eyebrow(ui, "Model signatures");
@@ -1268,7 +1268,7 @@ impl Panel {
                 "Hollow marks: first model   ·   Solid line: chosen epoch   ·   Scale: −1 to +1",
             );
         });
-        ui.add_space(3.0_f32);
+        ui.add_space(2.0_f32);
         let cols = ((ui.available_width() / 268.0_f32).floor() as usize).clamp(1, visible.len());
         for group in visible.chunks(cols) {
             ui.columns(cols, |columns| {

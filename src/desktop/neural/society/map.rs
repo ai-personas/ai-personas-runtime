@@ -464,15 +464,15 @@ impl View {
         };
         let node_r = sigil_d * 0.5_f32;
         let margin_x = if width >= 620.0_f32 {
-            136.0_f32
+            168.0_f32
         } else {
-            114.0_f32
+            140.0_f32
         };
         let margin_y = 66.0_f32;
-        let rx_max = (stage.width() * 0.5_f32 - margin_x).max(88.0_f32);
-        let ry_max = (stage.height() * 0.5_f32 - margin_y).max(88.0_f32);
-        let rx = rx_max.min(ry_max * 1.18_f32);
-        let ry = ry_max.min(rx * 1.12_f32);
+        let rx_max = (stage.width() * 0.5_f32 - margin_x).max(84.0_f32);
+        let ry_max = (stage.height() * 0.5_f32 - margin_y).max(86.0_f32);
+        let rx = rx_max.min(ry_max * 1.06_f32);
+        let ry = ry_max.min(rx * 1.24_f32);
 
         // Precision orbital calibration reticle (degree ticks, main orbit, inner horizon, corner fiducials)
         paint_orbital_reticle(&painter, stage, center, rx, ry, p, dark);
@@ -505,21 +505,21 @@ impl View {
                 let sin_a = theta.sin();
                 let box_h = 34.0_f32;
                 if sin_a < -0.78_f32 {
-                    let w = 160.0_f32.min(stage.width() - 24.0_f32);
+                    let w = 188.0_f32.min(stage.width() - 24.0_f32);
                     Rect::from_center_size(pos2(pos.x, pos.y - node_r - 22.0_f32), vec2(w, box_h))
                 } else if sin_a > 0.78_f32 {
-                    let w = 160.0_f32.min(stage.width() - 24.0_f32);
+                    let w = 188.0_f32.min(stage.width() - 24.0_f32);
                     Rect::from_center_size(pos2(pos.x, pos.y + node_r + 22.0_f32), vec2(w, box_h))
                 } else if cos_a >= 0.0_f32 {
-                    let left = pos.x + node_r + 10.0_f32;
-                    let right = (stage.right() - 8.0_f32).max(left + 44.0_f32);
+                    let left = pos.x + node_r + 8.0_f32;
+                    let right = (stage.right() - 6.0_f32).max(left + 44.0_f32);
                     Rect::from_min_max(
                         pos2(left, pos.y - box_h * 0.5_f32),
                         pos2(right, pos.y + box_h * 0.5_f32),
                     )
                 } else {
-                    let right = pos.x - node_r - 10.0_f32;
-                    let left = (stage.left() + 8.0_f32).min(right - 44.0_f32);
+                    let right = pos.x - node_r - 8.0_f32;
+                    let left = (stage.left() + 6.0_f32).min(right - 44.0_f32);
                     Rect::from_min_max(
                         pos2(left, pos.y - box_h * 0.5_f32),
                         pos2(right, pos.y + box_h * 0.5_f32),
@@ -625,7 +625,7 @@ impl View {
             );
         }
 
-        // Subtle center hub watermark (sits behind chords so chords glide cleanly over it)
+        // Top-right corner telemetry HUD stamp (clear of orbital basin so Bezier chords never cross text)
         let hub_title = if let Some(ci) = hovered_chord_idx {
             let ch = &chords[ci];
             format!("{} → {}", h.name(ch.from_node), h.name(ch.to_node))
@@ -661,20 +661,40 @@ impl View {
         } else {
             format!("{end} records")
         };
-        painter.text(
-            pos2(center.x, center.y - 6.0_f32),
-            egui::Align2::CENTER_CENTER,
-            short_text(&hub_title, 26),
-            FontId::monospace(10.0_f32),
-            p.muted.gamma_multiply(if dark { 0.55_f32 } else { 0.65_f32 }),
+        let hud_line = format!("{} · {hub_sub}", short_text(&hub_title, 26));
+        let hud_focused =
+            hovered_chord_idx.is_some() || hovered_node_idx.is_some() || self.scope != Scope::default();
+        let hud_ink = if hud_focused { p.text } else { p.muted };
+        let hud_galley = egui::WidgetText::from(
+            RichText::new(hud_line).monospace().size(9.5_f32),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            (stage.width() * 0.45_f32).max(120.0_f32),
+            egui::TextStyle::Small,
         );
-        painter.text(
-            pos2(center.x, center.y + 8.0_f32),
-            egui::Align2::CENTER_CENTER,
-            hub_sub,
-            FontId::monospace(9.5_f32),
-            p.muted.gamma_multiply(if dark { 0.42_f32 } else { 0.52_f32 }),
+        let hud_pad = vec2(8.0_f32, 3.5_f32);
+        let hud_sz = hud_galley.size() + hud_pad * 2.0_f32;
+        let hud_rect = Rect::from_min_size(
+            pos2(stage.right() - 18.0_f32 - hud_sz.x, stage.top() + 14.0_f32),
+            hud_sz,
         );
+        painter.rect(
+            hud_rect,
+            5,
+            p.panel.gamma_multiply(if dark { 0.88_f32 } else { 0.92_f32 }),
+            Stroke::new(
+                0.85_f32,
+                if hud_focused {
+                    p.accent.gamma_multiply(0.55_f32)
+                } else {
+                    p.border.gamma_multiply(0.80_f32)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(hud_rect.min + hud_pad, hud_galley, hud_ink);
 
         let any_focus =
             hovered_node_idx.is_some() || hovered_chord_idx.is_some() || self.scope != Scope::default();
@@ -1082,7 +1102,7 @@ impl View {
             } else {
                 state_col
             };
-            let sub_galley = egui::WidgetText::from(RichText::new(sub_txt).size(10.5_f32))
+            let sub_galley = egui::WidgetText::from(RichText::new(sub_txt).size(10.0_f32))
                 .into_galley(
                     ui,
                     Some(egui::TextWrapMode::Truncate),

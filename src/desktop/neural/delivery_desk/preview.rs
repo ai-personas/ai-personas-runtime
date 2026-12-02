@@ -629,8 +629,10 @@ impl Inline {
                 let centerlines_active = drawing.is_some() && *centerlines;
                 let available = ui.available_width();
                 let chrome_deduct = if cam.is_some() { 118.0_f32 } else { 82.0_f32 }
-                    + if note.is_some() { 20.0_f32 } else { 0.0_f32 }
-                    + if drawing.is_some() { 28.0_f32 } else { 0.0_f32 };
+                    + if note.is_some() { 22.0_f32 } else { 0.0_f32 }
+                    + if drawing.is_some() { 28.0_f32 } else { 0.0_f32 }
+                    + if self.member.is_some() { 28.0_f32 } else { 0.0_f32 }
+                    + if self.identity.is_some() { 24.0_f32 } else { 0.0_f32 };
                 let height = stage_height
                     .map(|h| (h - chrome_deduct).clamp(260.0_f32, 660.0_f32))
                     .unwrap_or_else(|| {

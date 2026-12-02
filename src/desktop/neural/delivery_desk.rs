@@ -572,7 +572,8 @@ fn package_group_counts(files: &[File]) -> Vec<(ArtifactGroup, usize)> {
 }
 
 fn short_utc(utc: &str) -> String {
-    if let Some((date, rest)) = utc.split_once('T') {
+    let split = utc.split_once('T').or_else(|| utc.split_once(' '));
+    if let Some((date, rest)) = split {
         if date.len() == 10 {
             if let Some(hm) = rest.get(..5) {
                 if hm.as_bytes().get(2) == Some(&b':') {
@@ -752,7 +753,7 @@ fn detail_tab_button(
     let p = theme::palette(ui);
     let selected = *current == target;
     let text_col = if selected { p.text } else { p.muted };
-    let font_size = if compact { 12.5_f32 } else { 14.0_f32 };
+    let font_size = if compact { 11.5_f32 } else { 14.0_f32 };
     let galley = egui::WidgetText::from(if selected {
         RichText::new(label).size(font_size).strong()
     } else {
@@ -776,16 +777,16 @@ fn detail_tab_button(
         );
         (g, p.ink(col))
     });
-    let pad_x = if compact { 7.0_f32 } else { 10.0_f32 };
-    let icon_w = if compact { 12.0_f32 } else { 14.0_f32 };
-    let gap = if compact { 4.5_f32 } else { 6.0_f32 };
-    let badge_pad_x = if compact { 4.5_f32 } else { 5.5_f32 };
+    let pad_x = if compact { 5.0_f32 } else { 10.0_f32 };
+    let icon_w = if compact { 11.0_f32 } else { 14.0_f32 };
+    let gap = if compact { 3.5_f32 } else { 6.0_f32 };
+    let badge_pad_x = if compact { 3.5_f32 } else { 5.5_f32 };
     let badge_w = badge_galley
         .as_ref()
         .map_or(0.0_f32, |(g, _)| gap + g.size().x + badge_pad_x * 2.0_f32);
     let width = (pad_x * 2.0_f32 + icon_w + gap + galley.size().x + badge_w)
         .min(ui.max_rect().width().max(64.0_f32));
-    let height = if compact { 27.0_f32 } else { 31.0_f32 };
+    let height = if compact { 25.0_f32 } else { 31.0_f32 };
     let (r, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -1457,7 +1458,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 // Row 1: Optical Astrolabe issuer + Revision + Timestamp + Size
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                     let (av, av_resp) = ui.allocate_exact_size(
                         egui::vec2(24.0_f32, 24.0_f32),
                         egui::Sense::click(),
@@ -1488,21 +1489,22 @@ impl App {
                         open_issuer = Some(owner.to_owned());
                     }
                     if let Some(rev) = revision(&p.reference) {
-                        ui.weak(RichText::new(format!("Rev {rev}")).monospace().small())
+                        ui.weak(RichText::new(format!("Rev\u{00A0}{rev}")).monospace().small())
                             .on_hover_text(&p.reference);
                     }
                     if let Some(utc) = &p.issued {
                         ui.weak(RichText::new(short_utc(utc)).small())
                             .on_hover_text(utc);
                     }
+                    let count_str = counted(p.files.len() as u64, "file", "files");
                     let files_label = if has_any_bytes {
                         format!(
-                            "{} ({})",
-                            counted(p.files.len() as u64, "file", "files"),
-                            size(total_bytes)
+                            "{}\u{00A0}·\u{00A0}{}",
+                            count_str.replace(' ', "\u{00A0}"),
+                            size(total_bytes).replace(' ', "\u{00A0}")
                         )
                     } else {
-                        counted(p.files.len() as u64, "file", "files")
+                        count_str.replace(' ', "\u{00A0}")
                     };
                     if ui
                         .link(RichText::new(files_label).small())
@@ -1712,11 +1714,25 @@ impl App {
         let slips_n = p.body["dispatches"].as_array().map_or(0, Vec::len);
         let use_badge = match (open_n, slips_n) {
             (0, 0) => None,
-            (o, 0) => Some((format!("{o} open"), theme::ACCENT)),
-            (0, s_n) => Some((counted(s_n as u64, "slip", "slips"), TEAL)),
+            (o, 0) => Some((
+                if compact_tabs {
+                    o.to_string()
+                } else {
+                    format!("{o} open")
+                },
+                theme::ACCENT,
+            )),
+            (0, s_n) => Some((
+                if compact_tabs {
+                    s_n.to_string()
+                } else {
+                    counted(s_n as u64, "slip", "slips")
+                },
+                TEAL,
+            )),
             (o, s_n) => Some((
                 if compact_tabs {
-                    format!("{o} open")
+                    o.to_string()
                 } else {
                     format!("{o} open · {}", counted(s_n as u64, "slip", "slips"))
                 },
@@ -1800,7 +1816,7 @@ impl App {
         };
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+            ui.spacing_mut().item_spacing = egui::vec2(if compact_tabs { 3.0_f32 } else { 4.0_f32 }, 4.0_f32);
             detail_tab_button(
                 ui,
                 &mut self.delivery_desk.detail_tab,
@@ -1915,7 +1931,7 @@ impl App {
 
             let pane_h = (ui.available_height() - 4.0_f32).max(460.0_f32);
             let gap = 12.0_f32;
-            let left_w = (avail_w * 0.34_f32).clamp(360.0_f32, 412.0_f32);
+            let left_w = (avail_w * 0.34_f32).clamp(372.0_f32, 416.0_f32);
             let right_w = (avail_w - gap - left_w).max(460.0_f32);
             let spacing_x = ui.spacing().item_spacing.x;
 
@@ -3008,7 +3024,7 @@ impl App {
                     }
                 });
                 ui.add_space(4.0_f32);
-                let stage_height = pane_height.map(|h| (h - 118.0_f32).max(280.0_f32));
+                let stage_height = pane_height.map(|h| (h - 134.0_f32).max(260.0_f32));
                 if let Some((path, reference)) =
                     desk.inline
                         .show(ui, &self.root, &p.reference, file, stage_height)

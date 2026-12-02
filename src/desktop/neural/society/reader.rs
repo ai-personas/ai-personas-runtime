@@ -390,7 +390,7 @@ impl View {
             }
             self.record_controls(ui, h, end);
             if split {
-                let height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 20.0_f32)
+                let height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 26.0_f32)
                     .max(220.0_f32);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("society-reader-events")
@@ -401,8 +401,9 @@ impl View {
                 }
                 area.show(ui, |ui| {
                     self.entries(ui, app, h, end, action);
-                    ui.add_space(8.0_f32);
+                    ui.add_space(10.0_f32);
                 });
+                ui.add_space(4.0_f32);
             } else {
                 self.entries(ui, app, h, end, action);
             }

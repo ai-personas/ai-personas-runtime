@@ -81,23 +81,74 @@ impl Form {
         self.poll_key_file(ui.ctx());
         let palette = theme::palette(ui);
         ui.strong("Model connection");
-        egui::Frame::new().fill(palette.field).corner_radius(6).inner_margin(9).show(ui, |ui| {
-            ui.label(design::caption("Current ensemble", palette.muted));
-            for person in app.records("personas") {
-                let p = &person["body"];
-                let settings = &p["provider"];
-                let route = match s(settings, "mode") {
-                    "chatgpt_oauth" => "ChatGPT OAuth",
-                    "siwc_oauth" => "OpenAI OAuth",
-                    "platform_api_key" => "OpenAI API key",
-                    _ => "Configured provider",
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(s(p, "label"));
-                    ui.label(format!("{} · {} effort · {route}", s(settings, "model"), s(settings, "effort")));
-                });
-            }
-        });
+        egui::Frame::new()
+            .fill(palette.field)
+            .stroke(Stroke::new(0.85_f32, palette.border))
+            .corner_radius(6)
+            .inner_margin(9)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(design::caption("Current ensemble", palette.muted));
+                ui.add_space(4.0_f32);
+                let dark = ui.visuals().dark_mode;
+                let wf = (!app.work.is_empty()).then_some(app.work.as_str());
+                let personas = app.records("personas").to_vec();
+                for (idx, person) in personas.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(3.0_f32);
+                    }
+                    let p = &person["body"];
+                    let id = s(p, "id");
+                    let label = s(p, "label");
+                    let settings = &p["provider"];
+                    let model = s(settings, "model");
+                    let effort = s(settings, "effort");
+                    let route = match s(settings, "mode") {
+                        "chatgpt_oauth" => "ChatGPT OAuth",
+                        "siwc_oauth" => "OpenAI OAuth",
+                        "platform_api_key" => "OpenAI API key",
+                        _ => "Configured provider",
+                    };
+                    let hue = persona_color(id);
+                    let ink = palette.ink(hue);
+                    ui.horizontal_wrapped(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(18.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        app.paint_persona_sigil(ui, mark, id, wf);
+                        ui.label(RichText::new(label).strong().color(ink));
+                        for (text, tone) in [(model, TEAL), (effort, palette.amber)] {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            let pill_ink = palette.ink(tone);
+                            egui::Frame::new()
+                                .fill(pill_ink.gamma_multiply(if dark {
+                                    0.10_f32
+                                } else {
+                                    0.09_f32
+                                }))
+                                .stroke(Stroke::new(0.75_f32, pill_ink.gamma_multiply(0.35_f32)))
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .corner_radius(4)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(text)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(pill_ink),
+                                    );
+                                });
+                        }
+                        ui.label(
+                            RichText::new(route)
+                                .size(11.5_f32)
+                                .color(palette.muted),
+                        );
+                    });
+                }
+            });
         if app.running || matches!(app.runner_observation, ai_personas::neural::live::RunnerObservation::Observed { .. }) {
             ui.horizontal_wrapped(|ui| {
                 ui.small("Finish the current run to change connections.");

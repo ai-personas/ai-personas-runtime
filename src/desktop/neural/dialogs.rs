@@ -295,7 +295,7 @@ impl App {
         let scroll = !invitation || ctx.content_rect().height() < 370.0_f32;
         // Resize width excludes the frame, margins and vertical scrollbar.
         let width = (ctx.content_rect().width() - 40.0_f32).max(1.0_f32);
-        let title = if width < 360.0_f32 {
+        let title: String = if width < 360.0_f32 {
             match &draft {
                 Dialog::Settings(_) => "Settings",
                 Dialog::Reasoning { .. } => "Reasoning",
@@ -311,27 +311,112 @@ impl App {
                 Dialog::Render(_) => "Render project",
                 _ => draft.title(),
             }
-        } else { draft.title() };
+        } else {
+            draft.title()
+        }
+        .to_owned();
         // Persisted dimensions were measured at the previous zoom. Clamp every
         // dialog, not only settings, so its close control stays reachable.
-        let mut window = egui::Window::new(title).min_width(1.0_f32).max_width(width);
+        let mut window = egui::Window::new(title.as_str())
+            .min_width(1.0_f32)
+            .max_width(width);
         if invitation {
             let bounds = ctx.content_rect();
             let initial = egui::vec2(552.0_f32.min(width), 575.0_f32.min((bounds.height() - 84.0_f32).max(64.0_f32)));
             window = window.default_pos(bounds.center() - initial * 0.5_f32).default_height(initial.y);
         }
+        let is_settings = matches!(draft, Dialog::Settings(_));
+        let mut close_settings = false;
         let window_id = if invitation { "studio-invitation" } else if matches!(draft, Dialog::Resume(_) | Dialog::ResumeAll(_)) {
             let bounds = ctx.content_rect();
             let initial = egui::vec2(510.0_f32.min(width), 460.0_f32.min((bounds.height() - 84.0_f32).max(64.0_f32)));
             window = window.default_pos(bounds.center() - initial * 0.5_f32).default_height(initial.y);
             if matches!(draft, Dialog::ResumeAll(_)) { "studio-resume-all" } else { "studio-participation-choice" }
         } else { "studio-dialog" };
+        if is_settings {
+            let dark = ctx.style().visuals.dark_mode;
+            let pal = theme::Palette::new(dark);
+            let modal_frame = egui::Frame::new()
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0_f32, pal.border.lerp_to_gamma(pal.muted, 0.25_f32)))
+                .corner_radius(egui::CornerRadius::same(9))
+                .inner_margin(egui::Margin::same(12))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
+                });
+            window = window.title_bar(false).frame(modal_frame);
+        } else {
+            window = window.open(&mut open);
+        }
         window
             .id(egui::Id::new(window_id))
-            .open(&mut open)
             .default_width(510.0_f32.min(width))
             .resizable(true)
-            .show(ctx, |ui| dialog_contents(ui, scroll, scroll_identity, fresh, |ui| {
+            .show(ctx, |ui| {
+                if is_settings {
+                    let p = theme::palette(ui);
+                    let dark = ui.visuals().dark_mode;
+                    let hdr = egui::Frame::new()
+                        .fill(p.header)
+                        .stroke(Stroke::new(0.85_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                theme::glyph(ui, Icon::Settings, p.ink(theme::ACCENT));
+                                ui.label(
+                                    egui::RichText::new(title.as_str())
+                                        .size(15.0_f32)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    egui::RichText::new("STUDIO")
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .extra_letter_spacing(1.0_f32)
+                                        .color(p.muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let close_btn = egui::Button::new(
+                                            egui::RichText::new("×")
+                                                .size(15.0_f32)
+                                                .strong()
+                                                .color(p.muted),
+                                        )
+                                        .fill(p.field)
+                                        .stroke(Stroke::new(0.8_f32, p.border))
+                                        .corner_radius(5)
+                                        .small();
+                                        if ui
+                                            .add(close_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Close settings (Esc)")
+                                            .clicked()
+                                        {
+                                            close_settings = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    design::specimen_card_chrome(
+                        ui.painter(),
+                        hdr.response.rect,
+                        6.0_f32,
+                        Some(theme::ACCENT),
+                        p,
+                        dark,
+                    );
+                    ui.add_space(8.0_f32);
+                }
+                dialog_contents(ui, scroll, scroll_identity, fresh, |ui| {
                 ui.add_enabled_ui(!self.busy, |ui| match &mut draft {
                     Dialog::Activity {
                         social,
@@ -538,7 +623,11 @@ impl App {
                     let color = ui.visuals().error_fg_color;
                     ui.add(egui::Label::new(egui::RichText::new(error.as_str()).color(color)).wrap());
                 }
-            }));
+                });
+            });
+        if is_settings && (close_settings || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            open = false;
+        }
         if open {
             let request = if let Some(submission) = &command {
                 if let Dialog::Agreement(form) = &mut draft {

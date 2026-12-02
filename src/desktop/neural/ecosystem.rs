@@ -839,19 +839,20 @@ fn paint_card_pole_pills(
     dimmed: bool,
     p: theme::Palette,
 ) {
-    // Interleave primary dominant + primary restrained first so BOTH contrast poles
-    // remain visible even on narrow cards, then add a secondary pole if room allows.
-    let mut ordered: Vec<&PoleChip> = Vec::with_capacity(3);
+    // Show at most 2 crisp signature contrast poles on canvas cards (full poles live in the Docked Mind Lens).
+    let mut ordered: Vec<&PoleChip> = Vec::with_capacity(2);
     if let Some(d0) = dom.first() {
         ordered.push(d0);
     }
     if let Some(r0) = rest.first() {
         ordered.push(r0);
     }
-    if let Some(d1) = dom.get(1) {
-        ordered.push(d1);
-    } else if let Some(r1) = rest.get(1) {
-        ordered.push(r1);
+    if ordered.len() < 2 {
+        if let Some(d1) = dom.get(1) {
+            ordered.push(d1);
+        } else if let Some(r1) = rest.get(1) {
+            ordered.push(r1);
+        }
     }
     if ordered.is_empty() {
         return;
@@ -862,12 +863,12 @@ fn paint_card_pole_pills(
     let gap = 4.0_f32;
     let avail = (max_x - start_x).max(0.0_f32);
     let show_scores = avail >= 146.0_f32;
-    let use_full_name = avail >= 215.0_f32 && ordered.len() <= 2;
+    let use_full_name = avail >= 225.0_f32 && ordered.len() <= 2;
 
     let mut x = start_x;
     for (idx, chip) in ordered.iter().enumerate() {
         let remaining = max_x - x;
-        if remaining < 30.0_f32 {
+        if remaining < 36.0_f32 {
             break;
         }
         let arrow = if chip.dominant { "↑" } else { "↓" };
@@ -912,12 +913,11 @@ fn paint_card_pole_pills(
             base_col.gamma_multiply(0.36_f32)
         };
 
-        let max_text_w = (remaining - pad_x * 2.0_f32).max(16.0_f32);
         let make_galley = |text: String| {
             egui::WidgetText::from(RichText::new(text).monospace().size(9.5_f32)).into_galley(
                 ui,
-                Some(egui::TextWrapMode::Truncate),
-                max_text_w,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
                 egui::TextStyle::Small,
             )
         };
@@ -934,14 +934,26 @@ fn paint_card_pole_pills(
             }
         }
         let mut pill_w = galley.size().x + pad_x * 2.0_f32;
-        if idx > 0 && pill_w > remaining {
+        if pill_w > remaining {
             galley = make_galley(format!("{arrow}{short_name}"));
             pill_w = galley.size().x + pad_x * 2.0_f32;
             if pill_w > remaining {
-                break;
+                if idx > 0 {
+                    break;
+                }
+                let max_text_w = (remaining - pad_x * 2.0_f32).max(16.0_f32);
+                galley = egui::WidgetText::from(
+                    RichText::new(format!("{arrow}{short_name}")).monospace().size(9.5_f32),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_text_w,
+                    egui::TextStyle::Small,
+                );
+                pill_w = (galley.size().x + pad_x * 2.0_f32).min(remaining);
             }
         }
-        pill_w = pill_w.min(remaining);
         let pr = Rect::from_min_size(pos2(x, y), vec2(pill_w, pill_h));
         painter.rect_filled(pr, 4, bg);
         painter.rect_stroke(
@@ -3294,7 +3306,7 @@ impl App {
         let avail_w = (ui.available_width() - 2.0_f32).max(260.0_f32);
         let avail_h = ui.available_height().max(480.0_f32);
         let has_toolchain = !self.toolchain.is_empty();
-        let toolchain_reserve = if has_toolchain { 38.0_f32 } else { 0.0_f32 };
+        let toolchain_reserve = if has_toolchain { 50.0_f32 } else { 0.0_f32 };
 
         if avail_w >= 960.0_f32 {
             let gap = 10.0_f32;
@@ -3742,14 +3754,15 @@ impl App {
             }
         };
 
+        let folios_base = counted(deliveries_count as u64, "Folio", "Folios");
         let folios_label = if verified_deliveries > 0 && check_issue_deliveries > 0 {
-            format!("{deliveries_count} Folios · ✓{verified_deliveries} · !{check_issue_deliveries}")
+            format!("{folios_base} · ✓{verified_deliveries} · !{check_issue_deliveries}")
         } else if verified_deliveries > 0 {
-            format!("{deliveries_count} Folios · ✓{verified_deliveries}")
+            format!("{folios_base} · ✓{verified_deliveries}")
         } else if check_issue_deliveries > 0 {
-            format!("{deliveries_count} Folios · !{check_issue_deliveries}")
+            format!("{folios_base} · !{check_issue_deliveries}")
         } else {
-            counted(deliveries_count as u64, "Folio", "Folios")
+            folios_base
         };
         let folios_tip = format!(
             "{} · {} verified · {} with check issues · Open Deliveries",
@@ -4187,9 +4200,9 @@ impl App {
                 let peer_margin = if peer_links.is_empty() {
                     8.0_f32
                 } else if personas.len() > 2 {
-                    54.0_f32
+                    68.0_f32
                 } else {
-                    46.0_f32
+                    50.0_f32
                 };
                 let usable_w = (rect.width() - pad_x * 2.0_f32 - peer_margin).max(320.0_f32);
                 let col1_x = rect.left() + pad_x + peer_margin;
@@ -4638,11 +4651,11 @@ impl App {
                         } else {
                             highlight_rank as f32 / (total_lit - 1) as f32
                         };
-                        let bow = 16.0_f32 + span_frac * 32.0_f32;
+                        let bow = 22.0_f32 + span_frac * 36.0_f32;
                         let port_off = (span_frac - 0.5_f32) * 14.0_f32;
                         let p0 = pos2(ra.left(), ra.center().y + port_off);
                         let p3 = pos2(rb.left(), rb.center().y - port_off);
-                        let cx = (p0.x - bow).max(rect.left() + 8.0_f32);
+                        let cx = (p0.x - bow).max(rect.left() + 14.0_f32);
                         let ctrl = [p0, pos2(cx, p0.y), pos2(cx, p3.y), p3];
                         let src_hue = p.ink(persona_color(id_a));
                         let dst_hue = p.ink(persona_color(id_b));
@@ -4681,7 +4694,7 @@ impl App {
                             0.5_f32
                         };
                         let mut anchor = cubic_bezier_pt(ctrl, pill_t);
-                        anchor.x = anchor.x.clamp(rect.left() + 18.0_f32, col1_x - 16.0_f32);
+                        anchor.x = anchor.x.clamp(rect.left() + 24.0_f32, col1_x - 22.0_f32);
                         // Nudge vertically if overlapping an already-placed pill
                         for _ in 0..4 {
                             let test = Rect::from_center_size(anchor, vec2(26.0_f32, 15.0_f32));
@@ -6310,9 +6323,9 @@ impl App {
                 ui.add_space(6.0_f32);
 
                 // Unclipped 12-axis Mini Compass + Top 5 Contextual/Baseline Drives side-by-side
-                let radar_px = 148.0_f32;
+                let radar_px = 142.0_f32;
                 let radar_h = 132.0_f32;
-                let radar_radius = 40.0_f32;
+                let radar_radius = 39.0_f32;
                 let col_gap = 8.0_f32;
                 let side_by_side = inner_w >= radar_px + col_gap + 178.0_f32;
                 let draw_radar_widget = |ui: &mut Ui| {
@@ -6347,16 +6360,16 @@ impl App {
                                 .iter()
                                 .any(|(_, _, d)| d.is_some_and(|v| v.abs() >= 0.01_f64));
                         let row_gap = 4.0_f32;
-                        let label_w = if col_w >= 210.0_f32 { 64.0_f32 } else { 54.0_f32 };
+                        let label_w = if col_w >= 195.0_f32 { 82.0_f32 } else { 74.0_f32 };
                         let val_w = if any_delta {
-                            82.0_f32.min(
+                            78.0_f32.min(
                                 (col_w - label_w - row_gap * 2.0_f32 - 22.0_f32).max(38.0_f32),
                             )
                         } else {
                             38.0_f32
                         };
                         let bar_w = (col_w - label_w - val_w - row_gap * 2.0_f32)
-                            .clamp(18.0_f32, 92.0_f32);
+                            .clamp(20.0_f32, 92.0_f32);
                         for (axis, val, delta_opt) in shifts {
                             let delta = delta_opt.unwrap_or(0.0_f64);
                             ui.horizontal(|ui| {
@@ -6512,7 +6525,7 @@ impl App {
                             } else {
                                 p.ink(theme::ACCENT)
                             };
-                            let rev = if sh.reversed_from_previous { " ↺" } else { "" };
+                            let rev = if sh.reversed_from_previous { " ↔" } else { "" };
                             let basis_note = state_summary
                                 .map(|st| st.basis.as_str())
                                 .filter(|b| !b.is_empty())
@@ -6826,7 +6839,7 @@ impl App {
                 });
 
                 ui.add_space(6.0_f32);
-                let scroll_h = (panel_h - 52.0_f32).max(120.0_f32);
+                let scroll_h = (panel_h - 60.0_f32).max(110.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt(("eco-focal-stack", active_tab as u8))
                     .max_height(scroll_h)
@@ -7248,6 +7261,7 @@ impl App {
                         }
                         ui.add_space(6.0_f32);
                     });
+                ui.add_space(4.0_f32);
             })
             .response;
         design::specimen_card_chrome(ui.painter(), panel_resp.rect, 10.0_f32, None, p, dark);

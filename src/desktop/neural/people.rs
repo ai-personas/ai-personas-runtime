@@ -765,7 +765,7 @@ impl App {
         } else {
             format!("Human requests  {}", requests.count())
         };
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
         let tabs = [
             (ProfileView::Overview, "Overview".to_owned()),
             (ProfileView::Briefs, "Received briefs".to_owned()),
@@ -800,7 +800,7 @@ impl App {
         ui.separator();
         let view = self.profile_view;
         let mut contents = |ui: &mut Ui| {
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
             match view {
                 ProfileView::Overview => {
                     if !showed_full_heading && !s(&person, "seed").trim().is_empty() {
@@ -820,7 +820,7 @@ impl App {
 
                     // Compact single-row inline telemetry ribbon (replaces 4-box SaaS KPI wall)
                     self.profile_telemetry_ribbon(ui, &person);
-                    ui.add_space(7.0_f32);
+                    ui.add_space(5.0_f32);
 
                     let avail = ui.available_width();
                     let mut highlight_action = None;
@@ -1138,7 +1138,7 @@ impl App {
                     }
                 });
             }
-            ui.add_space(5.0_f32);
+            ui.add_space(3.0_f32);
         }
 
         let ink = p.ink(color);
@@ -1149,7 +1149,7 @@ impl App {
                 1.0_f32,
                 p.border.lerp_to_gamma(color, 0.36_f32),
             ))
-            .inner_margin(egui::Margin::symmetric(14, 11))
+            .inner_margin(egui::Margin::symmetric(14, 9))
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1285,14 +1285,14 @@ impl App {
                             ui.set_max_width(right_panel_w);
                             ui.spacing_mut().item_spacing.y = 2.0_f32;
                             let (radar_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(right_panel_w, 126.0_f32),
+                                egui::vec2(right_panel_w, 118.0_f32),
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter_at(radar_rect);
                             ecosystem::paint_radar(
                                 &painter,
                                 radar_rect.center(),
-                                45.0_f32,
+                                40.0_f32,
                                 &contract,
                                 dossier.live_eval.as_ref(),
                                 dossier.base_eval.as_ref(),
@@ -1334,7 +1334,7 @@ impl App {
                                     }
                                 });
                             } else if let Some(ev) = &dossier.live_eval {
-                                let drives = ecosystem::top_drives(ev, 3);
+                                let drives = ecosystem::top_drives(ev, 2);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                                     for (ax, val) in drives {

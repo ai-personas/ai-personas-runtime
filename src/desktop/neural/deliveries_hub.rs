@@ -1171,7 +1171,7 @@ impl App {
                         }
                     });
                 }
-                ui.add_space(6.0_f32);
+                ui.add_space(4.0_f32);
 
                 // Slim Filter & Search Ribbon
                 let mut cleared = false;
@@ -1179,7 +1179,7 @@ impl App {
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(7)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         let inner_w = ui.available_width();
                         ui.set_width(inner_w);
@@ -1389,7 +1389,7 @@ impl App {
                             }
                         }
 
-                        ui.add_space(4.0_f32);
+                        ui.add_space(2.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                             for (mode, label, count) in [
@@ -1459,7 +1459,7 @@ impl App {
                     });
                 }
 
-                ui.add_space(8.0_f32);
+                ui.add_space(6.0_f32);
 
                 if indices.is_empty() {
                     card(ui).show(ui, |ui| {
@@ -1530,7 +1530,7 @@ impl App {
                             });
                         }
                     });
-                    ui.add_space(10.0_f32);
+                    ui.add_space(7.0_f32);
                 }
 
                 if last_page > 0 {
@@ -1683,12 +1683,13 @@ impl App {
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(14, 11))
+            .inner_margin(egui::Margin::symmetric(13, 9))
             .shadow(folio_shadow(dark))
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 3.5_f32;
 
                 // Row 1: Issuer attribution on the left + revision & timestamp aligned on the right
                 let owner_label = self.label(owner);
@@ -1839,10 +1840,10 @@ impl App {
                         }
                     });
                 }
-                ui.add_space(4.0_f32);
+                ui.add_space(2.0_f32);
 
                 // Row 2: Editorial Instrument Serif folio title (bounded for clean 2x2 height) + Activity link
-                let card_title = home::short_text(title_txt, 108);
+                let card_title = home::short_text(title_txt, 88);
                 let title_hover = if card_title != title_txt {
                     format!("{title_txt}\n{href}")
                 } else {
@@ -1850,7 +1851,7 @@ impl App {
                 };
                 if ui
                     .add(
-                        egui::Label::new(design::display(&card_title, 19.5_f32).color(p.text))
+                        egui::Label::new(design::display(&card_title, 18.5_f32).color(p.text))
                             .wrap()
                             .sense(egui::Sense::click()),
                     )
@@ -1888,7 +1889,7 @@ impl App {
                         *action = Some(HubAction::OpenActivity(work.to_owned()));
                     }
                 }
-                ui.add_space(5.0_f32);
+                ui.add_space(2.5_f32);
 
                 // Row 3: Verification Seal medallion stamp, trust verdicts, and open items
                 ui.horizontal_wrapped(|ui| {
@@ -1969,7 +1970,7 @@ impl App {
                         );
                     }
                 });
-                ui.add_space(5.0_f32);
+                ui.add_space(2.5_f32);
 
                 // Row 4: Aligned file-count summary + 3px architectural hairline + Discipline Spectrum Strip
                 ui.scope(|ui| {
@@ -2016,7 +2017,7 @@ impl App {
                 });
 
                 if !files.is_empty() {
-                    ui.add_space(4.0_f32);
+                    ui.add_space(2.0_f32);
                     let bar_w = inner_w.max(40.0_f32);
                     let (bar_r, bar_resp) =
                         ui.allocate_exact_size(egui::vec2(bar_w, 3.0_f32), egui::Sense::hover());
@@ -2079,7 +2080,7 @@ impl App {
 
                     // Dynamic Discipline Spectrum Strip: strictly reflects real file disciplines present
                     // in this package (zero hardcoded hardware ghost slots).
-                    ui.add_space(3.0_f32);
+                    ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.0_f32);
                         for (idx, (&slot, &n)) in discipline_counts.iter().enumerate() {
@@ -2091,25 +2092,20 @@ impl App {
                     });
                 }
 
-                // Row 5: Supported use excerpt (2-line bounded for crisp 2x2 gallery rhythm)
+                // Row 5: Supported use excerpt (1-line crisp truncation with full hover for clean 2x2 gallery rhythm)
                 let use_txt = s(b, "supported_use");
                 if !use_txt.is_empty() {
-                    ui.add_space(4.0_f32);
-                    let excerpt_txt = home::short_text(use_txt, 128);
-                    let use_resp = ui.add(
-                        egui::Label::new(
-                            RichText::new(&excerpt_txt).size(12.0_f32).color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    if excerpt_txt != use_txt {
-                        use_resp.on_hover_text(use_txt);
-                    }
+                    ui.add_space(2.0_f32);
+                    ui.add(
+                        egui::Label::new(RichText::new(use_txt).size(12.0_f32).color(p.muted))
+                            .truncate(),
+                    )
+                    .on_hover_text(use_txt);
                 }
 
                 // Row 6: Compact single-row quick-open file chips
                 if !files.is_empty() {
-                    ui.add_space(4.0_f32);
+                    ui.add_space(2.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
                         for f in files.iter().take(4) {
@@ -2160,9 +2156,9 @@ impl App {
                 }
 
                 // Row 8: Cleanly aligned footer action bar with crisp "Open Delivery →" CTA
-                ui.add_space(5.0_f32);
+                ui.add_space(3.0_f32);
                 ui.separator();
-                ui.add_space(4.0_f32);
+                ui.add_space(2.0_f32);
 
                 let draw_open_btn = |ui: &mut Ui, action: &mut Option<HubAction>| {
                     if ui

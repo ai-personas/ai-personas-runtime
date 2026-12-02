@@ -651,13 +651,15 @@ impl Overlay {
             let pad = egui::vec2(8.0_f32, 4.0_f32);
             let pill_size = galley.size() + pad * 2.0_f32;
             let inset = 8.0_f32;
-            let offset = egui::vec2(12.0_f32, 12.0_f32);
-            let mut pill_min = pos + offset;
+            let offset_x = 14.0_f32;
+            let offset_up = 22.0_f32;
+            let offset_down = 18.0_f32;
+            let mut pill_min = egui::pos2(pos.x + offset_x, pos.y - offset_up - pill_size.y);
             if pill_min.x + pill_size.x > rect.right() - inset {
-                pill_min.x = pos.x - offset.x - pill_size.x;
+                pill_min.x = pos.x - offset_x - pill_size.x;
             }
-            if pill_min.y + pill_size.y > rect.bottom() - inset {
-                pill_min.y = pos.y - offset.y - pill_size.y;
+            if pill_min.y < rect.top() + inset {
+                pill_min.y = pos.y + offset_down;
             }
             let min_x = rect.left() + inset;
             let max_x = (rect.right() - inset - pill_size.x).max(min_x);
@@ -734,14 +736,14 @@ impl Overlay {
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
-            .inner_margin(8)
+            .inner_margin(7)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Layers").strong().color(p.text));
                     active_layers_badge(ui, visible, total);
                 });
-                ui.add_space(4.0_f32);
+                ui.add_space(3.0_f32);
                 if let Some(action) = preset_chips_bar(ui, &kinds, &states, "None") {
                     match action {
                         Some(preset) => {
@@ -756,15 +758,16 @@ impl Overlay {
                         }
                     }
                 }
-                ui.add_space(4.0_f32);
+                ui.add_space(3.0_f32);
                 ui.separator();
-                ui.add_space(4.0_f32);
+                ui.add_space(3.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt("cam-legend")
                     .max_height(list_max_height.max(160.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
                         for l in self.layers.iter_mut().rev() {
                             let desc = layer_description(&l.info, l.kind);
                             let short_name = smart_basename(&l.info.path);
@@ -790,9 +793,11 @@ impl Overlay {
                                     },
                                 ))
                                 .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing.y = 1.0_f32;
+                                    ui.spacing_mut().interact_size.y = 18.0_f32;
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                                         ui.checkbox(&mut l.visible, "")
@@ -851,7 +856,6 @@ impl Overlay {
                                         .on_hover_text(&hover);
                                     });
                                 });
-                            ui.add_space(2.0_f32);
                         }
                         ui.add_space(6.0_f32);
                     });
@@ -872,7 +876,7 @@ impl Overlay {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(panel_w);
-                    self.controls(ui, height - 34.0_f32);
+                    self.controls(ui, height - 26.0_f32);
                 });
             });
         } else {
@@ -1331,12 +1335,12 @@ fn preset_chips_bar(
 
     let mut chosen = None;
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-        ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
+        ui.spacing_mut().item_spacing = egui::vec2(3.5_f32, 3.0_f32);
+        ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
         ui.horizontal_wrapped(|ui| {
             if preset_chip(
                 ui,
-                "All layers",
+                "All",
                 TEAL,
                 all_active,
                 total > 0,
@@ -1347,7 +1351,7 @@ fn preset_chips_bar(
             }
             if preset_chip(
                 ui,
-                "Top side",
+                "Top",
                 TOP_COPPER_HUE,
                 top_active,
                 has_top,
@@ -1358,7 +1362,7 @@ fn preset_chips_bar(
             }
             if preset_chip(
                 ui,
-                "Bottom side",
+                "Bottom",
                 BOTTOM_COPPER_HUE,
                 bot_active,
                 has_bottom,
@@ -1369,7 +1373,7 @@ fn preset_chips_bar(
             }
             if preset_chip(
                 ui,
-                "Drill + Outline",
+                "Drill+Edge",
                 OUTLINE_HUE,
                 mech_active,
                 has_mech,
@@ -1423,7 +1427,7 @@ fn preset_chip(
     } else {
         p.text
     };
-    let mut text = RichText::new(label).size(12.0_f32).color(text_color);
+    let mut text = RichText::new(label).size(11.0_f32).color(text_color);
     if active {
         text = text.strong();
     }

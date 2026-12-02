@@ -1859,10 +1859,25 @@ impl App {
                     let record_projection = replay_projection_of(&record)
                         .or_else(|| cases.iter().filter_map(replay_projection_of).max());
                     let interrupted = record["interruption"].is_string();
-                    let (heading, truncated) = word_excerpt(&name, 220);
+                    let (_, truncated) = word_excerpt(&name, 110);
+                    let concise_heading = if truncated {
+                        if contextual {
+                            "Contextual response vs own baseline".to_owned()
+                        } else if current {
+                            "Current character vs unassisted reasoning".to_owned()
+                        } else if let Some(ep) = adopted_epoch {
+                            format!("Matched trial · Candidate vs Prior Active (Adopted Epoch {ep})")
+                        } else {
+                            "Matched trial · Retained Candidate vs Prior Active".to_owned()
+                        }
+                    } else {
+                        name.clone()
+                    };
                     let p = theme::palette(ui);
                     ui.push_id(s(&record, "reference"), |ui| {
-                        card(ui).show(ui, |ui| {
+                        card(ui)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 theme::badge(ui, kind_label, kind_color);
@@ -1881,37 +1896,40 @@ impl App {
                                     theme::badge(ui, "Incomplete", theme::ACCENT);
                                 }
                             });
-                            ui.add_space(4.0_f32);
+                            ui.add_space(3.0_f32);
                             let wrap = (ui.available_width()
                                 - ui.spacing().indent
                                 - 2.0_f32 * ui.spacing().button_padding.x)
                                 .max(1.0_f32);
-                            let header_text = egui::WidgetText::from(RichText::new(heading).strong())
-                                .into_galley(
-                                    ui,
-                                    Some(egui::TextWrapMode::Wrap),
-                                    wrap,
-                                    egui::TextStyle::Button,
-                                );
+                            let header_text =
+                                egui::WidgetText::from(RichText::new(&concise_heading).strong())
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Wrap),
+                                        wrap,
+                                        egui::TextStyle::Button,
+                                    );
                             egui::CollapsingHeader::new(header_text)
                                 .id_salt("assessment")
                                 .default_open(index == 0)
                                 .show(ui, |ui| {
                                     if truncated {
-                                        ui.add_space(3.0_f32);
+                                        ui.add_space(2.0_f32);
                                         egui::Frame::new()
                                             .fill(p.field)
                                             .stroke(Stroke::new(0.75_f32, p.border))
                                             .corner_radius(6)
-                                            .inner_margin(egui::Margin::symmetric(9, 6))
+                                            .inner_margin(egui::Margin::symmetric(8, 5))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width().max(1.0_f32));
-                                                eyebrow(ui, "Full evolution intent");
+                                                eyebrow(ui, "Evolution intent");
                                                 ui.add_space(2.0_f32);
                                                 ui.add(
-                                                    egui::Label::new(&name)
-                                                        .wrap()
-                                                        .selectable(true),
+                                                    egui::Label::new(
+                                                        RichText::new(&name).size(12.5_f32),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
                                                 );
                                             });
                                     }

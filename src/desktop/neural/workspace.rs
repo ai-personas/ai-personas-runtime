@@ -902,7 +902,7 @@ impl App {
                                 design::breadcrumb(ui, &parent, self.editor_name());
                             });
                         });
-                        if !self.home_index.activities.is_empty() {
+                        if !workspace && !self.home_index.activities.is_empty() {
                             ribbon_divider(ui, p);
                             self.activity_scope_switcher(ui);
                         }
@@ -1717,6 +1717,14 @@ impl App {
             ui.add(title.truncate()).on_hover_text(self.task_title());
         }
     }
+    fn strip_inline_ticker_markdown(raw: &str) -> String {
+        let cleaned = raw
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     fn latest_ticker_event(&self) -> Option<(String, Color32, String, String)> {
         let ev = self
             .events
@@ -1745,21 +1753,22 @@ impl App {
         let target = Self::message_recipient(ev);
         let headline = if kind == "tool_result" {
             let tool = s(&ev["body"], "tool");
-            let outcome = s(&ev["tool_outcome"], "label");
+            let outcome = Self::strip_inline_ticker_markdown(s(&ev["tool_outcome"], "label"));
             if outcome.is_empty() {
                 format!("{tool} completed")
             } else {
-                format!("{tool} · {}", excerpt(outcome, 72))
+                format!("{tool} · {}", excerpt(&outcome, 72))
             }
         } else if kind == "delivery" {
-            let title_str = s(&ev["body"]["record"], "title");
-            format!("Issued delivery · {}", excerpt(title_str, 72))
+            let title_str = Self::strip_inline_ticker_markdown(s(&ev["body"]["record"], "title"));
+            format!("Issued delivery · {}", excerpt(&title_str, 72))
         } else if let Some(text) = ev["body"]["text"]
             .as_str()
             .or_else(|| ev["body"]["reason"].as_str())
             .or_else(|| ev["body"]["contribution"].as_str())
             .filter(|t| !t.trim().is_empty())
         {
+            let clean = Self::strip_inline_ticker_markdown(text);
             let dir = if Self::is_room_broadcast(ev) {
                 " → room".to_owned()
             } else if target == "user" {
@@ -1769,7 +1778,7 @@ impl App {
             } else {
                 String::new()
             };
-            format!("{dir}  {}", excerpt(text, 84))
+            format!("{dir}  {}", excerpt(&clean, 84))
         } else {
             title(kind)
         };

@@ -1850,6 +1850,7 @@ impl eframe::App for App {
                 self.library_read=Some(read_library(ctx));
                 self.create_mode=false;
                 self.error=None;
+                self.library_dark = ctx.style().visuals.dark_mode;
                 theme::apply(ctx, self.library_dark, 1.0_f32);
             }
             return;

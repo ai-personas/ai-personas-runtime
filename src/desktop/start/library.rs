@@ -368,18 +368,57 @@ impl App {
     }
 
     fn appearance(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let p = theme::palette(ui);
+        let dark = self.library_dark;
         ui.menu_button("Appearance", |ui| {
-            for (dark, label) in [(true, "Graphite"), (false, "Paper")] {
+            for (is_dark, label) in [(true, "Graphite"), (false, "Paper")] {
                 if ui
-                    .selectable_label(self.library_dark == dark, label)
+                    .selectable_label(self.library_dark == is_dark, label)
                     .clicked()
                 {
-                    self.library_dark = dark;
-                    theme::apply(ctx, dark, 1.0_f32);
+                    self.library_dark = is_dark;
+                    theme::apply(ctx, is_dark, 1.0_f32);
                     ui.close();
                 }
             }
         });
+        let (toggle_label, toggle_hover) = if dark {
+            ("Paper", "Switch Workspace library to Paper light theme")
+        } else {
+            ("Graphite", "Switch Workspace library to Graphite dark theme")
+        };
+        let accent_ink = p.ink(p.accent);
+        let pill_fill = p
+            .panel
+            .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 });
+        let pill_stroke = Stroke::new(
+            1.0_f32,
+            if dark {
+                p.accent.gamma_multiply(0.40_f32)
+            } else {
+                accent_ink.gamma_multiply(0.30_f32)
+            },
+        );
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(toggle_label)
+                        .size(12.0_f32)
+                        .strong()
+                        .color(accent_ink),
+                )
+                .fill(pill_fill)
+                .stroke(pill_stroke)
+                .corner_radius(egui::CornerRadius::same(11))
+                .small(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(toggle_hover)
+            .clicked()
+        {
+            self.library_dark = !dark;
+            theme::apply(ctx, self.library_dark, 1.0_f32);
+        }
     }
 
     fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -442,7 +481,7 @@ impl App {
             .fill(p.panel)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(11)
-            .inner_margin(egui::Margin::symmetric(20, 14))
+            .inner_margin(egui::Margin::symmetric(20, 11))
             .show(ui, |ui| {
                 let avail_w = ui.available_width();
                 ui.set_min_width(avail_w);
@@ -450,10 +489,10 @@ impl App {
                     ui.label(design::caption("Atelier  /  Workspace library", p.ink(p.accent)));
                     ui.add_space(1.0_f32);
                     ui.label(
-                        design::display("Your workspaces", if wide_hero { 33.0_f32 } else { 29.0_f32 })
+                        design::display("Your workspaces", if wide_hero { 30.0_f32 } else { 27.0_f32 })
                             .color(p.text),
                     );
-                    ui.add_space(2.0_f32);
+                    ui.add_space(1.0_f32);
                     ui.add(
                         egui::Label::new(
                             RichText::new(
@@ -464,7 +503,7 @@ impl App {
                         )
                         .wrap(),
                     );
-                    ui.add_space(9.0_f32);
+                    ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                         if ui
@@ -482,7 +521,7 @@ impl App {
                             *pick_folder = true;
                         }
                     });
-                    ui.add_space(8.0_f32);
+                    ui.add_space(6.0_f32);
                     let index_fg = if dark {
                         Color32::from_rgb(206, 203, 194)
                     } else {
@@ -556,7 +595,7 @@ impl App {
                         });
                         ui.add_space((gap - ui.spacing().item_spacing.x).max(0.0_f32));
                         let (art_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(art_w, 134.0_f32),
+                            egui::vec2(art_w, 122.0_f32),
                             Sense::hover(),
                         );
                         paint_atelier_constellation_art(
@@ -571,7 +610,7 @@ impl App {
                     draw_left(ui, &mut start_create_hero, &mut pick_folder_hero);
                     ui.add_space(10.0_f32);
                     let (art_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(avail_w.max(120.0_f32), 108.0_f32),
+                        egui::vec2(avail_w.max(120.0_f32), 104.0_f32),
                         Sense::hover(),
                     );
                     paint_atelier_constellation_art(ui, art_rect, &constellation_seeds, p, dark);
@@ -597,7 +636,7 @@ impl App {
         if pick_folder_hero {
             self.choose_workspace(ctx);
         }
-        ui.add_space(14.0_f32);
+        ui.add_space(10.0_f32);
         let current_query = self.library_filter.trim().to_lowercase();
         let count_detail = if current_query.is_empty() {
             format!(
@@ -619,7 +658,7 @@ impl App {
         };
         if ui.available_width() >= 560.0_f32 {
             ui.horizontal(|ui| {
-                ui.label(design::display("Saved workspaces", 26.0_f32).color(p.text));
+                ui.label(design::display("Saved workspaces", 24.0_f32).color(p.text));
                 ui.add_space(4.0_f32);
                 library_count_pill(ui, &count_detail);
                 design::action_at_right(ui, |ui| {
@@ -639,7 +678,7 @@ impl App {
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.label(design::display("Saved workspaces", 26.0_f32).color(p.text));
+                ui.label(design::display("Saved workspaces", 24.0_f32).color(p.text));
                 ui.add_space(4.0_f32);
                 library_count_pill(ui, &count_detail);
             });
@@ -671,7 +710,7 @@ impl App {
                 },
             );
         }
-        ui.add_space(10.0_f32);
+        ui.add_space(8.0_f32);
         let mut selected = None;
         let mut clear_filter = false;
         let mut start_create = false;
@@ -835,7 +874,7 @@ impl App {
                             }
                         });
                     });
-                    ui.add_space(12.0_f32);
+                    ui.add_space(9.0_f32);
                 }
             }
         }
@@ -847,7 +886,7 @@ impl App {
             self.error = None;
             self.refresh_default_paths();
         }
-        ui.add_space(12.0_f32);
+        ui.add_space(10.0_f32);
         let accent_ink = p.ink(p.accent);
         egui::Frame::new()
             .fill(p.panel)
@@ -921,6 +960,7 @@ impl App {
                     });
                 }
             });
+        ui.add_space(8.0_f32);
         if let Some(root) = selected {
             self.open(ctx, root);
         }
@@ -1593,7 +1633,7 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let (name, promoted_from_state) = workspace_display_title(root);
     let (r, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 178.0_f32), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 164.0_f32), Sense::click());
     let enabled = ui.is_enabled();
     let ui_ref: &Ui = ui;
     response.widget_info(|| {
@@ -1725,8 +1765,8 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
 
     // Row 1: Accent stamp + kind/recency metadata + miniature persona constellation + open chip.
     let stamp = Rect::from_min_size(
-        Pos2::new(inner_left, r.top() + 16.0_f32),
-        Vec2::splat(32.0_f32),
+        Pos2::new(inner_left, r.top() + 12.0_f32),
+        Vec2::splat(30.0_f32),
     );
     let stamp_fill = p
         .panel
@@ -1846,11 +1886,11 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
         p.muted,
     );
 
-    let divider_y = r.bottom() - 42.0_f32;
+    let divider_y = r.bottom() - 37.0_f32;
 
     // Row 2: Editorial serif workspace title (single-line truncated and clipped cleanly).
-    let title_y = r.top() + 56.0_f32;
-    let title_galley = galley(design::display(name.as_str(), 22.5_f32).color(p.text), inner_w);
+    let title_y = r.top() + 48.0_f32;
+    let title_galley = galley(design::display(name.as_str(), 21.5_f32).color(p.text), inner_w);
     let title_h = title_galley.size().y;
     let title_clip = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_min_max(
         Pos2::new(inner_left, title_y - 2.0_f32),
@@ -1859,7 +1899,7 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     title_clip.galley(Pos2::new(inner_left, title_y), title_galley, p.text);
 
     // Row 3: Smart middle-elided directory path hint.
-    let path_y = title_y + title_h + 2.0_f32;
+    let path_y = title_y + title_h + 1.5_f32;
     let mut path_bottom = path_y + 13.0_f32;
     let path_hint = if promoted_from_state {
         abbreviate_home(root)
@@ -1975,8 +2015,8 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     }
 
     // Row 5: Footer persona roster chips with fair dynamic widths and zero premature truncation.
-    let chip_cy = r.bottom() - 21.0_f32;
-    let chip_h = 24.0_f32;
+    let chip_cy = r.bottom() - 18.5_f32;
+    let chip_h = 23.0_f32;
     if entry.people.is_empty() {
         let empty_label = if entry.editable {
             "Ready for personas"

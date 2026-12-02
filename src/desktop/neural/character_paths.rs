@@ -146,15 +146,36 @@ impl Window {
         let mut refresh = false;
         let mut open = None;
         let contract = FeatureContract::standard();
+        let viewport = ctx.content_rect().shrink(14.0_f32);
         let bounds =
-            (ctx.content_rect().size() - egui::vec2(46.0_f32, 84.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+            (viewport.size() - egui::vec2(16.0_f32, 32.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
         let compact = bounds.y < 400.0_f32 || bounds.x < 420.0_f32;
+        let default_size = egui::vec2(980.0_f32, 620.0_f32).min(bounds);
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(
+                1.0_f32,
+                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
+            ))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
+            });
         egui::Window::new("Decision paths")
             .id(egui::Id::new("decision-paths"))
-            .open(&mut visible)
+            .title_bar(false)
+            .frame(modal_frame)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .constrain_to(viewport)
             .min_size(egui::vec2(1.0_f32, 1.0_f32))
             .max_size(bounds)
-            .default_size(egui::vec2(980.0_f32, 620.0_f32).min(bounds))
+            .default_size(default_size)
             .vscroll(compact)
             .resizable(true)
             .show(ctx, |ui| {
@@ -163,88 +184,162 @@ impl Window {
                 }
                 let p = theme::palette(ui);
                 let width = ui.available_width();
-                ui.horizontal_wrapped(|ui| {
-                    let name = self
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.as_ref().ok())
-                        .and_then(|r| r["owner_label"].as_str())
-                        .filter(|s| !s.trim().is_empty());
-                    ui.heading(name.unwrap_or("Decision record"))
-                        .on_hover_text(&self.owner);
-                    ui.weak(&self.accepted);
-                    if let Some(Ok(report)) = &self.result {
-                        theme::badge(ui, &title(s(report, "basis")), TEAL);
-                        if let Some(ep) = report["epoch"].as_u64() {
-                            theme::badge(ui, &format!("Epoch {ep}"), p.ink(persona_color(&self.owner)));
-                        }
-                    }
-                    ui.add_space(6.0_f32);
-                    let choices = candidates
-                        .iter()
-                        .filter(|c| c["body"]["owner"] == self.owner);
-                    let caption = |c: &Value| {
-                        let intent = s(&c["body"], "intent");
-                        format!(
-                            "{} · {}",
-                            excerpt(intent, 28),
-                            s(&c["body"], "model").chars().take(8).collect::<String>()
-                        )
-                    };
-                    let comparison = query.compare.as_deref();
-                    let epoch = self
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.as_ref().ok())
-                        .and_then(|r| r["epoch"].as_u64());
-                    let selected = choices.clone().find(|c| {
-                        comparison == Some(s(c, "reference"))
-                            || comparison
-                                .and_then(|v| v.strip_prefix("object:"))
-                                .is_some_and(|v| c["body"]["model"] == v)
-                    });
-                    egui::ComboBox::from_id_salt("paths-package")
-                        .width(width.min(236.0_f32))
-                        .truncate()
-                        .selected_text(if comparison == Some("previous-epoch") {
-                            "Previous active epoch".into()
-                        } else {
-                            selected
-                                .map(&caption)
-                                .or_else(|| query.compare.as_deref().map(|p| excerpt(p, 25)))
-                                .unwrap_or_else(|| "Compare another package…".into())
-                        })
-                        .show_ui(ui, |ui| {
-                            refresh |= ui
-                                .selectable_value(&mut query.compare, None, "Supplied package only")
-                                .changed();
-                            if epoch.is_some_and(|n| n > 1)
-                                || query.compare.as_deref() == Some("previous-epoch")
-                            {
-                                refresh |= ui
-                                    .selectable_value(
-                                        &mut query.compare,
-                                        Some("previous-epoch".into()),
-                                        "Previous active epoch",
-                                    )
-                                    .on_hover_text(
-                                        "Use the package in effect immediately before this recorded epoch.",
-                                    )
-                                    .changed();
+                let owner_color = persona_color(&self.owner);
+                let owner_ink = p.ink(owner_color);
+
+                // Precision Studio modal header bar (matches CAM OVERLAY chrome)
+                let hdr_resp = egui::Frame::new()
+                    .fill(p.header)
+                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            let name = self
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.as_ref().ok())
+                                .and_then(|r| r["owner_label"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| persona_label(status, &self.owner));
+                            let epoch = self
+                                .result
+                                .as_ref()
+                                .and_then(|r| r.as_ref().ok())
+                                .and_then(|r| r["epoch"].as_u64());
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(24.0_f32, 24.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            let mut spec = design::PersonaSigilSpec::seeded(&self.owner);
+                            spec.epoch = epoch.unwrap_or(0);
+                            design::persona_sigil(ui, sig_rect, name, owner_color, &spec);
+                            theme::badge(ui, "Decision paths", TEAL);
+                            ui.label(
+                                RichText::new(name)
+                                    .size(15.0_f32)
+                                    .strong()
+                                    .color(owner_ink),
+                            )
+                            .on_hover_text(&self.owner);
+                            ui.label(
+                                RichText::new(&self.accepted)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(p.muted),
+                            );
+                            if let Some(Ok(report)) = &self.result {
+                                theme::badge(ui, &title(s(report, "basis")), TEAL);
+                                if let Some(ep) = epoch {
+                                    theme::badge(ui, &format!("Epoch {ep}"), owner_ink);
+                                }
                             }
-                            for c in choices {
-                                refresh |= ui
-                                    .selectable_value(
-                                        &mut query.compare,
-                                        Some(s(c, "reference").into()),
-                                        caption(c),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("×").size(15.0_f32).strong().color(p.text),
                                     )
-                                    .on_hover_text(s(&c["body"], "intent"))
-                                    .changed();
-                            }
+                                    .small()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.85_f32, p.border));
+                                    if ui
+                                        .add(close_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Close Decision paths (Esc)")
+                                        .clicked()
+                                    {
+                                        visible = false;
+                                    }
+                                    let choices = candidates
+                                        .iter()
+                                        .filter(|c| c["body"]["owner"] == self.owner);
+                                    let caption = |c: &Value| {
+                                        let intent = s(&c["body"], "intent");
+                                        format!(
+                                            "{} · {}",
+                                            excerpt(intent, 26),
+                                            s(&c["body"], "model")
+                                                .chars()
+                                                .take(8)
+                                                .collect::<String>()
+                                        )
+                                    };
+                                    let comparison = query.compare.as_deref();
+                                    let selected = choices.clone().find(|c| {
+                                        comparison == Some(s(c, "reference"))
+                                            || comparison
+                                                .and_then(|v| v.strip_prefix("object:"))
+                                                .is_some_and(|v| c["body"]["model"] == v)
+                                    });
+                                    egui::ComboBox::from_id_salt("paths-package")
+                                        .width(width.min(220.0_f32))
+                                        .truncate()
+                                        .selected_text(if comparison == Some("previous-epoch") {
+                                            "Previous active epoch".into()
+                                        } else {
+                                            selected
+                                                .map(&caption)
+                                                .or_else(|| {
+                                                    query
+                                                        .compare
+                                                        .as_deref()
+                                                        .map(|p| excerpt(p, 24))
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    "Compare another package…".into()
+                                                })
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            refresh |= ui
+                                                .selectable_value(
+                                                    &mut query.compare,
+                                                    None,
+                                                    "Supplied package only",
+                                                )
+                                                .changed();
+                                            if epoch.is_some_and(|n| n > 1)
+                                                || query.compare.as_deref()
+                                                    == Some("previous-epoch")
+                                            {
+                                                refresh |= ui
+                                                    .selectable_value(
+                                                        &mut query.compare,
+                                                        Some("previous-epoch".into()),
+                                                        "Previous active epoch",
+                                                    )
+                                                    .on_hover_text(
+                                                        "Use the package in effect immediately before this recorded epoch.",
+                                                    )
+                                                    .changed();
+                                            }
+                                            for c in choices {
+                                                refresh |= ui
+                                                    .selectable_value(
+                                                        &mut query.compare,
+                                                        Some(s(c, "reference").into()),
+                                                        caption(c),
+                                                    )
+                                                    .on_hover_text(s(&c["body"], "intent"))
+                                                    .changed();
+                                            }
+                                        });
+                                },
+                            );
                         });
-                });
-                ui.separator();
+                    })
+                    .response;
+                let hr = hdr_resp.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(hr.left() + 6.0_f32, hr.top() + 1.0_f32),
+                        egui::pos2(hr.right() - 6.0_f32, hr.top() + 1.0_f32),
+                    ],
+                    Stroke::new(1.5_f32, p.ink(TEAL).gamma_multiply(0.65_f32)),
+                );
+                ui.add_space(6.0_f32);
                 match &self.result {
                     None => {
                         ui.horizontal(|ui| {
@@ -389,6 +484,9 @@ impl Window {
                     }
                 }
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            visible = false;
+        }
         if !visible || open.is_some() {
             self.query = None;
             self.pending = None;
@@ -743,7 +841,7 @@ pub(super) fn inline_axis_decomposition(
         .fill(p.field)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {

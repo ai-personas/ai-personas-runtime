@@ -2135,6 +2135,7 @@ struct BehavioralStance {
 struct LatestStance {
     stance: BehavioralStance,
     accepted_utc: String,
+    basis: String,
     judgment_reason: String,
     response_ref: String,
     has_character_use: bool,
@@ -2242,6 +2243,7 @@ fn parse_behavioral_stance(value: &Value) -> Option<BehavioralStance> {
 fn show_latest_stance_card(
     ui: &mut Ui,
     latest: &LatestStance,
+    contextual_selected: bool,
     contract: &FeatureContract,
     hue: Color32,
     p: theme::Palette,
@@ -2259,12 +2261,33 @@ fn show_latest_stance_card(
         .inner_margin(egui::Margin {
             left: 16,
             right: 12,
-            top: 12,
-            bottom: 12,
+            top: 9,
+            bottom: 9,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            section(ui, "Latest behavioral stance", &subtitle);
+            ui.horizontal(|ui| {
+                ui.strong("Latest behavioral stance");
+                if contextual_selected && latest.basis == "baseline" {
+                    tip_badge(
+                        ui,
+                        "Baseline turn",
+                        AMBER,
+                        Some("The latest decision turn ran at unknown-input baseline; the compass and pathway focus below reflect the selected Recorded contextual appraisal."),
+                    );
+                } else if !contextual_selected && latest.basis == "contextual" {
+                    tip_badge(
+                        ui,
+                        "Contextual turn",
+                        TEAL,
+                        Some("The latest decision turn ran on a contextual appraisal; the compass above reflects the currently selected Baseline view."),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(&subtitle);
+                });
+            });
+            ui.add_space(5.0_f32);
             let mut has_drives = false;
             let mut has_body = false;
             if !stance.leading_drives.is_empty() || !stance.restrained_axes.is_empty() {
@@ -3905,7 +3928,7 @@ impl App {
     ) {
         egui::ScrollArea::vertical()
             .id_salt(("mind-lens-stance", &self.persona, &self.work))
-            .max_height(avail_h)
+            .max_height((avail_h - 4.0_f32).max(200.0_f32))
             .show(ui, |ui| {
                 let Some((evaluation, contextual)) = self.evaluation(self.character_input) else {
                     ui.weak(if self.character_input == InputView::Recorded {
@@ -4028,6 +4051,7 @@ impl App {
                         Some(LatestStance {
                             stance,
                             accepted_utc: s(d, "accepted_utc").to_owned(),
+                            basis: s(d, "basis").to_owned(),
                             judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
                             response_ref: s(d, "response").to_owned(),
                             has_character_use: d["character_use"].is_string(),
@@ -4038,8 +4062,9 @@ impl App {
                 // 1. Causal Voice Ribbon (Latest behavioral stance pull-quote)
                 let mut stance_action = None;
                 if let Some(latest) = &latest_stance {
-                    stance_action = show_latest_stance_card(ui, latest, contract, hue, p);
-                    ui.add_space(10.0_f32);
+                    stance_action =
+                        show_latest_stance_card(ui, latest, contextual, contract, hue, p);
+                    ui.add_space(7.0_f32);
                 }
 
                 // 2. Inline Auto-Selected Pathway Decomposition (via character_paths.rs!)
@@ -4058,12 +4083,7 @@ impl App {
                     &self.persona,
                     &self.work,
                 ));
-                let default_axis = latest_stance
-                    .as_ref()
-                    .and_then(|ls| ls.stance.leading_drives.first())
-                    .map(|raw| stance_axis_id(raw))
-                    .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
-                    .or_else(|| ranked_axes.first().map(|(id, _)| (*id).to_owned()));
+                let default_axis = ranked_axes.first().map(|(id, _)| (*id).to_owned());
                 let mut selected_axis = ui
                     .data(|d| d.get_temp::<String>(focus_id))
                     .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
@@ -4099,7 +4119,7 @@ impl App {
                                 }
                             }
                         });
-                        ui.add_space(4.0_f32);
+                        ui.add_space(3.0_f32);
                         if let Some(axis_now) = selected_axis.as_deref() {
                             character_paths::inline_axis_decomposition(
                                 ui,
@@ -4110,7 +4130,7 @@ impl App {
                                 hue,
                             );
                         }
-                        ui.add_space(10.0_f32);
+                        ui.add_space(7.0_f32);
                     }
                 }
 
@@ -4212,6 +4232,7 @@ impl App {
                         }
                     }
                 }
+                ui.add_space(14.0_f32);
             });
     }
 
@@ -4430,36 +4451,42 @@ impl App {
                             let disp_hue = disposition_color(disp, p);
                             let q_id = s(&q["reference"], "id");
                             let q_ref = format!("development:{q_id}@{}", q["reference"]["revision"]);
-                            card(ui).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    eyebrow(ui, "Active investigation question");
-                                    theme::badge(ui, &title(disp), p.ink(disp_hue));
-                                    if questions.len() > 1 {
-                                        ui.small(format!("+{} more", questions.len() - 1));
-                                    }
-                                });
-                                ui.add_space(4.0_f32);
-                                ui.add(
-                                    egui::Label::new(RichText::new(q_text).strong().size(13.5_f32))
-                                        .wrap(),
-                                );
-                                ui.add_space(5.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.small_button("Question history…").clicked() {
-                                        self.question_history.open(
-                                            ui.ctx(),
-                                            &self.root,
-                                            q_ref,
-                                            q_text.to_owned(),
+                            card(ui)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        eyebrow(ui, "Active investigation question");
+                                        theme::badge(ui, &title(disp), p.ink(disp_hue));
+                                        if questions.len() > 1 {
+                                            ui.small(format!("+{} more", questions.len() - 1));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("All choices →").clicked() {
+                                                    jump_tab = Some(4);
+                                                }
+                                                if ui.small_button("Question history…").clicked() {
+                                                    self.question_history.open(
+                                                        ui.ctx(),
+                                                        &self.root,
+                                                        q_ref,
+                                                        q_text.to_owned(),
+                                                    );
+                                                }
+                                            },
                                         );
-                                    }
-                                    if ui.small_button("All development choices →").clicked() {
-                                        jump_tab = Some(4);
-                                    }
+                                    });
+                                    ui.add_space(3.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(q_text).strong().size(13.0_f32),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
-                            });
-                            ui.add_space(8.0_f32);
+                            ui.add_space(6.0_f32);
                         }
 
                         // 2. Featured Matched Behavioral Comparison (Comparison Compass + Reversal Beams!)
@@ -4575,18 +4602,20 @@ impl App {
             .unwrap_or_default();
         let mut dirty = false;
 
-        // Top Preset & Mode Ribbon
+        // Single-row compact Preset & Mode Ribbon (keeps "High ambiguity" selector intact!)
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
             if ui
-                .selectable_label(!synth.single_axis_mode, "18-Channel Synth")
+                .selectable_label(!synth.single_axis_mode, "18-Channel")
+                .on_hover_text("Interactive 18-channel situational & VAD synth board")
                 .clicked()
             {
                 synth.single_axis_mode = false;
                 dirty = true;
             }
             if ui
-                .selectable_label(synth.single_axis_mode, "Single-Axis Focus")
+                .selectable_label(synth.single_axis_mode, "Single-Axis")
+                .on_hover_text("Focused single-axis explorer with full feature meaning")
                 .clicked()
             {
                 synth.single_axis_mode = true;
@@ -4594,7 +4623,11 @@ impl App {
             }
             if !synth.single_axis_mode {
                 ui.separator();
-                if ui.small_button("High ambiguity + consequence").clicked() {
+                if ui
+                    .small_button("High ambiguity")
+                    .on_hover_text("High ambiguity + uncertainty + consequence + low reversibility")
+                    .clicked()
+                {
                     synth.values.clear();
                     synth.values.insert("ambiguity".into(), 0.85_f64);
                     synth.values.insert("uncertainty".into(), 0.80_f64);
@@ -4602,7 +4635,11 @@ impl App {
                     synth.values.insert("reversibility".into(), -0.75_f64);
                     dirty = true;
                 }
-                if ui.small_button("Conflict + criticism").clicked() {
+                if ui
+                    .small_button("Conflict")
+                    .on_hover_text("Evidence conflict + criticism + uncertainty + elevated arousal")
+                    .clicked()
+                {
                     synth.values.clear();
                     synth.values.insert("evidence_conflict".into(), 0.85_f64);
                     synth.values.insert("criticism".into(), 0.75_f64);
@@ -4610,7 +4647,11 @@ impl App {
                     synth.values.insert("arousal".into(), 0.55_f64);
                     dirty = true;
                 }
-                if ui.small_button("Peer collab").clicked() {
+                if ui
+                    .small_button("Peer collab")
+                    .on_hover_text("Peer relevance + social opportunity + integration gap + positive valence")
+                    .clicked()
+                {
                     synth.values.clear();
                     synth.values.insert("peer_relevance".into(), 0.85_f64);
                     synth.values.insert("social_opportunity".into(), 0.75_f64);
@@ -4642,7 +4683,7 @@ impl App {
                 }
             }
         });
-        ui.add_space(6.0_f32);
+        ui.add_space(4.0_f32);
 
         if synth.single_axis_mode {
             if dirty {
@@ -4650,7 +4691,7 @@ impl App {
             }
             egui::ScrollArea::vertical()
                 .id_salt("character-explorer")
-                .max_height((avail_h - 42.0_f32).max(200.0_f32))
+                .max_height((avail_h - 34.0_f32).max(200.0_f32))
                 .show(ui, |ui| {
                     self.explorer.show(ui, character);
                 });
@@ -4659,7 +4700,7 @@ impl App {
 
         egui::ScrollArea::vertical()
             .id_salt(("mind-what-if-synth", &self.persona))
-            .max_height((avail_h - 42.0_f32).max(200.0_f32))
+            .max_height((avail_h - 34.0_f32).max(200.0_f32))
             .show(ui, |ui| {
                 // Partition 18 inputs cleanly from contract: 6 Epistemic/Risk, 9 Work/Social, 3 VAD
                 let mut epistemic = Vec::new();
@@ -4690,9 +4731,10 @@ impl App {
                                    values: &mut BTreeMap<String, f64>,
                                    changed_flag: &mut bool| {
                     card(ui)
-                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
                             let active_cnt = axes
                                 .iter()
                                 .filter(|a| values.contains_key(&a.id))
@@ -4717,7 +4759,7 @@ impl App {
                                     },
                                 );
                             });
-                            ui.add_space(4.0_f32);
+                            ui.add_space(2.0_f32);
                             for axis in axes {
                                 let mut known = values.contains_key(&axis.id);
                                 let mut val = values.get(&axis.id).copied().unwrap_or(0.0_f64);
@@ -4739,9 +4781,9 @@ impl App {
                                         }
                                         *changed_flag = true;
                                     }
-                                    let lbl_w = 96.0_f32;
+                                    let lbl_w = 116.0_f32;
                                     ui.add_sized(
-                                        [lbl_w, 18.0_f32],
+                                        [lbl_w, 17.0_f32],
                                         egui::Label::new(
                                             RichText::new(title(&axis.id))
                                                 .size(11.5_f32)
@@ -4843,7 +4885,7 @@ impl App {
                     );
                 }
 
-                ui.add_space(8.0_f32);
+                ui.add_space(6.0_f32);
 
                 // Live 12-Axis Forward Response (2-Column × 6-Row Bipolar Grid — ALL 12 unclipped!)
                 let appraisal = build_what_if_appraisal(&synth.values);
@@ -4876,9 +4918,10 @@ impl App {
                     .count();
 
                 card(ui)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 2.0_f32;
                         ui.horizontal_wrapped(|ui| {
                             eyebrow(ui, "Forward inclination response");
                             ui.label(
@@ -4906,7 +4949,7 @@ impl App {
                                 );
                             }
                         });
-                        ui.add_space(6.0_f32);
+                        ui.add_space(4.0_f32);
 
                         let paint_row =
                             |ui: &mut Ui, axis: &ai_personas::persona_model::Axis| {
@@ -4928,10 +4971,10 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0_f32;
                                     ui.add_sized(
-                                        [88.0_f32, 20.0_f32],
+                                        [88.0_f32, 18.0_f32],
                                         egui::Label::new(
                                             RichText::new(title(&axis.id))
-                                                .size(12.0_f32)
+                                                .size(11.5_f32)
                                                 .strong()
                                                 .color(if reversed {
                                                     p.ink(theme::ACCENT)
@@ -4944,7 +4987,7 @@ impl App {
                                     .on_hover_text(&axis.meaning);
                                     let bar_w = (ui.available_width() - 96.0_f32).max(60.0_f32);
                                     let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(bar_w, 18.0_f32),
+                                        egui::vec2(bar_w, 16.0_f32),
                                         egui::Sense::hover(),
                                     );
                                     let y = rect.center().y;
@@ -5031,6 +5074,7 @@ impl App {
                             }
                         }
                     });
+                ui.add_space(10.0_f32);
             });
 
         if dirty {

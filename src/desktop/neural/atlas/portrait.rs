@@ -172,7 +172,7 @@ pub(super) fn show(
 
     let mut prepared = card(ui)
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(12, 9))
+        .inner_margin(egui::Margin::symmetric(12, 7))
         .begin(ui);
     let body_painter = prepared.content_ui.painter().clone();
     let wash_slot = body_painter.add(egui::Shape::Noop);
@@ -297,11 +297,11 @@ pub(super) fn show(
         let arch = cached_arch(ui, root, &chosen.package, &entry.owner, contract);
 
         // 2. Horizontal Dual-Stage Specimen Centerpiece (>= 380px fits 2-up at 1440×900)
-        ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
         let avail = ui.available_width();
         let draw_medallion_col = |ui: &mut Ui, focus: &mut usize| {
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.5_f32;
+                ui.spacing_mut().item_spacing.y = 1.0_f32;
                 paint_specimen_radar_emblem(
                     ui,
                     contract,
@@ -312,7 +312,7 @@ pub(super) fn show(
                     focus,
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(124.0_f32, 12.0_f32),
+                    egui::vec2(114.0_f32, 12.0_f32),
                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                     |ui| {
                         if show_e1_baseline {
@@ -344,7 +344,7 @@ pub(super) fn show(
 
         if avail >= 380.0_f32 {
             let gap = 11.0_f32;
-            let left_w = 124.0_f32;
+            let left_w = 114.0_f32;
             let right_w = (avail - left_w - gap).max(180.0_f32);
             let prev_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
@@ -362,26 +362,26 @@ pub(super) fn show(
             });
         } else {
             ui.horizontal(|ui| {
-                let pad = ((avail - 124.0_f32) * 0.5_f32).max(0.0_f32);
+                let pad = ((avail - 114.0_f32) * 0.5_f32).max(0.0_f32);
                 if pad > 0.0_f32 {
                     ui.add_space(pad);
                 }
                 draw_medallion_col(ui, focus);
             });
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
             draw_stage_right(ui, focus, false);
         }
 
         // 3. Unified Recessed Neural Anatomy Strip
         if let Some(arch) = arch.as_ref() {
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
             neural_anatomy_strip(ui, chosen.epoch, arch, ink);
         }
 
-        // 4. Compact 58px 12-Axis Inclination Waveform Ribbon + Inline Footer
-        ui.add_space(5.0_f32);
-        chart(ui, contract, first, chosen, show_e1_baseline, ink, focus);
+        // 4. Compact 42px 12-Axis Inclination Waveform Ribbon + Inline Footer
         ui.add_space(4.0_f32);
+        chart(ui, contract, first, chosen, show_e1_baseline, ink, focus);
+        ui.add_space(3.0_f32);
 
         if let Some(axis) = contract.outputs.get(*focus) {
             let v_first = first.inclinations.get(&axis.id).copied().unwrap_or(0.0_f64);
@@ -989,10 +989,10 @@ fn paint_specimen_radar_emblem(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(124.0_f32, 124.0_f32), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(114.0_f32, 114.0_f32), egui::Sense::click());
     let painter = ui.painter();
     let center = rect.center();
-    let radius = 35.5_f32;
+    let radius = 33.0_f32;
     let n = contract.outputs.len();
     if n == 0 {
         return;
@@ -1185,13 +1185,13 @@ fn paint_specimen_radar_emblem(
     painter.circle_stroke(focus_tip, 2.5_f32, Stroke::new(1.2_f32, accent_ink));
     painter.circle_stroke(cur_pts[focus_idx], 4.2_f32, Stroke::new(1.4_f32, accent_ink));
 
-    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with generous clearance inside 124×124
+    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with clean clearance inside 114×114
     if n >= 4 {
         let cardinals = [
-            (0usize, egui::Align2::CENTER_BOTTOM, 4.5_f32),
-            (n / 4, egui::Align2::LEFT_CENTER, 4.0_f32),
-            (n / 2, egui::Align2::CENTER_TOP, 4.5_f32),
-            ((3 * n) / 4, egui::Align2::RIGHT_CENTER, 4.0_f32),
+            (0usize, egui::Align2::CENTER_BOTTOM, 4.0_f32),
+            (n / 4, egui::Align2::LEFT_CENTER, 3.5_f32),
+            (n / 2, egui::Align2::CENTER_TOP, 4.0_f32),
+            ((3 * n) / 4, egui::Align2::RIGHT_CENTER, 3.5_f32),
         ];
         for (idx, align, pad) in cardinals {
             if let Some(axis) = contract.outputs.get(idx) {
@@ -1575,12 +1575,12 @@ fn evolution_delta_strip(
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(9, 6))
+        .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
             let strip_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(strip_w);
             if side_by_side {
-                ui.set_min_height(114.0_f32);
+                ui.set_min_height(104.0_f32);
             }
             ui.spacing_mut().interact_size.y = 18.0_f32;
             ui.horizontal_wrapped(|ui| {
@@ -1959,12 +1959,12 @@ fn origin_poles_strip(
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(9, 6))
+        .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
             let strip_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(strip_w);
             if side_by_side {
-                ui.set_min_height(114.0_f32);
+                ui.set_min_height(104.0_f32);
             }
             ui.spacing_mut().interact_size.y = 18.0_f32;
             ui.label(
@@ -2194,7 +2194,7 @@ fn chart(
     focus: &mut usize,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 58.0_f32),
+        egui::vec2(ui.available_width(), 42.0_f32),
         egui::Sense::click(),
     );
     let p = theme::palette(ui);
@@ -2215,8 +2215,8 @@ fn chart(
 
     let left = rect.left() + 22.0_f32;
     let right = (rect.right() - 9.0_f32).max(left + 1.0_f32);
-    let top = rect.top() + 7.0_f32;
-    let bottom = rect.bottom() - 7.0_f32;
+    let top = rect.top() + 5.0_f32;
+    let bottom = rect.bottom() - 5.0_f32;
     let denom = count.saturating_sub(1).max(1) as f32;
     let x = |i: usize| egui::lerp(left..=right, i as f32 / denom);
     let y = |v: f64| {

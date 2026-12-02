@@ -361,7 +361,7 @@ impl App {
             .fill(p.header)
             .stroke(Stroke::new(1.0_f32, p.border.gamma_multiply(0.75_f32)))
             .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(9, 5))
+            .inner_margin(egui::Margin::symmetric(9, 4))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -375,7 +375,7 @@ impl App {
                             ))
                             .stroke(Stroke::new(0.85_f32, ink.gamma_multiply(0.32_f32)))
                             .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0_f32;
@@ -486,7 +486,7 @@ impl App {
                 .fill(p.field)
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
@@ -609,12 +609,12 @@ impl App {
         }
 
         if !owned_deliveries.is_empty() {
-            ui.add_space(7.0_f32);
+            ui.add_space(5.0_f32);
             self.profile_latest_deliveries(ui, &person_name, &owned_deliveries, &mut action);
         }
 
         if !other.is_empty() {
-            ui.add_space(8.0_f32);
+            ui.add_space(5.0_f32);
             let title = if projects.is_empty() {
                 "Activities"
             } else {
@@ -643,8 +643,8 @@ impl App {
                         .inner_margin(egui::Margin {
                             left: 15,
                             right: 11,
-                            top: 8,
-                            bottom: 8,
+                            top: 6,
+                            bottom: 6,
                         })
                         .show(ui, |ui| {
                             let w = ui.available_width();
@@ -794,7 +794,7 @@ impl App {
                 }
             });
         }
-        ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
 
         let asset_paths: BTreeMap<&str, &str> = self
             .snapshot
@@ -854,7 +854,7 @@ impl App {
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(pad_x, 8))
+                    .inner_margin(egui::Margin::symmetric(pad_x, 6))
                     .show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
@@ -873,7 +873,7 @@ impl App {
                                 status_pill(ui, label, col, false, hover);
                             }
                         });
-                        ui.add_space(3.0_f32);
+                        ui.add_space(2.0_f32);
                         let mut job = egui::WidgetText::from(
                             RichText::new(display_title)
                                 .size(13.5_f32)
@@ -911,7 +911,7 @@ impl App {
                             )
                             .on_hover_text(&activity_name);
                         }
-                        ui.add_space(4.0_f32);
+                        ui.add_space(3.0_f32);
                         egui::Sides::new()
                             .shrink_left()
                             .spacing(6.0_f32)
@@ -1000,7 +1000,7 @@ impl App {
                     draw_delivery(ui, delivery, inner_w, action);
                 });
                 if i + 1 < recent.len() {
-                    ui.add_space(6.0_f32);
+                    ui.add_space(4.0_f32);
                 }
             }
         }
