@@ -327,15 +327,24 @@ impl App {
         }
         let is_settings = matches!(draft, Dialog::Settings(_));
         let mut close_settings = false;
-        let window_id = if invitation { "studio-invitation" } else if matches!(draft, Dialog::Resume(_) | Dialog::ResumeAll(_)) {
+        let window_id = if invitation {
+            "studio-invitation"
+        } else if is_settings {
+            "studio-workspace-settings"
+        } else if matches!(draft, Dialog::Resume(_) | Dialog::ResumeAll(_)) {
             let bounds = ctx.content_rect();
             let initial = egui::vec2(510.0_f32.min(width), 460.0_f32.min((bounds.height() - 84.0_f32).max(64.0_f32)));
             window = window.default_pos(bounds.center() - initial * 0.5_f32).default_height(initial.y);
             if matches!(draft, Dialog::ResumeAll(_)) { "studio-resume-all" } else { "studio-participation-choice" }
-        } else { "studio-dialog" };
+        } else {
+            "studio-dialog"
+        };
         if is_settings {
             let dark = ctx.style().visuals.dark_mode;
             let pal = theme::Palette::new(dark);
+            let bounds = ctx.content_rect();
+            let initial_w = 510.0_f32.min(width);
+            let initial_h = 680.0_f32.min((bounds.height() - 72.0_f32).max(240.0_f32));
             let modal_frame = egui::Frame::new()
                 .fill(pal.panel)
                 .stroke(Stroke::new(1.0_f32, pal.border.lerp_to_gamma(pal.muted, 0.25_f32)))
@@ -347,7 +356,11 @@ impl App {
                     spread: 0,
                     color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
                 });
-            window = window.title_bar(false).frame(modal_frame);
+            window = window
+                .title_bar(false)
+                .frame(modal_frame)
+                .default_pos(bounds.center() - egui::vec2(initial_w, initial_h) * 0.5_f32)
+                .default_height(initial_h);
         } else {
             window = window.open(&mut open);
         }
@@ -721,7 +734,6 @@ impl App {
         }
         ui.separator();
         ui.strong("Panels");
-        ui.checkbox(&mut self.layout.outliner, "Outliner");
         ui.checkbox(&mut self.layout.inspector, "Inspector");
         ui.checkbox(&mut self.layout.activity, "Activity dock");
         ui.horizontal_wrapped(|ui| {

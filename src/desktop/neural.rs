@@ -115,6 +115,7 @@ impl Editor {
 struct Layout {
     editor: Editor,
     delivery: String,
+    #[allow(dead_code)]
     outliner: bool,
     inspector: bool,
     activity: bool,
