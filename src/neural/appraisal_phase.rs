@@ -1123,7 +1123,10 @@ fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::Dir
         provider::AccessMode::ChatgptOAuth
             | provider::AccessMode::SiwcOAuth
             | provider::AccessMode::PlatformApiKey
-    ) && matches!(base.effort.as_str(), "medium" | "high" | "xhigh")
+    ) && matches!(
+        base.effort.as_str(),
+        "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
         && (base.evidence.efforts.is_empty() || base.evidence.efforts.contains("low"));
     if use_low {
         base.selection(&base.model, "low")

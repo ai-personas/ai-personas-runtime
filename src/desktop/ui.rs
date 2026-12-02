@@ -1791,7 +1791,7 @@ fn model_picker(
             ui.label(RichText::new(s(m,"description")).small().weak());
             let efforts=models_at(m,"efforts");
             egui::ComboBox::from_label("Reasoning").selected_text(effort.clone()).show_ui(ui,|ui|{
-                if efforts.is_empty(){for label in ["default","none","low","medium","high","xhigh","max"]{ui.selectable_value(effort,label.into(),label);}}
+                if efforts.is_empty(){for label in ["default","none","low","medium","high","xhigh","max","ultra"]{ui.selectable_value(effort,label.into(),label);}}
                 else{for e in efforts{ui.selectable_value(effort,s(e,"label").into(),s(e,"label")).on_hover_text(s(e,"description"));}}
             });
             if efforts.is_empty(){ui.label(RichText::new("Reasoning suggestions; this catalogue does not advertise supported levels.").small());}

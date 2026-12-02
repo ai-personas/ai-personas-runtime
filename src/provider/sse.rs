@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// runaway output or reasoning repetition locally instead of waiting for
 /// remote gateway timeouts.
 pub(super) const MAX_CARRIER_TEXT_BYTES: usize = 256 * 1024;
-pub(super) const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]

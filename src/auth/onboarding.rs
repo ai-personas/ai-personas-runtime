@@ -240,7 +240,7 @@ fn catalogue_view(c: &Catalogue) -> Result<CatalogueView> {
         observed_at_unix: c.observed_at_unix,
         models: models(&c.body)?,
         effort_candidates_unverified: vec![
-            "none", "minimal", "low", "medium", "high", "xhigh", "max",
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ],
         strict_carrier_verified: false,
         inference_performed: false,
