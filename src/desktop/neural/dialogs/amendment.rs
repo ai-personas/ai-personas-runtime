@@ -57,10 +57,11 @@ impl Form {
         brief_terms::show(ui, &brief, body, "Draft basis", &mut inspect);
 
         let mut ready = false;
+        let accent = theme::palette(ui).ink(theme::ACCENT);
         match current(app, self.work()) {
             Some(now) if now["body"]["phase"] == "dissolved" => {
                 ui.colored_label(
-                    theme::ACCENT,
+                    accent,
                     "This activity has ended. Your draft has not been sent.",
                 );
                 brief_terms::show(
@@ -81,7 +82,7 @@ impl Form {
                 } else if let Some(next) = latest["revision"].as_i64().filter(|next| *next > n) {
                     ui.separator();
                     ui.colored_label(
-                        theme::ACCENT,
+                        accent,
                         format!("Brief {next} is current. Your draft is still based on brief {n}."),
                     );
                     let prior = body["amendments"].as_array()?;
@@ -107,12 +108,12 @@ impl Form {
                         app.error = None;
                     }
                 } else {
-                    ui.colored_label(theme::ACCENT, "The stored revision no longer matches the draft basis. Inspect the workspace before starting a new amendment.");
+                    ui.colored_label(accent, "The stored revision no longer matches the draft basis. Inspect the workspace before starting a new amendment.");
                 }
             }
             _ => {
                 ui.colored_label(
-                    theme::ACCENT,
+                    accent,
                     "The current brief is unavailable. Your draft is kept.",
                 );
             }

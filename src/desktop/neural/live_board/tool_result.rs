@@ -55,7 +55,7 @@ impl App {
         let mut open_event = false;
         let mut open_pdf = None;
         ui.push_id(("latest-tool", seq), |ui| {
-            ui.add_space(3.);
+            ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Last tool result").small().strong());
                 if !time.is_empty() {
@@ -112,6 +112,8 @@ fn operation_name(tool: &str) -> &str {
         "asset.feedback" => "File feedback",
         "asset.feedback_history" => "File feedback history",
         "workspace.list" => "Directory listing",
+        "workspace.write" => "Workspace file write",
+        "workspace.edit" => "Workspace file edit",
         "workspace.bundle" => "Project ZIP capture",
         "command.history" => "Command history",
         "command.install" => "Command installation",

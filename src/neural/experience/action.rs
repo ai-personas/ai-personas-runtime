@@ -80,7 +80,7 @@ pub(in crate::neural) fn origin(
             (meta["invocation"].as_str().map(str::to_owned), None)
         } else if matches!(
             meta["kind"].as_str(),
-            Some("message" | "user_message" | "reply")
+            Some("message" | "user_message" | "reply" | "requester_message")
         ) && meta["target"] == owner
             && (meta["actor"] != owner || meta["invocation"].is_null())
         {
@@ -92,7 +92,9 @@ pub(in crate::neural) fn origin(
             if parent["actor"] != owner
                 || parent["work"] != work
                 || !matches!(parent["kind"].as_str(), Some("message" | "reply"))
-                || (peer && parent["target"] != meta["actor"])
+                || (peer
+                    && parent["target"] != meta["actor"]
+                    && !(parent["kind"] == "message" && parent["target"] == "*"))
                 || (!peer && parent["target"] != "user")
             {
                 return Ok(None);

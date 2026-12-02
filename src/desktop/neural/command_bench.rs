@@ -145,10 +145,11 @@ impl Bench {
         let mut open = true;
         egui::Window::new("Command bench")
             .id(egui::Id::new("command-bench"))
-            .default_width(650.)
-            .default_height(480.)
+            .default_width(650.0_f32)
+            .default_height(480.0_f32)
             .max_size(
-                (ctx.content_rect().size() - egui::vec2(28., 60.)).max(egui::vec2(260., 160.)),
+                (ctx.content_rect().size() - egui::vec2(28.0_f32, 60.0_f32))
+                    .max(egui::vec2(260.0_f32, 160.0_f32)),
             )
             .resizable(true)
             .open(&mut open)
@@ -187,10 +188,10 @@ impl Bench {
                             });
                         }
                         if let Some(error) = &self.error {
-                            ui.colored_label(Color32::LIGHT_RED, error);
+                            ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                         if !self.notice.is_empty() {
-                            ui.colored_label(TEAL, &self.notice);
+                            ui.colored_label(theme::palette(ui).ink(TEAL), &self.notice);
                         }
                     });
             });
@@ -204,7 +205,7 @@ impl Bench {
             ui.selectable_value(engine, Engine::Wasi, "WASI program");
             ui.selectable_value(engine, Engine::Ngspice, "ngspice");
         });
-        ui.add_space(7.);
+        ui.add_space(7.0_f32);
         let engine = self.engine.unwrap_or(Engine::Python);
         if engine == Engine::Wasi {
             ui.label("Select a module with an exported _start function and memory.");
@@ -232,7 +233,9 @@ impl Bench {
                         } else {
                             "Leave empty to download the published release"
                         })
-                        .desired_width((ui.available_width() - 110.).clamp(80., 435.)),
+                        .desired_width(
+                            (ui.available_width() - 110.0_f32).clamp(80.0_f32, 435.0_f32),
+                        ),
                 );
                 if ui.button("Browse…").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -311,7 +314,7 @@ impl Bench {
             return;
         }
         egui::ComboBox::from_id_salt("command-installation")
-            .width(ui.available_width().min(500.))
+            .width(ui.available_width().min(500.0_f32))
             .selected_text(
                 installations
                     .iter()
@@ -329,7 +332,7 @@ impl Bench {
                     .on_hover_text(reference);
                 }
             });
-        ui.add_space(4.);
+        ui.add_space(4.0_f32);
         rows(
             ui,
             "Arguments",
@@ -345,12 +348,14 @@ impl Bench {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(name)
-                            .desired_width(145.)
+                            .desired_width(145.0_f32)
                             .hint_text("Relative filename"),
                     );
                     ui.add(
                         egui::TextEdit::singleline(reference)
-                            .desired_width((ui.available_width() - 85.).clamp(65., 310.))
+                            .desired_width(
+                                (ui.available_width() - 85.0_f32).clamp(65.0_f32, 310.0_f32),
+                            )
                             .hint_text("Exact asset or object"),
                     );
                     if ui.small_button("Remove").clicked() {
@@ -373,7 +378,7 @@ impl Bench {
                 let filter = self.asset_filter.to_lowercase();
                 egui::ScrollArea::vertical()
                     .id_salt("bench-library")
-                    .max_height(185.)
+                    .max_height(185.0_f32)
                     .show(ui, |ui| {
                         for asset in &app.snapshot.assets {
                             let path = s(&asset["body"], "path");
@@ -415,7 +420,7 @@ impl Bench {
         if !valid {
             ui.weak("Give each mounted file a unique filename and reference, and name every requested output.");
         }
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         if ui
             .add_enabled(
                 valid && !self.installation.is_empty(),
@@ -442,7 +447,7 @@ impl Bench {
         ui.horizontal_wrapped(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .desired_width((ui.available_width() - 135.).clamp(80., 435.))
+                    .desired_width((ui.available_width() - 135.0_f32).clamp(80.0_f32, 435.0_f32))
                     .hint_text("All activity, or filter by exact reference"),
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -532,9 +537,9 @@ impl Bench {
             ui.heading(s(r, "argv0"));
             ui.colored_label(
                 if r["success"] == true {
-                    TEAL
+                    theme::palette(ui).ink(TEAL)
                 } else {
-                    Color32::LIGHT_RED
+                    ui.visuals().error_fg_color
                 },
                 exit_label(r),
             );
@@ -567,11 +572,11 @@ impl Bench {
             }
         });
         if let Some(error) = r["error"].as_str() {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         for (name, value) in r["file_errors"].as_object().into_iter().flatten() {
             ui.colored_label(
-                Color32::LIGHT_RED,
+                ui.visuals().error_fg_color,
                 format!("{name} · {}", value.as_str().unwrap_or("unavailable")),
             );
         }
@@ -686,7 +691,9 @@ fn rows(ui: &mut Ui, label: &str, items: &mut Vec<String>, add: &str, hint: &str
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(value)
-                            .desired_width((ui.available_width() - 85.).clamp(70., 460.))
+                            .desired_width(
+                                (ui.available_width() - 85.0_f32).clamp(70.0_f32, 460.0_f32),
+                            )
                             .hint_text(hint),
                     );
                     if ui.small_button("Remove").clicked() {

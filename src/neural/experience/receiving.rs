@@ -28,7 +28,8 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     let effect = text("effect")?;
     let checking_work = text("checking_work")?;
     let notices: i64 = db.query_row("SELECT count(*) FROM events e JOIN objects b ON e.digest=b.digest
-        WHERE e.kind='delivery_check' AND e.invocation=?1 AND json_extract(CAST(b.bytes AS TEXT),'$.effect')=?2",
+        WHERE e.kind='delivery_check' AND e.invocation=?1
+        AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.effect') END=?2",
         [check_call,effect], |r| r.get(0))?;
     if notices != 1 { return Err(failure("Competing notices for this receiving operation")); }
     let (ordinal, queued, digest): (i64, String, String) = db.query_row(
@@ -79,9 +80,9 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     let mut matched = None;
     for (path, reference) in expected.into_iter().take(staged.len()) {
         let blob = workspace::byte_digest(db, &reference)?;
-        let len: i64 = db.query_row("SELECT length(bytes) FROM objects WHERE digest=?1", [&blob], |r| r.get(0))?;
+        let len = store::file_size(db, &path, &blob)?;
         if staged.get(&path).is_none_or(|file| file["reference"] != reference ||
-            file["object"] != format!("object:{blob}") || file["bytes"].as_i64() != Some(len)) {
+            file["object"] != format!("object:{blob}") || file["bytes"].as_u64() != Some(len)) {
             return Err(failure("Staged file differs from the issued selection"));
         }
         if wanted == Some(&reference) {
@@ -94,7 +95,7 @@ pub(super) fn check(db: &Connection, event: &Experience, body: &Value, wanted: O
     // The tool result in the checking activity precedes the notice to the issuer.
     let mut q = db.prepare_cached("SELECT e.seq,e.digest FROM events e JOIN objects b ON e.digest=b.digest
         WHERE e.work=?1 AND e.actor=?2 AND e.target=e.actor AND e.invocation=?3 AND e.kind='tool_result'
-        AND json_extract(CAST(b.bytes AS TEXT),'$.effect')=?4")?;
+        AND CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.effect') END=?4")?;
     let mut rows = q.query(params![checking_work,event.actor,check_call,effect])?;
     let row = rows.next()?.ok_or_else(|| failure("No receiving result in the checking activity"))?;
     let n: i64 = row.get(0)?;

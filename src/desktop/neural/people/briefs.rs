@@ -97,7 +97,7 @@ impl ReceivedBriefs {
         let page = match self.result.as_ref()? {
             Ok(page) => page,
             Err(error) => {
-                ui.colored_label(theme::ACCENT, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
                 return None;
             }
         };
@@ -130,7 +130,7 @@ impl ReceivedBriefs {
         for hit in &page.items {
             ui.push_id((&self.owner, &hit.reference), |ui| {
                 card(ui).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_width(ui.available_width());
                     let badge = if hit.kind == "social" {
                         "Conversation"
                     } else {
@@ -160,7 +160,7 @@ impl ReceivedBriefs {
                     }
                     ui.collapsing("Read this edition", |ui| full_brief(ui, hit));
                 });
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
             });
         }
         if let Some(offset) = next {
@@ -178,16 +178,16 @@ fn preview(ui: &mut Ui, hit: &Hit) {
         ui.visuals().text_color(),
     );
     let mut mark = normal.clone();
-    mark.underline = egui::Stroke::new(1., theme::ACCENT);
+    mark.underline = egui::Stroke::new(1.0_f32, theme::ACCENT);
     let mut text = egui::text::LayoutJob::default();
     if left > 0 {
-        text.append("…", 0., normal.clone());
+        text.append("…", 0.0_f32, normal.clone());
     }
-    text.append(&hit.preview[..start], 0., normal.clone());
-    text.append(&hit.preview[start..end], 0., mark);
-    text.append(&hit.preview[end..], 0., normal.clone());
+    text.append(&hit.preview[..start], 0.0_f32, normal.clone());
+    text.append(&hit.preview[start..end], 0.0_f32, mark);
+    text.append(&hit.preview[end..], 0.0_f32, normal.clone());
     if right < hit.field_bytes {
-        text.append("…", 0., normal);
+        text.append("…", 0.0_f32, normal);
     }
     ui.add(egui::Label::new(text).wrap());
 }

@@ -98,7 +98,7 @@ impl Drawing {
     }
 
     fn dimensions(&self) -> (String, String) {
-        let mm = 25.4 / 96.;
+        let mm = 25.4_f32 / 96.0_f32;
         (
             format!(
                 "{:.3} × {:.3} mm",
@@ -128,7 +128,7 @@ impl Drawing {
 
     pub fn paint(&self, ui: &Ui, rect: Rect) {
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 5., Color32::from_rgb(32, 43, 51));
+        p.rect_filled(rect, 5.0_f32, Color32::from_rgb(32, 43, 51));
         let space = rect.shrink(15.).size();
         let scale = (space.x / self.page.x).min(space.y / self.page.y).max(0.);
         if scale == 0. {
@@ -143,7 +143,7 @@ impl Drawing {
                     .iter()
                     .map(|p| origin + p.to_vec2() * scale)
                     .collect(),
-                Stroke::new(1.8, Color32::from_rgb(118, 221, 205)),
+                Stroke::new(1.8_f32, Color32::from_rgb(118, 221, 205)),
             ));
         }
     }

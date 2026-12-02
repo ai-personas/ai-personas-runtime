@@ -6,9 +6,10 @@ use super::{
     store::{self, Reference},
     Result,
 };
-use crate::persona_model::AppraisalReconsideration;
+use crate::persona_model::{Appraisal, AppraisalReconsideration, Evaluation};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub(super) fn saw_record(snapshot: &Snapshot, reference: &str, kind: &str) -> bool {
     let data = &snapshot.data;
@@ -37,10 +38,27 @@ pub(super) fn saw_record(snapshot: &Snapshot, reference: &str, kind: &str) -> bo
                             && result["probes"]["trigger"].is_object();
                     }
                     if kind == "development" {
+                        let rec = &result["development_record"];
                         return result["development"] == reference
-                            && result["development_record"].is_object();
+                            && rec.get("reference").and_then(|v| v.as_str()) == Some(reference)
+                            && rec.get("record").is_some_and(|v| v.is_object());
                     }
                     return false;
+                }
+                if event["kind"] == "personal_practice" {
+                    if snapshot.development_version < 9
+                        || snapshot.model.is_none()
+                        || event["actor"] != snapshot.actor
+                        || event["target"] != snapshot.actor
+                    {
+                        return false;
+                    }
+                    let rec = match kind {
+                        "development" => &event["supplied_result"]["question"],
+                        "question_use" => &event["supplied_result"]["application"],
+                        _ => return false,
+                    };
+                    return whole(rec) && rec["record"]["owner"] == snapshot.actor;
                 }
                 if event["kind"] != "tool_result" || event["actor"] != snapshot.actor {
                     return false;
@@ -48,7 +66,9 @@ pub(super) fn saw_record(snapshot: &Snapshot, reference: &str, kind: &str) -> bo
                 let body = &event["supplied_result"];
                 match event["body"]["tool"].as_str() {
                     Some("asset.read" | "persona.read") => whole(body),
-                    Some("development.update") if kind == "development" => whole(body),
+                    Some("development.update" | "development.close") if kind == "development" => {
+                        whole(body)
+                    }
                     Some("persona.initialize" | "persona.patch") if kind == "candidate" => {
                         body["candidate"] == reference
                             && body["model_object"].is_string()
@@ -307,6 +327,143 @@ pub(super) fn contextual(
     Ok(view)
 }
 
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn inclinations_match(expected: &BTreeMap<String, f64>, actual: &Value, rounded: bool) -> bool {
+    let Some(map) = actual.as_object() else {
+        return false;
+    };
+    if map.len() != expected.len() {
+        return false;
+    }
+    let tol = if rounded { 1e-9 } else { 1e-12 };
+    expected.iter().all(|(axis, val)| {
+        let target = if rounded { round3(*val) } else { *val };
+        map.get(axis)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v.is_finite() && (v - target).abs() <= tol)
+    })
+}
+
+fn verify_character_state(data: &Value, source: &str) -> Result<()> {
+    let raw_state = data.get("character_state");
+    let raw_cue = data.get("active_character_cue");
+    let has_state = raw_state.is_some_and(|v| !v.is_null());
+    let has_cue = raw_cue.is_some_and(|v| !v.is_null());
+    if !has_state {
+        if has_cue {
+            return Err(failure(
+                "Supplied active_character_cue has no corresponding character_state",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(state) = raw_state.and_then(Value::as_object) else {
+        return Err(failure("Supplied character_state must be a JSON object"));
+    };
+    let contextual = source == "last_contextual_evaluation";
+    let expected_basis = if contextual { "contextual" } else { "baseline" };
+    if state.get("basis").and_then(Value::as_str) != Some(expected_basis) {
+        return Err(failure(
+            "Supplied character_state basis differs from the active model evaluation",
+        ));
+    }
+    let outputs_map = data[source]["outputs"]
+        .as_object()
+        .ok_or_else(|| failure("Active model evaluation is missing outputs"))?;
+    let mut expected_outputs = BTreeMap::new();
+    for (axis, val) in outputs_map {
+        let Some(num) = val.as_f64().filter(|v| v.is_finite()) else {
+            return Err(failure("Active model evaluation contains nonfinite output"));
+        };
+        expected_outputs.insert(axis.clone(), num);
+    }
+    let Some(state_inclinations) = state.get("inclinations") else {
+        return Err(failure("Supplied character_state is missing inclinations"));
+    };
+    if !inclinations_match(&expected_outputs, state_inclinations, true) {
+        return Err(failure(
+            "Supplied character_state inclinations differ from the active model evaluation",
+        ));
+    }
+    // Verify modeled_affect (VAD) agrees strictly with grounded contextual appraisal features.
+    let mut expected_affect: Vec<(&str, f64, &Value)> = Vec::new();
+    if contextual {
+        if let Some(features) = data[source]["appraisal"]["features"].as_object() {
+            for key in ["valence", "arousal", "dominance"] {
+                if let Some(feat) = features.get(key) {
+                    if let Some(val) = feat.get("value").and_then(Value::as_f64) {
+                        if let Some(interp) = feat.get("interpretation") {
+                            expected_affect.push((key, val, interp));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match state.get("modeled_affect").filter(|v| !v.is_null()) {
+        None => {
+            if !expected_affect.is_empty() {
+                return Err(failure(
+                    "Supplied character_state omitted grounded modeled_affect from contextual appraisal",
+                ));
+            }
+        }
+        Some(actual_affect) => {
+            let Some(affect_map) = actual_affect.as_object() else {
+                return Err(failure(
+                    "Supplied character_state modeled_affect must be a JSON object",
+                ));
+            };
+            if expected_affect.is_empty() || affect_map.len() != expected_affect.len() {
+                return Err(failure(
+                    "Supplied character_state modeled_affect differs from the active appraisal",
+                ));
+            }
+            for (key, raw_val, interp) in expected_affect {
+                let Some(entry) = affect_map.get(key) else {
+                    return Err(failure(
+                        "Supplied character_state modeled_affect is missing an appraised affect axis",
+                    ));
+                };
+                let ok_val = entry
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|v| v.is_finite() && (v - round3(raw_val)).abs() <= 1e-9);
+                if !ok_val || entry.get("interpretation") != Some(interp) {
+                    return Err(failure(
+                        "Supplied character_state modeled_affect differs from the appraised VAD feature",
+                    ));
+                }
+            }
+        }
+    }
+    let state_value = raw_state.expect("checked has_state");
+    if let Some(cue) = raw_cue.filter(|v| !v.is_null()) {
+        let expected_cue = if state_value
+            .get("bands")
+            .and_then(|b| b.get("restrained_or_low"))
+            .is_some()
+        {
+            crate::persona_model::projection::recency_cue_v11(state_value)
+        } else {
+            crate::persona_model::projection::recency_cue(state_value)
+        };
+        if *cue != expected_cue {
+            return Err(failure(
+                "Supplied active_character_cue differs from character_state",
+            ));
+        }
+    } else if state.contains_key("dominant_poles") {
+        return Err(failure(
+            "Supplied v1.0 character_state is missing active_character_cue",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, attempt: &Value) -> Result<()> {
     let audit = &attempt["audit"];
     let prompt = context::prompt(db, snapshot)?;
@@ -315,23 +472,48 @@ pub(super) fn verify_input(db: &Connection, snapshot: &Snapshot, call: &str, att
         return Err(failure("Completed provider call does not match its retained input"));
     }
     if snapshot.development_version >= 13 {
+        let data = &snapshot.data;
         if let Some(model) = &snapshot.model {
-            let data = &snapshot.data;
             let source = if data["last_contextual_evaluation"]["outputs"].is_object() {
                 "last_contextual_evaluation"
-            } else { "baseline_character" };
-            if data["identity"]["inclinations_from"] != source || data[source]["model"] != model.as_str()
-                || !data[source]["outputs"].is_object() {
-                return Err(failure("Current inclination source differs from the supplied model evaluation"));
+            } else {
+                "baseline_character"
+            };
+            if data["identity"]["inclinations_from"] != source
+                || data["baseline_character"]["model"] != model.as_str()
+                || !data["baseline_character"]["outputs"].is_object()
+                || data[source]["model"] != model.as_str()
+                || !data[source]["outputs"].is_object()
+                || data[source]["contract"] != data["baseline_character"]["contract"]
+            {
+                return Err(failure(
+                    "Current inclination source differs from the supplied model evaluation",
+                ));
             }
-            if let (Some(state), Some(cue)) = (
-                data.get("character_state").filter(|v| v.is_object()),
-                data.get("active_character_cue").filter(|v| !v.is_null()),
-            ) {
-                if *cue != crate::persona_model::projection::recency_cue(state) {
-                    return Err(failure("Supplied active_character_cue differs from character_state"));
+            if let Some(digest) = data[source]["reference"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("object:"))
+            {
+                let retained: Evaluation = store::object(db, digest)?;
+                let supplied_appraisal: Appraisal =
+                    serde_json::from_value(data[source]["appraisal"].clone())?;
+                if retained.model != model.as_str()
+                    || data[source]["contract"] != retained.contract.as_str()
+                    || retained.appraisal != supplied_appraisal
+                    || !inclinations_match(&retained.inclinations(), &data[source]["outputs"], false)
+                {
+                    return Err(failure(
+                        "Supplied model evaluation differs from its retained forward trace",
+                    ));
                 }
             }
+            verify_character_state(data, source)?;
+        } else if data.get("character_state").is_some_and(|v| !v.is_null())
+            || data.get("active_character_cue").is_some_and(|v| !v.is_null())
+        {
+            return Err(failure(
+                "Pending character input cannot supply character_state or active_character_cue",
+            ));
         }
     }
     let images: Vec<_> = context::image_inputs(db, snapshot)?.iter().map(crate::provider::ImageInput::audit).collect();
@@ -407,10 +589,25 @@ pub(super) fn original_use(db: &Connection, call: &str, supplied: &Value) -> Res
     let image_fields = ["image_inputs", "provider_image_audit"];
     let no_images_declared = image_fields.iter().all(|&k| body.get(k).is_none()
         && supplied[k].as_array().is_some_and(Vec::is_empty));
+    // Historical character_use editions may predate optional projection mirrors
+    // (`character_state`, `active_character_cue`). If recorded, they must match
+    // verbatim, and an edition cannot carry `active_character_cue` without `character_state`.
+    let omitted_projection = |fields: &serde_json::Map<String, Value>, key: &str| -> bool {
+        match key {
+            "active_character_cue" => fields.get("active_character_cue").is_none(),
+            "character_state" => {
+                fields.get("character_state").is_none()
+                    && fields.get("active_character_cue").is_none()
+            }
+            _ => false,
+        }
+    };
     let expected = supplied.as_object().ok_or_else(|| failure("Missing verified character input"))?;
     if writer.as_deref() != Some(call) || !body.as_object().is_some_and(|fields| {
         fields.keys().all(|k| expected.contains_key(k)) && expected.iter().all(|(k, value)| {
-            fields.get(k) == Some(value) || (no_images_declared && image_fields.contains(&k.as_str()))
+            fields.get(k) == Some(value)
+                || (no_images_declared && image_fields.contains(&k.as_str()))
+                || omitted_projection(fields, k.as_str())
         })
     }) {
         return Err(failure("The original character-use record differs from the completed input or its writer"));

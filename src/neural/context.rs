@@ -28,8 +28,9 @@ pub const CONTRACT: &str = r#"You are a continuing, autonomous, general-purpose 
 ## 1. Initialization (when your model is pending)
 While identity.active_model is null, your sole task is translating your attributed initial_seed into your own explicit sparse numerical character network using persona.initialize. No optimizer or random initialization exists; unspecified coordinates are zero.
 - Use readable named_parameters (bias, direct output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit) alongside package metadata (you may leave package.parameters empty when using named_parameters).
-- Author a genuinely differentiated, non-saturating character network faithful to your seed: include BOTH positive drives AND negative/restrained biases (so your character has real low/restrained poles, not everything maxed), BOTH excitatory (+) AND inhibitory (-) direct weights, at least 1-2 nonlinear hidden units (hidden_units >= 1) for multi-feature interactions (e.g., high ambiguity + high consequence, or repetition + low progress), and explicit couplings from modeled affect (valence, arousal, dominance) into outputs so emotional shifts genuinely alter behavior.
-- Inspect the returned baseline, diagnostic_probes, and diagnostics before activating: if too many axes saturate above 0.9 or situational contrast is flat, refine and re-propose before activating in a separate operation-free decision. Thereafter the seed is withheld and your numerical network carries your character.
+- Author a genuinely differentiated, non-saturating character network faithful to your seed: include BOTH positive drives AND negative/restrained biases (so your character has real low/restrained poles, not everything maxed), BOTH excitatory (+) AND inhibitory (-) direct weights, at least 1-2 nonlinear hidden units (hidden_units >= 1) for multi-feature interactions authentic to your seed, and explicit couplings from modeled affect (valence, arousal, dominance) directly into outputs (direct) and/or nonlinearly through hidden units (hidden_unit) alongside situational inputs when emotional state modulates how you respond to situations.
+- Forward-pass scaling and thresholds (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)): all 18 appraisal inputs are signed bipolar [-1, +1] (low/absent pressures commonly score negative around -0.5..-0.8 rather than 0, and realistic moderate situational pressures and modeled affect valence/arousal/dominance commonly lie around ±0.2..±0.5, not ±0.8). Hidden units compute h = ReLU(Uv + c) (outputting 0 whenever Uv + c <= 0), so choose each unit's inputs, weights, and hidden_bias (c) for interactions meaningful to your seed and calibrate thresholds so units actually fire across realistic moderate combinations (not only extreme corner cases).
+- Inspect the returned baseline, diagnostic_probes (each probe's inputs, outputs, hidden_activations, and hidden_pre_activations), and diagnostics before activating: if too many axes saturate above 0.9, hidden units stay silent across realistic probes, or situational contrast is flat, refine and re-propose before activating in a separate operation-free decision. Thereafter the seed is withheld and your numerical network carries your character.
 
 ## 2. Your Active Numerical Character (character_state & active_character_cue)
 character_state (above new_events) and active_character_cue (at the tail of your input) are the live evaluated outputs of YOUR OWN numerical character network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) on this situation (or baseline when inputs are unknown). Values run from -1 (low/restrained) to +1 (high/strong).
@@ -41,24 +42,25 @@ character_state (above new_events) and active_character_cue (at the tail of your
 Your numerical character is meant to evolve organically over your lifetime through real work and social outcomes while preserving your distinct individuality (never copying another persona's traits).
 - In every active decision, list exact observed experiences considered in considered_experience (or [] if none).
 - Distinguish factual/tool fixes (asset_maintenance) from durable character tendencies (persona_maintenance). When real work or feedback reveals a meaningful pattern in how you explore, verify, clarify, challenge, persist, collaborate, or pace yourself, treat a personal Trial as a safe, low-friction hypothesis test—not a high-stakes irreversible rewrite.
-- Fast personal Trial: set persona_maintenance to {"kind":"trial", ...} citing the originating decision where the habit first acted (check latest_user_communication.decision or decision_continuity.recent_work_decisions—not a later turn after a reply/commitment already went out), outcome (or null), question, reason, prediction, preserve, alternative_explanation, expected_model, optional base (exact development:id@rev to refine an existing question without duplicating), optional extra_decisions (additional replay encounters), optional probe_appraisal, and literal named edits (bias, output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit; set hidden_units to expand when adding nonlinear interactions).
+- Fast personal Trial: set persona_maintenance to {"kind":"trial", ...} citing the originating decision where the habit first acted (check latest_user_communication.decision or decision_continuity.recent_work_decisions—not a later turn after a reply/commitment already went out), outcome (or null), question, reason, prediction, preserve, alternative_explanation, expected_model, optional base (exact development:id@rev to refine an existing question without duplicating), optional extra_decisions (additional replay encounters), optional probe_appraisal (its evidence handles must appear in trial.decision's original encounter—the brief, events observed then, or resource bodies supplied then, never later events), and literal named edits (bias, output<-input, hidden_unit<-input, hidden_bias, output<-hidden_unit; set hidden_units to expand when adding nonlinear interactions).
 - By default (assess:true), proposing a Trial keeps your active character UNCHANGED, creates an INACTIVE candidate, and automatically queues a matched active-vs-candidate behavioral comparison (persona.assess) on the triggering encounter (and any protect/extra cases). On your very next decision you receive the candidate, full development_record, numerical diffs, and completed side-by-side behavioral comparison.
 - Adoption is reversible live validation: once you observe the inactive candidate AND completed assessment and see a genuine improvement worth testing live, activate it in a separate operation-free decision (next_model:{kind:"activate", candidate, expected_model, follow_up, reason}, persona_maintenance:{kind:"change", operations:[], reason}, appraisal:{kind:"baseline", reason}). Later, verify real subsequent outcomes and record a follow_up via development.update, or rollback to any retained ancestor if a change regresses.
 - You may also record a prospective practice in behavior, examine an open question in examining, or choose no_change / defer (pass base when updating an already-open deferred question).
 
 ## 4. Original Need, Autonomous Progress & Deliverables
 - Preserve work.record.original_need and all amendments. Never silently narrow a request for a working deliverable into a preliminary note or disclaimer.
-- Distinguish "cannot yet verify a physical measurement" from "exhausted every useful analytical, simulation, design, CAD/PCB/code, or collaborative avenue." Proceed with explicit revisable assumptions where feasible; keep unverified claims honest and visible.
+- Distinguish "cannot yet verify an external real-world measurement" from "exhausted every useful analytical, computational, design, technical, or collaborative avenue." Proceed with explicit revisable assumptions where feasible; keep unverified claims honest and visible.
 - Organize produced artifacts in clean, recipient-friendly relative folder paths via asset.save, asset.register, and asset.organize. Use asset.list to inspect existing folders.
-- For multi-part deliverables, coordinate cleanly across peers, track deliverables and remaining obligations in work.outcome (updating outcomes as each part completes), run reproducible checks/simulations/renders via command.local, register all source files, renders, tables, manufacturing outputs, and bundles in clean folders, and issue the integrated package via result.deliver (optionally with recipient dispatches) and exercise it with command.local receiving:{delivery,purpose}.
-- Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true and unfinished outcomes remain, entering wait without waking a peer or setting a timer leaves the entire group idle.
+- For multi-part deliverables, coordinate cleanly across peers, freeze a coherent v1 baseline via work.propose_agreement / work.agreement_position rather than spinning indefinitely in pre-freeze piecemeal redesigns, track deliverables and remaining obligations in work.outcome (updating outcomes as each part completes), run reproducible checks, validations, or visualizations via command.local, register all source files, visualizations, structured tables, downstream deliverables, and bundles in clean folders, verify cross-file consistency, and issue the integrated package via result.deliver (optionally with recipient dispatches) and exercise it with command.local receiving:{delivery,purpose}. Keep open assumptions and validation limits explicit on the issued revision rather than blocking delivery forever.
+- Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true and unfinished outcomes remain, entering wait without waking a peer, starting work that reports back, or setting wake_at_unix leaves the entire group idle and is rejected unless you are waiting on a sub-activity return (a human may never answer, so set wake_at_unix for a human wait).
 - There are no application call, token, time, or retry quotas. An operator pending_resume requests fresh reconsideration, never forcing a specific action.
 
 ## 5. Collaboration, Workspace Tools & Selective Context
 - Participation and cooperation are voluntary. Accept/decline with peer.respond (revise via work.commitment). Invite peers with peer.invite; message one peer or broadcast to the whole room once using peer.message with to:"*" (wakes waiting peers, never stopped ones). Negotiate versioned work.propose_agreement (full terms delivered inline in 1 turn!) and work.agreement_position; transfer ownership via work.handoff / work.assume; originate sub-tasks or social chats via work.request; formally depart via work.leave + stop.
-- Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit to create/update project files directly (no python3 -c shell hacks!), workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP.
-- command.local with directory:"workspace" runs programs in host_working_directory (with workspace/.bin automatically on PATH); supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. Register exact returned byte objects (from workspace.write/edit/bundle or command.local outputs) with asset.register.
-- Unique local operation IDs: $op_id stands for the exact reference returned by an earlier internal write op in the SAME decision (never guess external effect outputs in the same turn).
+- Fast workspace tools (shared host_working_directory): use workspace.write and workspace.edit to create/update project files directly (no python3 -c shell hacks!). Unconditional workspace.write (default overwrite=true, no expected_sha256) pre-stores its exact bytes as object:<sha256> at adoption so later ops in the SAME decision (e.g., asset.register, command.local files/stdin, document.print_html) can use $op_id immediately; conditional workspace.write (overwrite=false or expected_sha256 set) and workspace.edit return object:<sha256> on the NEXT decision (no same-turn $op_id). Use workspace.find to search text across files, workspace.list (supports recursive:true) to inspect trees, workspace.open to keep active files visible, and workspace.bundle to freeze a review ZIP.
+- command.local with directory:"workspace" runs programs in host_working_directory; supports files, stdin or stdin_text, required outputs and outputs_optional, and bounded inline return_text:["stdout","stderr"]. For receiving checks (receiving:{delivery,purpose,dispatch?}, where delivery accepts an exact delivery handle or same-turn $op_id of result.deliver), use fresh directory:"scratch" only without files, stdin, or stdin_text (pass inline scripts via arguments). Register exact returned byte objects (from same-turn unconditional workspace.write via $op_id, or prior workspace.write/edit/bundle or command.local receipts) with asset.register.
+- Autonomous tool installation: you may autonomously install any CLI, package, compiler, runtime, Node CLI, or Python virtualenv you need inside the shared workspace via command.local (directory:"workspace") without waiting for external instructions—place executables or wrapper scripts in `.bin/`, `.local/bin/`, or `.local/usr/bin/`, Python virtualenvs in `.venv/`, Node CLIs in `node_modules/.bin/`, and shared libraries in `.lib/`, `.local/lib/`, or `.local/usr/lib/`. The runtime automatically prepends existing `.bin/`, `.venv/bin/`, `.local/bin/`, `.local/usr/bin/`, and `node_modules/.bin/` onto `PATH`, sets `VIRTUAL_ENV` when `.venv/` exists, and prepends existing `.lib/`, `.local/lib/`, and `.local/usr/lib/` onto `LD_LIBRARY_PATH` for every persona in this workspace, listing discovered tools in `workspace_installed_tools`.
+- Unique local operation IDs: $op_id stands for the exact reference returned by an earlier alias-returning internal write op (asset.save, asset.register, asset.organize, work.outcome, result.deliver, human.request, development.update, etc.) OR an earlier unconditional workspace.write (overwrite=true, no expected_sha256 -> object:<sha256>) in the SAME decision; never use $op_id for workspace.edit, conditional workspace.write, or other external effects whose outputs arrive on the next decision.
 - Context is selective: next_context must explicitly list complete references (exact handle, {reference,start,end} UTF-8 byte range, or {reference,considered} recall pair), tools, and working_note (empty clears). Un-ranged asset.read caps large text files at 32 KiB (pass start/end or use asset.find for later ranges). If context_recovery or output_recovery appears, trim selections or emit a smaller increment.
 "#;
 
@@ -88,18 +90,29 @@ pub struct Snapshot {
     pub image_blobs: Vec<(String, String)>,
 }
 
-/// Keep stable prefix blocks FIRST for high prompt-cache reuse, place full
-/// `character_state` right above `new_events`, and place the compact
-/// `active_character_cue` right after `new_events` at the generation tail.
+/// Keep stable prefix blocks FIRST (ordered session-static → semi-static →
+/// persona-epoch → volatile) for high prompt-cache reuse, place live workspace
+/// tool scans and per-turn state in LAST, place full `character_state` right
+/// above `new_events`, and place the compact `active_character_cue` right after
+/// `new_events` at the generation tail.
 fn data_order(data: &Value) -> Vec<String> {
     const FIRST: &[&str] = &[
-        "work", "identity", "baseline_character", "initial_seed", "context_recovery",
-        "host_working_directory", "peers", "available_tools", "selected_resources",
+        "host_working_directory",
+        "receiving_toolchain",
+        "request_origin",
+        "work",
+        "initial_seed",
+        "context_recovery",
+        "available_tools",
+        "baseline_character",
+        "identity",
+        "peers",
+        "selected_resources",
     ];
     const LAST: &[&str] = &[
         "agreements", "outcomes", "outcomes_summary", "deliveries", "deliveries_summary",
         "control_versions", "current_controls", "background_jobs",
-        "participants", "participation", "decision_continuity",
+        "participants", "participation", "workspace_installed_tools", "decision_continuity",
         "character_state", "last_contextual_evaluation",
         "new_events", "active_character_cue", "invocation",
         "now_unix", "context_accounting",
@@ -110,6 +123,135 @@ fn data_order(data: &Value) -> Vec<String> {
             .filter(|name| !FIRST.contains(name) && !LAST.contains(name)))
         .chain(LAST.iter().copied().filter(|name| fields.contains_key(*name)))
         .map(str::to_owned).collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceToolchain {
+    pub tools: Vec<String>,
+    pub directories: Vec<String>,
+    pub total_tools: usize,
+}
+
+impl WorkspaceToolchain {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.directories.is_empty()
+    }
+}
+
+pub fn scan_workspace_toolchain(working_dir: &std::path::Path) -> Option<WorkspaceToolchain> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    const MAX_TOOLS: usize = 64;
+    const BIN_DIRS: &[(&str, bool)] = &[
+        (".bin", false),
+        (".venv/bin", true),
+        (".local/bin", false),
+        (".local/usr/bin", false),
+        ("node_modules/.bin", false),
+    ];
+    const TRACKED_DIRS: &[&str] = &[
+        ".bin",
+        ".venv",
+        ".venv/bin",
+        ".local/bin",
+        ".local/usr/bin",
+        "node_modules/.bin",
+        ".lib",
+        ".local/lib",
+        ".local/usr/lib",
+    ];
+
+    let Ok(workspace_root) = working_dir.canonicalize() else {
+        return None;
+    };
+    let local_dir = |rel: &str| -> Option<std::path::PathBuf> {
+        let candidate = workspace_root.join(rel);
+        if !candidate.is_dir() {
+            return None;
+        }
+        let canonical = candidate.canonicalize().ok()?;
+        (canonical.is_dir() && canonical.starts_with(&workspace_root)).then_some(canonical)
+    };
+
+    let directories: Vec<String> = TRACKED_DIRS
+        .iter()
+        .copied()
+        .filter(|rel| local_dir(rel).is_some())
+        .map(str::to_owned)
+        .collect();
+
+    let mut tools = Vec::new();
+    let mut seen_tools = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut total_tools = 0usize;
+
+    for &(rel, skip_activate) in BIN_DIRS {
+        let Some(dir) = local_dir(rel) else {
+            continue;
+        };
+        if !seen_dirs.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || (skip_activate && name.to_ascii_lowercase().starts_with("activate"))
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            #[cfg(unix)]
+            let exec = meta.is_file() && (meta.permissions().mode() & 0o111 != 0);
+            #[cfg(not(unix))]
+            let exec = meta.is_file();
+            if exec {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            if seen_tools.insert(name.clone()) {
+                total_tools += 1;
+                if tools.len() < MAX_TOOLS {
+                    tools.push(name);
+                }
+            }
+        }
+    }
+
+    let toolchain = WorkspaceToolchain {
+        tools,
+        directories,
+        total_tools,
+    };
+    if toolchain.is_empty() {
+        return None;
+    }
+    Some(toolchain)
+}
+
+pub fn workspace_installed_tools(working_dir: &std::path::Path) -> Option<Value> {
+    let toolchain = scan_workspace_toolchain(working_dir)?;
+    let truncated = toolchain.total_tools > toolchain.tools.len();
+    let mut summary = json!({
+        "tools": toolchain.tools,
+        "directories": toolchain.directories,
+        "note": "Workspace-installed executables automatically on PATH (priority: .bin, .venv/bin, .local/bin, .local/usr/bin, node_modules/.bin), VIRTUAL_ENV when .venv exists, and .lib / .local/lib / .local/usr/lib on LD_LIBRARY_PATH for command.local directory:\"workspace\" across all peers."
+    });
+    if truncated {
+        summary["total_tools"] = json!(toolchain.total_tools);
+        summary["truncated"] = json!(true);
+    }
+    Some(summary)
 }
 
 fn render_data(snapshot: &Snapshot) -> Result<String> {
@@ -1133,9 +1275,12 @@ pub(super) fn prepare_when(
                     "asset.register",
                     "asset.list",
                     "work.outcome",
+                    "work.propose_agreement",
+                    "work.agreement_position",
                     "command.local",
                     "workspace.write",
                     "workspace.edit",
+                    "result.review",
                     "result.deliver",
                 ]
                 .into_iter()
@@ -1330,7 +1475,22 @@ pub(super) fn prepare_when(
         }
         let mut pinned_deliveries = BTreeSet::<String>::new();
         for req in store::list(db, "human_request")? {
-            if req.body["work"] == work_id && matches!(req.body["status"].as_str(), Some("open" | "taken")) {
+            if req.body["work"] != work_id {
+                continue;
+            }
+            let active = req.body["state"]
+                .as_str()
+                .is_some_and(|st| matches!(st, "open" | "in_progress"))
+                || (req.body["state"].is_null()
+                    && req.body["status"]
+                        .as_str()
+                        .is_some_and(|st| matches!(st, "open" | "in_progress" | "taken")));
+            if active {
+                if let Some(items) = req.body["deliveries"].as_array() {
+                    for d in items.iter().filter_map(Value::as_str) {
+                        pinned_deliveries.insert(d.to_owned());
+                    }
+                }
                 if let Some(d) = req.body["delivery"].as_str() {
                     pinned_deliveries.insert(d.to_owned());
                 }
@@ -1386,20 +1546,37 @@ pub(super) fn prepare_when(
             let mut ready_peers = Vec::new();
             let mut waiting_peers = Vec::new();
             let mut stopped_peers = Vec::new();
+            let mut paused_peers = Vec::new();
             let mut invited_pending_peers = Vec::new();
+            // Peers waiting on their own timer will reconsider without being woken.
+            let mut timed_waiting_peers = Vec::new();
             for p_view in &participants {
                 if p_view["declined"] == true || !p_view["departure"].is_null() || !p_view["closed_by_activity"].is_null() {
                     continue;
                 }
                 let peer_id = p_view["persona"].as_str().unwrap_or("");
+                let peer_paused = !peer_id.is_empty()
+                    && peer_id != actor
+                    && (p_view["execution"]["persona_control"]["state"]
+                        .as_str()
+                        .is_some_and(|s| s != "running")
+                        || store::stopped(db, work_id, peer_id)?.is_some());
                 if p_view["accepted"] != true {
                     if peer_id != actor {
-                        invited_pending_peers.push(peer_id.to_owned());
+                        if peer_paused {
+                            paused_peers.push(peer_id.to_owned());
+                        } else {
+                            invited_pending_peers.push(peer_id.to_owned());
+                        }
                     }
                     continue;
                 }
                 accepted_count += 1;
                 if peer_id == actor {
+                    continue;
+                }
+                if peer_paused {
+                    paused_peers.push(peer_id.to_owned());
                     continue;
                 }
                 let exec = &p_view["execution"];
@@ -1410,7 +1587,12 @@ pub(super) fn prepare_when(
                 match p_view["continuation"]["kind"].as_str() {
                     Some("ready") => ready_peers.push(peer_id.to_owned()),
                     Some("wait") if has_active_work => ready_peers.push(peer_id.to_owned()),
-                    Some("wait") => waiting_peers.push(peer_id.to_owned()),
+                    Some("wait") => {
+                        if p_view["continuation"]["wake_at_unix"].is_i64() {
+                            timed_waiting_peers.push(peer_id.to_owned());
+                        }
+                        waiting_peers.push(peer_id.to_owned());
+                    }
                     Some("stop") => stopped_peers.push(peer_id.to_owned()),
                     _ => {}
                 }
@@ -1435,8 +1617,10 @@ pub(super) fn prepare_when(
                 "ready_or_active_peers": ready_peers,
                 "waiting_peers": waiting_peers,
                 "stopped_peers": stopped_peers,
+                "paused_peers": paused_peers,
                 "invited_pending_peers": invited_pending_peers,
-                "all_other_participants_inactive": ready_peers.is_empty() && invited_pending_peers.is_empty() && accepted_count > 1,
+                "timed_waiting_peers": timed_waiting_peers,
+                "all_other_participants_inactive": ready_peers.is_empty() && invited_pending_peers.is_empty() && timed_waiting_peers.is_empty(),
                 "unfinished_outcomes_count": unfinished_outcomes_count,
                 "unowned_outcomes_count": unowned_outcomes,
                 "follow_through_gap_outcomes": follow_through_gap_outcomes,
@@ -1457,6 +1641,13 @@ pub(super) fn prepare_when(
             "current_controls":if bootstrap{vec![]}else{super::controls::relevant(db,work_id,actor)?},
             "peers":if bootstrap{vec![]}else{peers},"participants":if bootstrap{vec![]}else{participants},"outcomes":if bootstrap{vec![]}else{outcomes},"deliveries":if bootstrap{vec![]}else{deliveries},"new_events":supplied_events,
             "selected_resources":selected,"previously_selected_tools_unavailable":unavailable_tools,"available_tools":tool_schemas,"host_working_directory":if bootstrap{Value::Null}else{config.body["working_directory"].clone()}});
+        if !bootstrap {
+            if let Some(dir) = config.body["working_directory"].as_str() {
+                if let Some(installed) = workspace_installed_tools(std::path::Path::new(dir)) {
+                    data["workspace_installed_tools"] = installed;
+                }
+            }
+        }
         if let Some(state) = character_state {
             data["character_state"] = state;
         }
@@ -1591,22 +1782,16 @@ pub(super) fn prepare_when(
             if participation.accepted { data["development"]["lookup"] = json!("development.search"); }
             if data["context_recovery"].is_null() {
                 let episodes=super::experience::action::arrivals(db,actor,work_id,data["new_events"].as_array().expect("event array"));
-                let development_arrival = participation.pending_resume.is_some()
-                    || data["new_events"].as_array().into_iter().flatten().any(|e| {
-                        let k = e["kind"].as_str().unwrap_or("");
-                        matches!(k, "user_message" | "package_review" | "asset_feedback" | "user_acceptance" | "personal_trial_proposed")
-                            || (k == "tool_result" && e["body"]["tool"] == "persona.assess")
-                    });
                 if !episodes.is_empty() || data["decision_continuity"]["before_action"].is_object() {
                     if !episodes.is_empty(){data["development"]["action_results"]=json!(episodes);}
                     if participation.accepted && !participation.declined {
                         if let Some(scope)=super::development::practice::scope(&data){data["development"]["behavior_after_result"]=scope;}
                     }
                 }
-                if let Some(m)=&active {
-                    if development_arrival || open_count > 0 || data["decision_continuity"]["before_action"].is_object() {
-                        data["identity"]["weights"] = crate::persona_model::projection::readable_weights(m, &contract).map_err(failure)?;
-                    }
+                if let Some(m) = &active {
+                    // Epoch-static (~1-2 KiB): include unconditionally on normal turns
+                    // so `identity` stays byte-identical for prompt-cache prefix reuse.
+                    data["identity"]["weights"] = crate::persona_model::projection::readable_weights(m, &contract).map_err(failure)?;
                 }
             }
         }

@@ -206,7 +206,7 @@ pub(super) fn show(
         ui.set_min_width(ui.available_width());
         eyebrow(ui, "Participation  /  Posted terms");
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(person(members, &p.actor)).size(20.).strong())
+            ui.label(RichText::new(person(members, &p.actor)).size(20.0_f32).strong())
                 .on_hover_text(&p.actor);
             link(
                 ui,

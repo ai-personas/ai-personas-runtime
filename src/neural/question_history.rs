@@ -97,6 +97,7 @@ fn supplies(
         let receipt = &event["supplied_result"]["development_record"];
         if event["actor"] == snapshot.actor
             && event["target"] == snapshot.actor
+            && event["supplied_result"]["development"] == r
             && receipt["reference"] == r
             && receipt["record"].is_object()
         {

@@ -789,7 +789,6 @@ fn query(
     Ok(output)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read(
     state: &State,
     message_id: &str,

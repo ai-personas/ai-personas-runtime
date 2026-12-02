@@ -56,39 +56,67 @@ fn candidate(db: &Connection, who: Option<&str>, handle: &str) -> Result<Proposa
         .map(|id| character_paths::package(db, id, owner))
         .transpose()?;
     let mut authored = if author.response["persona_maintenance"]["kind"] == "trial" {
-        let parent = prior.as_ref().ok_or_else(|| failure("A personal trial needs an active predecessor"))?;
+        let parent = prior
+            .as_ref()
+            .ok_or_else(|| failure("A personal trial needs an active predecessor"))?;
         super::issued::personal_trial(db, &author, parent, &record)?
-    } else { false };
-    for op in author.response["operations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let (package, question) = match (op["tool"].as_str(), prior.as_ref()) {
-            (Some("persona.initialize"), None) => {
-                let input: InitializeModel = serde_json::from_value(op["input"].clone())?;
-                (input.resolve_package(&contract).map_err(failure)?, None)
-            }
-            (Some("persona.patch"), Some(parent)) => {
-                let mut input: PatchModel = serde_json::from_value(op["input"].clone())?;
-                if input.development.as_deref().is_some_and(|s| s.starts_with('$')) {
-                    let choice = crate::neural::accepted_choice::Choice::recorded(db, owner, &call)?;
-                    let (resolved_op, _, _) = choice.operation(db, "persona.patch", "candidate", &json!(handle))?;
-                    if resolved_op.id == op["id"].as_str().unwrap_or_default() {
-                        input = serde_json::from_value(resolved_op.input)?;
-                    }
+    } else {
+        false
+    };
+    if !authored {
+        for op in author.response["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let (package, question) = match (op["tool"].as_str(), prior.as_ref()) {
+                (Some("persona.initialize"), None) => {
+                    let input: InitializeModel = serde_json::from_value(op["input"].clone())?;
+                    (input.resolve_package(&contract).map_err(failure)?, None)
                 }
-                (
-                    parent.patch(&contract, &input.patch).map_err(failure)?,
-                    input.development,
-                )
+                (Some("persona.patch"), Some(parent)) => {
+                    let mut raw_op: crate::neural::protocol::Operation =
+                        serde_json::from_value(op.clone())?;
+                    let input: PatchModel = if crate::neural::operations::resolve_operation(
+                        &mut raw_op,
+                        &std::collections::BTreeMap::new(),
+                    )
+                    .is_ok()
+                    {
+                        serde_json::from_value(raw_op.input)?
+                    } else {
+                        let choice =
+                            crate::neural::accepted_choice::Choice::recorded(db, owner, &call)?;
+                        let (resolved_op, _, _) =
+                            choice.operation(db, "persona.patch", "candidate", &json!(handle))?;
+                        if resolved_op.id == raw_op.id {
+                            serde_json::from_value(resolved_op.input)?
+                        } else {
+                            continue;
+                        }
+                    };
+                    (
+                        parent.patch(&contract, &input.patch).map_err(failure)?,
+                        input.development,
+                    )
+                }
+                _ => continue,
+            };
+            if package.digest().map_err(failure)? == digest
+                && body["development"] == json!(question)
+                && super::issued::receipt(
+                    db,
+                    &author,
+                    &record,
+                    Some((
+                        op["tool"].as_str().unwrap_or_default(),
+                        op["id"].as_str().unwrap_or_default(),
+                    )),
+                )?
+            {
+                authored = true;
+                break;
             }
-            _ => continue,
-        };
-        if package.digest().map_err(failure)? == digest && body["development"] == json!(question)
-            && super::issued::receipt(db, &author, &record, Some((op["tool"].as_str().unwrap_or_default(),op["id"].as_str().unwrap_or_default())))? {
-            authored = true;
-            break;
         }
     }
     if !authored {

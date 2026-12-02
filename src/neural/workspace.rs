@@ -159,21 +159,25 @@ struct ListEntry {
     bytes: Option<u64>,
 }
 
+struct ListCtx {
+    max_depth: usize,
+    include_hidden: bool,
+    entries: Vec<ListEntry>,
+    truncated: bool,
+}
+
 fn walk_list(
     dir_fd: &File,
     prefix: &str,
     prefix_utf8: bool,
     depth: usize,
-    max_depth: usize,
-    include_hidden: bool,
-    out: &mut Vec<ListEntry>,
-    truncated: &mut bool,
+    ctx: &mut ListCtx,
 ) -> Result<()> {
     let mut items: Vec<(OsString, std::fs::FileType, Option<u64>)> = Vec::new();
     for entry in directory_entries(dir_fd)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !include_hidden && is_hidden_name(&name) {
+        if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
         }
         let kind = entry.file_type()?;
@@ -190,8 +194,8 @@ fn walk_list(
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, kind, bytes) in items {
-        if out.len() >= MAX_LIST_ENTRIES {
-            *truncated = true;
+        if ctx.entries.len() >= MAX_LIST_ENTRIES {
+            ctx.truncated = true;
             return Ok(());
         }
         let kind_label = if kind.is_dir() {
@@ -209,25 +213,16 @@ fn walk_list(
         } else {
             format!("{prefix}/{}", name.to_string_lossy())
         };
-        out.push(ListEntry {
+        ctx.entries.push(ListEntry {
             name: display.clone(),
             kind: kind_label,
             utf8_name,
             bytes,
         });
-        if kind.is_dir() && depth < max_depth {
+        if kind.is_dir() && depth < ctx.max_depth {
             if let Some(child) = open_child_dir(dir_fd, &name)? {
-                walk_list(
-                    &child,
-                    &display,
-                    utf8_name,
-                    depth + 1,
-                    max_depth,
-                    include_hidden,
-                    out,
-                    truncated,
-                )?;
-                if *truncated {
+                walk_list(&child, &display, utf8_name, depth + 1, ctx)?;
+                if ctx.truncated {
                     return Ok(());
                 }
             }
@@ -254,20 +249,16 @@ pub fn list(
     } else {
         1
     };
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    walk_list(
-        &opened,
-        "",
-        true,
-        1,
-        effective_max,
+    let mut ctx = ListCtx {
+        max_depth: effective_max,
         include_hidden,
-        &mut entries,
-        &mut truncated,
-    )?;
-    let count = entries.len();
-    let page: Vec<_> = entries
+        entries: Vec::new(),
+        truncated: false,
+    };
+    walk_list(&opened, "", true, 1, &mut ctx)?;
+    let count = ctx.entries.len();
+    let page: Vec<_> = ctx
+        .entries
         .into_iter()
         .skip(offset)
         .take(page_size)
@@ -295,10 +286,28 @@ pub fn list(
     if let Some(depth) = max_depth {
         result["max_depth"] = json!(depth);
     }
-    if truncated {
+    if ctx.truncated {
         result["truncated"] = json!(true);
     }
     Ok(result)
+}
+
+fn is_workspace_bin_script(path: &str, bytes: &[u8]) -> bool {
+    (path.starts_with(".bin/")
+        || path.starts_with(".local/bin/")
+        || path.starts_with(".local/usr/bin/"))
+        && bytes.starts_with(b"#!")
+}
+
+fn file_write_mode(path: &str, bytes: &[u8], existing_mode: Option<u32>) -> u32 {
+    if is_workspace_bin_script(path, bytes) {
+        match existing_mode {
+            Some(mode) if mode & 0o111 != 0 => mode,
+            _ => 0o755,
+        }
+    } else {
+        existing_mode.unwrap_or(0o644)
+    }
 }
 
 /// Write UTF-8 text atomically strictly inside `root` (creating missing parent
@@ -370,8 +379,9 @@ pub fn write_file(
     let bytes = text.as_bytes();
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let mode = file_write_mode(path, bytes, existing_mode);
     temp.as_file()
-        .set_permissions(Permissions::from_mode(existing_mode.unwrap_or(0o644)))?;
+        .set_permissions(Permissions::from_mode(mode))?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     if existed {
@@ -420,7 +430,7 @@ pub fn edit_file(
             "The selected workspace entry is not a regular file",
         ));
     }
-    let mode = meta.permissions().mode() & 0o777;
+    let existing_mode = meta.permissions().mode() & 0o777;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
     let content =
@@ -440,6 +450,7 @@ pub fn edit_file(
         (content.replacen(old_text, new_text, 1), 1)
     };
     let bytes = updated.as_bytes();
+    let mode = file_write_mode(path, bytes, Some(existing_mode));
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     temp.as_file()
@@ -499,16 +510,17 @@ fn line_excerpt(line: &str, match_start: usize, max_bytes: usize) -> String {
     excerpt
 }
 
-fn search_open_file(
-    file: File,
-    rel_path: &str,
-    query: &str,
-    compiled: Option<&regex::Regex>,
+struct FindCtx<'a> {
+    query: &'a str,
+    compiled: Option<&'a regex::Regex>,
+    include_hidden: bool,
     limit: usize,
-    matches: &mut Vec<Value>,
-    truncated: &mut bool,
-    files_searched: &mut usize,
-) -> Result<()> {
+    matches: Vec<Value>,
+    truncated: bool,
+    files_searched: usize,
+}
+
+fn search_open_file(file: File, rel_path: &str, ctx: &mut FindCtx<'_>) -> Result<()> {
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
         return Ok(());
@@ -521,18 +533,18 @@ fn search_open_file(
     let Ok(text) = std::str::from_utf8(&buf) else {
         return Ok(());
     };
-    *files_searched += 1;
+    ctx.files_searched += 1;
     for (idx, line) in text.lines().enumerate() {
-        let found = match compiled {
+        let found = match ctx.compiled {
             Some(re) => re.find(line).map(|m| m.start()),
-            None => line.find(query),
+            None => line.find(ctx.query),
         };
         if let Some(match_start) = found {
-            if matches.len() >= limit {
-                *truncated = true;
+            if ctx.matches.len() >= ctx.limit {
+                ctx.truncated = true;
                 return Ok(());
             }
-            matches.push(json!({
+            ctx.matches.push(json!({
                 "path": rel_path,
                 "line": idx + 1,
                 "excerpt": line_excerpt(line, match_start, MAX_FIND_EXCERPT_BYTES),
@@ -542,24 +554,12 @@ fn search_open_file(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_find(
-    dir_fd: &File,
-    prefix: &str,
-    depth: usize,
-    query: &str,
-    compiled: Option<&regex::Regex>,
-    include_hidden: bool,
-    limit: usize,
-    matches: &mut Vec<Value>,
-    truncated: &mut bool,
-    files_searched: &mut usize,
-) -> Result<()> {
+fn walk_find(dir_fd: &File, prefix: &str, depth: usize, ctx: &mut FindCtx<'_>) -> Result<()> {
     let mut items: Vec<(OsString, std::fs::FileType)> = Vec::new();
     for entry in directory_entries(dir_fd)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !include_hidden && is_hidden_name(&name) {
+        if !ctx.include_hidden && is_hidden_name(&name) {
             continue;
         }
         let kind = entry.file_type()?;
@@ -570,7 +570,7 @@ fn walk_find(
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, kind) in items {
-        if *truncated {
+        if ctx.truncated {
             return Ok(());
         }
         let rel = if prefix.is_empty() {
@@ -581,32 +581,12 @@ fn walk_find(
         if kind.is_dir() {
             if depth < MAX_WALK_DEPTH {
                 if let Some(child) = open_child_dir(dir_fd, &name)? {
-                    walk_find(
-                        &child,
-                        &rel,
-                        depth + 1,
-                        query,
-                        compiled,
-                        include_hidden,
-                        limit,
-                        matches,
-                        truncated,
-                        files_searched,
-                    )?;
+                    walk_find(&child, &rel, depth + 1, ctx)?;
                 }
             }
         } else if kind.is_file() {
             if let Some(file) = open_child_file(dir_fd, &name)? {
-                search_open_file(
-                    file,
-                    &rel,
-                    query,
-                    compiled,
-                    limit,
-                    matches,
-                    truncated,
-                    files_searched,
-                )?;
+                search_open_file(file, &rel, ctx)?;
             }
         }
     }
@@ -667,33 +647,19 @@ pub fn find_text(
         open_relative(&root_fd, Path::new(&prefix_clean))?
     };
     let start_meta = start_fd.metadata()?;
-    let mut matches = Vec::new();
-    let mut truncated = false;
-    let mut files_searched = 0usize;
+    let mut ctx = FindCtx {
+        query,
+        compiled: compiled.as_ref(),
+        include_hidden,
+        limit,
+        matches: Vec::new(),
+        truncated: false,
+        files_searched: 0,
+    };
     if start_meta.is_file() {
-        search_open_file(
-            start_fd,
-            &prefix_clean,
-            query,
-            compiled.as_ref(),
-            limit,
-            &mut matches,
-            &mut truncated,
-            &mut files_searched,
-        )?;
+        search_open_file(start_fd, &prefix_clean, &mut ctx)?;
     } else if start_meta.is_dir() {
-        walk_find(
-            &start_fd,
-            &prefix_clean,
-            0,
-            query,
-            compiled.as_ref(),
-            include_hidden,
-            limit,
-            &mut matches,
-            &mut truncated,
-            &mut files_searched,
-        )?;
+        walk_find(&start_fd, &prefix_clean, 0, &mut ctx)?;
     } else {
         return Err(failure(
             "path_prefix must name a directory or regular file inside the workspace",
@@ -705,10 +671,10 @@ pub fn find_text(
         "path_prefix": if prefix_clean.is_empty() { Value::Null } else { json!(prefix_clean) },
         "include_hidden": include_hidden,
         "max_matches": limit,
-        "matches": matches,
-        "match_count": matches.len(),
-        "truncated": truncated,
-        "files_searched": files_searched,
+        "matches": ctx.matches,
+        "match_count": ctx.matches.len(),
+        "truncated": ctx.truncated,
+        "files_searched": ctx.files_searched,
     }))
 }
 

@@ -62,11 +62,11 @@ pub(super) fn current(ui: &mut Ui, members: &[Value], steps: &[Value]) -> Option
         return None;
     }
     let mut action = None;
-    ui.add_space(10.);
+    ui.add_space(10.0_f32);
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         eyebrow(ui, "Field desk  /  This activity");
-        ui.label(RichText::new("Current outside steps").size(19.).strong());
+        ui.label(RichText::new("Current outside steps").size(19.0_f32).strong());
         for step in steps {
             ui.separator();
             let Some((id, _)) = address(step) else {

@@ -69,7 +69,7 @@ fn page_size() -> usize {
     20
 }
 
-const MAX_INLINE_TERMS_BYTES: usize = 4000;
+const MAX_INLINE_TERMS_BYTES: usize = 8000;
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
@@ -105,9 +105,17 @@ impl Author<'_> {
             Self::Participant(s) => Some(&s.invocation),
         }
     }
-    fn check_read(&self, record: &store::Record) -> Result<()> {
+    fn check_read(&self, db: &Connection, record: &store::Record) -> Result<()> {
         if let Self::Participant(s) = self {
             let reference = record.reference.handle();
+            // A participant who authored this exact edition in an earlier operation
+            // of the same decision (e.g., propose + endorse via $op_id) already has
+            // the complete terms in this decision.
+            if store::written_by(db, record, &s.invocation)?
+                && record.body["author"] == json!(self.contact())
+            {
+                return Ok(());
+            }
             let supplied_resource = context::supplied_resources(&s.data).iter().any(|supply| {
                 supply.value["reference"] == reference && supply.value["record"] == record.body
             });
@@ -168,7 +176,12 @@ pub(super) fn propose(
     let (thread, expected) = match &proposal.base {
         Some(base) => {
             let prior = edition(db, work, base)?;
-            author.check_read(&prior)?;
+            author.check_read(db, &prior)?;
+            if store::required(db, "agreement", &prior.reference.id)?.reference != prior.reference {
+                return Err(failure(
+                    "This agreement already has a newer edition. Read the latest edition before revising it",
+                ));
+            }
             (prior.reference.id, prior.reference.revision)
         }
         None => (id("agreement")?, 0),
@@ -179,6 +192,9 @@ pub(super) fn propose(
     let reference =
         store::write(db, "agreement", &thread, expected, &body, author.call())?.handle();
     let mut notice = json!({"work":work,"reference":reference,"title":proposal.title,"scope":proposal.scope,"author":contact});
+    if let Some(base) = &proposal.base {
+        notice["previous"] = json!(base);
+    }
     if proposal.terms.len() <= MAX_INLINE_TERMS_BYTES {
         notice["terms"] = json!(proposal.terms);
         notice["full_terms_supplied"] = json!(true);
@@ -186,7 +202,7 @@ pub(super) fn propose(
         notice["terms"] = json!(truncate_utf8(&proposal.terms, MAX_INLINE_TERMS_BYTES));
         notice["full_terms_supplied"] = json!(false);
     }
-    store::event(
+    let seq = store::event(
         db,
         work,
         &author.sender(),
@@ -195,7 +211,23 @@ pub(super) fn propose(
         &notice,
         author.call(),
     )?;
-    Ok(notice)
+    let mut receipt = notice;
+    if let Author::Participant(s) = author {
+        if let Some(cue) = super::peer_timing::before_send(
+            db,
+            work,
+            &s.actor,
+            "*",
+            s.observation_through,
+            s.cursor,
+            seq,
+        )?
+        .and_then(|w| w.cue())
+        {
+            receipt["from_peers_after_your_input"] = cue;
+        }
+    }
+    Ok(receipt)
 }
 
 fn position_id(edition: &str, author: &Contact) -> Result<String> {
@@ -212,7 +244,7 @@ pub(super) fn respond(
 ) -> Result<Value> {
     let brief = store::open_activity(db, work)?.reference.handle();
     let subject = edition(db, work, &response.agreement)?;
-    author.check_read(&subject)?;
+    author.check_read(db, &subject)?;
     if response.reason.trim().is_empty() {
         return Err(failure("Give your reason for this position"));
     }
@@ -220,7 +252,7 @@ pub(super) fn respond(
     let key = position_id(&response.agreement, &contact)?;
     let prior = store::head(db, "agreement_position", &key)?;
     if prior.as_ref().map(|r| r.reference.handle()) != response.previous {
-        return Err(failure("Your recorded position changed. Read your latest response on this edition before changing it"));
+        return Err(failure("Your recorded position changed. Read your latest response on this edition with work.agreements and pass its reference in previous before changing it"));
     }
     if response.position == Position::Withdraw {
         if prior
@@ -248,8 +280,15 @@ pub(super) fn respond(
         author.call(),
     )?
     .handle();
-    let notice = json!({"work":work,"reference":reference,"agreement":response.agreement,"title":subject.body["title"],"position":response.position,"author":contact});
-    store::event(
+    let mut notice = json!({"work":work,"reference":reference,"agreement":response.agreement,"title":subject.body["title"],"position":response.position,"author":contact});
+    if response.reason.len() <= MAX_INLINE_TERMS_BYTES {
+        notice["reason"] = json!(response.reason);
+        notice["full_reason_supplied"] = json!(true);
+    } else {
+        notice["reason"] = json!(truncate_utf8(&response.reason, MAX_INLINE_TERMS_BYTES));
+        notice["full_reason_supplied"] = json!(false);
+    }
+    let seq = store::event(
         db,
         work,
         &author.sender(),
@@ -258,7 +297,23 @@ pub(super) fn respond(
         &notice,
         author.call(),
     )?;
-    Ok(notice)
+    let mut receipt = notice;
+    if let Author::Participant(s) = author {
+        if let Some(cue) = super::peer_timing::before_send(
+            db,
+            work,
+            &s.actor,
+            "*",
+            s.observation_through,
+            s.cursor,
+            seq,
+        )?
+        .and_then(|w| w.cue())
+        {
+            receipt["from_peers_after_your_input"] = cue;
+        }
+    }
+    Ok(receipt)
 }
 
 pub(super) fn available(db: &Connection, work: &str) -> Result<bool> {
@@ -355,7 +410,8 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
                 "Agreement author differs from the source of its recorded version",
             ));
         }
-        let mut item = json!({"reference":format!("{kind}:{id}@{revision}"),"revision":revision,"latest":revision == row.get::<_,i64>(4)?,
+        let item_ref = format!("{kind}:{id}@{revision}");
+        let mut item = json!({"reference":item_ref,"revision":revision,"latest":revision == row.get::<_,i64>(4)?,
             "author":author,"brief":body["brief"],"at_unix":row.get::<_,i64>(3)?,"decision":call});
         if query.edition.is_some() {
             item["position"] = body["position"].clone();
@@ -363,6 +419,8 @@ pub fn inspect(db: &Connection, work: &str, reader: &Contact, query: &Lookup) ->
             item["previous"] = body["previous"].clone();
         } else {
             item["title"] = body["title"].clone();
+            item["scope"] = body["scope"].clone();
+            item["positions"] = position_counts(db, &item_ref)?;
         }
         items.push(item);
     }

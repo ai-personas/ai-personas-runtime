@@ -25,11 +25,29 @@ pub(super) fn show(
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         eyebrow(ui, "Responsibility board  /  Human desk");
-        ui.label(RichText::new("People on this task").size(19.).strong());
+        ui.label(RichText::new("People on this task").size(19.0_f32).strong());
         if owner.is_none() && !ended { ui.weak("No human owner. Personas can work independently."); }
-        for r in owner.into_iter().chain(roles.iter().filter(active).filter(|r| r["role"] != "owner")) {
+        let mut active_count = 0usize;
+        for (index, r) in owner
+            .into_iter()
+            .chain(roles.iter().filter(active).filter(|r| r["role"] != "owner"))
+            .enumerate()
+        {
+            active_count += 1;
+            if index > 0 {
+                ui.add_space(2.0_f32);
+                ui.separator();
+                ui.add_space(2.0_f32);
+            } else {
+                ui.add_space(4.0_f32);
+            }
+            let (role_label, role_color) = if r["role"] == "owner" {
+                ("Owner", TEAL)
+            } else {
+                ("Contributor", theme::BLUE)
+            };
             ui.horizontal_wrapped(|ui| {
-                theme::badge(ui, if r["role"] == "owner" {"Owner"} else {"Contributor"}, TEAL);
+                theme::badge(ui, role_label, role_color);
                 ui.strong(s(r,"operator"));
                 if ui.small_button("Role record ↗").on_hover_text(s(r,"reference")).clicked() {
                     action = Some(Action::Inspect(s(r,"reference").into()));
@@ -38,12 +56,15 @@ pub(super) fn show(
                     action = Some(Action::RoleReceipts(s(r,"reference").into()));
                 }
             });
-            ui.label(s(r,"note"));
+            ui.add(egui::Label::new(s(r, "note")).wrap());
             if let Some(filed) = r["brief"].as_str().filter(|filed| *filed != brief) {
                 if ui.link(format!("Declared under brief {} ↗", brief_terms::revision(filed))).on_hover_text(filed).clicked() {
                     action = Some(Action::Inspect(filed.into()));
                 }
             }
+        }
+        if active_count > 0 {
+            ui.add_space(4.0_f32);
         }
         let inactive: Vec<_> = roles.iter().filter(|r| r["state"] != "active").collect();
         if !inactive.is_empty() {
@@ -62,6 +83,6 @@ pub(super) fn show(
             drafts.insert(work.into(), RoleDraft::open(work, operator, &now));
         }
     });
-    ui.add_space(8.);
+    ui.add_space(8.0_f32);
     action
 }

@@ -235,7 +235,7 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
     if input.text.trim().is_empty() {
         return Err(failure("Write the message or review reason to send"));
     }
-    store::required(
+    let recipient_part = store::required(
         db,
         "participation",
         &format!("{}/{}", origin.child, input.to),
@@ -298,7 +298,7 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
     } else {
         ("request_message_sent", "requester_message")
     };
-    let sent = address(store::event(
+    let sent_seq = store::event(
         db,
         &origin.parent,
         &origin.requester,
@@ -306,7 +306,8 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
         sent_kind,
         &body,
         Some(&snapshot.invocation),
-    )?);
+    )?;
+    let sent = address(sent_seq);
     body["sent"] = json!(sent);
     body["reply_to"] = json!(original);
     let arrived = address(store::event(
@@ -318,9 +319,112 @@ pub(super) fn respond(db: &Connection, snapshot: &Snapshot, input: Correspond) -
         &body,
         Some(&snapshot.invocation),
     )?);
-    Ok(
-        json!({"sent":sent,"arrived":arrived,"activity":origin.child,"recipient":input.to,"read_or_resumed":false}),
-    )
+    let child_work = store::required(db, "work", &origin.child)?;
+    let child_open = child_work.body["phase"] == "open";
+    let cont_kind = recipient_part.body["continuation"]["kind"]
+        .as_str()
+        .unwrap_or("unknown");
+    let recipient_active = child_open
+        && recipient_part.body["declined"] != true
+        && recipient_part.body["departure"].is_null()
+        && recipient_part.body["closed_by_activity"].is_null();
+    let will_wake = recipient_active
+        && (!recipient_part.body["pending_resume"].is_null()
+            || cont_kind == "ready"
+            || (cont_kind == "wait"
+                && super::peer_wait::wait_matches_inbox_event(
+                    &recipient_part.body["continuation"],
+                    &input.to,
+                    received_kind,
+                    &input.to,
+                    origin.requester != input.to,
+                )));
+    let mut receipt = json!({
+        "sent": sent,
+        "arrived": arrived,
+        "activity": origin.child,
+        "recipient": input.to,
+        "read_or_resumed": false,
+        "child_phase": child_work.body["phase"],
+        "recipient_continuation": cont_kind,
+        "recipient_will_wake": will_wake,
+    });
+    if !will_wake {
+        receipt["wake_note"] = json!(if !child_open {
+            "The requested child activity is dissolved; this exchange will not wake the recipient."
+        } else if recipient_part.body["declined"] == true
+            || !recipient_part.body["departure"].is_null()
+            || !recipient_part.body["closed_by_activity"].is_null()
+        {
+            "This recipient declined, departed, or was closed in the requested activity and will not wake automatically."
+        } else if cont_kind == "stop" {
+            "This recipient has explicitly stopped in the requested activity; messages do not resume a stop without an explicit resume or a new work.request."
+        } else {
+            "This recipient is waiting on a narrower filter that does not match requester messages/reviews."
+        });
+    }
+    if let Some(cue) = crossing_returns_before_send(
+        db,
+        &origin,
+        &input.to,
+        snapshot.observation_through,
+        snapshot.cursor,
+        sent_seq,
+    )? {
+        receipt["from_recipient_after_your_input"] = cue;
+    }
+    Ok(receipt)
+}
+
+fn crossing_returns_before_send(
+    db: &Connection,
+    origin: &Origin,
+    recipient: &str,
+    through: Option<i64>,
+    cursor: i64,
+    sent: i64,
+) -> Result<Option<Value>> {
+    let Some(input_through) = through else {
+        return Ok(None);
+    };
+    if origin.requester == recipient {
+        return Ok(None);
+    }
+    if input_through < cursor || input_through >= sent || input_through < 0 {
+        return Err(failure(
+            "Activity correspondence has an inconsistent sending input boundary",
+        ));
+    }
+    let mut q = db.prepare(
+        "SELECT e.seq FROM events e JOIN objects o ON o.digest=e.digest
+        WHERE e.work=?1 AND e.target=?2 AND e.actor=?3
+        AND e.seq>?4 AND e.seq<?5
+        AND e.kind IN ('request_reply','request_delivery','request_joined','request_declined','request_left')
+        AND e.invocation IS NOT NULL
+        AND json_extract(CAST(o.bytes AS TEXT),'$.request')=?6
+        ORDER BY e.seq",
+    )?;
+    let arrivals = q
+        .query_map(
+            params![
+                origin.parent,
+                origin.requester,
+                recipient,
+                input_through,
+                sent,
+                origin.request
+            ],
+            |r| r.get::<_, i64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(arrivals.last().map(|latest| {
+        json!({
+            "count": arrivals.len(),
+            "latest": address(*latest),
+            "crossed_in_flight": true,
+            "note": "You wrote before seeing newer returns from this participant on the requested activity; reconcile against those returns on your next decision."
+        })
+    }))
 }
 
 fn page_size() -> usize {
@@ -381,6 +485,23 @@ pub fn history(db: &Connection, work: &str, actor: Option<&str>, query: &Query) 
             } else {
                 "originating_activity"
             });
+            let child_work = store::required(db, "work", &origin.child)?;
+            item["child_phase"] = child_work.body["phase"].clone();
+            if !child_view {
+                let mut participants = Vec::new();
+                for record in store::in_work(db, "participation", &origin.child)? {
+                    participants.push(json!({
+                        "persona": record.body["persona"],
+                        "accepted": record.body["accepted"],
+                        "declined": record.body["declined"],
+                        "departed": !record.body["departure"].is_null(),
+                        "closed": !record.body["closed_by_activity"].is_null(),
+                        "continuation": record.body["continuation"]["kind"],
+                        "resume_requested": !record.body["pending_resume"].is_null(),
+                    }));
+                }
+                item["child_participants"] = json!(participants);
+            }
             if query.request.is_some() {
                 item["brief_receipts"] = brief_receipts::inspect(db, &origin, child_participant)?;
                 item["correspondence"] =

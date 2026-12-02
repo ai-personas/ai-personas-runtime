@@ -293,13 +293,21 @@ def font_specimen(src, dst):
 
 
 def gerber(src, dst):
-    from gerbonara import ExcellonFile, GerberFile
-    from gerbonara.utils import MM
+    try:
+        from gerbonara import ExcellonFile, GerberFile
+        from gerbonara.utils import MM
+    except ImportError as exc:
+        raise ValueError(f"Install Gerbonara for Studio's python3 to plot CAM layers ({exc}).") from exc
     ext = src.suffix.lower().lstrip(".")
-    is_drill = ext in ("drl", "xln")
+    is_drill = ext in ("drl", "xln", "exc")
     cls = ExcellonFile if is_drill else GerberFile
-    text = src.read_text(encoding="utf-8-sig")
+    try:
+        text = src.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        text = src.read_text(encoding="latin-1")
     plot = cls.from_string(text)
+    if plot.import_settings is None or plot.import_settings.unit is None or any(obj.unit is None for obj in plot.objects):
+        raise ValueError("The file does not specify units for its geometry.")
     box = plot.bounding_box(MM)
     if box is None:
         raise ValueError("No plotted geometry in this CAM file.")

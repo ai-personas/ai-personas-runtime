@@ -1,5 +1,5 @@
 //! A local what-if appraisal. Its values belong only to this view.
-use super::{data::Character, section, theme, title, Color32, RichText, Ui, PURPLE, TEAL};
+use super::{data::Character, section, theme, title, RichText, Ui, PURPLE, TEAL};
 use ai_personas::persona_model::{Appraisal, FeatureContract, FeatureValue};
 use eframe::egui;
 use std::collections::BTreeMap;
@@ -30,7 +30,7 @@ impl Explorer {
         ui.add_space(12.);
         egui::Frame::new()
             .fill(theme::palette(ui).panel)
-            .corner_radius(9.)
+            .corner_radius(9.0_f32)
             .inner_margin(14)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -102,7 +102,7 @@ impl Explorer {
         let current = match character.model.evaluate(&contract, &appraisal) {
             Ok(v) => v,
             Err(e) => {
-                ui.colored_label(Color32::LIGHT_RED, e);
+                ui.colored_label(ui.visuals().error_fg_color, e);
                 return;
             }
         };
@@ -110,17 +110,18 @@ impl Explorer {
             Some(model) => match model.evaluate(&contract, &appraisal) {
                 Ok(v) => v,
                 Err(e) => {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                    ui.colored_label(ui.visuals().error_fg_color, e);
                     return;
                 }
             },
             None => character.baseline.clone(),
         };
+        let p = theme::palette(ui);
         section(ui, "Forward response", "−1 to +1");
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(TEAL, "● Active model");
+            ui.colored_label(p.ink(TEAL), "● Active model");
             ui.colored_label(
-                PURPLE,
+                p.ink(PURPLE),
                 if character.previous.is_some() {
                     "○ Previous model, same inputs"
                 } else {
@@ -129,13 +130,13 @@ impl Explorer {
             );
         });
         ui.add_space(8.);
-        let muted = theme::palette(ui).muted;
+        let muted = p.muted;
         for axis in &contract.outputs {
             let value = current.outputs[&axis.id].value as f32;
             let old = previous.outputs[&axis.id].value as f32;
             ui.horizontal(|ui| {
                 ui.add_sized(
-                    [100., 22.],
+                    [100.0_f32, 22.0_f32],
                     egui::Label::new(RichText::new(title(&axis.id)).size(14.)),
                 )
                 .on_hover_text(&axis.meaning);
@@ -147,17 +148,21 @@ impl Explorer {
                 let painter = ui.painter();
                 painter.line_segment(
                     [egui::pos2(x(-1.), y), egui::pos2(x(1.), y)],
-                    egui::Stroke::new(1., muted.gamma_multiply(0.45)),
+                    egui::Stroke::new(1.0_f32, muted.gamma_multiply(0.45)),
                 );
                 painter.line_segment(
                     [egui::pos2(x(0.), y - 3.), egui::pos2(x(0.), y + 3.)],
-                    egui::Stroke::new(1., muted),
+                    egui::Stroke::new(1.0_f32, muted),
                 );
                 painter.line_segment(
                     [egui::pos2(x(old), y), egui::pos2(x(value), y)],
-                    egui::Stroke::new(2., TEAL),
+                    egui::Stroke::new(2.0_f32, TEAL),
                 );
-                painter.circle_stroke(egui::pos2(x(old), y), 5., egui::Stroke::new(1.5, PURPLE));
+                painter.circle_stroke(
+                    egui::pos2(x(old), y),
+                    5.0_f32,
+                    egui::Stroke::new(1.5_f32, PURPLE),
+                );
                 painter.circle_filled(egui::pos2(x(value), y), 3., TEAL);
                 response.on_hover_text(format!("Comparison {old:+.4}    Active {value:+.4}"));
                 ui.monospace(format!("{value:+.3}"));

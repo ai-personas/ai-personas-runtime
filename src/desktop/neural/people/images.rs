@@ -32,7 +32,8 @@ fn picture(ui: &mut Ui, tex: &Result<egui::TextureHandle, String>) -> bool {
     match tex {
         Ok(tex) => {
             let v = tex.size_vec2();
-            let size = v * (ui.available_width().min(150.) / v.x).min(90. / v.y);
+            let max_w = ui.available_width().clamp(1.0_f32, 150.0_f32);
+            let size = v * (max_w / v.x.max(1.0_f32)).min(90.0_f32 / v.y.max(1.0_f32));
             ui.add(egui::Image::new(tex).fit_to_exact_size(size).sense(egui::Sense::click()))
                 .on_hover_text("Open original image").clicked()
         }
@@ -72,7 +73,7 @@ fn appearance(ui: &mut Ui, item: &Image, pictures: &Pictures, activities: &home_
         ui.small(caption);
     };
     let tex = &pictures[&item.reference];
-    let mut image = if ui.available_width() >= 370. {
+    let mut image = if ui.available_width() >= 370.0_f32 {
         ui.horizontal_top(|ui| {
             let clicked = picture(ui, tex);
             ui.vertical(heading);
@@ -154,7 +155,7 @@ impl VisualHistory {
             Ok(result) => result,
             Err(error) => {
                 ui.strong("Visual history unavailable");
-                ui.colored_label(theme::ACCENT, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
                 ui.weak("Edit the search or use Refresh to check again.");
                 return None;
             }
@@ -179,7 +180,7 @@ impl VisualHistory {
                     if let Some(link) = appearance(ui, item, pictures, activities) { open = Some(link); }
                 });
             });
-            ui.add_space(4.);
+            ui.add_space(4.0_f32);
         }
         if let Some(n) = offset { self.load(ui.ctx(), n, page.through_decision.clone()); }
         open

@@ -367,6 +367,11 @@ fn receipt(db: &Connection, event: i64) -> Result<Value> {
     if update.kind == "explicit_resume" {
         return resume::report(db, &update);
     }
+    if update.kind == "message" && update.target == "*" {
+        return Err(failure(
+            "Room broadcast messages (to=\"*\") are delivered to all invited participants rather than a single peer; inspect the sending decision or an individual peer's direct reply receipt instead",
+        ));
+    }
     if update.kind == "message" && update.invocation.is_some() && update.actor != update.target
         && update.target != "user" && store::head(db, "persona", &update.target)?.is_some()
     {

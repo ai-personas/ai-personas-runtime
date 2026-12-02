@@ -115,9 +115,9 @@ impl App {
         if show_heading {
             ui.horizontal_wrapped(|ui| {
                 theme::glyph(ui, Icon::Conversation, theme::palette(ui).accent);
-                ui.label(RichText::new("Correspondence").size(20.).strong());
+                ui.label(RichText::new("Correspondence").size(20.0_f32).strong());
                 if panel.reader.is_some() {
-                    ui.add(egui::Spinner::new().size(13.));
+                    ui.add(egui::Spinner::new().size(13.0_f32));
                 }
             });
         }
@@ -218,7 +218,7 @@ impl App {
         }
         for (revision, mut members) in groups {
             members.sort_by_key(|row| row["sequence"].as_i64());
-            ui.add_space(7.);
+            ui.add_space(7.0_f32);
             ui.push_id(("request-returns", revision), |ui| {
                 card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -238,9 +238,9 @@ impl App {
                     }
                     for (i, row) in members.iter().enumerate() {
                         if i > 0 {
-                            ui.add_space(5.);
+                            ui.add_space(5.0_f32);
                             ui.separator();
-                            ui.add_space(3.);
+                            ui.add_space(3.0_f32);
                         }
                         ui.push_id(s(row, "experience"), |ui| {
                             self.correspondence_row(ui, row, requester, work)

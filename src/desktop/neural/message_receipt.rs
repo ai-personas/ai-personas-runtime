@@ -98,14 +98,14 @@ impl App {
         let title = if resume { "Decision request receipt" } else if peer { "Peer exchange" } else if report.is_some_and(|r| r["delivery"].is_string()) { "Feedback receipt" }
             else if report.is_some_and(|r| r["kind"] == "user_message" && r["request"].is_string()) { "Outside report" }
             else { "Delivery status" };
-        let viewport = ctx.content_rect().shrink(6.);
+        let viewport = ctx.content_rect().shrink(6.0_f32);
         let chrome = theme::titled_window_chrome(ctx);
-        let available = (viewport.size() - chrome).max(egui::vec2(1., 1.));
-        let initial = egui::vec2(520., 620.).min(available);
+        let available = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
+        let initial = egui::vec2(520.0_f32, 620.0_f32).min(available);
         let id = if resume { egui::Id::new(("decision-request", event)) } else if peer { egui::Id::new(("peer-exchange", event)) } else { egui::Id::new("human-message-receipt") };
         egui::Window::new(title).id(id).open(&mut visible)
-            .default_size(initial).default_pos(viewport.center() - (initial + chrome) / 2.)
-            .min_size(egui::vec2(220., 110.).min(available)).max_size(available)
+            .default_size(initial).default_pos(viewport.center() - (initial + chrome) / 2.0_f32)
+            .min_size(egui::vec2(220.0_f32, 110.0_f32).min(available)).max_size(available)
             .constrain_to(viewport).resizable(true).vscroll(true).show(ctx, |ui| {
                 if let Some(previous) = self.message_receipt.trail.last() {
                     back = ui.small_button(format!("← Exchange #{previous}")).clicked();
@@ -138,7 +138,7 @@ impl App {
                 } else if report["kind"] == "human_request_progress" {
                     if report["state"] == "in_progress" {("Request claim","claim")} else {("Request release","release")}
                 } else if report["request"].is_string() {("Human report","report")} else {("Message","message")};
-                ui.label(RichText::new(format!("{heading} to {recipient}")).strong().size(19.));
+                ui.label(RichText::new(format!("{heading} to {recipient}")).strong().size(19.0_f32));
                 let action = if delivery.is_some() { "Recorded" } else { "Sent" };
                 ui.weak(format!("{action} by {} · {}", s(report,"sender"), time_label(report["sent_at"].as_i64().unwrap_or(0))));
                 if let Some(reference) = delivery {
@@ -146,7 +146,7 @@ impl App {
                         open_package = Some((reference.to_owned(), s(report, "work").to_owned()));
                     }
                 }
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
                 if let Some(text) = report["text"].as_str().filter(|text| !text.trim().is_empty()) {
                     let preview = excerpt(text, 600);
                     if preview != text {
@@ -155,7 +155,7 @@ impl App {
                         if full.body_returned.is_none() { ui.label(preview); }
                     } else { ui.label(text); }
                 }
-                ui.add_space(8.);
+                ui.add_space(8.0_f32);
                 ui.separator();
                 if let Some(call) = report["received"]["decision"].as_str() {
                     theme::badge(ui, "Received in a decision", TEAL);
@@ -183,7 +183,7 @@ impl App {
                 }
                 self.message_receipt.asking.show(ui, report, &recipient, self.message_receipt.reader.is_some(), &mut refresh);
                 if let Some(answers) = report["replies"].as_array() {
-                    ui.add_space(8.);
+                    ui.add_space(8.0_f32);
                     ui.separator();
                     ui.strong("Replies to this message");
                     let gaps = report["unverified_replies"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -211,7 +211,7 @@ impl App {
                 }
                 let elsewhere = &report["read_elsewhere"];
                 if let Some(call) = elsewhere["decision"].as_str() {
-                    ui.add_space(6.);
+                    ui.add_space(6.0_f32);
                     theme::badge(ui, "Read in another activity", TEAL);
                     let work = s(elsewhere, "work");
                     let title = self.home_index.activity(work).map_or(work, |a| a.title.as_str());
@@ -224,7 +224,7 @@ impl App {
                 let source = format!("experience:event-{event}@1");
                 let repeated = overview::repeated_file_names(files);
                 if !files.is_empty() {
-                    ui.add_space(8.);
+                    ui.add_space(8.0_f32);
                     ui.separator();
                     ui.strong(if report["request"].is_string() { "Returned files" } else { "Attached files" });
                     if elsewhere.is_object() { ui.weak("File and page receipts below refer to the original activity."); }

@@ -868,7 +868,6 @@ pub(crate) struct RuntimeControlRequirement {
     pub work: String,
     pub pause: bool,
     pub ending: bool,
-    pub growth_bytes: u64,
 }
 
 /// A borrowed interface for trusted runtime code. This is deliberately not a

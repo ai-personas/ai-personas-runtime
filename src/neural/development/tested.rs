@@ -68,11 +68,15 @@ pub(in crate::neural) fn verified(
     let (op, result, _) =
         choice.operation(db, "development.update", "reference", &json!(reference))?;
     let update: Update = serde_json::from_value(op.input)?;
-    let base = format!(
-        "development:{}@{}",
-        item.reference.id,
-        item.reference.revision - 1
-    );
+    let prior_revision = item
+        .reference
+        .revision
+        .checked_sub(1)
+        .filter(|&r| r >= 1)
+        .ok_or_else(|| {
+            failure("Finding differs from the question edition issued by the interpreting choice")
+        })?;
+    let base = format!("development:{}@{prior_revision}", item.reference.id);
     if item.reference.kind != "development"
         || item.body["owner"] != owner
         || s.model.is_none()

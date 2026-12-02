@@ -36,16 +36,17 @@ impl Preview {
             ui.selectable_value(source, false, "Document text");
             ui.selectable_value(source, true, "HTML source");
         });
-        ui.add_space(3.);
+        ui.add_space(3.0_f32);
         let p = theme::palette(ui);
         egui::Frame::new()
             .fill(p.canvas)
-            .stroke(Stroke::new(1., p.border))
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(5)
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let height = (ui.ctx().content_rect().height() * 0.34).clamp(150., 300.);
+                let height =
+                    (ui.ctx().content_rect().height() * 0.34_f32).clamp(150.0_f32, 300.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt(("issued-html-text", reference, *source))
                     .auto_shrink([false, true])
@@ -56,7 +57,13 @@ impl Preview {
                             if self.source.is_empty() {
                                 ui.weak("Empty file");
                             } else {
-                                ui.add(egui::Label::new(RichText::new(&self.source).monospace().size(12.)).selectable(true).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.source).monospace().size(12.0_f32),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
                             }
                         } else if let Some(doc) = &self.document {
                             if doc.blocks.is_empty() {
@@ -64,12 +71,12 @@ impl Preview {
                             }
                             for (i, (role, text)) in doc.blocks.iter().enumerate() {
                                 if i > 0 && matches!(role, Role::Title | Role::Heading) {
-                                    ui.add_space(5.);
+                                    ui.add_space(5.0_f32);
                                 }
                                 let text = RichText::new(text);
                                 let text = match role {
-                                    Role::Title => text.size(18.).strong(),
-                                    Role::Heading => text.size(15.).strong(),
+                                    Role::Title => text.size(18.0_f32).strong(),
+                                    Role::Heading => text.size(15.0_f32).strong(),
                                     Role::TableHeading => text.strong(),
                                     Role::Body => text,
                                 };
@@ -178,8 +185,8 @@ impl Document {
                 .show(ui, |ui| {
                     for (role, text) in blocks.iter().skip(*page * 100).take(100) {
                         let label = match role {
-                            Role::Title => super::design::display(text, 34.),
-                            Role::Heading => super::design::display(text, 25.),
+                            Role::Title => super::design::display(text, 34.0_f32),
+                            Role::Heading => super::design::display(text, 25.0_f32),
                             Role::TableHeading => RichText::new(text).strong(),
                             Role::Body => RichText::new(text),
                         };

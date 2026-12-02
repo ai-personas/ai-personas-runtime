@@ -326,14 +326,14 @@ impl Plan {
             egui::Sense::hover(),
         );
         let paint = ui.painter_at(r);
-        paint.rect_filled(r, 6., Color32::from_rgb(35, 42, 50));
+        paint.rect_filled(r, 6.0_f32, Color32::from_rgb(35, 42, 50));
         let a = r.shrink(6.);
         let scale = (a.width() / t.size_vec2().x)
             .min(a.height() / t.size_vec2().y)
             .max(0.001);
         let target = Rect::from_center_size(r.center(), t.size_vec2() * scale);
         let origin = target.min + self.origin.to_vec2() * scale;
-        let axis = Stroke::new(1., Color32::from_rgb(77, 89, 100));
+        let axis = Stroke::new(1.0_f32, Color32::from_rgb(77, 89, 100));
         paint.hline(a.x_range(), origin.y, axis);
         paint.vline(origin.x, a.y_range(), axis);
         paint.image(
@@ -345,7 +345,7 @@ impl Plan {
         paint.circle_stroke(
             origin,
             3.5,
-            Stroke::new(1., Color32::from_rgb(177, 191, 200)),
+            Stroke::new(1.0_f32, Color32::from_rgb(177, 191, 200)),
         );
         if let Some(cursor) = response.hover_pos() {
             let offset = (cursor - origin) / (scale * self.pixels_per_unit * 10.);

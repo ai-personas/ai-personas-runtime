@@ -69,7 +69,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route { label: "STEP / IGES / FreeCAD · Open CASCADE", extensions: &["step","stp","iges","igs","fcstd"], kind: Kind::Cad, tools: &["python3"] },
     Route { label: "HDF5 datasets · h5py", extensions: &["h5","hdf5","hdf"], kind: Kind::Hdf5, tools: &["python3"] },
     Route { label: "Blender scene · background GLB export", extensions: &["blend"], kind: Kind::Blender, tools: &["blender"] },
-    Route { label: "Gerber / Excellon layer · Gerbonara / gerbv", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gml","gm1","drl","xln"], kind: Kind::Gerber, tools: &["python3"] },
+    Route { label: "Gerber / Excellon layer · Gerbonara / gerbv", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gml","gm1","drl","xln","exc"], kind: Kind::Gerber, tools: &["python3"] },
     Route { label: "DWG drawing · LibreDWG + ezdxf", extensions: &["dwg"], kind: Kind::Dwg, tools: &["dwg2dxf","python3"] },
     Route {
         label: "Video frame inspection · FFmpeg",
@@ -85,10 +85,17 @@ pub(super) const ROUTES: &[Route] = &[
     },
 ];
 
+fn is_inner_copper(extension: &str) -> bool {
+    extension
+        .strip_prefix('g')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn route(extension: &str) -> Option<&'static Route> {
-    ROUTES
-        .iter()
-        .find(|route| route.extensions.contains(&extension))
+    ROUTES.iter().find(|route| {
+        route.extensions.contains(&extension)
+            || (matches!(route.kind, Kind::Gerber) && is_inner_copper(extension))
+    })
 }
 
 pub(super) fn executable(name: &str) -> Option<PathBuf> {
@@ -456,13 +463,40 @@ pub(super) fn prepare(
         Kind::Blender => { let script=folder.join("blender_export.py"); std::fs::write(&script,include_str!("blender_export.py")).map_err(|e|e.to_string())?; let out=folder.join("scene.glb"); let mut cmd=args(&["--background","--factory-startup","--disable-autoexec","--python-exit-code","1"]); cmd.push(input.as_os_str().into()); cmd.extend(args(&["--python"])); cmd.push(script.as_os_str().into()); cmd.extend(args(&["--","--output"])); cmd.push(out.as_os_str().into()); diagnostics.push_str(&run("blender",&cmd,folder,cancel)?); (Pages::Derived(out,DerivedKind::Mesh),vec!["Scene geometry · GLB".into()],"Blender scene exported with automatic execution disabled; preview is tessellated geometry, not a full render and may omit animation, materials, lighting and render settings.".into()) }
         Kind::Gerber => {
             let out = folder.join("gerber.svg");
-            if executable("gerbv").is_some() {
+            let rendered_by_gerbv = if executable("gerbv").is_some() {
                 let mut cmd = args(&["-x", "svg", "-o"]);
                 cmd.push(out.as_os_str().into());
                 cmd.push(input.as_os_str().into());
-                diagnostics.push_str(&run("gerbv", &cmd, folder, cancel)?);
+                match run("gerbv", &cmd, folder, cancel) {
+                    Ok(output) => {
+                        diagnostics.push_str(&output);
+                        true
+                    }
+                    Err(error) => {
+                        cancelled(cancel)?;
+                        let _ = std::fs::remove_file(&out);
+                        diagnostics.push_str(&error);
+                        if !diagnostics.is_empty() && !diagnostics.ends_with('\n') {
+                            diagnostics.push('\n');
+                        }
+                        false
+                    }
+                }
             } else {
-                diagnostics.push_str(&run_python("gerber", &input, &out, folder, cancel)?);
+                false
+            };
+            if !rendered_by_gerbv {
+                match run_python("gerber", &input, &out, folder, cancel) {
+                    Ok(output) => diagnostics.push_str(&output),
+                    Err(error) => {
+                        cancelled(cancel)?;
+                        return Err(if diagnostics.is_empty() {
+                            error
+                        } else {
+                            format!("{diagnostics}{error}")
+                        });
+                    }
+                }
             }
             (Pages::Derived(out, DerivedKind::Svg), vec!["Selected layer · SVG".into()], "One selected Gerber or Excellon file rendered as a layer; not a complete stack composition or fabrication validation.".into())
         }

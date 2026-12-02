@@ -45,12 +45,18 @@ fn statement(ui: &mut Ui, label: &'static str, text: &str, compact: bool) {
     let mut line = egui::text::LayoutJob::default();
     let caption = egui::TextFormat::simple(egui::TextStyle::Small.resolve(ui.style()), p.muted);
     let body = egui::TextFormat::simple(egui::TextStyle::Body.resolve(ui.style()), p.text);
-    line.append(label, 0., caption);
+    line.append(label, 0.0_f32, caption);
     if let Some(end) = cut.filter(|_| !expanded) {
-        line.append(&format!("  {}…", &text[..end]), 0., body);
+        let head = &text[..end];
+        let truncated = crate::desktop::document::truncate_head(
+            head.to_owned(),
+            text[end..].chars().next(),
+            head.chars().count(),
+        );
+        line.append(&format!("  {truncated}"), 0.0_f32, body);
     } else {
-        line.append("  ", 0., body.clone());
-        line.append(text, 0., body);
+        line.append("  ", 0.0_f32, body.clone());
+        line.append(text, 0.0_f32, body);
     }
     ui.add(egui::Label::new(line).wrap());
     if cut.is_some() {
@@ -134,7 +140,7 @@ pub(super) fn panel(
     let p = theme::palette(ui);
     egui::Frame::new()
         .fill(if compact { p.canvas } else { p.panel })
-        .stroke(egui::Stroke::new(1., p.border))
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(6)
         .inner_margin(if compact { 9 } else { 12 })
         .show(ui, |ui| {

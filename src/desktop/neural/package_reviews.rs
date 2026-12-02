@@ -235,14 +235,15 @@ impl Desk {
         let mut save = None;
         let mut load = None;
         let mut publish = false;
-        let rect = ctx.content_rect().shrink(6.);
-        let bounds = (rect.size() - egui::vec2(32., 76.)).max(egui::vec2(1., 1.));
+        let rect = ctx.content_rect().shrink(6.0_f32);
+        let bounds =
+            (rect.size() - egui::vec2(32.0_f32, 76.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
         egui::Window::new("Package reviews")
             .id(egui::Id::new("studio-package-reviews"))
             .open(&mut visible)
-            .min_size(egui::vec2(180., 120.).min(bounds))
+            .min_size(egui::vec2(180.0_f32, 120.0_f32).min(bounds))
             .max_size(bounds)
-            .default_size(egui::vec2(760., 590.).min(bounds))
+            .default_size(egui::vec2(760.0_f32, 590.0_f32).min(bounds))
             .constrain_to(rect)
             .resizable(true)
             .show(ctx, |ui| {
@@ -296,7 +297,7 @@ impl Desk {
                 }
                 if let Some(reference) = &self.posted {
                     ui.horizontal(|ui| {
-                        ui.colored_label(TEAL, "Review published");
+                        ui.colored_label(theme::palette(ui).ink(TEAL), "Review published");
                         if ui.small_button("Open record").clicked() {
                             inspect = Some(reference.clone());
                         }
@@ -396,7 +397,7 @@ impl Desk {
                                         draft.evidence.push_str(&reference);
                                     }
                                 }
-                                ui.add_space(5.);
+                                ui.add_space(5.0_f32);
                                 ui.strong("My evidence files");
                                 ui.small("Optional. These files will be available with your published finding, separately from the issuer’s files.");
                                 draft.picker.show(ui, &mut draft.files);
@@ -575,7 +576,7 @@ fn choose_subject(ui: &mut Ui, selection: &mut Selection, status: &Value) -> boo
     } else {
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("review-delivery-list")
-                .width(175.)
+                .width(175.0_f32)
                 .selected_text("Choose a delivery…")
                 .show_ui(ui, |ui| {
                     for d in status["deliveries"].as_array().into_iter().flatten() {
@@ -596,7 +597,7 @@ fn choose_subject(ui: &mut Ui, selection: &mut Selection, status: &Value) -> boo
                 });
             ui.add(
                 egui::TextEdit::singleline(&mut selection.delivery)
-                    .desired_width(280.)
+                    .desired_width(280.0_f32)
                     .hint_text("Exact delivery reference"),
             );
         });
@@ -681,7 +682,7 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
         });
         ui.horizontal_wrapped(|ui| {
             if item["same_basis"] == true {
-                ui.colored_label(TEAL, "Exact files, inputs and brief");
+                ui.colored_label(theme::palette(ui).ink(TEAL), "Exact files, inputs and brief");
             } else {
                 let mut differences = Vec::new();
                 if item["same_files"] != true {
@@ -727,12 +728,13 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
                         ui.strong("Reviewed");
                         ui.strong("Selected");
                         ui.end_row();
+                        let p = theme::palette(ui);
                         for file in item["files"].as_array().into_iter().flatten() {
                             ui.label(RichText::new(excerpt(s(file, "path"), 53)).color(
                                 if file["change"] == "same" {
-                                    theme::palette(ui).text
+                                    p.text
                                 } else {
-                                    theme::ACCENT
+                                    p.ink(theme::ACCENT)
                                 },
                             ))
                             .on_hover_text(s(file, "path"));
@@ -795,5 +797,5 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
                 });
         }
     });
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
 }

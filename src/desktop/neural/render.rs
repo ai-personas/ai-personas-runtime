@@ -55,7 +55,7 @@ impl RenderDialog {
         );
         let parameters = serde_json::from_str::<BTreeMap<String, Value>>(&self.parameters);
         if let Err(error) = &parameters {
-            ui.colored_label(Color32::LIGHT_RED, error.to_string());
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
         let mut chosen: BTreeSet<String> = self
             .companions

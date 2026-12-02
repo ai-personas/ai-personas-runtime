@@ -69,7 +69,9 @@ impl Capture {
         }
         result.error_type = known(error["type"].as_str(), &[
             "invalid_request_error", "authentication_error", "permission_error",
-            "rate_limit_error", "insufficient_quota", "server_error", "service_unavailable_error",
+            "not_found_error", "request_too_large", "billing_error",
+            "rate_limit_error", "insufficient_quota", "server_error",
+            "service_unavailable_error", "overloaded_error", "api_error",
         ]);
         result.error_code = known(error["code"].as_str(), &[
             "unsupported_parameter", "unknown_parameter", "invalid_value", "invalid_api_key",

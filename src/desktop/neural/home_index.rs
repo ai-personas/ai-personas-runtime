@@ -34,6 +34,7 @@ pub(super) struct Index {
     pub participations: BTreeMap<String, Vec<usize>>,
     pub requests: Vec<usize>,
     pub deliveries: Vec<usize>,
+    pub persona_labels: BTreeMap<String, String>,
     positions: BTreeMap<String, usize>,
     roles_by_operator: BTreeMap<String, Vec<(usize, usize)>>,
     steps_by_holder: BTreeMap<String, Vec<usize>>,
@@ -87,9 +88,31 @@ impl Index {
         self.activities.get(*self.positions.get(id)?)
     }
 
+    pub fn persona_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.persona_labels
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(id)
+    }
+
     pub fn refresh(&mut self, status: &Value, events: &[Value]) {
         self.generation = self.generation.wrapping_add(1);
         let rows = |key: &str| status[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        self.persona_labels.clear();
+        for persona in rows("personas") {
+            let body = &persona["body"];
+            let id = s(body, "id");
+            if id.is_empty() {
+                continue;
+            }
+            let label = body["label"]
+                .as_str()
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(id);
+            self.persona_labels
+                .entry(id.to_owned())
+                .or_insert_with(|| label.to_owned());
+        }
         for event in events {
             let (Some(work), Some(seq)) = (event["work"].as_str(), event["event"].as_i64()) else {
                 continue;

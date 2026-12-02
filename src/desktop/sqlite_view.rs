@@ -100,7 +100,11 @@ impl Page {
                         ValueRef::Integer(n) => n.to_string(),
                         ValueRef::Real(n) => n.to_string(),
                         ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                        ValueRef::Blob(bytes) => format!("BLOB · {} bytes", bytes.len()),
+                        ValueRef::Blob(bytes) => format!(
+                            "BLOB · {} {}",
+                            bytes.len(),
+                            if bytes.len() == 1 { "byte" } else { "bytes" }
+                        ),
                     };
                     values.push(cell);
                 }
@@ -131,7 +135,11 @@ impl Page {
                         ui.selectable_value(&mut table, i, name);
                     }
                 });
-            ui.weak(format!("{} tables", self.db.tables.len()));
+            let tables = self.db.tables.len();
+            ui.weak(format!(
+                "{tables} {}",
+                if tables == 1 { "table" } else { "tables" }
+            ));
             if ui
                 .add_enabled(index > 0, egui::Button::new("Previous block"))
                 .clicked()

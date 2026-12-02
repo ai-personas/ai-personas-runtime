@@ -12,6 +12,35 @@ import sys
 import warnings
 
 
+def read_cam_text(path):
+    try:
+        return path.read_text(encoding='utf-8-sig')
+    except UnicodeDecodeError:
+        return path.read_text(encoding='latin-1')
+
+
+def is_benign_warning(warning, is_excellon):
+    if issubclass(warning.category, DeprecationWarning):
+        return True
+    if not issubclass(warning.category, SyntaxWarning):
+        return False
+    lower = str(warning.message).lower()
+    if any(token in lower for token in (
+        'deprecated',
+        'ignoring',
+        'ignored',
+        'without explicit g75',
+    )):
+        return True
+    if is_excellon and any(token in lower for token in (
+        'g90 header statement',
+        'using implicit number format',
+        'more than 99 tools defined',
+    )):
+        return True
+    return False
+
+
 def main():
     try:
         from gerbonara import ExcellonFile, GerberFile
@@ -27,8 +56,8 @@ def main():
             cls = {'Gerber': GerberFile, 'Excellon': ExcellonFile}[item['format']]
             with warnings.catch_warnings(record=True) as messages:
                 warnings.simplefilter('always')
-                plot = cls.from_string(Path(f'{i}.cam').read_text(encoding='utf-8-sig'))
-                if plot.import_settings.unit is None or any(obj.unit is None for obj in plot.objects):
+                plot = cls.from_string(read_cam_text(Path(f'{i}.cam')))
+                if plot.import_settings is None or plot.import_settings.unit is None or any(obj.unit is None for obj in plot.objects):
                     raise ValueError('The file does not specify units for its geometry.')
                 box = plot.bounding_box(MM)
                 with Path(f'{i}.geometry').open('w', encoding='utf-8') as out:
@@ -36,11 +65,12 @@ def main():
                         print(obj, file=out)
                 hits = Counter(obj.tool.equivalent_width(MM) for obj in plot.drills()) if cls is ExcellonFile else {}
             notes = list(dict.fromkeys(str(w.message) for w in messages))
-            for note in notes:
-                # G90 specifies absolute positioning. Keep the diagnostic for its
-                # location after the header. Don't pass a skipped/guessed command.
-                if cls is not ExcellonFile or not note.endswith('"G90": G90 header statement found after end of header'):
-                    raise ValueError(note)
+            for warning in messages:
+                # Keep diagnostics in layer metadata without rejecting valid
+                # legacy Gerber/Excellon constructs; still abort on unknown or
+                # structurally broken statements.
+                if not is_benign_warning(warning, cls is ExcellonFile):
+                    raise ValueError(str(warning.message))
             if box is not None:
                 (x0, y0), (x1, y1) = box
                 if not (all(map(math.isfinite, (x0, y0, x1, y1))) and x0 <= x1 and y0 <= y1):

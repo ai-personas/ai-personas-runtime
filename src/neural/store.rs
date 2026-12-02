@@ -150,7 +150,7 @@ pub fn status(db: &Connection) -> Result<Value> {
         "human_task_roles":list(db,"human_task_role")?,
         "installations":list(db,"installation")?,
         "development":list(db,"development")?,"question_applications":super::development::applications(db,None,None)?,
-        "acceptances":list(db,"acceptance")?,"delivery_reviews":delivery_reviews(db)?,"delivery_mandates":delivery_mandates(db,None)?,
+        "acceptances":list(db,"acceptance")?,"delivery_reviews":delivery_reviews(db)?,"delivery_package_reviews":delivery_package_reviews(db)?,"delivery_mandates":delivery_mandates(db,None)?,
         "outcomes":outcomes,"outcome_ownership":ownership,"handoffs":super::handoff::offers(db,None)?,"deliveries":list(db,"delivery")?,"human_requests":requests,
         "jobs":job_index(db,false)?,
         "invocations":counts,"operations":effect_counts,"controls":controls,
@@ -217,6 +217,168 @@ pub(super) fn operator_review_history(db:&Connection,deliveries:&std::collection
         if deliveries.contains(delivery){history.entry(delivery.to_owned()).or_insert_with(Vec::new).push(review);}
     })?;
     Ok(history)
+}
+
+/// Read-only verdict count summary per issued delivery from current head
+/// `package_review` records targeting the delivery and pre-issue
+/// `package_review:*` handles explicitly cited in current head `delivery`
+/// records (`reviews` and `evidence`). Companion to operator `delivery_reviews`.
+pub fn delivery_package_reviews(
+    db: &Connection,
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    fn add_verdict(
+        counts: &mut std::collections::BTreeMap<String, (u64, u64, u64, u64)>,
+        seen: &mut std::collections::BTreeSet<(String, String)>,
+        delivery: String,
+        review_ref: String,
+        verdict: Option<String>,
+    ) {
+        if !seen.insert((delivery.clone(), review_ref)) {
+            return;
+        }
+        let entry = counts.entry(delivery).or_default();
+        entry.0 += 1;
+        match verdict.as_deref() {
+            Some("supported") => entry.1 += 1,
+            Some("concern") => entry.2 += 1,
+            Some("inconclusive") => entry.3 += 1,
+            _ => {}
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::<String, (u64, u64, u64, u64)>::new();
+    let mut seen = std::collections::BTreeSet::<(String, String)>::new();
+
+    // Post-issue `package_review` heads whose `$.subject.delivery` targets a delivery.
+    let mut query = db.prepare(
+        "SELECT
+            h.id,
+            h.revision,
+            CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN
+                CASE WHEN json_type(CAST(o.bytes AS TEXT),'$.subject.delivery')='text'
+                     THEN json_extract(CAST(o.bytes AS TEXT),'$.subject.delivery') END
+            END,
+            CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN
+                CASE WHEN json_type(CAST(o.bytes AS TEXT),'$.verdict')='text'
+                     THEN json_extract(CAST(o.bytes AS TEXT),'$.verdict') END
+            END
+         FROM heads h
+         JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision AND v.digest=h.digest
+         JOIN objects o ON o.digest=h.digest
+         WHERE h.kind='package_review'",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(delivery) = row.get::<_, Option<String>>(2)? else {
+            continue;
+        };
+        if delivery.is_empty() {
+            continue;
+        }
+        let review_id: String = row.get(0)?;
+        let review_rev: i64 = row.get(1)?;
+        let review_ref = format!("package_review:{review_id}@{review_rev}");
+        let verdict = row.get::<_, Option<String>>(3)?;
+        add_verdict(&mut counts, &mut seen, delivery, review_ref, verdict);
+    }
+
+    // Pre-issue `package_review:*` handles explicitly cited in current head
+    // `delivery` records (`body["reviews"]` and `package_review:` refs in `body["evidence"]`).
+    let mut delivery_query = db.prepare(
+        "SELECT h.id, h.revision, o.bytes
+         FROM heads h
+         JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision AND v.digest=h.digest
+         JOIN objects o ON o.digest=h.digest
+         WHERE h.kind='delivery'",
+    )?;
+    let mut cited_verdict_query = db.prepare(
+        "SELECT
+            CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN
+                CASE WHEN json_type(CAST(o.bytes AS TEXT),'$.verdict')='text'
+                     THEN json_extract(CAST(o.bytes AS TEXT),'$.verdict') END
+            END
+         FROM versions v
+         JOIN objects o ON o.digest=v.digest
+         WHERE v.kind='package_review' AND v.id=?1 AND v.revision=?2
+           AND json_valid(CAST(o.bytes AS TEXT))",
+    )?;
+    let mut delivery_rows = delivery_query.query([])?;
+    while let Some(row) = delivery_rows.next()? {
+        let delivery_id: String = row.get(0)?;
+        let delivery_rev: i64 = row.get(1)?;
+        let bytes: Vec<u8> = row.get(2)?;
+        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let delivery_ref = format!("delivery:{delivery_id}@{delivery_rev}");
+        let reviews_val = &body["reviews"];
+        let evidence_val = &body["evidence"];
+        let cited_refs = reviews_val
+            .as_str()
+            .into_iter()
+            .chain(
+                reviews_val
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .chain(evidence_val.as_str().into_iter())
+            .chain(
+                evidence_val
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        for raw_ref in cited_refs {
+            let Some(rest) = raw_ref.strip_prefix("package_review:") else {
+                continue;
+            };
+            let Some((rev_id, rev_str)) = rest.rsplit_once('@') else {
+                continue;
+            };
+            if rev_id.is_empty() {
+                continue;
+            }
+            let Ok(rev_num) = rev_str.parse::<i64>() else {
+                continue;
+            };
+            if rev_num <= 0 {
+                continue;
+            }
+            let review_ref = format!("package_review:{rev_id}@{rev_num}");
+            if review_ref != raw_ref {
+                continue;
+            }
+            let key = (delivery_ref.clone(), review_ref);
+            if seen.contains(&key) {
+                continue;
+            }
+            let Some(verdict) = cited_verdict_query
+                .query_row(params![rev_id, rev_num], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            add_verdict(&mut counts, &mut seen, key.0, key.1, verdict);
+        }
+    }
+
+    Ok(counts
+        .into_iter()
+        .map(|(delivery, (total, supported, concern, inconclusive))| {
+            (
+                delivery,
+                json!({
+                    "total": total,
+                    "supported": supported,
+                    "concern": concern,
+                    "inconclusive": inconclusive,
+                }),
+            )
+        })
+        .collect())
 }
 
 pub fn put_bytes(db: &Connection, media: &str, bytes: &[u8]) -> Result<String> {
@@ -471,9 +633,7 @@ pub fn wait_signal(db: &Connection, part: &super::protocol::Participation) -> Re
     if let Some(event) = super::peer_wait::publication_event(db, part, on_peer_publication)? {
         return Ok(Some(WaitSignal::PeerPublication { event }));
     }
-    if !on_peer_publication.is_empty() && super::peer_wait::publication_peer_stopped(db, part)? {
-        let reference = super::peer_wait::publication_peer_stopped_ref(db, part)?
-            .unwrap_or_else(|| format!("participation:{}/{}@0", part.work, part.persona));
+    if let Some(reference) = super::peer_wait::publication_peer_stopped_ref(db, part)? {
         return Ok(Some(WaitSignal::PeerChoice { reference }));
     }
     match super::peer_wait::changes(db, part)?.first() {
@@ -498,8 +658,10 @@ fn matching_event<S: AsRef<str>>(db:&Connection, work:&str, actor:&str, after:i6
     let part_id = format!("{work}/{actor}");
     let current_part_invocation: Option<String> = db
         .query_row(
-            "SELECT invocation FROM versions WHERE kind='participation' AND id=?1 ORDER BY revision DESC LIMIT 1",
-            [&part_id],
+            "SELECT v.invocation FROM versions v JOIN invocations i ON i.id = v.invocation
+             WHERE v.kind = 'participation' AND v.id = ?1 AND i.work = ?2 AND i.actor = ?3 AND i.state = 'accepted'
+             ORDER BY v.revision DESC LIMIT 1",
+            params![part_id, work, actor],
             |r| r.get::<_, Option<String>>(0),
         )
         .optional()?

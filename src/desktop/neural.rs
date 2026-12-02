@@ -77,7 +77,7 @@ mod command_bench;
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
-const COMPACT_BROWSER_WIDTH: f32 = 820.;
+const COMPACT_BROWSER_WIDTH: f32 = 820.0_f32;
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 enum Editor {
     #[default]
@@ -133,11 +133,11 @@ impl Default for Layout {
             outliner: true,
             inspector: false,
             activity: false,
-            left_width: 210.,
-            right_width: 310.,
-            bottom_height: 180.,
+            left_width: 210.0_f32,
+            right_width: 310.0_f32,
+            bottom_height: 180.0_f32,
             dark: true,
-            scale: 1.,
+            scale: 1.0_f32,
         }
     }
 }
@@ -170,6 +170,7 @@ pub struct App {
     file_history: file_history::History,
     delivery_followups: delivery_followups::Panel,
     runner_observation: ai_personas::neural::live::RunnerObservation,
+    toolchain: ai_personas::neural::context::WorkspaceToolchain,
     character_decisions: Vec<Value>,
     known_decisions: Arc<BTreeSet<String>>,
     cursor: i64,
@@ -298,6 +299,7 @@ impl App {
             file_history: Default::default(),
             delivery_followups: Default::default(),
             runner_observation: Default::default(),
+            toolchain: Default::default(),
             character_decisions: vec![],
             known_decisions: Default::default(),
             cursor: 0,
@@ -528,11 +530,13 @@ impl App {
             }
         }
         self.events.append(&mut snapshot.events);
-        for decision in snapshot.character_decisions.drain(..) {
-            Arc::make_mut(&mut self.known_decisions).insert(s(&decision, "invocation").into());
-            self.character_decisions.push(decision);
+        if !snapshot.character_decisions.is_empty() {
+            for decision in snapshot.character_decisions.drain(..) {
+                Arc::make_mut(&mut self.known_decisions).insert(s(&decision, "invocation").into());
+                self.character_decisions.push(decision);
+            }
+            self.character_decisions.sort_by_key(|d| (d["accepted"].as_i64().unwrap_or(0), d["order"].as_i64().unwrap_or(0)));
         }
-        self.character_decisions.sort_by_key(|d| (d["accepted"].as_i64().unwrap_or(0), d["order"].as_i64().unwrap_or(0)));
         self.snapshot = snapshot;
         if self.work.is_empty() {
             self.work = (self.layout.editor == Editor::Delivery).then(|| self.selected_home_package()).flatten()
@@ -559,6 +563,9 @@ impl App {
                     match result {
                         Ok(fresh) => {
                             self.runner_observation = fresh.runner;
+                            if let Some(toolchain) = fresh.toolchain {
+                                self.toolchain = toolchain;
+                            }
                             if let Some(snapshot) = fresh.snapshot { self.apply_snapshot(snapshot); }
                             for call in &mut self.snapshot.active {
                                 if let Some(fields) = call.as_object_mut() {
@@ -730,7 +737,7 @@ impl App {
             .unwrap_or(&[])
     }
     fn label<'a>(&'a self, id: &'a str) -> &'a str {
-        persona_label(&self.snapshot.status, id)
+        self.home_index.persona_label(id)
     }
     fn selected_person(&self) -> Value {
         self.records("personas")
@@ -751,6 +758,114 @@ impl App {
     }
     fn color(&self, id: &str) -> Color32 {
         persona_color(id)
+    }
+    pub(super) fn persona_sigil_spec(
+        &self,
+        id: &str,
+        work_filter: Option<&str>,
+    ) -> design::PersonaSigilSpec {
+        let eval_axes = |eval: &ai_personas::persona_model::Evaluation| -> Option<[f32; 12]> {
+            let mut out = [0.0_f32; 12];
+            let mut count = 0usize;
+            for (slot, axis) in out.iter_mut().zip(design::CANONICAL_AXES.iter()) {
+                if let Some(val) = eval
+                    .outputs
+                    .get(*axis)
+                    .map(|o| o.value)
+                    .filter(|v| v.is_finite())
+                {
+                    *slot = (val as f32).clamp(-1.0_f32, 1.0_f32);
+                    count += 1;
+                }
+            }
+            (count > 0).then_some(out)
+        };
+        let (live_eval, baseline_eval, basis_code, _) =
+            ecosystem::persona_live_eval(self, id, work_filter);
+        let contextual = basis_code == "contextual";
+        let inclinations = live_eval.and_then(eval_axes);
+        let baseline = baseline_eval.and_then(eval_axes);
+        let epoch = self
+            .records("personas")
+            .iter()
+            .find(|p| p["body"]["id"] == id)
+            .and_then(|p| p["body"]["epoch"].as_u64())
+            .unwrap_or(0);
+        let vad = live_eval.filter(|_| contextual).and_then(|ev| {
+            let read = |key: &str| {
+                ev.appraisal
+                    .features
+                    .get(key)
+                    .and_then(|f| f.value)
+                    .filter(|v| v.is_finite())
+                    .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+            };
+            Some([read("valence")?, read("arousal")?, read("dominance")?])
+        });
+        let has_worker = match (&self.runner_observation, work_filter) {
+            (
+                ai_personas::neural::live::RunnerObservation::Observed { workers, .. },
+                Some(work),
+            ) => workers.get(id).is_some_and(|w| w == work),
+            (
+                ai_personas::neural::live::RunnerObservation::Observed { workers, .. },
+                None,
+            ) => workers.contains_key(id),
+            _ => false,
+        };
+        let has_active_call = self.snapshot.active.iter().any(|call| {
+            call["actor"] == id
+                && work_filter.is_none_or(|w| call["work"] == w)
+                && matches!(
+                    call["state"].as_str(),
+                    Some(
+                        "dispatched"
+                            | "probe_dispatched"
+                            | "prepared"
+                            | "probe_prepared"
+                            | "responded"
+                    )
+                )
+        });
+        let has_active_effect = self.snapshot.active_effects.iter().any(|effect| {
+            effect["actor"] == id
+                && effect["state"] == "dispatched"
+                && work_filter.is_none_or(|w| effect["work"] == w)
+        });
+        let mut spec = design::PersonaSigilSpec::seeded(id);
+        spec.inclinations = inclinations;
+        spec.baseline = baseline;
+        spec.epoch = epoch;
+        spec.vad = vad;
+        spec.contextual = contextual;
+        spec.active = has_worker || has_active_call || has_active_effect;
+        spec
+    }
+    pub(super) fn paint_persona_sigil(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        id: &str,
+        work_filter: Option<&str>,
+    ) {
+        let spec = self.persona_sigil_spec(id, work_filter);
+        design::persona_sigil(ui, rect, self.label(id), persona_color(id), &spec);
+    }
+    pub(super) fn persona_avatar(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        diameter: f32,
+    ) -> egui::Response {
+        let side = if diameter.is_finite() {
+            diameter.max(1.0_f32)
+        } else {
+            1.0_f32
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+        self.paint_persona_sigil(ui, rect, id, None);
+        response
     }
     fn save_layout(&self) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.layout) {
@@ -796,7 +911,7 @@ impl eframe::App for App {
         if has_snapshot && self.layout.activity {
             self.activity_dock(ctx);
         }
-        let wide = ctx.content_rect().width() > 1100.;
+        let wide = ctx.content_rect().width() > 1100.0_f32;
         let workspace_view = self.layout.editor.is_workspace_view();
         if has_snapshot && self.layout.inspector && wide && !workspace_view {
             self.inspector_panel(ctx);
@@ -842,7 +957,7 @@ impl eframe::App for App {
                         if ui.small_button("← Activity").clicked(){self.layout.editor=Editor::Studio;}
                         if !self.work.is_empty() && ui.small_button("Agreement book").clicked(){self.show_agreements(None);}
                     });
-                    let cursor=self.events.iter().rev().find(|e|e["work"]==self.work).and_then(|e|e["event"].as_i64()).unwrap_or(0);
+                    let cursor = self.home_index.latest_event(&self.work).unwrap_or(0);
                     match self.responsibilities.show(ui,&self.root,&self.work,cursor,self.operator.trim(),self.busy){
                         Some(responsibilities::Action::SetRole(draft)) => self.save_role_draft(ctx, draft),
                         Some(responsibilities::Action::BriefSource(link)) => self.open_board_brief_source(ctx, link),
@@ -972,11 +1087,7 @@ fn title(s: &str) -> String {
     c.into_iter().collect()
 }
 fn excerpt(text: &str, max: usize) -> String {
-    let mut v = text.chars().take(max).collect::<String>();
-    if text.chars().count() > max {
-        v.push('…');
-    }
-    v
+    document::truncate_words(text, max)
 }
 fn number(value: u64) -> String {
     let s = value.to_string();
@@ -997,9 +1108,9 @@ fn asset_size(asset: &Value) -> String {
 }
 fn size(bytes: u64) -> String {
     if bytes >= 1_048_576 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.)
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
     } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.)
+        format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
     }
@@ -1020,18 +1131,61 @@ fn persona_label<'a>(status: &'a Value, id: &'a str) -> &'a str {
         .and_then(|p| p["body"]["label"].as_str()).unwrap_or(id)
 }
 
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let c = linear.clamp(0.0_f32, 1.0_f32);
+    let encoded = if c <= 0.003_130_8_f32 {
+        12.92_f32 * c
+    } else {
+        1.055_f32 * c.powf(1.0_f32 / 2.4_f32) - 0.055_f32
+    };
+    (encoded * 255.0_f32).round().clamp(0.0_f32, 255.0_f32) as u8
+}
+
+fn oklch_to_srgb(l: f32, c: f32, hue_deg: f32) -> Color32 {
+    let h = hue_deg.to_radians();
+    let a = c * h.cos();
+    let b = c * h.sin();
+
+    let l_ = l + 0.396_337_78_f32 * a + 0.215_803_76_f32 * b;
+    let m_ = l - 0.105_561_35_f32 * a - 0.063_854_17_f32 * b;
+    let s_ = l - 0.089_484_18_f32 * a - 1.291_485_5_f32 * b;
+
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+
+    let r_lin = 4.076_741_7_f32 * l3 - 3.307_711_6_f32 * m3 + 0.230_969_94_f32 * s3;
+    let g_lin = -1.268_438_0_f32 * l3 + 2.609_757_4_f32 * m3 - 0.341_319_40_f32 * s3;
+    let b_lin = -0.004_196_086_f32 * l3 - 0.703_418_60_f32 * m3 + 1.707_614_7_f32 * s3;
+
+    Color32::from_rgb(
+        linear_to_srgb_u8(r_lin),
+        linear_to_srgb_u8(g_lin),
+        linear_to_srgb_u8(b_lin),
+    )
+}
+
+/// Analytical OKLCH optical-glass hue engine spanning the 302° jewel arc
+/// (skipping muddy olive/chartreuse `[88°..146°]`) with uniform lightness
+/// (`L = 0.76, C = 0.115`), zero sRGB gamut clipping, and WCAG AA+ legibility.
 pub(super) fn persona_color(id: &str) -> Color32 {
-    let colors = [theme::ACCENT, Color32::from_rgb(219, 134, 158), PURPLE,
-        Color32::from_rgb(121, 166, 230), TEAL, theme::GREEN];
-    let hash = id.bytes().fold(0x811c9dc5u32, |h, byte| (h ^ u32::from(byte)).wrapping_mul(16777619));
-    let slot = hash as usize % (colors.len() * 256);
-    let index = slot / 256;
-    colors[index].lerp_to_gamma(colors[(index + 1) % colors.len()], (slot % 256) as f32 / 256.)
+    let mut hash = id.bytes().fold(0x811c_9dc5_u32, |h, byte| {
+        (h ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash ^= hash >> 16;
+    hash = hash.wrapping_mul(0x85eb_ca6b);
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(0xc2b2_ae35);
+    hash ^= hash >> 16;
+
+    let t = ((hash >> 8) as f32) / 16_777_216.0_f32;
+    let hue_deg = (146.0_f32 + t * 302.0_f32) % 360.0_f32;
+    oklch_to_srgb(0.76_f32, 0.115_f32, hue_deg)
 }
 fn eyebrow(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text.to_uppercase())
-            .monospace().size(11.)
+            .monospace().size(11.0_f32)
             .color(theme::palette(ui).muted)
             .extra_letter_spacing(1.2),
     );
@@ -1043,12 +1197,12 @@ fn section(ui: &mut Ui, label: &str, detail: &str) {
             ui.small(detail);
         });
     });
-    ui.add_space(7.);
+    ui.add_space(7.0_f32);
 }
 fn card(ui: &Ui) -> egui::Frame {
     egui::Frame::new()
         .fill(theme::palette(ui).panel)
-        .stroke(Stroke::new(1., theme::palette(ui).hover))
+        .stroke(Stroke::new(1.0_f32, theme::palette(ui).border))
         .corner_radius(6)
         .inner_margin(12)
 }

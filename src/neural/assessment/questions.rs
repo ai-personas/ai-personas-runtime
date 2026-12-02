@@ -115,6 +115,9 @@ fn cue(db: &Connection, owner: &str, row: &Value) -> Result<Value> {
     );
     for key in ["your_plan", "behavioral_plan"] {
         if let Some(plan) = row.get(key) {
+            if !plan.is_null() && !plan.is_object() {
+                return Err(failure("Frozen personal plan differs from its edition"));
+            }
             let shown = fields(
                 plan,
                 &[
@@ -151,10 +154,21 @@ fn cue(db: &Connection, owner: &str, row: &Value) -> Result<Value> {
         view["after_your_observation"] = forecast(shown, &q, &row["reference"])?;
     }
     if row["disposition_subject"]["kind"] == "practice_application" {
-        view["disposition_subject"] = fields(
+        let shown = fields(
             &row["disposition_subject"],
             &["kind", "application", "outcome"],
         );
+        if shown
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(k, v)| v != &q["disposition_subject"][k])
+        {
+            return Err(failure(
+                "Frozen disposition subject differs from its edition",
+            ));
+        }
+        view["disposition_subject"] = shown;
     }
     if let Some(pending) = row.get("pending_responses") {
         view["pending_responses"] = rows(pending, |p| {

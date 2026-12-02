@@ -56,35 +56,42 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
     open
 }
 
-fn observed(check: &Value) -> (String, Color32) {
+pub(super) fn classify_receiving_check(check: &Value) -> (String, bool) {
     if check["timed_out"] == true {
-        return ("Timed out".into(), theme::ACCENT);
+        return ("Timed out".to_owned(), false);
     }
     if check["cancelled"] == true {
-        return ("Cancelled".into(), theme::ACCENT);
+        return ("Cancelled".to_owned(), false);
     }
     if check["process_started"] != true {
-        return ("Did not start".into(), theme::ACCENT);
+        return ("Did not start".to_owned(), false);
     }
     if let Some(code) = check["exit_code"].as_i64() {
         let missing = check["missing_outputs"]
             .as_array()
             .is_some_and(|items| !items.is_empty());
+        let error = check["error"].as_str().unwrap_or("").trim();
+        let passed = !missing
+            && code == 0
+            && error.is_empty()
+            && check["success"].as_bool() != Some(false);
         let status = if missing {
             format!("Exit {code} · missing output")
+        } else if !error.is_empty() && code == 0 {
+            format!("Exit {code} · error")
+        } else if !passed && code == 0 {
+            format!("Exit {code} · failed")
         } else {
             format!("Exit {code}")
         };
-        return (
-            status,
-            if check["success"] == true {
-                TEAL
-            } else {
-                theme::ACCENT
-            },
-        );
+        return (status, passed);
     }
-    ("Interrupted".into(), theme::ACCENT)
+    ("Interrupted".to_owned(), false)
+}
+
+fn observed(check: &Value) -> (String, Color32) {
+    let (status, passed) = classify_receiving_check(check);
+    (status, if passed { TEAL } else { theme::ACCENT })
 }
 
 fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String> {
@@ -205,6 +212,7 @@ impl App {
                 .events
                 .binary_search_by_key(&seq, |e| e["event"].as_i64().unwrap_or(0))
             else {
+                ui.weak("This receiving check event is not loaded in the current workspace view.");
                 return;
             };
             let event = &self.events[index];
@@ -254,7 +262,11 @@ impl App {
                 }
             });
             record = issue_and_check(ui, self, package, seq, who).or(record.take());
-            if let Some(error) = check["error"].as_str() {
+            if let Some(error) = check["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
                 ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
             }
         });

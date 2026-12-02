@@ -61,7 +61,7 @@ impl Page {
         let p = theme::palette(ui);
         egui::Frame::new()
             .fill(p.panel)
-            .stroke(egui::Stroke::new(1., p.border))
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
             .inner_margin(14)
             .show(ui, |ui| {

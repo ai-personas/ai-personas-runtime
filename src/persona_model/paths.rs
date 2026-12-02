@@ -1,4 +1,6 @@
-use super::{Appraisal, FeatureContract, ModelPackage, Output, Parameter, Result, Tensor};
+use super::{
+    clean_zero, relu, Appraisal, FeatureContract, ModelPackage, Output, Parameter, Result, Tensor,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -76,7 +78,7 @@ impl ModelPackage {
         let total = pass.outputs[axis].clone();
         let term = |p: &Parameter| {
             let index = p.column / 2;
-            let input = pass.input[p.column];
+            let input = clean_zero(pass.input[p.column]);
             InputTerm {
                 column: p.column,
                 axis: &contract.inputs[index].id,
@@ -84,14 +86,14 @@ impl ModelPackage {
                 known: pass.input[index * 2 + 1] == 1.0,
                 input,
                 weight: p.value,
-                product: p.value * input,
+                product: clean_zero(p.value * input),
             }
         };
         let mut direct_terms = Vec::new();
         let mut hidden_paths = BTreeMap::new();
         let mut add_unit = |unit: usize, weight: f64| {
-            let preactivation = pass.hidden_sums[unit];
-            let activation = preactivation.max(0.0);
+            let preactivation = clean_zero(pass.hidden_sums[unit]);
+            let activation = relu(preactivation);
             hidden_paths.insert(
                 unit,
                 HiddenPath {
@@ -101,7 +103,7 @@ impl ModelPackage {
                     preactivation,
                     activation,
                     output_weight: weight,
-                    contribution: weight * activation,
+                    contribution: clean_zero(weight * activation),
                 },
             );
         };
@@ -122,12 +124,18 @@ impl ModelPackage {
             }
         }
         for p in self.parameters.iter().filter(|p| p.value != 0.0) {
-            if let Some(path) = hidden_paths.get_mut(&p.row) {
-                match p.tensor {
-                    Tensor::Hidden => path.inputs.push(term(p)),
-                    Tensor::HiddenBias => path.bias = p.value,
-                    _ => {}
+            match p.tensor {
+                Tensor::Hidden => {
+                    if let Some(path) = hidden_paths.get_mut(&p.row) {
+                        path.inputs.push(term(p));
+                    }
                 }
+                Tensor::HiddenBias => {
+                    if let Some(path) = hidden_paths.get_mut(&p.row) {
+                        path.bias = p.value;
+                    }
+                }
+                _ => {}
             }
         }
         direct_terms.sort_by_key(|t| t.column);
@@ -136,7 +144,7 @@ impl ModelPackage {
         }
         result.selected = Some(OutputPath {
             row,
-            preactivation: total.bias + total.direct + total.interaction,
+            preactivation: clean_zero(total.bias + total.direct + total.interaction),
             tanh_at_limit: total.value.abs() == 1.0,
             total,
             direct_terms,

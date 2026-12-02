@@ -45,8 +45,8 @@ impl Mesh {
         }
         let extent = max - min;
         self.extent = extent.to_array();
-        let scale = 2.0 / extent.max_element().max(1e-9);
-        let center = min + extent * 0.5;
+        let scale = 2.0_f32 / extent.max_element().max(1e-9_f32);
+        let center = min + extent * 0.5_f32;
         for v in self.vertices.chunks_exact_mut(9) {
             let p = (Vec3::new(v[0], v[1], v[2]) - center) * scale;
             v[..3].copy_from_slice(&p.to_array());
@@ -59,10 +59,10 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
     let mut mesh = Mesh {
         vertices: Vec::new(),
         triangles: 0,
-        extent: [0.0; 3],
+        extent: [0.0_f32; 3],
         units: if matches!(extension, "glb" | "gltf") { "m" } else { "model units" },
     };
-    let solid = [0.58, 0.64, 0.72];
+    let solid = [0.58_f32, 0.64_f32, 0.72_f32];
     match extension {
         "stl" => {
             let stl = stl_io::read_stl(&mut Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -246,18 +246,18 @@ impl Viewport {
         Self {
             gpu,
             error,
-            yaw: -0.8,
-            pitch: 0.55,
-            distance: 4.8,
+            yaw: -0.8_f32,
+            pitch: 0.55_f32,
+            distance: 4.8_f32,
             target: Vec3::ZERO,
             wire: false,
             grid: true,
         }
     }
     pub fn reset(&mut self) {
-        self.yaw = -0.8;
-        self.pitch = 0.55;
-        self.distance = 4.8;
+        self.yaw = -0.8_f32;
+        self.pitch = 0.55_f32;
+        self.distance = 4.8_f32;
         self.target = Vec3::ZERO;
     }
     pub fn destroy(&mut self) {
@@ -293,7 +293,7 @@ impl Viewport {
             return;
         }
         let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(egui::vec2(80.0, 80.0)),
+            ui.available_size().max(egui::vec2(80.0_f32, 80.0_f32)),
             egui::Sense::click_and_drag(),
         );
         ui.painter()
@@ -309,15 +309,15 @@ impl Viewport {
         let right = Vec3::Z.cross(eye_dir).normalize();
         let up = eye_dir.cross(right).normalize();
         if pan {
-            self.target += (-right * delta.x + up * delta.y) * self.distance * 0.0015;
+            self.target += (-right * delta.x + up * delta.y) * self.distance * 0.0015_f32;
         } else if response.dragged() {
-            self.yaw -= delta.x * 0.009;
-            self.pitch = (self.pitch + delta.y * 0.009).clamp(-1.5, 1.5);
+            self.yaw -= delta.x * 0.009_f32;
+            self.pitch = (self.pitch + delta.y * 0.009_f32).clamp(-1.5_f32, 1.5_f32);
         }
         if response.hovered() {
             self.distance = (self.distance
-                * (-ui.input(|i| i.smooth_scroll_delta.y) * 0.003).exp())
-            .clamp(0.3, 100.0);
+                * (-ui.input(|i| i.smooth_scroll_delta.y) * 0.003_f32).exp())
+            .clamp(0.3_f32, 100.0_f32);
         }
         if response.double_clicked() {
             self.reset();
@@ -328,7 +328,12 @@ impl Viewport {
                 self.yaw.sin() * self.pitch.cos(),
                 self.pitch.sin(),
             ) * self.distance;
-        let vp = Mat4::perspective_rh_gl(45.0_f32.to_radians(), rect.aspect_ratio(), 0.01, 300.0)
+        let vp = Mat4::perspective_rh_gl(
+            45.0_f32.to_radians(),
+            rect.aspect_ratio(),
+            0.01_f32,
+            300.0_f32,
+        )
             * Mat4::look_at_rh(eye, self.target, Vec3::Z);
         if let Some(gpu) = &self.gpu {
             let gpu = gpu.clone();
@@ -347,19 +352,19 @@ impl Viewport {
             });
         }
         ui.painter().text(
-            rect.left_bottom() + egui::vec2(10.0, -10.0),
+            rect.left_bottom() + egui::vec2(10.0_f32, -10.0_f32),
             egui::Align2::LEFT_BOTTOM,
             "Drag: orbit   Shift-drag / right-drag: pan   Scroll: zoom",
             egui::FontId::proportional(theme::SMALL_TEXT),
             egui::Color32::from_gray(200),
         );
-        let center = rect.right_top() + egui::vec2(-36.0, 36.0);
+        let center = rect.right_top() + egui::vec2(-36.0_f32, 36.0_f32);
         for (axis, label, color) in [
             (Vec3::X, "X", egui::Color32::from_rgb(224, 112, 107)),
             (Vec3::Y, "Y", egui::Color32::from_rgb(132, 191, 106)),
             (Vec3::Z, "Z", egui::Color32::from_rgb(111, 157, 224)),
         ] {
-            let end = center + egui::vec2(axis.dot(right), -axis.dot(up)) * 22.0;
+            let end = center + egui::vec2(axis.dot(right), -axis.dot(up)) * 22.0_f32;
             ui.painter()
                 .line_segment([center, end], egui::Stroke::new(1.5_f32, color));
             ui.painter().text(
@@ -422,19 +427,19 @@ impl Gpu {
         gl.bind_vertex_array(Some(vao));
         let mut grid = Vec::new();
         for i in -12..=12 {
-            let f = i as f32 * 0.25;
+            let f = i as f32 * 0.25_f32;
             for p in [
-                [f, -3.0, -1.02],
-                [f, 3.0, -1.02],
-                [-3.0, f, -1.02],
-                [3.0, f, -1.02],
+                [f, -3.0_f32, -1.02_f32],
+                [f, 3.0_f32, -1.02_f32],
+                [-3.0_f32, f, -1.02_f32],
+                [3.0_f32, f, -1.02_f32],
             ] {
                 grid.extend_from_slice(&p);
-                grid.extend_from_slice(&[0.0, 0.0, 1.0]);
+                grid.extend_from_slice(&[0.0_f32, 0.0_f32, 1.0_f32]);
                 grid.extend_from_slice(if i == 0 {
-                    &[0.42, 0.43, 0.46]
+                    &[0.42_f32, 0.43_f32, 0.46_f32]
                 } else {
-                    &[0.29, 0.30, 0.32]
+                    &[0.29_f32, 0.30_f32, 0.32_f32]
                 });
             }
         }
@@ -483,7 +488,7 @@ impl Gpu {
         gl.enable(glow::DEPTH_TEST);
         gl.depth_func(glow::LEQUAL);
         gl.depth_mask(true);
-        gl.clear_depth_f32(1.0);
+        gl.clear_depth_f32(1.0_f32);
         gl.clear(glow::DEPTH_BUFFER_BIT);
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::BLEND);

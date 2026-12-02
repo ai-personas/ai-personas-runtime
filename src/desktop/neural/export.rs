@@ -269,14 +269,14 @@ impl App {
         let mut save = false;
         let mut cancel = false;
         let mut reopen = None;
-        let viewport = ctx.content_rect().shrink(6.);
-        let available = (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1., 1.));
+        let viewport = ctx.content_rect().shrink(6.0_f32);
+        let available = (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1.0_f32, 1.0_f32));
         egui::Window::new(heading)
         .id(egui::Id::new("studio-export"))
         .order(egui::Order::Foreground)
         .open(&mut open)
-        .default_size(egui::vec2(560., 420.).min(available))
-        .min_size(egui::vec2(96., 32.).min(available))
+        .default_size(egui::vec2(560.0_f32, 420.0_f32).min(available))
+        .min_size(egui::vec2(96.0_f32, 32.0_f32).min(available))
         .max_size(available)
         .constrain_to(viewport)
         .vscroll(true)
@@ -293,9 +293,9 @@ impl App {
                         _ if *format == HandoffFormat::Zip => "One file to send".into(),
                         _ => "A folder to open locally".into(),
                     };
-                    ui.label(RichText::new(title).size(21.).strong()).on_hover_text(packet.reference());
+                    ui.label(RichText::new(title).size(21.0_f32).strong()).on_hover_text(packet.reference());
                     ui.label(description);
-                    ui.add_space(6.);
+                    ui.add_space(6.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         theme::glyph(ui, Icon::Files, theme::palette(ui).muted);
                         ui.strong(if delivery { "Delivery.html" } else { "Request.html" });
@@ -326,7 +326,7 @@ impl App {
                 }
             } else if let Contents::Dispatch { delivery, number, recipient, files, .. } = &dialog.contents {
                 eyebrow(ui, &format!("Persona Studio  /  Dispatch {number:02}"));
-                ui.add(egui::Label::new(RichText::new(recipient).size(21.).strong()).wrap());
+                ui.add(egui::Label::new(RichText::new(recipient).size(21.0_f32).strong()).wrap());
                 ui.label(description);
                 ui.small(format!("{} · Local copy only", counted(*files as u64, "file", "files"))).on_hover_text(delivery);
             } else {
@@ -374,13 +374,13 @@ impl App {
                 ui.small(&source.reference);
                 if let Some(package) = &source.package { ui.small(package); }
             }
-            ui.add_space(12.);
+            ui.add_space(12.0_f32);
             ui.add_enabled_ui(!dialog.busy, |ui| {
                 ui.strong("Destination folder");
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.directory).desired_width(f32::INFINITY),
                 );
-                ui.add_space(8.);
+                ui.add_space(8.0_f32);
                 ui.strong(if file {
                     "File name"
                 } else {
@@ -391,7 +391,7 @@ impl App {
                     ctx.move_to_top(ui.layer_id());
                     filename.request_focus();
                 }
-                ui.add_space(8.);
+                ui.add_space(8.0_f32);
                 ui.small("Choose a new name if a file or folder already exists.");
                 ui.horizontal_wrapped(|ui| {
                     save = ui

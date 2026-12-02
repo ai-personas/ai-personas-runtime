@@ -15,7 +15,7 @@ impl App {
                 egui::MenuBar::new().ui(ui, |ui| {
                     theme::glyph(ui, Icon::People, theme::ACCENT);
                     ui.label(RichText::new("PERSONAS").size(theme::BODY_TEXT).strong());
-                    ui.add_space(10.0);
+                    ui.add_space(10.0_f32);
                     ui.menu_button("Workspaces", |ui| {
                         if ui
                             .add_enabled(can_switch, egui::Button::new("Browse workspaces"))
@@ -177,10 +177,10 @@ impl App {
                 ui.horizontal(|ui| {
                     let busy = self.busy || self.view.loading_models || self.view.login;
                     let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(7.0_f32, 7.0_f32), egui::Sense::hover());
                     ui.painter().circle_filled(
                         rect.center(),
-                        3.0,
+                        3.0_f32,
                         if busy || self.view.running.is_some() {
                             theme::ACCENT
                         } else {
@@ -203,7 +203,7 @@ impl App {
                         "Ready"
                     };
                     ui.label(RichText::new(status).size(theme::SMALL_TEXT));
-                    if !self.choose_progress && ui.available_width() > 570.0 {
+                    if !self.choose_progress && ui.available_width() > 570.0_f32 {
                         ui.separator();
                         let name = self.view.root.file_name().unwrap_or_default().to_string_lossy();
                         ui.add(egui::Label::new(RichText::new(short(&name, 28)).small().weak()).truncate())
@@ -234,7 +234,7 @@ impl App {
                                 .size(theme::SMALL_TEXT)
                                 .color(p.muted),
                         );
-                        if ui.available_width() > 260.0 {
+                        if ui.available_width() > 260.0_f32 {
                             ui.separator();
                             ui.label(
                                 RichText::new(if self.choose_progress {
@@ -252,8 +252,8 @@ impl App {
     }
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("task-outliner")
-            .default_width(220.0)
-            .width_range(175.0..=350.0)
+            .default_width(220.0_f32)
+            .width_range(175.0_f32..=350.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| {
                 let works = models_at(&self.view.inspection, "works").to_vec();
@@ -313,7 +313,7 @@ impl App {
                     .id_salt("task-outliner-list")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
                         for work in works.iter().filter(|w| {
                             filter.is_empty()
                                 || s(w, "need").to_lowercase().contains(&filter)
@@ -335,7 +335,7 @@ impl App {
                                 ))
                                 .selected(selected)
                                 .wrap()
-                                .min_size(egui::vec2(ui.available_width(), 54.0)),
+                                .min_size(egui::vec2(ui.available_width(), 54.0_f32)),
                             );
                             if response.on_hover_text(s(work, "need")).clicked() {
                                 self.open_task(id, 0, None);
@@ -357,8 +357,8 @@ impl App {
     }
     pub(super) fn people(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("persona-inspector")
-            .default_width(250.0)
-            .width_range(210.0..=400.0)
+            .default_width(250.0_f32)
+            .width_range(210.0_f32..=400.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| self.persona_properties(ui));
     }
@@ -369,8 +369,8 @@ impl App {
         let mut open = true;
         egui::Window::new("Persona properties")
             .open(&mut open)
-            .default_width(300.0)
-            .max_height((ctx.content_rect().height() - 80.0).max(240.0))
+            .default_width(300.0_f32)
+            .max_height((ctx.content_rect().height() - 80.0_f32).max(240.0_f32))
             .vscroll(true)
             .show(ctx, |ui| self.persona_properties(ui));
         self.show_persona_properties = open;
@@ -392,7 +392,7 @@ impl App {
         );
         egui::ScrollArea::vertical()
             .id_salt("persona-outliner")
-            .max_height(175.0)
+            .max_height(175.0_f32)
             .show(ui, |ui| {
                 for p in participants {
                     let selected = p["persona"].as_str() == self.inspected_persona.as_deref();
@@ -405,11 +405,11 @@ impl App {
                     };
                     ui.horizontal(|ui| {
                         let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 3.0, color);
+                            ui.allocate_exact_size(egui::vec2(8.0_f32, 8.0_f32), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.0_f32, color);
                         if ui
                             .add_sized(
-                                [ui.available_width(), 24.0],
+                                [ui.available_width(), 24.0_f32],
                                 egui::Button::new(s(p, "label")).selected(selected),
                             )
                             .clicked()
@@ -431,8 +431,8 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("persona-properties")
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new(s(persona, "label")).size(18.0).strong());
+                ui.add_space(6.0_f32);
+                ui.label(RichText::new(s(persona, "label")).size(18.0_f32).strong());
                 ui.label(RichText::new(s(persona, "persona")).small().weak());
                 let continuation = participant_status(persona);
                 theme::badge(
@@ -534,7 +534,7 @@ impl App {
         let Some(work) = self.selected().cloned() else {
             theme::header(ui, Icon::Conversation, "Workspace", "");
             self.banner(ui);
-            ui.add_space(40.0);
+            ui.add_space(40.0_f32);
             ui.heading("Start with a task");
             ui.label("Create a task in the outliner, or invite your personas to explore.");
             return;
@@ -580,7 +580,7 @@ impl App {
                 ui.collapsing("Task brief", |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("task-brief")
-                        .max_height(110.0)
+                        .max_height(110.0_f32)
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(s(&work, "need")).wrap().selectable(true));
                         });
@@ -717,10 +717,10 @@ impl App {
             })
             .unwrap_or_default();
         let p = theme::palette(ui);
-        let compact = ui.ctx().content_rect().height() < 700.0;
+        let compact = ui.ctx().content_rect().height() < 700.0_f32;
         egui::TopBottomPanel::bottom("session-history-strip")
-            .default_height(if compact { 38.0 } else { 104.0 })
-            .height_range(if compact { 38.0..=38.0 } else { 65.0..=240.0 })
+            .default_height(if compact { 38.0_f32 } else { 104.0_f32 })
+            .height_range(if compact { 38.0_f32..=38.0_f32 } else { 65.0_f32..=240.0_f32 })
             .resizable(!compact)
             .frame(
                 egui::Frame::new()
@@ -729,7 +729,7 @@ impl App {
                     .stroke(egui::Stroke::new(1.0_f32, p.border)),
             )
             .show_inside(ui, |ui| {
-                let wide = ui.available_width() > 370.0;
+                let wide = ui.available_width() > 370.0_f32;
                 ui.horizontal(|ui| {
                     theme::glyph(ui, Icon::Sessions, p.muted);
                     ui.label(RichText::new("Session history").size(theme::BODY_TEXT).strong());

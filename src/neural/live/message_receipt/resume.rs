@@ -270,7 +270,7 @@ pub(super) fn report(db: &Connection, e: &Event) -> Result<Value> {
     // because its alleged writer has a missing or substituted snapshot.
     let mut q=db.prepare("SELECT i.id,i.state,i.snapshot,i.response,i.receipt,v.rowid,
         CASE WHEN json_valid(CAST(o.bytes AS TEXT)) THEN CASE
-          WHEN json_extract(CAST(o.bytes AS TEXT),'$.purpose')='isolated_character_assessment' THEN 0
+          WHEN json_extract(CAST(o.bytes AS TEXT),'$.purpose') IN ('isolated_character_assessment','pre_decision_appraisal') THEN 0
           WHEN json_type(CAST(o.bytes AS TEXT),'$.participation_revision')='integer' THEN
             json_extract(CAST(o.bytes AS TEXT),'$.participation_revision') BETWEEN ?3 AND ?4 OR
             coalesce(json_extract(CAST(o.bytes AS TEXT),'$.data.participation.pending_resume.event')=?5,0)

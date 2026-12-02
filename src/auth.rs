@@ -37,8 +37,6 @@ pub use codex_jsonrpc::{CodexEffortChoice, CodexModelChoice};
 #[cfg(unix)]
 pub(crate) mod codex_jsonrpc;
 #[cfg(unix)]
-pub(crate) mod codex_process;
-#[cfg(unix)]
 mod vault;
 #[cfg(unix)]
 pub use vault::{LockedVault, Vault};

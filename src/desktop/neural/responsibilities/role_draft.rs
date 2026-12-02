@@ -79,8 +79,9 @@ impl Draft {
 
     fn review(&mut self, ui: &mut Ui, now: &Terms, writable: bool, action: &mut Option<Action>) {
         if self.brief != now.brief {
+            let warn = theme::palette(ui).ink(theme::ACCENT);
             ui.colored_label(
-                theme::ACCENT,
+                warn,
                 format!(
                     "Brief {} is current. Your draft still uses brief {}.",
                     brief_terms::revision(now.brief),

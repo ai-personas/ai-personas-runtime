@@ -55,9 +55,9 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::Dark,
-            zoom: 1.0,
-            width: 1180.0,
-            height: 800.0,
+            zoom: 1.0_f32,
+            width: 1180.0_f32,
+            height: 800.0_f32,
         }
     }
 }

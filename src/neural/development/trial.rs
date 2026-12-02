@@ -1,14 +1,19 @@
 //! A persona may propose a literal edit based on its own observed choice, with
 //! or without a separately observed outcome. Nothing picks a trait, fits a weight, activates a
 //! model, runs an assessment or compares the persona with another owner.
-use super::{consequence, observed_experience, observed_record, Update};
+use super::{
+    consequence_for_trial, observed_development_input, observed_experience, observed_record,
+    retained_evidence, Revisit, Update,
+};
 use crate::neural::{
     context::{self, Snapshot},
     experience, failure, operations,
     protocol::Persona,
     provider_evidence, store, Result,
 };
-use crate::persona_model::{Appraisal, Edit, FeatureContract, ModelPackage, ParameterPatch};
+use crate::persona_model::{
+    Appraisal, Edit, FeatureContract, ModelPackage, ParameterPatch, Tensor,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,7 +30,7 @@ pub enum Disposition {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Protection {
-    /// Your own earlier ordinary decision, supplied on the previous-choice card or read in full.
+    /// Your own earlier ordinary decision (from previous_work_decision, decision_continuity.recent_work_decisions, latest_user_communication.decision, retained on base, or read in full).
     pub decision: String,
     /// Output axis IDs you want unchanged on that particular recorded input.
     pub inclinations: Vec<String>,
@@ -47,12 +52,12 @@ fn default_assess() -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Trial {
-    /// Your own accepted experience:call-ID@1, not another person's interpretation.
+    /// Your own accepted experience:call-ID@1 (e.g. from latest_user_communication.decision, decision_continuity.recent_work_decisions, previous_work_decision, action_results, retained on base, or read in full), not another person's interpretation.
     pub decision: String,
     /// An observed experience:event-N@1: a direct result, linked response, later tool
-    /// observation or incoming event in that activity. Or explicitly null to investigate
-    /// your full read or immediately previous card of the choice itself, without citing
-    /// a consequence. What you sent is not feedback received.
+    /// observation or incoming event in that activity (or retained on base when iterating).
+    /// Or explicitly null to investigate a choice on your desk without citing a consequence.
+    /// What you sent is not feedback received.
     pub outcome: TrialOutcome,
     pub question: String,
     /// Your interpretation of what happened, not an externally assigned lesson.
@@ -64,7 +69,7 @@ pub struct Trial {
     pub alternative_explanation: String,
     /// Your exact identity.active_model digest. Coordinates and numbers are your choice.
     pub expected_model: String,
-    /// Optional new hidden-unit count (>= current) when adding nonlinear interaction units.
+    /// Optional new hidden-unit count (>= current) when adding nonlinear interaction units (0-based indices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_units: Option<usize>,
     pub edits: Vec<Edit>,
@@ -72,16 +77,16 @@ pub struct Trial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protect: Option<Protection>,
     /// Automatically queue a matched active-vs-candidate behavioral comparison (persona.assess)
-    /// on the triggering decision (and any distinct protect decision). Defaults to true.
+    /// on the triggering decision (and any distinct protect/extra decisions). Defaults to true.
     #[serde(default = "default_assess")]
     pub assess: bool,
-    /// Optional grounded retrospective appraisal for the auto-queued comparison on trial.decision.
+    /// Optional retrospective appraisal for the auto-queued comparison on trial.decision (ground each known feature in sources already supplied to trial.decision—such as work.reference or an event/resource observed then, not later events; omit reconsideration).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_appraisal: Option<Appraisal>,
-    /// Optional exact current development:id@rev to attach this trial to an existing open question instead of opening a duplicate.
+    /// Optional exact current development:id@rev to attach this trial to an existing observed question instead of opening a duplicate. Evidence already retained on base does not need to be re-read or repeated in considered_experience.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
-    /// Optional additional owned experience:call-ID@1 handles to include as replay probes when auto-assessing.
+    /// Optional additional observed owned experience:call-ID@1 handles (e.g. from decision_continuity.recent_work_decisions or read in full) to include as replay probes when auto-assessing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_decisions: Vec<String>,
 }
@@ -146,6 +151,7 @@ fn choice_on_desk(
     reference: &str,
     meta: &Value,
     earlier: &provider_evidence::Accepted,
+    allow_retained: bool,
 ) -> Result<&'static str> {
     let s = &earlier.snapshot;
     let input = format!("object:{}", earlier.input_digest);
@@ -191,7 +197,89 @@ fn choice_on_desk(
             }
         }
     }
-    Err(failure("A trial on your choice alone needs your immediately previous choice card or the full read of your own earlier decision"))
+    if s.work == current.work {
+        if let Some(entry) = current.data["decision_continuity"]["recent_work_decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["decision"] == reference)
+        {
+            let mut stmt = db.prepare(
+                "SELECT id FROM invocations WHERE actor=?1 AND work=?2 AND state='accepted' AND response IS NOT NULL
+                 AND rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2) ORDER BY rowid DESC LIMIT 5",
+            )?;
+            let recent_ids: Vec<String> = stmt
+                .query_map(
+                    params![current.actor, current.work, current.invocation],
+                    |r| r.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            if recent_ids.iter().any(|id| id == &s.invocation) {
+                let tools: Vec<String> = earlier.response["operations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|op| op["tool"].as_str().map(str::to_owned))
+                    .collect();
+                let note = earlier.response["next_context"]["working_note"]
+                    .as_str()
+                    .unwrap_or("");
+                let preview_end = if note.len() <= 140 {
+                    note.len()
+                } else {
+                    let mut e = 140;
+                    while e > 0 && !note.is_char_boundary(e) {
+                        e -= 1;
+                    }
+                    e
+                };
+                let expected = json!({
+                    "decision": reference,
+                    "status": earlier.response["work"]["status"],
+                    "continuation": earlier.response["continuation"]["kind"],
+                    "tools": tools,
+                    "sent_reply": earlier.response["reply"].as_str().is_some_and(|t| !t.trim().is_empty()),
+                    "note_preview": &note[..preview_end],
+                });
+                if entry == &expected {
+                    return Ok("recent_work_decision_card");
+                }
+            }
+        }
+        let comm = &current.data["latest_user_communication"];
+        if comm["decision"] == reference && comm["author"] == current.actor {
+            if let Some(seq) = comm["event"].as_i64() {
+                if seq <= current.observation_through.unwrap_or(current.cursor) {
+                    let row: Option<(String, String, i64)> = db
+                        .query_row(
+                            "SELECT digest,kind,created FROM events WHERE seq=?1 AND work=?2 AND actor=?3 AND target='user' AND kind IN ('reply','message') AND invocation=?4",
+                            params![seq, current.work, current.actor, s.invocation],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    if let Some((digest, kind, created)) = row {
+                        let expected = json!({
+                            "event": seq,
+                            "experience": format!("experience:event-{seq}@1"),
+                            "author": current.actor,
+                            "reference": format!("object:{digest}"),
+                            "kind": kind,
+                            "created": created,
+                            "record": store::object::<Value>(db, &digest)?,
+                            "decision": reference,
+                        });
+                        if comm == &expected {
+                            return Ok("latest_user_communication_card");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if allow_retained {
+        return Ok("retained_on_base_question");
+    }
+    Err(failure("A choice-only trial (outcome: null) requires the decision to be on your desk (in previous_work_decision, decision_continuity.recent_work_decisions, latest_user_communication.decision, retained on trial.base, or read in full via asset.read / next_context.references)"))
 }
 
 /// Recover the source owner's actual input, not the latest head or another
@@ -206,13 +294,20 @@ fn replay(
     contract: &FeatureContract,
     choice_only: bool,
     include_position: bool,
-) -> Result<Value> {
-    observed_experience(db, snapshot, reference)?;
+    allow_retained: bool,
+) -> Result<(Value, Vec<String>)> {
+    if !allow_retained {
+        observed_experience(db, snapshot, reference)?;
+    }
     let meta = experience::metadata(db, Some(&snapshot.actor), reference)?;
     let call = meta["invocation"]
         .as_str()
         .filter(|_| meta["kind"] == "accepted_decision")
-        .ok_or_else(|| failure("Choose an observed ordinary decision of your own"))?;
+        .ok_or_else(|| {
+            failure(format!(
+                "Expected one of your own accepted decisions (experience:call-ID@1), received {reference}"
+            ))
+        })?;
     let earlier = provider_evidence::accepted(db, &snapshot.actor, call, false)?;
     let source = &earlier.snapshot;
     let digest = source
@@ -241,6 +336,12 @@ fn replay(
     }
     let recorded = crate::neural::character_paths::package(db, digest, &snapshot.actor)?;
     let appraisal: Appraisal = serde_json::from_value(supplied["appraisal"].clone())?;
+    let known_axes: Vec<String> = appraisal
+        .features
+        .iter()
+        .filter(|(_, f)| f.value.is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
     let values = |model: &ModelPackage| {
         model
             .evaluate(contract, &appraisal)
@@ -281,10 +382,77 @@ fn replay(
                 "The source character use was not written for that choice",
             ));
         }
-        report["choice_observed_as"] =
-            json!(choice_on_desk(db, snapshot, reference, &meta, &earlier)?);
+        report["choice_observed_as"] = json!(choice_on_desk(
+            db,
+            snapshot,
+            reference,
+            &meta,
+            &earlier,
+            allow_retained
+        )?);
     }
-    Ok(report)
+    Ok((report, known_axes))
+}
+
+/// Validate or cleanly expand hidden_units when adding contiguous 0-based nonlinear units.
+fn resolve_hidden_units(
+    before: &ModelPackage,
+    contract: &FeatureContract,
+    trial: &Trial,
+) -> Result<Option<usize>> {
+    let mut touched_hidden = BTreeSet::new();
+    for edit in &trial.edits {
+        let resolved = edit.resolve(contract).map_err(failure)?;
+        match resolved.tensor {
+            Tensor::Hidden | Tensor::HiddenBias => {
+                touched_hidden.insert(resolved.row);
+            }
+            Tensor::Output => {
+                touched_hidden.insert(resolved.column);
+            }
+            Tensor::Bias | Tensor::Direct => {}
+        }
+    }
+    if let Some(requested) = trial.hidden_units {
+        if requested < before.hidden_units {
+            return Err(failure(format!(
+                "hidden_units ({requested}) cannot shrink below current hidden_units ({})",
+                before.hidden_units
+            )));
+        }
+        if let Some(&max_idx) = touched_hidden.iter().next_back() {
+            if max_idx >= requested {
+                return Err(failure(format!(
+                    "Edit references hidden_unit {max_idx}, which requires hidden_units >= {} (you set hidden_units: {requested}). Hidden unit indices are 0-based.",
+                    max_idx + 1
+                )));
+            }
+        }
+        return Ok(Some(requested));
+    }
+    if let Some(&max_idx) = touched_hidden.iter().next_back() {
+        if max_idx >= before.hidden_units {
+            let contiguous =
+                (before.hidden_units..=max_idx).all(|idx| touched_hidden.contains(&idx));
+            if contiguous && max_idx - before.hidden_units < 8 {
+                return Ok(Some(max_idx + 1));
+            }
+            let existing = if before.hidden_units == 0 {
+                "no existing units yet".to_owned()
+            } else {
+                format!("existing indices are 0..{}", before.hidden_units)
+            };
+            return Err(failure(format!(
+                "Edit references hidden_unit {max_idx}, but current hidden_units is {} (hidden unit indices are 0-based; {existing}). To add a new nonlinear unit, start at index {} and set hidden_units: {} (or explicitly set hidden_units: {} if you intend {} units).",
+                before.hidden_units,
+                before.hidden_units,
+                before.hidden_units + 1,
+                max_idx + 1,
+                max_idx + 1
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Reconstruct an authored candidate without writing any state. Both proposal
@@ -299,17 +467,27 @@ pub(in crate::neural) fn material(
     if snapshot.development_version < 6
         || snapshot.model.is_none()
         || !snapshot.data["context_recovery"].is_null()
-        || [
-            &trial.question,
-            &trial.reason,
-            &trial.prediction,
-            &trial.preserve,
-            &trial.alternative_explanation,
-        ]
-        .iter()
-        .any(|s| s.trim().is_empty())
     {
-        return Err(failure("A personal trial needs ordinary evidence, a question, interpretation, prediction, a strength to preserve and another possible explanation"));
+        return Err(failure(
+            "A personal trial requires a full-context ordinary decision with an active character model",
+        ));
+    }
+    let blank: Vec<&str> = [
+        ("question", &trial.question),
+        ("reason", &trial.reason),
+        ("prediction", &trial.prediction),
+        ("preserve", &trial.preserve),
+        ("alternative_explanation", &trial.alternative_explanation),
+    ]
+    .into_iter()
+    .filter(|(_, s)| s.trim().is_empty())
+    .map(|(name, _)| name)
+    .collect();
+    if !blank.is_empty() {
+        return Err(failure(format!(
+            "A personal trial requires nonblank {}",
+            blank.join(", ")
+        )));
     }
     let outcome = match &trial.outcome {
         TrialOutcome::Observed(event) => Some(event),
@@ -320,22 +498,72 @@ pub(in crate::neural) fn material(
             ))
         }
     };
+    let base_body = if let Some(base_ref) = &trial.base {
+        let base_rec = store::exact(db, base_ref).map_err(|_| {
+            failure(format!(
+                "trial.base must be an exact development:id@rev handle of your own question (received {base_ref})"
+            ))
+        })?;
+        if base_rec.reference.kind != "development"
+            || base_rec.reference.handle() != *base_ref
+            || base_rec.body["owner"] != snapshot.actor
+        {
+            return Err(failure(format!(
+                "trial.base must be an exact revision of one of your own development questions (received {base_ref})"
+            )));
+        }
+        if !observed_development_input(db, snapshot, base_ref, &base_rec.body)? {
+            return Err(failure(format!(
+                "Read your current development question {base_ref} with asset.read before attaching a trial to it (or omit base to open a new question)"
+            )));
+        }
+        Some(base_rec.body)
+    } else {
+        None
+    };
+    let retained = |r: &str| {
+        base_body
+            .as_ref()
+            .is_some_and(|body| retained_evidence(body, r))
+    };
     let evidence: Vec<_> = std::iter::once(&trial.decision)
         .chain(outcome)
         .cloned()
         .collect();
-    if !evidence.iter().all(|r| considered.contains(r)) {
+    let missing_considered: Vec<&str> = evidence
+        .iter()
+        .filter(|r| !retained(r.as_str()) && !considered.contains(*r))
+        .map(String::as_str)
+        .collect();
+    if !missing_considered.is_empty() {
+        return Err(failure(format!(
+            "Include the trial's choice and any newly cited outcome in considered_experience (missing: {})",
+            missing_considered.join(", ")
+        )));
+    }
+    if trial.edits.is_empty() {
         return Err(failure(
-            "Include the trial's choice and any cited outcome in considered_experience",
+            "A personal trial requires at least one literal edit in edits (or choose no_change / defer)",
         ));
     }
     let contract = FeatureContract::standard();
+    let current_digest = before.digest().map_err(failure)?;
+    let expected_model = trial
+        .expected_model
+        .strip_prefix("object:")
+        .unwrap_or(&trial.expected_model);
+    if expected_model != current_digest.as_str() {
+        return Err(failure(format!(
+            "trial.expected_model must match your exact identity.active_model digest ({current_digest})"
+        )));
+    }
+    let hidden_units = resolve_hidden_units(before, &contract, trial)?;
     let after = before
         .patch(
             &contract,
             &ParameterPatch {
-                expected_model: trial.expected_model.clone(),
-                hidden_units: trial.hidden_units,
+                expected_model: expected_model.to_owned(),
+                hidden_units,
                 edits: trial.edits.clone(),
                 reason: trial.reason.clone(),
                 evidence,
@@ -347,7 +575,7 @@ pub(in crate::neural) fn material(
     {
         return Err(failure("This trial changes no numerical parameter; keep the current model or propose a literal difference"));
     }
-    let mut trigger = replay(
+    let (mut trigger, trigger_known_axes) = replay(
         db,
         snapshot,
         &trial.decision,
@@ -356,6 +584,7 @@ pub(in crate::neural) fn material(
         &contract,
         outcome.is_none(),
         true,
+        retained(&trial.decision),
     )?;
     let effective_changed = if let Some(reapp) = &trial.probe_appraisal {
         let mut reapp = reapp.clone();
@@ -386,14 +615,9 @@ pub(in crate::neural) fn material(
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect()
     };
-    if trial.assess && effective_changed.is_empty() {
-        return Err(failure(
-            "Your literal edits change no numerical inclination on trial.decision under its effective appraisal, so a matched active-vs-candidate comparison would test identical inclinations. Pick a decision whose appraisal exercises the edited inputs, or pass a grounded probe_appraisal that exercises them.",
-        ));
-    }
     // An invalid claimed outcome must fail. Never fall back to choice-only.
     let consequence = outcome
-        .map(|r| consequence(db, snapshot, &trial.decision, r))
+        .map(|r| consequence_for_trial(db, snapshot, &trial.decision, r, retained(r)))
         .transpose()?;
     let protection = if let Some(guard) = &trial.protect {
         let case = if guard.decision == trial.decision {
@@ -408,7 +632,9 @@ pub(in crate::neural) fn material(
                 &contract,
                 false,
                 false,
+                retained(&guard.decision),
             )?
+            .0
         };
         let mut seen = BTreeSet::new();
         if guard.inclinations.is_empty() {
@@ -417,12 +643,22 @@ pub(in crate::neural) fn material(
             ));
         }
         for axis in &guard.inclinations {
-            if !seen.insert(axis) || !case["before"][axis].is_number() {
-                return Err(failure("Protect distinct existing output axes"));
-            }
-            if case["before"][axis] != case["after"][axis] {
+            if !seen.insert(axis) {
                 return Err(failure(format!(
-                    "Your literal edits change your protected {axis} on {}. No trial was retained.",
+                    "Duplicate output axis '{axis}' in protect.inclinations"
+                )));
+            }
+            let (Some(before_val), Some(after_val)) = (
+                case["before"][axis].as_f64(),
+                case["after"][axis].as_f64(),
+            ) else {
+                return Err(failure(format!(
+                    "Unknown output axis '{axis}' in protect.inclinations (use exact output axis IDs from feature_contract.outputs)"
+                )));
+            };
+            if before_val != after_val {
+                return Err(failure(format!(
+                    "Your literal edits change your protected {axis} on {} ({before_val:.4} -> {after_val:.4}). Adjust your edits so {axis} stays unchanged there, or revise/omit protect. No trial was retained.",
                     guard.decision
                 )));
             }
@@ -434,11 +670,14 @@ pub(in crate::neural) fn material(
     let mut extra_cases = Vec::new();
     let mut seen_extra = BTreeSet::new();
     seen_extra.insert(trial.decision.as_str());
+    if let Some(guard) = &trial.protect {
+        seen_extra.insert(guard.decision.as_str());
+    }
     for decision in &trial.extra_decisions {
         if !seen_extra.insert(decision.as_str()) {
             continue;
         }
-        let case = replay(
+        let (case, _) = replay(
             db,
             snapshot,
             decision,
@@ -447,8 +686,47 @@ pub(in crate::neural) fn material(
             &contract,
             false,
             false,
+            retained(decision),
         )?;
         extra_cases.push(case);
+    }
+    let protect_distinct_changed = trial
+        .protect
+        .as_ref()
+        .is_some_and(|guard| guard.decision != trial.decision)
+        && protection.as_ref().is_some_and(|p| {
+            p["checked_case"]["changed_outputs"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        });
+    let extra_changed = extra_cases.iter().any(|c| {
+        c["changed_outputs"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    });
+    if trial.assess && effective_changed.is_empty() && !protect_distinct_changed && !extra_changed {
+        let guidance = if trial.probe_appraisal.is_some() {
+            format!(
+                "Your literal edits change no numerical inclination on {} even under your probe_appraisal (and no other auto-assessed probe changed). Check that the edited input axes are nonzero in probe_appraisal, and that any edited hidden unit has positive pre-activation (Uv + c > 0) and a nonzero output<-hidden_unit weight.",
+                trial.decision
+            )
+        } else if trigger["original_basis"] == "baseline" {
+            format!(
+                "Your literal edits change no numerical inclination on {} because that decision used the all-unknown baseline appraisal (so conditional input and hidden weights contribute 0). Pass a grounded probe_appraisal citing sources supplied to {} (such as work.reference or an event observed then) that scores the edited input axes, add a contextual decision in extra_decisions, or set assess: false.",
+                trial.decision, trial.decision
+            )
+        } else {
+            let known_desc = if trigger_known_axes.is_empty() {
+                "none".to_owned()
+            } else {
+                trigger_known_axes.join(", ")
+            };
+            format!(
+                "Your literal edits change no numerical inclination on {} under its recorded contextual appraisal (known axes then: {known_desc}). Either the edited input axes were unknown/zero there, or an edited hidden unit's ReLU stayed <= 0. Pass a grounded probe_appraisal citing sources supplied to {} that activates the edited weights, include a contextual decision in extra_decisions, adjust hidden_bias/weights, or set assess: false.",
+                trial.decision, trial.decision
+            )
+        };
+        return Err(failure(guidance));
     }
     let mut probes = json!({"trigger":trigger,"outcome":outcome,"preserve":trial.preserve,"protection":protection,
         "scope":"Forward arithmetic on recorded inputs, not a behavioral assessment or proof of improvement."});
@@ -478,6 +756,14 @@ fn create(
         trial,
         considered,
     )?;
+    let preserved_revisit = trial
+        .base
+        .as_deref()
+        .and_then(|base_ref| store::exact(db, base_ref).ok())
+        .and_then(|rec| {
+            serde_json::from_value::<Revisit>(rec.body["interpretation"]["revisit"].clone()).ok()
+        })
+        .filter(|r| super::revisit_condition(db, &snapshot.actor, r).is_ok());
     let question = super::update(
         db,
         snapshot,
@@ -490,7 +776,7 @@ fn create(
             prediction: trial.prediction.clone(),
             alternatives: trial.alternative_explanation.clone(),
             disposition: super::Disposition::Investigating,
-            revisit: None,
+            revisit: preserved_revisit,
             follow_up: None,
             candidate_review: None,
             question_observation: None,

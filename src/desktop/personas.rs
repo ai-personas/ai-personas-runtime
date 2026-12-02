@@ -5,7 +5,7 @@ impl App {
     pub(super) fn persona_roster(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("persona-roster")
             .default_width(230.0)
-            .width_range(180.0..=350.0)
+            .width_range(180.0_f32..=350.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| {
                 let people = self.persona_catalog();
@@ -177,13 +177,34 @@ impl App {
             let development = &v["character_development"];
             if development["status"] == "recorded" {
                 ui.add_space(8.0);
+                let counted_value = |value: &Value, singular: &str, plural: &str| {
+                    value
+                        .as_u64()
+                        .map(|n| counted(n, singular, plural))
+                        .unwrap_or_else(|| format!("{value} {plural}"))
+                };
                 ui.label(format!(
-                    "Since tracking began: {} decisions · {} decisions changed fragments · {} character updates",
-                    development["ordinary_decisions"], development["accepted_fragment_revision_decisions"],
-                    development["accepted_character_changes"]
+                    "Since tracking began: {} · {} changed fragments · {}",
+                    counted_value(&development["ordinary_decisions"], "decision", "decisions"),
+                    counted_value(
+                        &development["accepted_fragment_revision_decisions"],
+                        "decision",
+                        "decisions"
+                    ),
+                    counted_value(
+                        &development["accepted_character_changes"],
+                        "character update",
+                        "character updates"
+                    )
                 ));
-                ui.label(format!("{} consecutive decisions chose no fragment change.",
-                    development["consecutive_no_change_choices"]));
+                ui.label(format!(
+                    "{} chose no fragment change.",
+                    counted_value(
+                        &development["consecutive_no_change_choices"],
+                        "consecutive decision",
+                        "consecutive decisions"
+                    )
+                ));
                 let choice = &development["last_choice"];
                 ui.collapsing("Latest maintenance choice", |ui| {
                     ui.label(format!("{} · {}", s(choice, "invocation"), s(choice, "work")));

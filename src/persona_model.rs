@@ -218,6 +218,7 @@ impl ModelPackage {
         if self.version != 1
             || self.persona.trim().is_empty()
             || self.intent.trim().is_empty()
+            || self.predecessor.as_ref().is_some_and(|p| p.trim().is_empty())
             || self.contract != contract.digest()?
         {
             return Err("invalid model version, owner, intent or feature-contract binding".into());
@@ -260,11 +261,6 @@ impl ModelPackage {
     }
 
     pub fn canonicalize(&mut self) {
-        for p in &mut self.parameters {
-            if p.value == 0.0 {
-                p.value = 0.0;
-            }
-        }
         self.parameters.retain(|p| p.value != 0.0);
         self.parameters.sort_by_key(|p| (p.tensor, p.row, p.column));
     }
@@ -336,7 +332,7 @@ impl ModelPackage {
         let mut input = Vec::with_capacity(contract.inputs.len() * 2);
         for axis in &contract.inputs {
             match appraisal.features.get(&axis.id).and_then(|f| f.value) {
-                Some(value) => input.extend([value, 1.0]),
+                Some(value) => input.extend([clean_zero(value), 1.0]),
                 None => input.extend([0.0, 0.0]),
             }
         }
@@ -367,24 +363,30 @@ impl ModelPackage {
         let mut interaction = vec![0.0; contract.outputs.len()];
         for p in parameters {
             if p.tensor == Tensor::Output {
-                interaction[p.row] += p.value * hidden[p.column].max(0.0);
+                interaction[p.row] += p.value * relu(hidden[p.column]);
             }
         }
         let mut outputs = BTreeMap::new();
         for (i, axis) in contract.outputs.iter().enumerate() {
-            let preactivation = bias[i] + direct[i] + interaction[i];
+            let b = clean_zero(bias[i]);
+            let d = clean_zero(direct[i]);
+            let inter = clean_zero(interaction[i]);
+            let preactivation = clean_zero(b + d + inter);
             if !preactivation.is_finite() {
                 return Err("forward output overflow".into());
             }
             outputs.insert(
                 axis.id.clone(),
                 Output {
-                    value: preactivation.tanh(),
-                    bias: bias[i],
-                    direct: direct[i],
-                    interaction: interaction[i],
+                    value: clean_zero(preactivation.tanh()),
+                    bias: b,
+                    direct: d,
+                    interaction: inter,
                 },
             );
+        }
+        for sum in &mut hidden {
+            *sum = clean_zero(*sum);
         }
         Ok(ForwardPass { input, hidden_sums: hidden, outputs })
     }
@@ -396,7 +398,7 @@ impl ModelPackage {
     ) -> Result<Evaluation> {
         let ForwardPass { mut hidden_sums, outputs, .. } = self.forward(contract, appraisal)?;
         for sum in &mut hidden_sums {
-            *sum = sum.max(0.0);
+            *sum = relu(*sum);
         }
         Ok(Evaluation {
             model: self.digest()?,
@@ -471,6 +473,7 @@ impl ModelPackage {
 pub struct FeatureValue {
     /// Signed normalized value in [-1,1]; null means explicitly unknown.
     pub value: Option<f64>,
+    /// Exact verbatim colon-delimited handles supplied in the input (never JSON field paths or keys).
     pub evidence: Vec<String>,
     pub interpretation: String,
 }
@@ -714,6 +717,22 @@ impl Evaluation {
             .iter()
             .map(|(name, output)| (name.clone(), output.value))
             .collect()
+    }
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+fn relu(v: f64) -> f64 {
+    if v > 0.0 {
+        v
+    } else {
+        0.0
     }
 }
 

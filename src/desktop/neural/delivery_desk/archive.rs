@@ -98,25 +98,27 @@ impl Listing {
         let mut selected = None;
         egui::Frame::new()
             .fill(palette.canvas)
-            .stroke(Stroke::new(1., palette.border))
+            .stroke(Stroke::new(1.0_f32, palette.border))
             .corner_radius(6)
             .inner_margin(10)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(ui.available_width().max(0.0_f32));
                 eyebrow(ui, "Inside this archive");
                 ui.label(
                     RichText::new(counted(self.entries.len() as u64, "file", "files")).strong(),
                 );
+                ui.add_space(3.0_f32);
                 if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .hint_text("Find a member…")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
+                    .add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text("Find a member…")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
                 {
                     self.page = 0;
                 }
+                ui.add_space(4.0_f32);
                 let needle = self.query.trim().to_lowercase();
                 use ai_personas::library_folders::{self, Entry};
                 if self
@@ -138,6 +140,9 @@ impl Listing {
                 let found = rows.len();
                 self.page = self.page.min(found.saturating_sub(1) / PAGE);
                 let start = self.page * PAGE;
+                if found > 0 {
+                    ui.add_space(3.0_f32);
+                }
                 for row in rows.into_iter().skip(start).take(PAGE) {
                     match row {
                         Entry::Folder { name, files } => {
@@ -147,35 +152,107 @@ impl Listing {
                         }
                         Entry::File(i) => {
                             let member = &self.entries[i];
-                            let name = if needle.is_empty() {
-                                library_folders::split(&member.path).1
-                            } else {
-                                &member.path
-                            };
+                            let (parent, basename) = library_folders::split(&member.path);
                             ui.push_id(member.index, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .link(RichText::new(name).monospace().small())
-                                        .on_hover_text(&member.path)
-                                        .clicked()
-                                    {
-                                        selected = Some(member.clone());
-                                    }
-                                    ui.weak(RichText::new(size(member.bytes)).small())
-                                        .on_hover_text(format!(
-                                            "{} bytes uncompressed in the issued ZIP",
-                                            member.bytes
-                                        ));
-                                })
+                                egui::Frame::new()
+                                    .fill(palette.panel)
+                                    .stroke(Stroke::new(0.75_f32, palette.border))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width().max(0.0_f32));
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(size(member.bytes))
+                                                                .monospace()
+                                                                .small()
+                                                                .color(palette.muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} bytes uncompressed in the issued ZIP",
+                                                        member.bytes
+                                                    ));
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let link_color =
+                                                                ui.visuals().hyperlink_color;
+                                                            let resp = ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(basename)
+                                                                            .monospace()
+                                                                            .small()
+                                                                            .color(link_color),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .on_hover_text(&member.path);
+                                                            if resp.hovered() || resp.has_focus() {
+                                                                let y =
+                                                                    resp.rect.bottom() - 1.0_f32;
+                                                                ui.painter().line_segment(
+                                                                    [
+                                                                        egui::pos2(
+                                                                            resp.rect.left(),
+                                                                            y,
+                                                                        ),
+                                                                        egui::pos2(
+                                                                            resp.rect.right(),
+                                                                            y,
+                                                                        ),
+                                                                    ],
+                                                                    Stroke::new(
+                                                                        1.0_f32, link_color,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            if resp.clicked() {
+                                                                selected = Some(member.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if !needle.is_empty() && !parent.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{parent}/"))
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(palette.muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&member.path);
+                                        }
+                                    });
                             });
                         }
                     }
                 }
                 if found == 0 {
+                    ui.add_space(2.0_f32);
                     ui.weak("No matching file entries.");
                 }
                 if found > PAGE {
+                    ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                         if ui
                             .add_enabled(self.page > 0, egui::Button::new("Previous").small())
                             .clicked()

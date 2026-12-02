@@ -43,8 +43,7 @@ impl RowOrder {
                     ui.selectable_value(&mut self.column, None, "File order");
                     for c in 0..columns {
                         let full = name(c);
-                        let mut short: String = full.chars().take(34).collect();
-                        if short.len() < full.len() { short.push('…'); }
+                        let short = crate::desktop::document::truncate_words(&full, 34);
                         ui.selectable_value(&mut self.column, Some(c), format!("{} · {short}", c + 1)).on_hover_text(full);
                     }
                 });

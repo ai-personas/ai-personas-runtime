@@ -3,7 +3,7 @@ mod receipts;
 use super::{context, failure, store, Result};
 use receipts::Call;
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{ser::SerializeMap, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ const USAGE: &[&str] = &[
     "cache_write_30m_input_tokens",
     "cache_write_12h_input_tokens",
     "output_tokens",
+    "reasoning_tokens",
     "total_tokens",
     "actual_cost_microusd",
 ];
@@ -96,6 +97,31 @@ struct Input {
     mode: &'static str,
 }
 
+fn render_ordered_data(data: &Value, data_order: Option<&Value>) -> Result<String> {
+    let order = data_order
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .and_then(|arr| arr.iter().map(Value::as_str).collect::<Option<Vec<&str>>>());
+    let (Some(order), Some(fields)) = (order, data.as_object()) else {
+        return Ok(serde_json::to_string(data)?);
+    };
+    let mut remaining: BTreeMap<&str, &Value> =
+        fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut bytes);
+    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
+    for name in order {
+        if let Some(val) = remaining.remove(name) {
+            map.serialize_entry(name, val)?;
+        }
+    }
+    for (key, val) in remaining {
+        map.serialize_entry(key, val)?;
+    }
+    map.end()?;
+    Ok(String::from_utf8(bytes)?)
+}
+
 fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
     let mut value: Value = store::object(db, &call.snapshot)?;
     if value["purpose"] == "isolated_character_assessment" {
@@ -119,6 +145,29 @@ fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
             digest,
             images,
             mode: "assessment",
+        });
+    }
+    if value["purpose"] == "pre_decision_appraisal" {
+        if value["work"] != call.work || value["actor"] != call.actor {
+            return Err(failure(
+                "The indexed pre-decision appraisal belongs to another activity or persona",
+            ));
+        }
+        let prompt = value["prompt"]
+            .as_str()
+            .ok_or_else(|| failure("Pre-decision appraisal prompt is missing"))?;
+        let rendered = render_ordered_data(&value["data"], value.get("data_order"))?;
+        if !prompt.ends_with(&rendered) {
+            return Err(failure(
+                "Retained pre-decision appraisal data differs from its frozen prompt",
+            ));
+        }
+        let digest = crate::store::sha256_bytes(prompt.as_bytes());
+        return Ok(Input {
+            data: value["data"].take(),
+            digest,
+            images: vec![],
+            mode: "pre_decision_appraisal",
         });
     }
     let snapshot: context::Snapshot = serde_json::from_value(value)?;

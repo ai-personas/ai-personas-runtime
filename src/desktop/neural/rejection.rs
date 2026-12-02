@@ -121,7 +121,7 @@ impl Reader {
             match self.page {
                 Page::Response => {
                     let p = theme::palette(ui);
-                    egui::Frame::new().fill(p.header).stroke(Stroke::new(1.,p.border)).corner_radius(7).inner_margin(10).show(ui, |ui| {
+                    egui::Frame::new().fill(p.header).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(7).inner_margin(10).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         eyebrow(ui,"Runtime’s reason"); ui.label(s(r,"reason"));
                     });

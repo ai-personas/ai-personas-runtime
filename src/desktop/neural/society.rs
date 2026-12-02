@@ -163,10 +163,12 @@ impl App {
     }
 
     pub(super) fn society_activity_picker(&mut self, ui: &mut Ui) {
+        ui.add_space(2.0_f32);
         let society = &mut self.home.society;
         society
             .view
             .activity_picker(ui, &society.history, &self.home_index);
+        ui.add_space(2.0_f32);
     }
 
     pub(super) fn society_reading(&self) -> bool {
@@ -307,39 +309,44 @@ impl View {
     fn show(&mut self, ui: &mut Ui, app: &App, archive: &Archive) -> Option<Action> {
         let mut action = None;
         let history = archive.history(self.activity.as_deref());
+        ui.add_space(4.0_f32);
         let previous = self.held;
         let end = self.time_cursor(ui, app, &history);
         if self.held != previous {
             self.restart_reader();
         }
-        ui.add_space(7.);
+        ui.add_space(10.0_f32);
         let width = ui.available_width();
-        let split = width >= 930.;
+        let split = width >= 930.0_f32;
         if split {
-            let gap = 12.;
-            let left = ((width - gap) * 0.60).min(width - 360.).max(540.);
+            let gap = 12.0_f32;
+            let left = ((width - gap) * 0.60_f32)
+                .min(width - 360.0_f32)
+                .max(540.0_f32);
+            let item_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.vertical(|ui| {
                     ui.set_width(left);
-                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.spacing_mut().item_spacing.x = item_x;
                     self.map_panel(ui, app, archive, &history, end, true);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(width - left - gap);
-                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.spacing_mut().item_spacing.x = item_x;
                     self.reader(ui, app, &history, end, true, &mut action);
                 });
             });
         } else {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
                 ui.selectable_value(&mut self.reading, false, "Exchange map");
                 ui.selectable_value(&mut self.reading, true, "Read record");
                 if self.held.is_some() && self.reading {
                     theme::badge(ui, "Historical snapshot", theme::ACCENT);
                 }
             });
-            ui.add_space(4.);
+            ui.add_space(6.0_f32);
             if self.reading {
                 self.reader(ui, app, &history, end, false, &mut action);
             } else if self.map_panel(ui, app, archive, &history, end, false) {
@@ -359,32 +366,84 @@ impl View {
         split: bool,
     ) -> bool {
         let p = theme::palette(ui);
-        surface(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let members = self.activity.as_deref().and_then(|id| app.home_index.activity(id));
-            let people = h.nodes.iter().enumerate().filter(|(n,id)| {
-                matches!(id, Identity::Persona(person) if self.person_visible(h, *n, person, members, end))
-            }).count();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(design::display("Exchange map", 28.));
-                let mut count = counted(people as u64, "persona", "personas");
-                if members.is_none() {
-                    let activities = if self.held.is_some() { archive.activity_count(end) } else { app.home_index.activities.len() };
-                    count.push_str(&format!(" · {}", counted(activities as u64, "activity", "activities")));
+        surface(ui)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let members = self
+                    .activity
+                    .as_deref()
+                    .and_then(|id| app.home_index.activity(id));
+                let people = h
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, id)| {
+                        matches!(
+                            id,
+                            Identity::Persona(person)
+                                if self.person_visible(h, *n, person, members, end)
+                        )
+                    })
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    ui.label(design::display("Exchange map", 28.0_f32));
+                    let mut count = counted(people as u64, "persona", "personas");
+                    if members.is_none() {
+                        let activities = if self.held.is_some() {
+                            archive.activity_count(end)
+                        } else {
+                            app.home_index.activities.len()
+                        };
+                        count.push_str(&format!(
+                            " · {}",
+                            counted(activities as u64, "activity", "activities")
+                        ));
+                    }
+                    ui.small(count);
+                    if self.held.is_some() {
+                        theme::badge(ui, "Historical snapshot", theme::ACCENT);
+                    } else if let ai_personas::neural::live::RunnerObservation::Observed {
+                        workers,
+                        ..
+                    } = &app.runner_observation
+                    {
+                        let active = workers
+                            .values()
+                            .filter(|work| self.activity.as_ref().is_none_or(|id| id == *work))
+                            .count();
+                        if active > 0 {
+                            theme::badge(ui, &format!("{active} working now"), TEAL);
+                        }
+                    }
+                });
+                let mut clear_activity = false;
+                if let Some(a) = members {
+                    ui.add_space(3.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        if ui
+                            .small_button("All activities")
+                            .on_hover_text("Clear activity filter and view the full workspace")
+                            .clicked()
+                        {
+                            clear_activity = true;
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(&a.title).small().color(p.muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(&a.title);
+                    });
                 }
-                ui.small(count);
-                if self.held.is_some() {
-                    theme::badge(ui, "Historical snapshot", theme::ACCENT);
-                } else if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } = &app.runner_observation {
-                    let active = workers.values().filter(|work| self.activity.as_ref().is_none_or(|id| id == *work)).count();
-                    if active > 0 { ui.label(RichText::new(format!("{active} working now")).small().color(p.ink(TEAL))); }
+                ui.add_space(6.0_f32);
+                let read = self.map(ui, app, h, end, split);
+                if clear_activity {
+                    self.focus_activity(None);
                 }
-            });
-            if let Some(a) = members {
-                ui.add(egui::Label::new(RichText::new(&a.title).small().color(p.muted)).truncate()).on_hover_text(&a.title);
-            }
-            self.map(ui, app, h, end, split)
-        }).inner
+                read
+            })
+            .inner
     }
 
     fn person_visible(
@@ -407,5 +466,5 @@ fn surface(ui: &Ui) -> egui::Frame {
         .fill(p.panel)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .inner_margin(12)
+        .inner_margin(egui::Margin::symmetric(14, 12))
 }

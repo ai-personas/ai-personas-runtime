@@ -1,6 +1,6 @@
 use crate::neural::{
     accepted_choice::Choice, activity_sources::resources, operations, protocol::Operation, store,
-    Result,
+    tools, Result,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -49,22 +49,32 @@ pub(in crate::neural) fn metadata(
 ) -> Result<bool> {
     let r = &source.reference;
     let body = &source.body;
-    if !matches_base(source, &op.input["base"], input_version) {
+    let base = op.input.get("base").unwrap_or(&Value::Null);
+    if !matches_base(source, base, input_version) {
         return Ok(false);
     }
-    let previous = op.input["base"]
+    let previous = base
         .as_str()
         .map(|reference| store::exact(db, reference))
         .transpose()?;
-    let resource = if op.input["resource"].is_null() {
-        previous
-            .as_ref()
-            .map(|p| &p.body["resource"])
-            .unwrap_or(&Value::Null)
-    } else {
-        &op.input["resource"]
+    let declared_resource = match op.input.get("resource") {
+        Some(raw) if !raw.is_null() => {
+            let Ok(parsed) = serde_json::from_value::<Option<tools::Resource>>(raw.clone()) else {
+                return Ok(false);
+            };
+            parsed
+        }
+        _ => None,
     };
-    if &body["resource"] != resource
+    let resource = match declared_resource {
+        Some(resource) => serde_json::to_value(resource)?,
+        None => previous
+            .as_ref()
+            .and_then(|p| p.body.get("resource"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
+    if body.get("resource").unwrap_or(&Value::Null) != &resource
         || body.get("retired").is_some_and(|v| v != false)
         || body.get("organized_by").is_some()
         || body.get("organized_in_work").is_some()
@@ -142,27 +152,54 @@ pub(in crate::neural) fn verified_source(
     let mut authored: Operation =
         serde_json::from_value(choice.accepted.response["operations"][ordinal].clone())?;
     let mut aliases = BTreeMap::new();
-    if let Some(alias) = authored.input["base"]
-        .as_str()
-        .and_then(|v| v.strip_prefix('$'))
-    {
-        let prior = choice.accepted.response["operations"]
+    let sources = authored.input["resource"]["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(n, source)| (source, &queued.input["resource"]["sources"][n]));
+    let references =
+        std::iter::once((&authored.input["base"], &queued.input["base"])).chain(sources);
+    for (source, actual) in references {
+        let Some(alias) = source.as_str().and_then(|v| v.strip_prefix('$')) else {
+            continue;
+        };
+        if aliases.contains_key(alias) {
+            continue;
+        }
+        let mut earlier = choice.accepted.response["operations"]
             .as_array()
             .into_iter()
             .flatten()
             .take(ordinal)
-            .find(|op| op["id"] == alias);
-        let Some(prior_tool) = prior.and_then(|op| op["tool"].as_str()) else {
+            .filter(|op| op["id"] == alias);
+        let Some(prior) = earlier.next() else {
             return Ok(false);
         };
-        let Some(base) = queued.input["base"].as_str() else {
-            return Ok(false);
-        };
-        let (op, receipt, _) = choice.operation(db, prior_tool, "reference", &json!(base))?;
-        if op.id != alias || !choice.issued_alias(db, &op, &store::exact(db, base)?, &receipt)? {
+        if earlier.next().is_some() {
             return Ok(false);
         }
-        aliases.insert(alias.to_owned(), base.to_owned());
+        let Some(resolved) = actual.as_str() else {
+            return Ok(false);
+        };
+        if prior["tool"] == "workspace.write" {
+            let Some((write_id, write_ref)) = operations::same_turn_write_alias(db, prior)? else {
+                return Ok(false);
+            };
+            if write_id != alias || write_ref != resolved {
+                return Ok(false);
+            }
+            aliases.insert(alias.to_owned(), write_ref);
+            continue;
+        }
+        let Some(prior_tool) = prior["tool"].as_str() else {
+            return Ok(false);
+        };
+        let (op, receipt, _) = choice.operation(db, prior_tool, "reference", &json!(resolved))?;
+        if op.id != alias || !choice.issued_alias(db, &op, &store::exact(db, resolved)?, &receipt)? {
+            return Ok(false);
+        }
+        aliases.insert(alias.to_owned(), resolved.to_owned());
     }
     operations::resolve_operation(&mut authored, &aliases)?;
     // Reconstruct the path recorded by workspace::open_entry from the frozen
@@ -182,6 +219,9 @@ pub(in crate::neural) fn verified_source(
         host
     };
     let source_path = directory.join(relative);
+    let Ok(parsed) = serde_json::from_value::<tools::Import>(authored.input.clone()) else {
+        return Ok(false);
+    };
     let b = &source.body;
     Ok(
         serde_json::to_value(&authored)? == serde_json::to_value(&queued)?
@@ -195,9 +235,9 @@ pub(in crate::neural) fn verified_source(
             && output["bytes"] == size
             && output["source"].as_str().map(std::path::Path::new) == Some(source_path.as_path())
             && metadata(db, &source, &authored, snapshot.development_version)?
-            && b["path"] == authored.input["path"]
-            && b["cues"] == authored.input["cues"]
-            && b["qualifications"] == authored.input["qualifications"]
+            && b["path"] == parsed.path
+            && b["cues"] == json!(parsed.cues)
+            && b["qualifications"] == json!(parsed.qualifications)
             && b.get("origin_operation")
                 .is_none_or(|id| id == &authored.id),
     )

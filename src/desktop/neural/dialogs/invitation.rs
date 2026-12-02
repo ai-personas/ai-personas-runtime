@@ -47,7 +47,7 @@ impl Roster {
             ui.push_id(id, |ui| {
                 let tint = theme::palette(ui).ink(app.color(id));
                 ui.horizontal_wrapped(|ui| {
-                    if avatar(ui, label, tint, 24.).on_hover_text(label).clicked() {
+                    if avatar(ui, label, tint, 24.0_f32).on_hover_text(label).clicked() {
                         chosen = !chosen;
                     }
                     ui.checkbox(&mut chosen, RichText::new(label).strong());
@@ -114,23 +114,23 @@ pub(super) fn form(
         ui.set_width(ui.available_width());
             if let Some(source) = edition {
                 eyebrow(ui, "Starting edition");
-                ui.add(egui::Label::new(RichText::new(&source.title).size(20.).strong()).wrap());
+                ui.add(egui::Label::new(RichText::new(&source.title).size(20.0_f32).strong()).wrap());
                 ui.horizontal_wrapped(|ui| {
-                    avatar(ui, app.label(&source.issuer), app.color(&source.issuer), 20.);
+                    avatar(ui, app.label(&source.issuer), app.color(&source.issuer), 20.0_f32);
                     ui.label(format!("Issued by {}", app.label(&source.issuer)));
                     if let Some((_, rev)) = source.reference.rsplit_once('@') {
                         ui.weak(format!("· Revision {rev}")).on_hover_text(&source.reference);
                     }
                 });
-                ui.small("Invite someone to check or revise this edition in a new activity.");
+                ui.small("Invite personas to check or revise this edition in a new activity.");
             } else {
                 eyebrow(ui, "Persona Studio  /  Invitation");
-                ui.label(RichText::new(if social { "Start a conversation" } else { "Give the society a brief" }).size(22.).strong());
+                ui.label(RichText::new(if social { "Start a conversation" } else { "Brief your ensemble" }).size(22.0_f32).strong());
                 ui.label(if social { "An opening topic is optional. Each persona decides whether and how to join." }
                     else { "Describe what you want to receive. Each persona chooses its contribution, tools and collaborators." });
             }
         });
-        ui.add_space(6.);
+        ui.add_space(6.0_f32);
         ui.strong(if social {
             "Opening topic"
         } else {
@@ -146,13 +146,13 @@ pub(super) fn form(
             },
         );
         sources.picker.show(ui, &mut sources.files);
-        ui.add_space(7.);
+        ui.add_space(7.0_f32);
         roster.show(ui, app);
     };
-    if ui.ctx().content_rect().height() >= 370. {
+    if ui.ctx().content_rect().height() >= 370.0_f32 {
         let address_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        let height = (ui.available_height() - 82. - address_height)
-            .clamp(82., (ui.ctx().content_rect().height() - 185. - address_height).max(82.));
+        let height = (ui.available_height() - 82.0_f32 - address_height)
+            .clamp(82.0_f32, (ui.ctx().content_rect().height() - 185.0_f32 - address_height).max(82.0_f32));
         egui::ScrollArea::vertical()
             .id_salt("invitation-body")
             .max_height(height)

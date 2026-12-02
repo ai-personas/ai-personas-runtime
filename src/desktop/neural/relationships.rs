@@ -189,7 +189,7 @@ impl Panel {
         let view = match &self.result {
             Some(Ok(report)) => report,
             Some(Err(message)) => {
-                ui.colored_label(theme::ACCENT, message);
+                ui.colored_label(theme::palette(ui).ink(theme::ACCENT), message);
                 return ui.button("Try again").clicked().then_some(Action::Refresh);
             }
             None => {
@@ -237,7 +237,7 @@ impl Panel {
             }
         });
         let Some(person) = selected else {
-            ui.add_space(10.);
+            ui.add_space(10.0_f32);
             ui.label("No exchanges with a named counterpart have been recorded for this persona.");
             return action;
         };
@@ -250,7 +250,7 @@ impl Panel {
         let row = view.contacts.iter().find(|r| {
             r["counterpart"]["id"] == person.id && r["counterpart"]["kind"] == role(person.kind)
         });
-        ui.add_space(7.);
+        ui.add_space(7.0_f32);
         let section_id = (
             "relationship-content",
             &self.owner,
@@ -260,12 +260,12 @@ impl Panel {
         );
         people::scroll_section(ui, section_id, page_scrolls, |ui| {
             card(ui).show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 1.).max(0.));
+                ui.set_min_width((ui.available_width() - 1.0_f32).max(0.0_f32));
                 ui.horizontal_wrapped(|ui| {
-                    avatar(ui, owner, owner_color, 32.);
+                    avatar(ui, owner, owner_color, 32.0_f32);
                     ui.label(
                         RichText::new(format!("{owner}’s view of {partner}"))
-                            .size(20.)
+                            .size(20.0_f32)
                             .strong(),
                     );
                     if person.kind == Kind::Persona
@@ -278,7 +278,7 @@ impl Panel {
                     }
                 });
                 if let Some(row) = row {
-                    ui.add_space(5.);
+                    ui.add_space(5.0_f32);
                     ui.horizontal_wrapped(|ui| {
                         theme::badge(ui, &format!("{} sent", row["sent"]), TEAL);
                         theme::badge(ui, &format!("{} received", row["received"]), PURPLE);
@@ -292,14 +292,14 @@ impl Panel {
                                 "activities"
                             }
                         ));
-                        if ui.available_width() > 225. {
-                            ui.add_space(12.);
+                        if ui.available_width() > 225.0_f32 {
+                            ui.add_space(12.0_f32);
                             reader::markers(ui, &view.history, &mut action);
                         }
                     });
                 }
             });
-            ui.add_space(6.);
+            ui.add_space(6.0_f32);
             let history = &view.history;
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, 0, "Account");
@@ -471,7 +471,7 @@ impl Panel {
                             .unwrap_or_default();
                         for row in decisions.iter().skip(self.trace_start).take(PAGE) {
                             ui.push_id(s(row, "decision"), |ui| {
-                                ui.add_space(5.);
+                                ui.add_space(5.0_f32);
                                 let work = work_name(status, s(row, "work"));
                                 ui.label(RichText::new(excerpt(work, 100)).strong())
                                     .on_hover_text(work);
@@ -531,13 +531,15 @@ impl Panel {
                         ui.label(s(note, "reason"));
                     } else {
                         ui.add(
-                            egui::Label::new(RichText::new(s(note, "interpretation")).size(16.))
-                                .wrap(),
+                            egui::Label::new(
+                                RichText::new(s(note, "interpretation")).size(16.0_f32),
+                            )
+                            .wrap(),
                         );
-                        ui.add_space(8.);
+                        ui.add_space(8.0_f32);
                         eyebrow(ui, "Scope and uncertainty");
                         ui.label(s(note, "scope"));
-                        ui.add_space(8.);
+                        ui.add_space(8.0_f32);
                         eyebrow(ui, "Cited experiences");
                         for citation in items(note, "evidence") {
                             let reference = s(citation, "experience");
@@ -552,7 +554,7 @@ impl Panel {
                         }
                     }
                     if let Some(call) = note["decision"].as_str() {
-                        ui.add_space(6.);
+                        ui.add_space(6.0_f32);
                         if ui.small_button("Open authoring decision ↗").clicked() {
                             action = Some(Action::Inspect(format!("experience:{call}@1")));
                         }

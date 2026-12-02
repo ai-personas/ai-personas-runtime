@@ -9,8 +9,10 @@ fn activity_option(
     selected: bool,
 ) -> egui::Response {
     let p = theme::palette(ui);
-    let (rect, r) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.), egui::Sense::click());
+    let (rect, r) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 60.0_f32),
+        egui::Sense::click(),
+    );
     r.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -24,10 +26,10 @@ fn activity_option(
             .rect_filled(rect, 4, if selected { p.selection } else { p.hover });
     } else {
         ui.painter()
-            .hline(rect.x_range(), rect.top(), Stroke::new(1., p.border));
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, p.border));
     }
     let label = RichText::new(short_text(&a.title, 180))
-        .size(14.)
+        .size(14.0_f32)
         .color(p.text);
     let mut job = egui::WidgetText::from(label).into_layout_job(
         ui.style(),
@@ -35,23 +37,23 @@ fn activity_option(
         egui::Align::LEFT,
     );
     let wrap = &mut Arc::make_mut(&mut job).wrap;
-    wrap.max_width = (rect.width() - 16.).max(8.);
+    wrap.max_width = (rect.width() - 16.0_f32).max(8.0_f32);
     wrap.max_rows = 2;
     let galley = ui.fonts_mut(|f| f.layout_job((*job).clone()));
     ui.painter()
-        .galley(rect.min + egui::vec2(8., 4.), galley, p.text);
-    let mut x = rect.left() + 8.;
-    let y = rect.bottom() - 17.;
+        .galley(rect.min + egui::vec2(8.0_f32, 4.0_f32), galley, p.text);
+    let mut x = rect.left() + 8.0_f32;
+    let y = rect.bottom() - 17.0_f32;
     for &n in members.iter().take(3) {
         map::mark(
             ui,
-            egui::Rect::from_min_size(egui::pos2(x, y - 1.), egui::Vec2::splat(15.)),
+            egui::Rect::from_min_size(egui::pos2(x, y - 1.0_f32), egui::Vec2::splat(15.0_f32)),
             h, n,
         );
-        x += 12.;
+        x += 12.0_f32;
     }
     if !members.is_empty() {
-        x += 8.;
+        x += 8.0_f32;
     }
     let kind = if a.kind == "social" {
         "Conversation"
@@ -78,9 +80,9 @@ fn activity_option(
     }
     map::text_line(
         ui,
-        egui::pos2(x, y - 2.),
-        rect.right() - x - 5.,
-        RichText::new(detail).size(12.),
+        egui::pos2(x, y - 2.0_f32),
+        rect.right() - x - 5.0_f32,
+        RichText::new(detail).size(12.0_f32),
         p.muted,
     );
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -102,13 +104,13 @@ impl View {
         let room = ui.available_size_before_wrap().x;
         let row = ui.max_rect().width();
         let width = if selected.is_some() {
-            if room >= 146. {
-                room.min(250.)
+            if room >= 146.0_f32 {
+                room.min(250.0_f32)
             } else {
-                row.min(250.)
+                row.min(250.0_f32)
             }
         } else {
-            row.min(126.)
+            row.min(126.0_f32)
         };
         let button_size = egui::vec2(width, ui.spacing().interact_size.y);
         let layout = egui::Layout::top_down(egui::Align::Min);
@@ -118,7 +120,7 @@ impl View {
                 egui::ComboBox::from_id_salt("society-activity")
                     .width(width)
                     .truncate()
-                    .height(340.)
+                    .height(340.0_f32)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .selected_text(short_text(title, 100))
                     .show_ui(ui, |ui| self.activity_options(ui, archive, index))
@@ -139,7 +141,7 @@ impl View {
         archive: &Archive,
         index: &home_index::Index,
     ) -> Option<Option<String>> {
-        let w = (ui.ctx().content_rect().width() - 44.).clamp(105., 370.);
+        let w = (ui.ctx().content_rect().width() - 44.0_f32).clamp(105.0_f32, 370.0_f32);
         ui.set_width(w);
         ui.add(
             egui::TextEdit::singleline(&mut self.query)

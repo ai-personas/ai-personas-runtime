@@ -181,7 +181,7 @@ impl Event {
             "reply" | "message" | "user_message" | "requester_message" | "requester_review" => {
                 let body: Value = store::object(db, &self.digest)?;
                 parent = body["reply_to"].as_str().map(str::to_owned);
-                Some(Contact::persona(&self.target))
+                (self.target != "*").then(|| Contact::persona(&self.target))
             }
             "invitation" | "handoff_offered" | "contribution_proposal" => {
                 Some(Contact::persona(&self.target))

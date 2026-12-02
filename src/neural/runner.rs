@@ -13,7 +13,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -599,9 +599,9 @@ async fn external(
                 .as_str()
                 .map(PathBuf::from)
                 .unwrap_or(cfg.working_directory);
-            store.transaction(|db| {
+            tokio::task::spawn_blocking(move || {
                 super::workspace::write_file(
-                    db,
+                    &store.db,
                     &directory,
                     &input.path,
                     &input.text,
@@ -609,6 +609,7 @@ async fn external(
                     input.expected_sha256.as_deref(),
                 )
             })
+            .await?
         }
         "workspace.edit" => {
             let input: tools::WorkspaceEdit = serde_json::from_value(op.input.clone())?;
@@ -617,9 +618,9 @@ async fn external(
                 .as_str()
                 .map(PathBuf::from)
                 .unwrap_or(cfg.working_directory);
-            store.transaction(|db| {
+            tokio::task::spawn_blocking(move || {
                 super::workspace::edit_file(
-                    db,
+                    &store.db,
                     &directory,
                     &input.path,
                     &input.old_text,
@@ -627,6 +628,7 @@ async fn external(
                     input.replace_all,
                 )
             })
+            .await?
         }
         "workspace.find" => {
             let input: tools::WorkspaceFind = serde_json::from_value(op.input.clone())?;
@@ -893,19 +895,51 @@ fn data_version(db: &rusqlite::Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
-/// Detect a room-wide mutual-wait deadlock in an open task activity where every
-/// accepted non-stopped participant is sitting in `Wait` (with no timer and no
-/// open human_request wait) while unfinished outcomes remain, and emit at most
-/// one deduplicated `room_quiescent_wake` event so peers can act or honestly Stop.
+fn is_explicit_external_wait_event(event: &str) -> bool {
+    event.starts_with("human_request:")
+        || matches!(
+            event,
+            "human_request_progress"
+                | "request_return"
+                | "request_status"
+                | "request_reply"
+                | "request_delivery"
+                | "request_joined"
+                | "request_declined"
+                | "request_left"
+                | "requester_message"
+                | "requester_review"
+        )
+}
+
+fn is_human_operator_wait_event(event: &str) -> bool {
+    matches!(
+        event,
+        "user_message" | "user_acceptance" | "requirements_amended" | "explicit_resume"
+    )
+}
+
+/// Detect a per-activity quiescent stall (symmetric mutual-wait or asymmetric
+/// Stop/Paused+Wait, or a solo/abandoned wait) in an open task activity that has no
+/// active worker, occupied invocation/outbox, ready/resumed peer, pending
+/// outbox op, per-work timer/recovery, or open human/sub-activity wait while
+/// work remains open (unfinished outcomes, an open human request, or an
+/// unstarted negotiation with zero outcomes and zero deliveries), and emit at
+/// most one deduplicated `room_quiescent_wake` event per substantive progress
+/// cycle so waiting participant(s) can act or honestly Stop.
 fn detect_and_break_mutual_wait(
     store: &mut Store,
     work_filter: Option<&str>,
     tree: Option<&super::activity_tree::Tree>,
     actor_filter: Option<&str>,
+    busy: &BTreeMap<String, String>,
+    occupied: &BTreeSet<String>,
+    occupied_works: &BTreeSet<String>,
 ) -> Result<bool> {
     if actor_filter.is_some() {
         return Ok(false);
     }
+    let busy_works: BTreeSet<&str> = busy.values().map(String::as_str).collect();
     let mut woke_any = false;
     let works = store::list(&store.db, "work")?;
     let all_parts = store::list(&store.db, "participation")?;
@@ -915,11 +949,14 @@ fn detect_and_break_mutual_wait(
             || tree.is_some_and(|t| !t.contains(wid))
             || w_rec.body["phase"] != "open"
             || w_rec.body["kind"] == "social"
+            || busy_works.contains(wid)
+            || occupied_works.contains(wid)
         {
             continue;
         }
         let mut waiting_parts = Vec::new();
-        let mut has_active_or_stopped_blocker = false;
+        let mut has_blocker = false;
+        let mut open_human_request: Option<bool> = None;
         for p_rec in &all_parts {
             if p_rec.body["work"] != wid {
                 continue;
@@ -928,17 +965,47 @@ fn detect_and_break_mutual_wait(
             if part.declined || part.departure.is_some() || part.closed_by_activity.is_some() {
                 continue;
             }
-            if !part.accepted {
-                // An invited-but-not-yet-accepted peer is still pending unless stopped.
-                has_active_or_stopped_blocker = true;
-                break;
-            }
             if store::stopped(&store.db, wid, &part.persona)?.is_some() {
                 continue;
             }
+            if !part.accepted || part.pending_resume.is_some() {
+                // An invited-but-not-yet-accepted or explicitly resumed peer is still pending unless stopped.
+                has_blocker = true;
+                break;
+            }
+            let pending_ops: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched','uncertain')",
+                params![wid, part.persona],
+                |r| r.get(0),
+            )?;
+            if pending_ops > 0 {
+                has_blocker = true;
+                break;
+            }
+            if let Some(rec) = recovery::pending(&store.db, &part.persona)? {
+                let rec_in_this_work = rec["failed_invocation"]
+                    .as_str()
+                    .map(|inv_id| {
+                        store.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND work=?2)",
+                            params![inv_id, wid],
+                            |r| r.get::<_, bool>(0),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                if rec_in_this_work
+                    && rec["not_before_unix"]
+                        .as_i64()
+                        .is_some_and(|not_before| now() < not_before)
+                {
+                    has_blocker = true;
+                    break;
+                }
+            }
             match &part.continuation {
                 Continuation::Ready { .. } => {
-                    has_active_or_stopped_blocker = true;
+                    has_blocker = true;
                     break;
                 }
                 Continuation::Stop { .. } => {}
@@ -947,58 +1014,182 @@ fn detect_and_break_mutual_wait(
                     on_events,
                     ..
                 } => {
+                    let has_explicit_external_blocker =
+                        on_events.iter().any(|e| is_explicit_external_wait_event(e));
                     if wake_at_unix.is_some()
-                        || on_events.iter().any(|e| e.starts_with("human_request:"))
-                        || part.pending_resume.is_some()
+                        || has_explicit_external_blocker
+                        || store::waiting_arrival(&store.db, &part)?
                     {
-                        has_active_or_stopped_blocker = true;
+                        has_blocker = true;
                         break;
                     }
-                    let pending_ops: i64 = store.db.query_row(
-                        "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched','uncertain')",
-                        params![wid, part.persona],
-                        |r| r.get(0),
-                    )?;
-                    if pending_ops > 0 {
-                        has_active_or_stopped_blocker = true;
-                        break;
+                    if on_events.iter().any(|e| is_human_operator_wait_event(e)) {
+                        // A human/operator wait blocks only while this work has an
+                        // outstanding human request; otherwise no one is obliged to end it.
+                        let human_blocker = match open_human_request {
+                            Some(open) => open,
+                            None => {
+                                let open = store::in_work(&store.db, "human_request", wid)?
+                                    .into_iter()
+                                    .any(|r| {
+                                        matches!(
+                                            r.body["state"].as_str(),
+                                            Some("open" | "in_progress")
+                                        )
+                                    });
+                                open_human_request = Some(open);
+                                open
+                            }
+                        };
+                        if human_blocker {
+                            has_blocker = true;
+                            break;
+                        }
                     }
-                    waiting_parts.push((part.persona, p_rec.reference.revision));
+                    waiting_parts.push(part.persona);
                 }
             }
         }
-        if has_active_or_stopped_blocker || waiting_parts.is_empty() {
+        let has_schedulable_waiter = waiting_parts
+            .iter()
+            .any(|p| !busy.contains_key(p) && !occupied.contains(p));
+        if has_blocker
+            || waiting_parts.is_empty()
+            || !has_schedulable_waiter
+        {
             continue;
         }
-        let unfinished_outcomes = store::in_work(&store.db, "outcome", wid)?
-            .into_iter()
+        let has_open_human_request = match open_human_request {
+            Some(open) => open,
+            None => store::in_work(&store.db, "human_request", wid)?
+                .into_iter()
+                .any(|r| {
+                    matches!(
+                        r.body["state"].as_str(),
+                        Some("open" | "in_progress")
+                    )
+                }),
+        };
+        let outcomes = store::in_work(&store.db, "outcome", wid)?;
+        let total_outcomes = outcomes.len();
+        let unfinished_outcomes = outcomes
+            .iter()
             .filter(|o| o.body["state"] != "claimed_complete")
             .count();
-        if unfinished_outcomes == 0 {
+        let total_deliveries: i64 = store.db.query_row(
+            "SELECT COUNT(*) FROM heads h JOIN objects o ON h.digest = o.digest \
+             WHERE h.kind = 'delivery' AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1",
+            [wid],
+            |r| r.get(0),
+        )?;
+        let needs_progress = has_open_human_request
+            || unfinished_outcomes > 0
+            || (total_outcomes == 0 && total_deliveries == 0);
+        if !needs_progress {
             continue;
         }
         // Prevent infinite wake loops: if a room_quiescent_wake already fired and
-        // no substantive progress (asset/outcome/delivery/message/agreement) happened since, stop breaking.
-        let last_wake: Option<i64> = store
+        // no substantive mutation (asset/outcome/delivery/agreement version,
+        // substantive coordination/user event, or successful mutating external
+        // outbox effect) happened since, stop breaking.
+        let last_wake: Option<(i64, i64)> = store
             .db
             .query_row(
-                "SELECT MAX(seq) FROM events WHERE work=?1 AND kind='room_quiescent_wake'",
+                "SELECT seq, created FROM events WHERE work=?1 AND kind='room_quiescent_wake' ORDER BY seq DESC LIMIT 1",
                 [wid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?
-            .flatten();
-        if let Some(wake_seq) = last_wake {
-            let progress_since: i64 = store.db.query_row(
-                "SELECT COUNT(*) FROM events WHERE work=?1 AND seq>?2 AND kind IN ('message','delivery','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','user_message','requirements_amended','tool_result')",
-                params![wid, wake_seq],
+            .optional()?;
+        if let Some((wake_seq, wake_created)) = last_wake {
+            let versions_since: bool = store.db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM versions v
+                    JOIN objects o ON o.digest = v.digest
+                    LEFT JOIN invocations i ON i.id = v.invocation
+                    WHERE v.kind IN ('asset','outcome','delivery','agreement')
+                      AND (i.work = ?1 OR (v.invocation IS NULL AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1))
+                      AND (
+                          v.created > ?2
+                          OR (v.created = ?2 AND v.invocation IS NOT NULL AND EXISTS(
+                              SELECT 1 FROM events e WHERE e.work = ?1 AND e.invocation = v.invocation AND e.seq > ?3
+                          ))
+                      )
+                )",
+                params![wid, wake_created, wake_seq],
                 |r| r.get(0),
             )?;
-            if progress_since == 0 {
+            let events_or_outbox_since: bool = if versions_since {
+                true
+            } else {
+                store.db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM events e
+                        WHERE e.work = ?1 AND e.seq > ?2 AND (
+                            e.kind IN (
+                                'delivery',
+                                'agreement_proposed',
+                                'agreement_response',
+                                'handoff_resolved',
+                                'user_message',
+                                'requirements_amended'
+                            )
+                            OR (
+                                e.kind = 'tool_result'
+                                AND e.invocation IS NOT NULL
+                                AND EXISTS(
+                                    SELECT 1 FROM outbox o
+                                    JOIN objects op ON op.digest = o.operation
+                                    JOIN objects ro ON ro.digest = o.result
+                                    WHERE o.work = ?1
+                                      AND o.invocation = e.invocation
+                                      AND o.state = 'completed'
+                                      AND o.id = (SELECT json_extract(CAST(bytes AS TEXT), '$.effect') FROM objects WHERE digest = e.digest)
+                                      AND json_extract(CAST(op.bytes AS TEXT), '$.tool') IN (
+                                          'command.local',
+                                          'command.install',
+                                          'workspace.write',
+                                          'workspace.edit'
+                                      )
+                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.error'), '') = ''
+                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.result.error'), '') = ''
+                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.success'), 1) != 0
+                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.result.success'), 1) != 0
+                                )
+                            )
+                        )
+                    )",
+                    params![wid, wake_seq],
+                    |r| r.get(0),
+                )?
+            };
+            if !events_or_outbox_since {
                 continue;
             }
         }
-        let waiting_names: Vec<String> = waiting_parts.iter().map(|(p, _)| p.clone()).collect();
+        let reason = match (
+            waiting_parts.len() >= 2,
+            unfinished_outcomes > 0,
+            total_outcomes == 0 && total_deliveries == 0,
+        ) {
+            (true, true, _) => {
+                "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."
+            }
+            (false, true, _) => {
+                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while unfinished outcomes remain."
+            }
+            (true, false, true) => {
+                "All active participants are waiting with no timer or pending outside request while no outcomes or deliveries have been recorded yet."
+            }
+            (false, false, true) => {
+                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no outcomes or deliveries have been recorded yet."
+            }
+            (true, false, false) => {
+                "All active participants are waiting with no timer or pending outside request while an open human request remains."
+            }
+            (false, false, false) => {
+                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while an open human request remains."
+            }
+        };
         store.transaction(|db| {
             store::event(
                 db,
@@ -1007,9 +1198,12 @@ fn detect_and_break_mutual_wait(
                 "*",
                 "room_quiescent_wake",
                 &json!({
-                    "reason": "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain.",
-                    "waiting_participants": waiting_names,
+                    "reason": reason,
+                    "waiting_participants": waiting_parts,
                     "unfinished_outcomes_count": unfinished_outcomes,
+                    "total_outcomes_count": total_outcomes,
+                    "total_deliveries_count": total_deliveries,
+                    "has_open_human_request": has_open_human_request,
                 }),
                 None,
             )?;
@@ -1020,8 +1214,11 @@ fn detect_and_break_mutual_wait(
             json!({
                 "event": "room_quiescent_wake",
                 "work": wid,
-                "waiting_participants": waiting_names,
-                "unfinished_outcomes_count": unfinished_outcomes
+                "waiting_participants": waiting_parts,
+                "unfinished_outcomes_count": unfinished_outcomes,
+                "total_outcomes_count": total_outcomes,
+                "total_deliveries_count": total_deliveries,
+                "has_open_human_request": has_open_human_request
             })
         );
         woke_any = true;
@@ -1065,10 +1262,18 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
         }
         // A narrow run leaves other activities' interrupted dispatches and
         // retained responses intact. Those actors still have outstanding authority.
-        let occupied = {
-            let mut q = store.db.prepare("SELECT actor FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor FROM outbox WHERE state='dispatched'")?;
-            let rows = q.query_map([], |r| r.get::<_,String>(0))?;
-            rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+        let (occupied, occupied_works) = {
+            let mut q = store.db.prepare(
+                "SELECT actor, work FROM invocations WHERE state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched') UNION SELECT actor, work FROM outbox WHERE state='dispatched'",
+            )?;
+            let mut actors = BTreeSet::new();
+            let mut works = BTreeSet::new();
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (actor, work) = row?;
+                actors.insert(actor);
+                works.insert(work);
+            }
+            (actors, works)
         };
         if let Some(signal) = crate::process_control::signal() {
             if observed_signal != Some(signal) {
@@ -1156,8 +1361,17 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
             });
         }
         if let Some(owner) = &mut owner { owner.update_workers(&busy); }
-        if tasks.is_empty() && !draining && !shutting_down && next_wake.is_none() {
-            if detect_and_break_mutual_wait(&mut store, work, tree.as_ref(), actor)? {
+        let finish_now = finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        if !draining && !shutting_down && !finish_now {
+            if detect_and_break_mutual_wait(
+                &mut store,
+                work,
+                tree.as_ref(),
+                actor,
+                &busy,
+                &occupied,
+                &occupied_works,
+            )? {
                 continue;
             }
         }

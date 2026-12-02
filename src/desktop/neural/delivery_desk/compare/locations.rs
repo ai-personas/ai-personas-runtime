@@ -83,7 +83,7 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
     }
     for path in &found.paths {
         ui.horizontal_wrapped(|ui| {
-            theme::glyph(ui, Icon::Files, TEAL);
+            theme::glyph(ui, Icon::Files, theme::palette(ui).ink(TEAL));
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if ui
                 .link(path)

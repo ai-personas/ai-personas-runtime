@@ -514,7 +514,6 @@ struct StoredRevision {
 
 struct PolicyView {
     current: BTreeMap<String, Policy>,
-    revoked: BTreeSet<PolicyIdentity>,
     encoded_bytes: usize,
 }
 
@@ -1051,7 +1050,6 @@ fn build_policy_view(
     }
     Ok(PolicyView {
         current,
-        revoked: snapshot.revoked_policies,
         encoded_bytes,
     })
 }

@@ -200,7 +200,7 @@ impl Window {
                     }
                     Some(Err(error)) => {
                         ui.strong("Cannot verify this decision");
-                        ui.colored_label(theme::ACCENT, error);
+                        ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
                         refresh |= ui.button("Retry").clicked();
                     }
                     Some(Ok(report)) => {
@@ -217,8 +217,9 @@ impl Window {
                             let count = report["alternate"]["changed_outputs"]
                                 .as_array()
                                 .map_or(0, Vec::len);
+                            let verb = if count == 1 { "changes" } else { "change" };
                             ui.small(format!(
-                                "{count} of {} inclinations change on this recorded appraisal.",
+                                "{count} of {} inclinations {verb} on this recorded appraisal.",
                                 contract.outputs.len()
                             ));
                         }
@@ -274,7 +275,11 @@ impl Window {
                                             ui.push_id(i, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.strong(format!("{} · {}", i + 1, s(item, "mime")));
-                                                    ui.small(format!("{} bytes", item["bytes"]));
+                                                    let bytes_text = match item["bytes"].as_u64() {
+                                                        Some(bytes) => counted(bytes, "byte", "bytes"),
+                                                        None => format!("{} bytes", item["bytes"]),
+                                                    };
+                                                    ui.small(bytes_text);
                                                     if ui.link("Open image ↗").on_hover_text(object).clicked() { open = Some(object.into()); }
                                                     if ui.small_button("Copy address").clicked() { ui.ctx().copy_text(object.into()); }
                                                 });
@@ -354,11 +359,12 @@ impl Window {
                                         );
                                     }
                                 } else {
-                                    let bars = ui.available_width() >= if alternate.is_null() { 280. } else { 365. };
+                                    let bars = ui.available_width()
+                                        >= if alternate.is_null() { 290.0_f32 } else { 385.0_f32 };
                                     egui::Grid::new("paths-outputs")
                                         .num_columns(2 + usize::from(bars) + usize::from(!alternate.is_null()))
                                         .striped(true)
-                                        .min_col_width(60.)
+                                        .min_col_width(60.0_f32)
                                         .show(ui, |ui| {
                                             ui.strong("Inclination");
                                             ui.strong("Supplied");
@@ -379,21 +385,31 @@ impl Window {
                                                 let value = supplied["outputs"][&axis.id]
                                                     .as_f64()
                                                     .unwrap_or_default();
-                                                ui.monospace(format!("{value:+.4}"));
-                                                if bars { inclination_bar(ui, value); }
-                                                if !alternate.is_null() {
-                                                    let other = alternate["outputs"][&axis.id]
+                                                let other = (!alternate.is_null()).then(|| {
+                                                    alternate["outputs"][&axis.id]
                                                         .as_f64()
-                                                        .unwrap_or_default();
-                                                    ui.label(
-                                                        RichText::new(format!("{other:+.4}"))
-                                                            .monospace()
-                                                            .color(if other != value {
-                                                                PURPLE
-                                                            } else {
-                                                                ui.visuals().weak_text_color()
-                                                            }),
-                                                    );
+                                                        .unwrap_or_default()
+                                                });
+                                                ui.monospace(format!("{value:+.4}"));
+                                                if bars {
+                                                    inclination_bar_compared(ui, value, other);
+                                                }
+                                                if let Some(other) = other {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                        ui.label(
+                                                            RichText::new(format!("{other:+.4}"))
+                                                                .monospace()
+                                                                .color(if other != value {
+                                                                    theme::palette(ui).ink(PURPLE)
+                                                                } else {
+                                                                    ui.visuals().weak_text_color()
+                                                                }),
+                                                        );
+                                                        if value * other < 0.0_f64 {
+                                                            reversal_pill(ui, value, other);
+                                                        }
+                                                    });
                                                 }
                                                 ui.end_row();
                                             }
@@ -495,24 +511,129 @@ fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refres
 }
 
 pub(super) fn inclination_bar(ui: &mut Ui, value: f64) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(76., 12.), egui::Sense::hover());
-    let center = rect.center();
+    inclination_bar_compared(ui, value, None);
+}
+
+fn inclination_bar_compared(ui: &mut Ui, value: f64, compare: Option<f64>) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(88.0_f32, 14.0_f32), egui::Sense::hover());
+    let p = theme::palette(ui);
     let painter = ui.painter();
-    painter.hline(
-        rect.x_range(),
-        center.y,
-        Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(88.0_f32, 10.0_f32));
+    let center = track.center();
+    let pad = 3.5_f32;
+    let half_span = (track.width() * 0.5_f32 - pad).max(1.0_f32);
+    let to_x = |v: f64| {
+        let clamped = if v.is_finite() {
+            v.clamp(-1.0_f64, 1.0_f64) as f32
+        } else {
+            0.0_f32
+        };
+        center.x + clamped * half_span
+    };
+
+    painter.rect_filled(track, egui::CornerRadius::same(5), p.field);
+    painter.rect_stroke(
+        track,
+        egui::CornerRadius::same(5),
+        Stroke::new(0.8_f32, p.border.gamma_multiply(0.85_f32)),
+        egui::StrokeKind::Inside,
     );
+    for tick in [-0.5_f64, 0.5_f64] {
+        painter.vline(
+            to_x(tick),
+            (track.top() + 2.5_f32)..=(track.bottom() - 2.5_f32),
+            Stroke::new(0.7_f32, p.border.gamma_multiply(0.55_f32)),
+        );
+    }
+
+    let ink = if value < 0.0_f64 {
+        p.ink(theme::ACCENT)
+    } else {
+        p.ink(TEAL)
+    };
+    let tip_x = to_x(value);
+    if value.abs() > 1e-6_f64 {
+        let fill_rect = egui::Rect::from_min_max(
+            egui::pos2(center.x.min(tip_x), track.top() + 1.5_f32),
+            egui::pos2(center.x.max(tip_x), track.bottom() - 1.5_f32),
+        );
+        painter.rect_filled(
+            fill_rect,
+            egui::CornerRadius::same(3),
+            ink.gamma_multiply(0.84_f32),
+        );
+        let tip = egui::pos2(tip_x, center.y);
+        painter.circle_filled(tip, 4.5_f32, ink.gamma_multiply(0.24_f32));
+        painter.circle_filled(tip, 2.4_f32, ink);
+    } else {
+        painter.circle_filled(center, 2.0_f32, p.muted.gamma_multiply(0.75_f32));
+    }
+
     painter.vline(
         center.x,
-        rect.y_range(),
-        Stroke::new(1., ui.visuals().weak_text_color()),
+        (track.top() - 1.5_f32)..=(track.bottom() + 1.5_f32),
+        Stroke::new(1.2_f32, p.muted.gamma_multiply(0.85_f32)),
     );
-    let end = center + egui::vec2(value as f32 * rect.width() / 2., 0.);
-    painter.line_segment(
-        [center, end],
-        Stroke::new(3., if value < 0. { theme::ACCENT } else { TEAL }),
-    );
+
+    if let Some(other) = compare {
+        let cmp_ink = p.ink(PURPLE);
+        let cmp_x = to_x(other);
+        if (other - value).abs() > 1e-6_f64 {
+            painter.line_segment(
+                [egui::pos2(tip_x, center.y), egui::pos2(cmp_x, center.y)],
+                Stroke::new(1.2_f32, cmp_ink.gamma_multiply(0.45_f32)),
+            );
+        }
+        let d = 4.3_f32;
+        let diamond = vec![
+            egui::pos2(cmp_x, center.y - d),
+            egui::pos2(cmp_x + d, center.y),
+            egui::pos2(cmp_x, center.y + d),
+            egui::pos2(cmp_x - d, center.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            diamond,
+            cmp_ink,
+            Stroke::new(1.0_f32, p.panel),
+        ));
+    }
+
+    let hover = match compare {
+        Some(other) if value * other < 0.0_f64 => format!(
+            "Supplied: {value:+.4}\nCompared: {other:+.4} (Δ {:+.4})\n↔ Sign reversal",
+            other - value
+        ),
+        Some(other) => format!(
+            "Supplied: {value:+.4}\nCompared: {other:+.4} (Δ {:+.4})",
+            other - value
+        ),
+        None => format!("Supplied: {value:+.4}"),
+    };
+    response.on_hover_text(hover);
+}
+
+fn reversal_pill(ui: &mut Ui, value: f64, other: f64) {
+    let p = theme::palette(ui);
+    let ink = p.ink(theme::ACCENT);
+    let frame = egui::Frame::new()
+        .fill(ink.gamma_multiply(0.12_f32))
+        .stroke(Stroke::new(0.8_f32, ink.gamma_multiply(0.45_f32)))
+        .inner_margin(egui::Margin::symmetric(4, 1))
+        .corner_radius(egui::CornerRadius::same(5));
+    let response = frame
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new("↔").size(11.0_f32).strong().color(ink))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.on_hover_text(format!(
+        "Sign reversal · {value:+.4} → {other:+.4} (Δ {:+.4})",
+        other - value
+    ));
 }
 
 fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: Option<usize>) {
@@ -538,9 +659,33 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
                     ));
                 theme::badge(ui, &number(&total["value"]), color);
             });
-            if axis["tanh_at_limit"] == true {
-                ui.small("tanh rounded to its numerical limit.");
+            ui.add_space(6.0_f32);
+            synaptic_flow_diagram(ui, axis);
+            ui.add_space(6.0_f32);
+            let bias_val = total["bias"].as_f64().unwrap_or_default();
+            let direct_val = total["direct"].as_f64().unwrap_or_default();
+            let hidden_val = total["interaction"].as_f64().unwrap_or_default();
+            let pre_val = axis["preactivation"]
+                .as_f64()
+                .unwrap_or(bias_val + direct_val + hidden_val);
+            let out_val = total["value"].as_f64().unwrap_or_default();
+            let at_limit = axis["tanh_at_limit"] == true;
+            decomposition_waterfall(
+                ui,
+                bias_val,
+                direct_val,
+                hidden_val,
+                pre_val,
+                out_val,
+                at_limit,
+            );
+            if at_limit {
+                ui.colored_label(
+                    theme::palette(ui).amber,
+                    RichText::new("tanh rounded to its numerical limit.").small(),
+                );
             }
+            ui.add_space(4.0_f32);
             if let Some(terms) = axis["direct_terms"].as_array().filter(|v| !v.is_empty()) {
                 ui.collapsing(format!("Direct input terms · {}", terms.len()), |ui| {
                     input_terms(ui, terms)
@@ -556,9 +701,9 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
                 ui.weak("No hidden unit connects to this output.");
             }
             for unit in units {
-                let status = if unit["output_weight"].as_f64() == Some(0.) {
+                let status = if unit["output_weight"].as_f64() == Some(0.0_f64) {
                     "disconnected"
-                } else if unit["activation"].as_f64() == Some(0.) {
+                } else if unit["activation"].as_f64() == Some(0.0_f64) {
                     "inactive"
                 } else {
                     "active"
@@ -585,27 +730,1311 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
             }
         })
     });
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
+}
+
+struct FlowInput {
+    column: usize,
+    axis: String,
+    channel: String,
+    known: bool,
+    input_val: f64,
+    direct_weight: Option<f64>,
+    direct_product: f64,
+    hidden_links: Vec<(usize, f64, f64)>,
+}
+
+impl FlowInput {
+    fn display_product(&self) -> f64 {
+        if self.direct_weight.is_some() && self.direct_product.abs() > 1e-12_f64 {
+            self.direct_product
+        } else if let Some(&(_, _, prod)) = self
+            .hidden_links
+            .iter()
+            .max_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+        {
+            if prod.abs() > 1e-12_f64 || self.direct_weight.is_none() {
+                prod
+            } else {
+                self.direct_product
+            }
+        } else {
+            self.direct_product
+        }
+    }
+
+    fn max_signal(&self) -> f64 {
+        let direct = self.direct_product.abs();
+        let hidden = self
+            .hidden_links
+            .iter()
+            .map(|&(_, _, prod)| prod.abs())
+            .fold(0.0_f64, f64::max);
+        direct.max(hidden)
+    }
+
+    fn max_weight(&self) -> f64 {
+        let direct = self.direct_weight.map_or(0.0_f64, f64::abs);
+        let hidden = self
+            .hidden_links
+            .iter()
+            .map(|&(_, w, _)| w.abs())
+            .fold(0.0_f64, f64::max);
+        direct.max(hidden)
+    }
+
+    fn short_label(&self) -> String {
+        let base = title(&self.axis);
+        if self.channel == "known" {
+            format!("{base} · known")
+        } else {
+            base
+        }
+    }
+
+    fn hover_summary(&self) -> String {
+        let mut lines = vec![format!(
+            "{} ({}, {})",
+            title(&self.axis),
+            self.channel,
+            if self.known {
+                format!("known · x = {:+.4}", self.input_val)
+            } else {
+                "unknown · x = 0".into()
+            }
+        )];
+        if let Some(w) = self.direct_weight {
+            lines.push(format!(
+                "Direct → Σ: {w:+.4} × {:+.4} = {:+.5}",
+                self.input_val, self.direct_product
+            ));
+        }
+        for &(unit, w, prod) in &self.hidden_links {
+            lines.push(format!(
+                "→ Unit {unit}: {w:+.4} × {:+.4} = {:+.5}",
+                self.input_val, prod
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+struct FlowUnit {
+    unit: usize,
+    bias: f64,
+    preactivation: f64,
+    activation: f64,
+    output_weight: f64,
+    contribution: f64,
+}
+
+impl FlowUnit {
+    fn is_disconnected(&self) -> bool {
+        self.output_weight == 0.0_f64
+    }
+
+    fn is_firing(&self) -> bool {
+        !self.is_disconnected() && self.activation > 0.0_f64
+    }
+
+    fn status_label(&self) -> &'static str {
+        if self.is_disconnected() {
+            "disconnected"
+        } else if self.activation <= 0.0_f64 {
+            "dormant (ReLU gated)"
+        } else {
+            "active"
+        }
+    }
+}
+
+fn format_signed_short(value: f64) -> String {
+    if !value.is_finite() || value.abs() < 5e-4_f64 {
+        "0.00".into()
+    } else if value.abs() >= 10.0_f64 {
+        format!("{value:+.1}")
+    } else {
+        format!("{value:+.2}")
+    }
+}
+
+fn paint_bezier_fiber(
+    painter: &egui::Painter,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    value: f64,
+    max_mag: f64,
+    active: bool,
+    dim_factor: f32,
+    pos_ink: Color32,
+    neg_ink: Color32,
+    muted: Color32,
+) {
+    let dx = (to.x - from.x).abs() * 0.46_f32;
+    let c1 = egui::pos2(from.x + dx, from.y);
+    let c2 = egui::pos2(to.x - dx, to.y);
+    let pts = [from, c1, c2, to];
+    if !active || !value.is_finite() || value.abs() < 1e-9_f64 {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            pts,
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(0.9_f32, muted.gamma_multiply(0.30_f32 * dim_factor)),
+        ));
+        return;
+    }
+    let base = if value >= 0.0_f64 { pos_ink } else { neg_ink };
+    let norm = ((value.abs() / max_mag.max(1e-6_f64)) as f32).clamp(0.0_f32, 1.0_f32);
+    let root = norm.sqrt();
+    let width = 1.1_f32 + 2.5_f32 * root;
+    let alpha = (0.48_f32 + 0.44_f32 * root) * dim_factor;
+    if norm > 0.35_f32 && dim_factor >= 0.9_f32 {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            pts,
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(width + 2.4_f32, base.gamma_multiply(0.14_f32)),
+        ));
+    }
+    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+        pts,
+        false,
+        Color32::TRANSPARENT,
+        Stroke::new(width, base.gamma_multiply(alpha)),
+    ));
+}
+
+fn paint_dashed_circle(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    dashes: usize,
+    stroke: Stroke,
+) {
+    let step = std::f32::consts::TAU / dashes as f32;
+    let arc_span = step * 0.56_f32;
+    for i in 0..dashes {
+        let a0 = i as f32 * step;
+        let a1 = a0 + arc_span * 0.5_f32;
+        let a2 = a0 + arc_span;
+        let pts = [a0, a1, a2]
+            .into_iter()
+            .map(|a| center + egui::vec2(a.cos() * radius, a.sin() * radius))
+            .collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
+    let total = &axis["total"];
+    let bias = total["bias"].as_f64().unwrap_or_default();
+    let direct_total = total["direct"].as_f64().unwrap_or_default();
+    let hidden_total = total["interaction"].as_f64().unwrap_or_default();
+    let preactivation = axis["preactivation"]
+        .as_f64()
+        .unwrap_or(bias + direct_total + hidden_total);
+    let out_val = total["value"].as_f64().unwrap_or_default();
+    let at_limit = axis["tanh_at_limit"] == true;
+
+    let mut input_map: BTreeMap<usize, FlowInput> = BTreeMap::new();
+    for term in axis["direct_terms"].as_array().into_iter().flatten() {
+        let col = term["column"].as_u64().unwrap_or(0) as usize;
+        let entry = input_map.entry(col).or_insert_with(|| FlowInput {
+            column: col,
+            axis: s(term, "axis").to_owned(),
+            channel: s(term, "channel").to_owned(),
+            known: term["known"] == true,
+            input_val: term["input"].as_f64().unwrap_or_default(),
+            direct_weight: None,
+            direct_product: 0.0_f64,
+            hidden_links: Vec::new(),
+        });
+        entry.direct_weight = Some(term["weight"].as_f64().unwrap_or_default());
+        entry.direct_product = term["product"].as_f64().unwrap_or_default();
+    }
+
+    let mut all_units = Vec::new();
+    for unit_val in axis["hidden_paths"].as_array().into_iter().flatten() {
+        let unit_id = unit_val["unit"].as_u64().unwrap_or(0) as usize;
+        all_units.push(FlowUnit {
+            unit: unit_id,
+            bias: unit_val["bias"].as_f64().unwrap_or_default(),
+            preactivation: unit_val["preactivation"].as_f64().unwrap_or_default(),
+            activation: unit_val["activation"].as_f64().unwrap_or_default(),
+            output_weight: unit_val["output_weight"].as_f64().unwrap_or_default(),
+            contribution: unit_val["contribution"].as_f64().unwrap_or_default(),
+        });
+        for term in unit_val["inputs"].as_array().into_iter().flatten() {
+            let col = term["column"].as_u64().unwrap_or(0) as usize;
+            let entry = input_map.entry(col).or_insert_with(|| FlowInput {
+                column: col,
+                axis: s(term, "axis").to_owned(),
+                channel: s(term, "channel").to_owned(),
+                known: term["known"] == true,
+                input_val: term["input"].as_f64().unwrap_or_default(),
+                direct_weight: None,
+                direct_product: 0.0_f64,
+                hidden_links: Vec::new(),
+            });
+            entry.hidden_links.push((
+                unit_id,
+                term["weight"].as_f64().unwrap_or_default(),
+                term["product"].as_f64().unwrap_or_default(),
+            ));
+        }
+    }
+
+    let mut all_inputs: Vec<FlowInput> = input_map.into_values().collect();
+    all_inputs.sort_by(|a, b| {
+        b.max_signal()
+            .total_cmp(&a.max_signal())
+            .then_with(|| b.known.cmp(&a.known))
+            .then_with(|| b.max_weight().total_cmp(&a.max_weight()))
+            .then_with(|| a.column.cmp(&b.column))
+    });
+
+    const MAX_INPUT_ROWS: usize = 6;
+    let (shown_inputs, overflow_inputs): (Vec<FlowInput>, Vec<FlowInput>) =
+        if all_inputs.len() > MAX_INPUT_ROWS {
+            let rest = all_inputs.split_off(MAX_INPUT_ROWS - 1);
+            (all_inputs, rest)
+        } else {
+            (all_inputs, Vec::new())
+        };
+
+    const MAX_UNIT_NODES: usize = 5;
+    let (shown_units, overflow_units): (Vec<FlowUnit>, Vec<FlowUnit>) =
+        if all_units.len() > MAX_UNIT_NODES {
+            all_units.sort_by(|a, b| {
+                b.is_firing()
+                    .cmp(&a.is_firing())
+                    .then_with(|| b.contribution.abs().total_cmp(&a.contribution.abs()))
+                    .then_with(|| b.output_weight.abs().total_cmp(&a.output_weight.abs()))
+                    .then_with(|| a.unit.cmp(&b.unit))
+            });
+            let rest = all_units.split_off(MAX_UNIT_NODES - 1);
+            (all_units, rest)
+        } else {
+            (all_units, Vec::new())
+        };
+
+    let left_slots = shown_inputs.len() + usize::from(!overflow_inputs.is_empty());
+    let center_h_needed = if shown_units.is_empty() && overflow_units.is_empty() {
+        24.0_f32
+    } else {
+        24.0_f32
+            + (shown_units.len() as f32) * 32.0_f32
+            + if overflow_units.is_empty() {
+                0.0_f32
+            } else {
+                22.0_f32
+            }
+    };
+    let left_h_needed = (left_slots as f32) * 24.0_f32;
+    let height = (34.0_f32 + left_h_needed.max(center_h_needed)).clamp(108.0_f32, 216.0_f32);
+    let width = ui.available_width().max(260.0_f32);
+
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let pos_ink = p.ink(TEAL);
+    let neg_ink = p.ink(theme::ACCENT);
+    let purple_ink = p.ink(PURPLE);
+    let amber_ink = p.amber;
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, egui::CornerRadius::same(8), p.field);
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::same(8),
+        Stroke::new(1.0_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let compact = width < 440.0_f32;
+    let pad_x = if compact { 8.0_f32 } else { 12.0_f32 };
+    let header_y = rect.top() + 11.0_f32;
+    let body_top = rect.top() + 24.0_f32;
+    let body_bottom = rect.bottom() - 10.0_f32;
+    let body_h = (body_bottom - body_top).max(40.0_f32);
+    let cy = body_top + body_h * 0.5_f32;
+
+    let orb_r = if compact { 16.5_f32 } else { 21.0_f32 };
+    let orb_center = egui::pos2(rect.right() - pad_x - orb_r - 2.0_f32, cy);
+    let cap_w = if compact { 44.0_f32 } else { 62.0_f32 };
+    let cap_h = 26.0_f32;
+    let stem_gap = if compact { 8.0_f32 } else { 14.0_f32 };
+    let cap_right = orb_center.x - orb_r - stem_gap;
+    let cap_rect = egui::Rect::from_min_max(
+        egui::pos2(cap_right - cap_w, cy - cap_h * 0.5_f32),
+        egui::pos2(cap_right, cy + cap_h * 0.5_f32),
+    );
+    let left_x = rect.left() + pad_x;
+    let max_left_col = (cap_rect.left() - left_x - 68.0_f32).max(72.0_f32);
+    let left_col_w = (width * if compact { 0.34_f32 } else { 0.37_f32 })
+        .clamp(72.0_f32, 232.0_f32)
+        .min(max_left_col);
+    let left_end_x = left_x + left_col_w;
+    let center_x = (left_end_x + cap_rect.left()) * 0.5_f32;
+
+    let header_font = FontId::monospace(9.5_f32);
+    painter.text(
+        egui::pos2(left_x, header_y),
+        egui::Align2::LEFT_CENTER,
+        "INPUTS",
+        header_font.clone(),
+        p.muted,
+    );
+    painter.text(
+        egui::pos2(center_x, header_y),
+        egui::Align2::CENTER_CENTER,
+        if shown_units.is_empty() && overflow_units.is_empty() {
+            "BIAS"
+        } else {
+            "BIAS · HIDDEN"
+        },
+        header_font.clone(),
+        p.muted,
+    );
+    painter.text(
+        egui::pos2(orb_center.x, header_y),
+        egui::Align2::CENTER_CENTER,
+        "OUTPUT",
+        header_font,
+        p.muted,
+    );
+
+    let mut max_fiber_mag = bias.abs().max(0.25_f64);
+    for inp in shown_inputs.iter().chain(overflow_inputs.iter()) {
+        max_fiber_mag = max_fiber_mag.max(inp.max_signal());
+    }
+    for u in shown_units.iter().chain(overflow_units.iter()) {
+        max_fiber_mag = max_fiber_mag.max(u.contribution.abs());
+    }
+
+    let mut input_positions: Vec<egui::Pos2> = Vec::with_capacity(shown_inputs.len());
+    let slot_y = |idx: usize, total_slots: usize| -> f32 {
+        if total_slots <= 1 {
+            cy
+        } else {
+            let y0 = body_top + 10.0_f32;
+            let y1 = body_bottom - 10.0_f32;
+            y0 + (y1 - y0) * (idx as f32) / ((total_slots - 1) as f32)
+        }
+    };
+    for i in 0..shown_inputs.len() {
+        input_positions.push(egui::pos2(left_end_x + 2.0_f32, slot_y(i, left_slots)));
+    }
+    let overflow_in_anchor = (!overflow_inputs.is_empty())
+        .then(|| egui::pos2(left_end_x + 2.0_f32, slot_y(shown_inputs.len(), left_slots)));
+
+    const MEDALLION_R: f32 = 13.0_f32;
+    let center_room = (cap_rect.left() - left_end_x - 14.0_f32).max(28.0_f32);
+    let bias_w = (if compact { 54.0_f32 } else { 76.0_f32 }).min(center_room);
+    let bias_text = if bias_w < 64.0_f32 {
+        format!("b {}", format_signed_short(bias))
+    } else {
+        format!("Bias {}", format_signed_short(bias))
+    };
+    let bias_h = 18.0_f32;
+    let bias_y = if shown_units.is_empty() && overflow_units.is_empty() {
+        cy
+    } else {
+        body_top + 9.0_f32
+    };
+    let bias_rect = egui::Rect::from_center_size(
+        egui::pos2(center_x, bias_y),
+        egui::vec2(bias_w, bias_h),
+    );
+
+    let mut unit_centers: Vec<egui::Pos2> = Vec::with_capacity(shown_units.len());
+    let overflow_u_h = if overflow_units.is_empty() {
+        0.0_f32
+    } else {
+        18.0_f32
+    };
+    if !shown_units.is_empty() {
+        let units_top = bias_rect.bottom() + 4.0_f32 + MEDALLION_R;
+        let units_bottom = (body_bottom - overflow_u_h - MEDALLION_R).max(units_top);
+        for i in 0..shown_units.len() {
+            let y = if shown_units.len() == 1 {
+                (units_top + units_bottom) * 0.5_f32
+            } else {
+                units_top + (units_bottom - units_top) * (i as f32) / ((shown_units.len() - 1) as f32)
+            };
+            unit_centers.push(egui::pos2(center_x, y));
+        }
+    }
+    let overflow_u_rect = (!overflow_units.is_empty()).then(|| {
+        egui::Rect::from_center_size(
+            egui::pos2(center_x, body_bottom - 8.0_f32),
+            egui::vec2(64.0_f32.min(center_room), 16.0_f32),
+        )
+    });
+
+    let unit_center_map: BTreeMap<usize, (egui::Pos2, bool)> = shown_units
+        .iter()
+        .zip(unit_centers.iter())
+        .map(|(u, &pos)| (u.unit, (pos, u.is_firing())))
+        .collect();
+
+    let sum_left_for = |src_y: f32| -> egui::Pos2 {
+        let offset = ((src_y - cy) / body_h.max(1.0_f32) * 10.0_f32).clamp(-6.0_f32, 6.0_f32);
+        egui::pos2(cap_rect.left(), cy + offset)
+    };
+
+    // Pass 1: dormant / zero fibers underneath active pathways
+    for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+        if inp.direct_weight.is_some() && inp.direct_product.abs() < 1e-9_f64 {
+            paint_bezier_fiber(
+                &painter,
+                anchor,
+                sum_left_for(anchor.y),
+                0.0_f64,
+                max_fiber_mag,
+                false,
+                1.0_f32,
+                pos_ink,
+                neg_ink,
+                p.muted,
+            );
+        }
+        for &(uid, _, prod) in &inp.hidden_links {
+            if let Some(&(ucenter, firing)) = unit_center_map.get(&uid) {
+                if prod.abs() < 1e-9_f64 || !firing {
+                    paint_bezier_fiber(
+                        &painter,
+                        anchor,
+                        ucenter - egui::vec2(MEDALLION_R, 0.0_f32),
+                        prod,
+                        max_fiber_mag,
+                        prod.abs() >= 1e-9_f64,
+                        if firing { 1.0_f32 } else { 0.45_f32 },
+                        pos_ink,
+                        neg_ink,
+                        p.muted,
+                    );
+                }
+            }
+        }
+    }
+    if bias.abs() < 1e-9_f64 {
+        paint_bezier_fiber(
+            &painter,
+            egui::pos2(bias_rect.right(), bias_rect.center().y),
+            sum_left_for(bias_rect.center().y),
+            0.0_f64,
+            max_fiber_mag,
+            false,
+            1.0_f32,
+            pos_ink,
+            neg_ink,
+            p.muted,
+        );
+    }
+    for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
+        if !u.is_firing() || u.contribution.abs() < 1e-9_f64 {
+            paint_bezier_fiber(
+                &painter,
+                ucenter + egui::vec2(MEDALLION_R, 0.0_f32),
+                sum_left_for(ucenter.y),
+                0.0_f64,
+                max_fiber_mag,
+                false,
+                1.0_f32,
+                pos_ink,
+                neg_ink,
+                p.muted,
+            );
+        }
+    }
+
+    // Pass 2: active signed Bezier fibers on top
+    for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+        if inp.direct_weight.is_some() && inp.direct_product.abs() >= 1e-9_f64 {
+            paint_bezier_fiber(
+                &painter,
+                anchor,
+                sum_left_for(anchor.y),
+                inp.direct_product,
+                max_fiber_mag,
+                true,
+                1.0_f32,
+                pos_ink,
+                neg_ink,
+                p.muted,
+            );
+        }
+        for &(uid, _, prod) in &inp.hidden_links {
+            if let Some(&(ucenter, firing)) = unit_center_map.get(&uid) {
+                if firing && prod.abs() >= 1e-9_f64 {
+                    paint_bezier_fiber(
+                        &painter,
+                        anchor,
+                        ucenter - egui::vec2(MEDALLION_R, 0.0_f32),
+                        prod,
+                        max_fiber_mag,
+                        true,
+                        1.0_f32,
+                        pos_ink,
+                        neg_ink,
+                        p.muted,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(ov_anchor) = overflow_in_anchor {
+        let ov_direct: f64 = overflow_inputs.iter().map(|i| i.direct_product).sum();
+        let has_ov_direct = overflow_inputs.iter().any(|i| i.direct_weight.is_some());
+        if has_ov_direct {
+            paint_bezier_fiber(
+                &painter,
+                ov_anchor,
+                sum_left_for(ov_anchor.y),
+                ov_direct,
+                max_fiber_mag,
+                ov_direct.abs() >= 1e-9_f64,
+                0.75_f32,
+                pos_ink,
+                neg_ink,
+                p.muted,
+            );
+        }
+        for (&uid, &(ucenter, firing)) in &unit_center_map {
+            let mut linked = false;
+            let mut sum_prod = 0.0_f64;
+            for inp in &overflow_inputs {
+                for &(target, _, prod) in &inp.hidden_links {
+                    if target == uid {
+                        linked = true;
+                        sum_prod += prod;
+                    }
+                }
+            }
+            if linked {
+                paint_bezier_fiber(
+                    &painter,
+                    ov_anchor,
+                    ucenter - egui::vec2(MEDALLION_R, 0.0_f32),
+                    sum_prod,
+                    max_fiber_mag,
+                    firing && sum_prod.abs() >= 1e-9_f64,
+                    0.75_f32,
+                    pos_ink,
+                    neg_ink,
+                    p.muted,
+                );
+            }
+        }
+    }
+    if bias.abs() >= 1e-9_f64 {
+        paint_bezier_fiber(
+            &painter,
+            egui::pos2(bias_rect.right(), bias_rect.center().y),
+            sum_left_for(bias_rect.center().y),
+            bias,
+            max_fiber_mag,
+            true,
+            1.0_f32,
+            pos_ink,
+            neg_ink,
+            p.muted,
+        );
+    }
+    for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
+        if u.is_firing() && u.contribution.abs() >= 1e-9_f64 {
+            paint_bezier_fiber(
+                &painter,
+                ucenter + egui::vec2(MEDALLION_R, 0.0_f32),
+                sum_left_for(ucenter.y),
+                u.contribution,
+                max_fiber_mag,
+                true,
+                1.0_f32,
+                pos_ink,
+                neg_ink,
+                p.muted,
+            );
+        }
+    }
+    if let Some(ov_u_rect) = overflow_u_rect {
+        let ov_contrib: f64 = overflow_units.iter().map(|u| u.contribution).sum();
+        paint_bezier_fiber(
+            &painter,
+            egui::pos2(ov_u_rect.right(), ov_u_rect.center().y),
+            sum_left_for(ov_u_rect.center().y),
+            ov_contrib,
+            max_fiber_mag,
+            ov_contrib.abs() >= 1e-9_f64,
+            0.80_f32,
+            pos_ink,
+            neg_ink,
+            p.muted,
+        );
+    }
+
+    // Connecting stem from Σ → tanh capsule into the luminous output orb
+    let out_ink = if out_val < -1e-9_f64 {
+        neg_ink
+    } else if out_val > 1e-9_f64 {
+        pos_ink
+    } else {
+        p.muted
+    };
+    let stem_start = egui::pos2(cap_rect.right(), cy);
+    let stem_end = egui::pos2(orb_center.x - orb_r - 1.5_f32, cy);
+    painter.line_segment(
+        [stem_start, stem_end],
+        Stroke::new(2.0_f32, out_ink.gamma_multiply(0.85_f32)),
+    );
+    painter.line_segment(
+        [stem_end, stem_end + egui::vec2(-4.5_f32, -3.0_f32)],
+        Stroke::new(1.5_f32, out_ink),
+    );
+    painter.line_segment(
+        [stem_end, stem_end + egui::vec2(-4.5_f32, 3.0_f32)],
+        Stroke::new(1.5_f32, out_ink),
+    );
+
+    // Pass 3: crisp nodes on top of fiber endpoints
+    // Left column: input rows
+    if shown_inputs.is_empty() && overflow_inputs.is_empty() {
+        painter.text(
+            egui::pos2(left_x, cy),
+            egui::Align2::LEFT_CENTER,
+            "No weighted inputs",
+            FontId::proportional(11.0_f32),
+            p.muted,
+        );
+    } else {
+        let pill_w = if compact { 36.0_f32 } else { 44.0_f32 };
+        let pill_h = 16.0_f32;
+        for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
+            let y = anchor.y;
+            let prod = inp.display_product();
+            let row_ink = if prod > 1e-9_f64 {
+                pos_ink
+            } else if prod < -1e-9_f64 {
+                neg_ink
+            } else {
+                p.muted
+            };
+            let dot_pos = egui::pos2(left_x + 4.5_f32, y);
+            if inp.known {
+                painter.circle_filled(dot_pos, 3.2_f32, row_ink);
+            } else {
+                painter.circle_filled(dot_pos, 3.0_f32, p.field);
+                painter.circle_stroke(dot_pos, 3.0_f32, Stroke::new(1.2_f32, p.muted));
+            }
+            let pill_rect = egui::Rect::from_min_max(
+                egui::pos2(left_end_x - pill_w, y - pill_h * 0.5_f32),
+                egui::pos2(left_end_x, y + pill_h * 0.5_f32),
+            );
+            let pill_fill = if prod.abs() >= 1e-9_f64 {
+                p.panel
+                    .lerp_to_gamma(row_ink, if dark { 0.14_f32 } else { 0.08_f32 })
+            } else {
+                p.panel
+            };
+            let pill_stroke = if prod.abs() >= 1e-9_f64 {
+                row_ink.gamma_multiply(0.45_f32)
+            } else {
+                p.border.gamma_multiply(0.75_f32)
+            };
+            painter.rect(
+                pill_rect,
+                egui::CornerRadius::same(8),
+                pill_fill,
+                Stroke::new(0.8_f32, pill_stroke),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format_signed_short(prod),
+                FontId::monospace(if compact { 9.0_f32 } else { 9.5_f32 }),
+                row_ink,
+            );
+
+            let label_left = left_x + 12.0_f32;
+            let label_max_w = (pill_rect.left() - label_left - 5.0_f32).max(20.0_f32);
+            let label_color = if inp.known { p.text } else { p.muted };
+            let galley = egui::WidgetText::from(
+                RichText::new(inp.short_label())
+                    .size(if compact { 10.5_f32 } else { 11.5_f32 })
+                    .color(label_color),
+            )
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                label_max_w,
+                egui::TextStyle::Small,
+            );
+            painter.galley(
+                egui::pos2(label_left, y - galley.size().y * 0.5_f32),
+                galley,
+                label_color,
+            );
+
+            let hit = egui::Rect::from_min_max(
+                egui::pos2(left_x, y - 9.0_f32),
+                egui::pos2(left_end_x, y + 9.0_f32),
+            );
+            ui.interact(hit, ui.id().with(("flow-in", inp.column)), egui::Sense::hover())
+                .on_hover_text(inp.hover_summary());
+        }
+        if let Some(ov_anchor) = overflow_in_anchor {
+            let ov_rect = egui::Rect::from_min_max(
+                egui::pos2(left_x, ov_anchor.y - 8.0_f32),
+                egui::pos2(left_end_x, ov_anchor.y + 8.0_f32),
+            );
+            painter.rect(
+                ov_rect,
+                egui::CornerRadius::same(8),
+                p.panel,
+                Stroke::new(0.8_f32, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let more_label = if overflow_inputs.len() == 1 {
+                "+1 more input".to_owned()
+            } else {
+                format!("+{} more inputs", overflow_inputs.len())
+            };
+            painter.text(
+                ov_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                more_label,
+                FontId::proportional(10.0_f32),
+                p.muted,
+            );
+            let tip = overflow_inputs
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{} ({}) · w·x = {:+.4}",
+                        title(&i.axis),
+                        i.channel,
+                        i.display_product()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.interact(ov_rect, ui.id().with("flow-more-in"), egui::Sense::hover())
+                .on_hover_text(tip);
+        }
+    }
+
+    // Center column: Bias pill
+    let bias_ink = if bias > 1e-9_f64 {
+        pos_ink
+    } else if bias < -1e-9_f64 {
+        neg_ink
+    } else {
+        p.muted
+    };
+    let bias_fill = if bias.abs() >= 1e-9_f64 {
+        p.panel
+            .lerp_to_gamma(bias_ink, if dark { 0.14_f32 } else { 0.08_f32 })
+    } else {
+        p.panel
+    };
+    painter.rect(
+        bias_rect,
+        egui::CornerRadius::same(9),
+        bias_fill,
+        Stroke::new(
+            1.0_f32,
+            if bias.abs() >= 1e-9_f64 {
+                bias_ink.gamma_multiply(0.65_f32)
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        bias_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        bias_text,
+        FontId::monospace(if compact { 9.0_f32 } else { 9.5_f32 }),
+        bias_ink,
+    );
+    ui.interact(bias_rect, ui.id().with("flow-bias"), egui::Sense::hover())
+        .on_hover_text(format!("Output bias = {bias:+.5}"));
+
+    // Center column: Hidden unit ReLU medallions (r = 13.0_f32)
+    for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
+        if u.is_firing() {
+            painter.circle_filled(
+                ucenter,
+                MEDALLION_R + 4.5_f32,
+                purple_ink.gamma_multiply(0.14_f32),
+            );
+            painter.circle_filled(
+                ucenter,
+                MEDALLION_R + 2.0_f32,
+                purple_ink.gamma_multiply(0.24_f32),
+            );
+            let fill = p
+                .panel
+                .lerp_to_gamma(purple_ink, if dark { 0.20_f32 } else { 0.11_f32 });
+            painter.circle_filled(ucenter, MEDALLION_R, fill);
+            painter.circle_stroke(ucenter, MEDALLION_R, Stroke::new(1.6_f32, purple_ink));
+            painter.text(
+                ucenter,
+                egui::Align2::CENTER_CENTER,
+                format!("u{}", u.unit),
+                FontId::monospace(if u.unit >= 100 { 8.5_f32 } else { 10.5_f32 }),
+                p.text,
+            );
+        } else {
+            painter.circle_filled(
+                ucenter,
+                MEDALLION_R,
+                p.field.lerp_to_gamma(p.panel, 0.55_f32),
+            );
+            paint_dashed_circle(
+                &painter,
+                ucenter,
+                MEDALLION_R,
+                12,
+                Stroke::new(1.1_f32, p.muted.gamma_multiply(0.70_f32)),
+            );
+            painter.text(
+                ucenter,
+                egui::Align2::CENTER_CENTER,
+                format!("u{}", u.unit),
+                FontId::monospace(if u.unit >= 100 { 8.5_f32 } else { 10.0_f32 }),
+                p.muted,
+            );
+        }
+        let hit = egui::Rect::from_center_size(ucenter, egui::Vec2::splat(MEDALLION_R * 2.2_f32));
+        ui.interact(hit, ui.id().with(("flow-unit", u.unit)), egui::Sense::hover())
+            .on_hover_text(format!(
+                "Unit {} · {}\nBias {:+.4} · Sum {:+.4} · ReLU {:.4}\nOutput weight {:+.4} → Contribution {:+.5}",
+                u.unit,
+                u.status_label(),
+                u.bias,
+                u.preactivation,
+                u.activation,
+                u.output_weight,
+                u.contribution
+            ));
+    }
+    if let Some(ov_u_rect) = overflow_u_rect {
+        painter.rect(
+            ov_u_rect,
+            egui::CornerRadius::same(8),
+            p.panel,
+            Stroke::new(0.8_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+        let more_units = if overflow_units.len() == 1 {
+            "+1 unit".to_owned()
+        } else {
+            format!("+{} units", overflow_units.len())
+        };
+        painter.text(
+            ov_u_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            more_units,
+            FontId::monospace(9.5_f32),
+            p.muted,
+        );
+        let tip = overflow_units
+            .iter()
+            .map(|u| {
+                format!(
+                    "Unit {} · {} · contribution {:+.4}",
+                    u.unit,
+                    u.status_label(),
+                    u.contribution
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.interact(ov_u_rect, ui.id().with("flow-more-u"), egui::Sense::hover())
+            .on_hover_text(tip);
+    }
+
+    // Right column: Σ → tanh capsule
+    let saturated = at_limit || preactivation.abs() >= 2.0_f64;
+    let cap_stroke = if saturated {
+        Stroke::new(1.3_f32, amber_ink.gamma_multiply(0.85_f32))
+    } else {
+        Stroke::new(1.1_f32, p.border)
+    };
+    painter.rect(
+        cap_rect,
+        egui::CornerRadius::same(13),
+        p.panel,
+        cap_stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        cap_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        if compact { "Σ→tanh" } else { "Σ → tanh" },
+        FontId::monospace(if compact { 9.0_f32 } else { 10.5_f32 }),
+        p.text,
+    );
+    ui.interact(cap_rect, ui.id().with("flow-sum"), egui::Sense::hover())
+        .on_hover_text(format!(
+            "Preactivation Σ = {:+.5}\nBias {:+.5} + Direct {:+.5} + Hidden {:+.5}\ntanh(Σ) = {:+.5}",
+            preactivation, bias, direct_total, hidden_total, out_val
+        ));
+
+    // Right column: Luminous bipolar output orb
+    let mag = (out_val.abs() as f32).clamp(0.0_f32, 1.0_f32);
+    painter.circle_filled(
+        orb_center,
+        orb_r + 7.0_f32,
+        out_ink.gamma_multiply(0.08_f32 + 0.10_f32 * mag),
+    );
+    painter.circle_filled(
+        orb_center,
+        orb_r + 3.5_f32,
+        out_ink.gamma_multiply(0.14_f32 + 0.14_f32 * mag),
+    );
+    let orb_fill = p.panel.lerp_to_gamma(
+        out_ink,
+        if dark {
+            0.15_f32 + 0.11_f32 * mag
+        } else {
+            0.09_f32 + 0.08_f32 * mag
+        },
+    );
+    painter.circle_filled(orb_center, orb_r, orb_fill);
+    painter.circle_stroke(orb_center, orb_r, Stroke::new(1.8_f32, out_ink));
+    let orb_label = if compact {
+        format!("{out_val:+.2}")
+    } else {
+        format!("{out_val:+.3}")
+    };
+    painter.text(
+        orb_center,
+        egui::Align2::CENTER_CENTER,
+        orb_label,
+        FontId::monospace(if compact { 9.0_f32 } else { 10.0_f32 }),
+        p.text,
+    );
+    let orb_hit = egui::Rect::from_center_size(orb_center, egui::Vec2::splat((orb_r + 4.0_f32) * 2.0_f32));
+    ui.interact(orb_hit, ui.id().with("flow-out"), egui::Sense::hover())
+        .on_hover_text(format!(
+            "Inclination output = {out_val:+.5}\ntanh({preactivation:+.5}) = {out_val:+.5}"
+        ));
+}
+
+fn decomposition_waterfall(
+    ui: &mut Ui,
+    bias: f64,
+    direct: f64,
+    hidden: f64,
+    preactivation: f64,
+    output_value: f64,
+    tanh_at_limit: bool,
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let pos_ink = p.ink(TEAL);
+    let neg_ink = p.ink(theme::ACCENT);
+    let amber_ink = p.amber;
+    let saturated = tanh_at_limit || preactivation.abs() >= 2.0_f64;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        let cue_w = if saturated { 88.0_f32 } else { 0.0_f32 };
+        let bar_w =
+            (ui.available_width() - if saturated { cue_w + 6.0_f32 } else { 0.0_f32 }).max(80.0_f32);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(bar_w, 22.0_f32), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+
+        painter.rect_filled(rect, egui::CornerRadius::same(6), p.field);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(
+                1.0_f32,
+                if saturated {
+                    amber_ink.gamma_multiply(0.55_f32)
+                } else {
+                    p.border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        let s0 = 0.0_f64;
+        let s1 = s0 + bias;
+        let s2 = s1 + direct;
+        let s3 = s2 + hidden;
+        let max_abs = [s1.abs(), s2.abs(), s3.abs(), preactivation.abs(), 1.0_f64]
+            .into_iter()
+            .filter(|v| v.is_finite())
+            .fold(1.0_f64, f64::max);
+        let scale = max_abs * 1.15_f64;
+        let pad_x = 8.0_f32;
+        let half_span = (rect.width() * 0.5_f32 - pad_x).max(12.0_f32);
+        let x_of = |v: f64| -> f32 {
+            let norm = if v.is_finite() {
+                (v / scale).clamp(-1.0_f64, 1.0_f64) as f32
+            } else {
+                0.0_f32
+            };
+            rect.center().x + norm * half_span
+        };
+
+        // Subtle amber saturation regions beyond |preactivation| >= 2.0
+        if scale > 2.0_f64 {
+            let neg_sat_x = x_of(-2.0_f64);
+            let pos_sat_x = x_of(2.0_f64);
+            let left_zone = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0_f32, rect.top() + 1.0_f32),
+                egui::pos2(neg_sat_x, rect.bottom() - 1.0_f32),
+            );
+            let right_zone = egui::Rect::from_min_max(
+                egui::pos2(pos_sat_x, rect.top() + 1.0_f32),
+                egui::pos2(rect.right() - 1.0_f32, rect.bottom() - 1.0_f32),
+            );
+            let tint = amber_ink.gamma_multiply(if dark { 0.11_f32 } else { 0.09_f32 });
+            painter.rect_filled(left_zone, egui::CornerRadius::same(4), tint);
+            painter.rect_filled(right_zone, egui::CornerRadius::same(4), tint);
+            for sx in [neg_sat_x, pos_sat_x] {
+                painter.vline(
+                    sx,
+                    (rect.top() + 2.0_f32)..=(rect.bottom() - 2.0_f32),
+                    Stroke::new(0.8_f32, amber_ink.gamma_multiply(0.45_f32)),
+                );
+            }
+        }
+
+        // Crisp 0.0 meridian
+        let x0 = x_of(0.0_f64);
+        painter.vline(
+            x0,
+            (rect.top() + 1.5_f32)..=(rect.bottom() - 1.5_f32),
+            Stroke::new(1.1_f32, p.muted.gamma_multiply(0.75_f32)),
+        );
+
+        // Three stepped waterfall lanes: Bias (top), Direct (middle), Hidden (bottom)
+        let lanes: [(f64, f64, f32, f32, f32); 3] = [
+            (s0, s1, rect.top() + 3.0_f32, rect.top() + 7.2_f32, 0.78_f32),
+            (s1, s2, rect.top() + 8.9_f32, rect.top() + 13.1_f32, 0.92_f32),
+            (
+                s2,
+                s3,
+                rect.top() + 14.8_f32,
+                rect.top() + 19.0_f32,
+                0.88_f32,
+            ),
+        ];
+
+        // Vertical step connectors between sequential terms
+        painter.vline(
+            x_of(s1),
+            (rect.top() + 5.0_f32)..=(rect.top() + 11.0_f32),
+            Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
+        );
+        painter.vline(
+            x_of(s2),
+            (rect.top() + 11.0_f32)..=(rect.top() + 17.0_f32),
+            Stroke::new(0.9_f32, p.muted.gamma_multiply(0.55_f32)),
+        );
+
+        for (start, end, y0, y1, alpha) in lanes {
+            let delta = end - start;
+            if delta.abs() < 1e-9_f64 {
+                let x = x_of(start);
+                painter.circle_filled(
+                    egui::pos2(x, (y0 + y1) * 0.5_f32),
+                    1.3_f32,
+                    p.muted.gamma_multiply(0.50_f32),
+                );
+                continue;
+            }
+            let xa = x_of(start);
+            let xb = x_of(end);
+            let (left_e, right_e) = if (xb - xa).abs() < 2.0_f32 {
+                if delta >= 0.0_f64 {
+                    (xa, xa + 2.0_f32)
+                } else {
+                    (xa - 2.0_f32, xa)
+                }
+            } else {
+                (xa.min(xb), xa.max(xb))
+            };
+            let seg = egui::Rect::from_min_max(egui::pos2(left_e, y0), egui::pos2(right_e, y1));
+            let seg_ink = if delta >= 0.0_f64 { pos_ink } else { neg_ink };
+            painter.rect_filled(
+                seg,
+                egui::CornerRadius::same(2),
+                seg_ink.gamma_multiply(alpha),
+            );
+        }
+
+        // Full-height preactivation Σ marker needle
+        let pre_x = x_of(preactivation);
+        let pre_ink = if saturated {
+            amber_ink
+        } else if preactivation > 1e-9_f64 {
+            pos_ink
+        } else if preactivation < -1e-9_f64 {
+            neg_ink
+        } else {
+            p.muted
+        };
+        painter.vline(
+            pre_x,
+            (rect.top() + 1.5_f32)..=(rect.bottom() - 1.5_f32),
+            Stroke::new(1.8_f32, pre_ink),
+        );
+        let d = 3.0_f32;
+        let cap = vec![
+            egui::pos2(pre_x, rect.center().y - d),
+            egui::pos2(pre_x + d, rect.center().y),
+            egui::pos2(pre_x, rect.center().y + d),
+            egui::pos2(pre_x - d, rect.center().y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            cap,
+            pre_ink,
+            Stroke::new(0.8_f32, p.panel),
+        ));
+
+        response.on_hover_text(format!(
+            "Signed Preactivation Waterfall (0 → Σ)\n1. Bias:   {s0:+.5} → {s1:+.5} ({bias:+.5})\n2. Direct: {s1:+.5} → {s2:+.5} ({direct:+.5})\n3. Hidden: {s2:+.5} → {s3:+.5} ({hidden:+.5})\nΣ preactivation = {preactivation:+.5} → tanh = {output_value:+.5}"
+        ));
+
+        if saturated {
+            let (cue_rect, cue_resp) =
+                ui.allocate_exact_size(egui::vec2(cue_w, 22.0_f32), egui::Sense::hover());
+            let cue_fill = p
+                .panel
+                .lerp_to_gamma(amber_ink, if dark { 0.16_f32 } else { 0.10_f32 });
+            let cue_painter = ui.painter();
+            cue_painter.rect(
+                cue_rect,
+                egui::CornerRadius::same(6),
+                cue_fill,
+                Stroke::new(0.9_f32, amber_ink.gamma_multiply(0.55_f32)),
+                egui::StrokeKind::Inside,
+            );
+            cue_painter.text(
+                cue_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if tanh_at_limit {
+                    "● tanh limit"
+                } else {
+                    "● tanh sat."
+                },
+                FontId::monospace(10.0_f32),
+                amber_ink,
+            );
+            cue_resp.on_hover_text(if tanh_at_limit {
+                format!(
+                    "tanh({preactivation:+.5}) reached its numerical saturation limit ({output_value:+.5})."
+                )
+            } else {
+                format!(
+                    "High preactivation (|Σ| = {:.2}) compresses into the tanh saturation shoulder ({output_value:+.5}).",
+                    preactivation.abs()
+                )
+            });
+        }
+    });
 }
 
 fn input_terms(ui: &mut Ui, terms: &[Value]) {
+    let max_abs = terms
+        .iter()
+        .filter_map(|t| t["product"].as_f64().map(f64::abs))
+        .filter(|v| v.is_finite())
+        .fold(0.25_f64, f64::max);
+    let p = theme::palette(ui);
+    let pos_ink = p.ink(TEAL);
+    let neg_ink = p.ink(theme::ACCENT);
+
     for t in terms {
-        let state = if t["known"] == true {
-            "known"
-        } else {
-            "unknown"
-        };
+        let known = t["known"] == true;
+        let state = if known { "known" } else { "unknown" };
+        let product = t["product"].as_f64().unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(if known { "●" } else { "○" })
+                    .size(11.0_f32)
+                    .color(if known { pos_ink } else { p.muted }),
+            )
+            .on_hover_text(if known {
+                "Appraisal feature known"
+            } else {
+                "Appraisal feature unknown (input = 0)"
+            });
+            term_micro_bar(ui, product, max_abs);
             ui.small(format!(
                 "Column {} · {} · {} ({state})",
                 t["column"],
                 title(s(t, "axis")),
                 s(t, "channel")
             ));
-            ui.monospace(format!(
-                "{} × {} = {}",
-                t["weight"], t["input"], t["product"]
-            ));
+            let eq_color = if product > 1e-9_f64 {
+                pos_ink
+            } else if product < -1e-9_f64 {
+                neg_ink
+            } else {
+                p.muted
+            };
+            ui.label(
+                RichText::new(format!("{} × {} = {}", t["weight"], t["input"], t["product"]))
+                    .monospace()
+                    .color(eq_color),
+            );
         });
     }
+}
+
+fn term_micro_bar(ui: &mut Ui, product: f64, max_abs: f64) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(36.0_f32, 12.0_f32), egui::Sense::hover());
+    let bar = egui::Rect::from_center_size(rect.center(), egui::vec2(36.0_f32, 6.0_f32));
+    let p = theme::palette(ui);
+    let painter = ui.painter();
+    let center = bar.center();
+    painter.rect_filled(bar, egui::CornerRadius::same(3), p.field);
+    painter.rect_stroke(
+        bar,
+        egui::CornerRadius::same(3),
+        Stroke::new(0.6_f32, p.border.gamma_multiply(0.80_f32)),
+        egui::StrokeKind::Inside,
+    );
+    if product.is_finite() && product.abs() > 1e-9_f64 {
+        let half_w = (bar.width() * 0.5_f32 - 1.5_f32).max(1.0_f32);
+        let frac = (product.abs() / max_abs.max(1e-6_f64)).clamp(0.0_f64, 1.0_f64) as f32;
+        let span = (frac * half_w).max(1.5_f32);
+        let (x0, x1) = if product >= 0.0_f64 {
+            (center.x, center.x + span)
+        } else {
+            (center.x - span, center.x)
+        };
+        let fill = egui::Rect::from_min_max(
+            egui::pos2(x0, bar.top() + 1.0_f32),
+            egui::pos2(x1, bar.bottom() - 1.0_f32),
+        );
+        painter.rect_filled(
+            fill,
+            egui::CornerRadius::same(2),
+            if product >= 0.0_f64 {
+                p.ink(TEAL)
+            } else {
+                p.ink(theme::ACCENT)
+            },
+        );
+    }
+    painter.vline(
+        center.x,
+        bar.y_range(),
+        Stroke::new(1.0_f32, p.muted.gamma_multiply(0.75_f32)),
+    );
+    response.on_hover_text(format!("Signed contribution w·x = {product:+.5}"));
 }

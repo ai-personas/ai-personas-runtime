@@ -151,15 +151,30 @@ impl App {
         let mut open_person: Option<String> = None;
         let mut resume_all = false;
         let now = ai_personas::neural::now();
-        egui::ScrollArea::vertical().id_salt(("work-status", &self.work)).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("work-status", &self.work))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             let p = theme::palette(ui);
             eyebrow(ui, "Activity  /  Work status");
-            ui.label(RichText::new(if !open { "Activity ended".into() } else if waits.len() == 1 {
-                "One persona chose to wait".into()
-            } else if !waits.is_empty() { format!("{} personas chose to wait", waits.len()) }
-            else { "No current waits".into() }).strong().size(22.));
-            ui.small(format!("Choices through workspace event #{} · Waiting is not completion.", self.cursor));
-            ui.add_space(8.);
+            ui.label(
+                RichText::new(if !open {
+                    "Activity ended".into()
+                } else if waits.len() == 1 {
+                    "One persona chose to wait".into()
+                } else if !waits.is_empty() {
+                    format!("{} personas chose to wait", waits.len())
+                } else {
+                    "No current waits".into()
+                })
+                .strong()
+                .size(22.0_f32),
+            );
+            ui.small(format!(
+                "Choices through workspace event #{} · Waiting is not completion.",
+                self.cursor
+            ));
+            ui.add_space(8.0_f32);
             let kpis: [(&str, String, String, Color32, &str); 5] = [
                 (
                     "WAITING",
@@ -223,91 +238,153 @@ impl App {
                     "Open or in-progress human requests in this activity.",
                 ),
             ];
-            let cols = if ui.available_width() >= 760. {
+            let content_w = ui.available_width().floor().max(160.0_f32);
+            let cols = if content_w >= 760.0_f32 {
                 5
-            } else if ui.available_width() >= 450. {
+            } else if content_w >= 450.0_f32 {
                 3
-            } else {
+            } else if content_w >= 260.0_f32 {
                 2
+            } else {
+                1
             };
             let gap = 8.0_f32;
-            let avail = (ui.available_width() - 2.0_f32).max(200.0_f32);
-            let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
-                .max(110.0_f32)
-                .floor();
+            let usable = (content_w - gap * (cols - 1) as f32).max(0.0_f32);
+            let base_tile_w = (usable / cols as f32).floor().max(80.0_f32);
+            let remainder = if base_tile_w * cols as f32 <= usable {
+                (usable - base_tile_w * cols as f32).floor() as usize
+            } else {
+                0
+            };
+            let pad_x = 10_i8;
+            let base_spacing_x = ui.spacing().item_spacing.x;
             for row in kpis.chunks(cols) {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (label, value, sub, tint, tip) in row {
+                    for (col_idx, (label, value, sub, tint, tip)) in row.iter().enumerate() {
+                        let tile_w =
+                            base_tile_w + if col_idx < remainder { 1.0_f32 } else { 0.0_f32 };
+                        let inner_w = (tile_w - 2.0_f32 * f32::from(pad_x)).max(60.0_f32);
                         let ink = p.ink(*tint);
-                        let resp = egui::Frame::new()
-                            .fill(p.panel)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(7)
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width((tile_w - 22.0_f32).max(80.0_f32));
-                                    ui.label(
-                                        RichText::new(*label)
-                                            .monospace()
-                                            .size(10.)
-                                            .color(p.muted)
-                                            .extra_letter_spacing(0.8),
-                                    );
-                                    ui.add_space(2.);
-                                    ui.label(RichText::new(value).size(20.).strong().color(ink));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = base_spacing_x;
+                            ui.set_width(tile_w);
+                            ui.set_max_width(tile_w);
+                            let resp = egui::Frame::new()
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(pad_x, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui.spacing_mut().item_spacing.y = 2.0_f32;
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(sub).size(11.5).color(p.muted),
+                                            RichText::new(*label)
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted)
+                                                .extra_letter_spacing(0.5_f32),
                                         )
                                         .truncate(),
                                     );
-                                });
-                            })
-                            .response;
-                        let r = resp.rect;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(r.left() + 7.0_f32, r.top() + 1.0_f32),
-                                egui::pos2(r.right() - 7.0_f32, r.top() + 1.0_f32),
-                            ],
-                            Stroke::new(2.0_f32, ink),
-                        );
-                        resp.interact(egui::Sense::hover()).on_hover_text(*tip);
+                                    ui.add_space(2.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value)
+                                                .size(20.0_f32)
+                                                .strong()
+                                                .color(ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sub).size(11.5_f32).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                })
+                                .response;
+                            let r = resp.rect;
+                            if r.width() > 16.0_f32 {
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
+                                        egui::pos2(r.right() - 8.0_f32, r.top() + 1.0_f32),
+                                    ],
+                                    Stroke::new(2.0_f32, ink),
+                                );
+                            }
+                            resp.interact(egui::Sense::hover()).on_hover_text(*tip);
+                        });
                     }
                 });
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
             }
-            ui.add_space(4.);
-            card(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Execution");
-                    match &self.runner_observation {
-                        RunnerObservation::Observed { workers, .. } => {
-                            ui.label(self.runner_status_text());
-                            let here = workers.values().filter(|w| **w == self.work).count();
-                            ui.weak(format!("{} here", counted(here as u64,"observed worker","observed workers")));
+            ui.add_space(4.0_f32);
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    let w = ui.available_width();
+                    ui.set_width(w);
+                    ui.set_max_width(w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Execution");
+                        match &self.runner_observation {
+                            RunnerObservation::Observed { workers, .. } => {
+                                let here = workers.values().filter(|w| **w == self.work).count();
+                                theme::badge(
+                                    ui,
+                                    &format!(
+                                        "{} here",
+                                        counted(
+                                            here as u64,
+                                            "observed worker",
+                                            "observed workers",
+                                        )
+                                    ),
+                                    if here > 0 { TEAL } else { p.muted },
+                                );
+                                ui.label(self.runner_status_text());
+                            }
+                            RunnerObservation::Unobserved if !self.running => {
+                                theme::badge(ui, "No runner observed", p.muted);
+                            }
+                            _ => {
+                                ui.label(self.runner_status_text());
+                            }
                         }
-                        RunnerObservation::Unobserved if !self.running => { ui.label("No runner observed"); }
-                        _ => { ui.label(self.runner_status_text()); }
+                    });
+                    resume_all = self.resume_all_button(ui);
+                    if !waits.is_empty() {
+                        if checked == waits.len() {
+                            ui.label(format!(
+                                "Matching arrival: {matched} of {}",
+                                counted(checked as u64, "wait", "waits")
+                            ));
+                        } else {
+                            ui.label(format!(
+                                "Matching arrival: {matched} of {checked} checked"
+                            ));
+                            ui.weak(format!(
+                                "Could not check {}.",
+                                counted((waits.len() - checked) as u64, "wait", "waits")
+                            ));
+                        }
+                        ui.label(format!(
+                            "With a decision in flight: {deciding} of {}",
+                            waits.len()
+                        ))
+                        .on_hover_text("An ordinary decision is recorded as prepared, dispatched or returned, not yet accepted. This is not a worker count.");
+                        ui.small("A match or a due timer permits reconsideration. It does not prove receipt, start a runner or lift a hold.");
                     }
                 });
-                resume_all = self.resume_all_button(ui);
-                if !waits.is_empty() {
-                    if checked == waits.len() {
-                        ui.label(format!("Matching arrival: {matched} of {}", counted(checked as u64, "wait", "waits")));
-                    } else {
-                        ui.label(format!("Matching arrival: {matched} of {checked} checked"));
-                        ui.weak(format!("Could not check {}.", counted((waits.len() - checked) as u64, "wait", "waits")));
-                    }
-                    ui.label(format!("With a decision in flight: {deciding} of {}", waits.len()))
-                        .on_hover_text("An ordinary decision is recorded as prepared, dispatched or returned, not yet accepted. This is not a worker count.");
-                    ui.small("A match or a due timer permits reconsideration. It does not prove receipt, start a runner or lift a hold.");
-                }
-            });
-            ui.add_space(9.);
+            ui.add_space(9.0_f32);
             for (label, note, outcomes, show_empty) in [
                 ("Unfinished outcomes", "Not claimed complete by their owners. These are individual commitments, not an exhaustive list of the original need.", &unfinished, true),
                 ("Completion claims with remaining notes", "The owner marked this scope complete and also listed remaining work or qualifications. This is not user acceptance.", &qualified, false),
@@ -367,7 +444,7 @@ impl App {
                     }
                 });
             }
-            ui.add_space(8.);
+            ui.add_space(8.0_f32);
             let history = self.home_index.decision_requests(&self.work);
             if !history.is_empty() {
                 egui::CollapsingHeader::new(format!("Decision requests · {}", history.len())).id_salt(("status-resumes", &self.work)).show(ui, |ui| {
@@ -387,6 +464,7 @@ impl App {
                 });
             }
             eyebrow(ui, "Individual choices");
+            ui.add_space(5.0_f32);
             for r in &parts {
                 let b = &r["body"];
                 let person = s(b, "persona");
@@ -417,24 +495,26 @@ impl App {
                     let frame = egui::Frame::new()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(7)
+                        .corner_radius(8)
                         .inner_margin(egui::Margin {
-                            left: 14,
+                            left: 16,
                             right: 12,
                             top: 11,
                             bottom: 11,
                         })
                         .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                            let w = ui.available_width();
+                            ui.set_width(w);
+                            ui.set_max_width(w);
                             ui.horizontal_wrapped(|ui| {
-                                if avatar(ui, name, hue, 26.)
+                                if avatar(ui, name, hue, 26.0_f32)
                                     .on_hover_text(format!("Open {name}"))
                                     .clicked()
                                 {
                                     open_person = Some(person.to_owned());
                                 }
                                 if ui
-                                    .link(RichText::new(name).strong().size(15.).color(ink))
+                                    .link(RichText::new(name).strong().size(15.0_f32).color(ink))
                                     .on_hover_text(format!("Open {name}’s profile"))
                                     .clicked()
                                 {
@@ -443,7 +523,7 @@ impl App {
                                 theme::badge(ui, &state_text, state_color);
                             });
                             if let Some(reason) = c["reason"].as_str().or(c["purpose"].as_str()) {
-                                ui.add_space(3.);
+                                ui.add_space(3.0_f32);
                                 ui.label(reason);
                             }
                             if open && current_wait(b) {
@@ -462,7 +542,7 @@ impl App {
                                     Some(t) => (format!("Wake at {}", time_label(t)), PURPLE),
                                     None => ("No timer set".into(), p.muted),
                                 };
-                                ui.add_space(4.);
+                                ui.add_space(4.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     theme::badge(ui, signal_label, signal_tint);
                                     theme::badge(ui, &timer_label, timer_tint);
@@ -499,16 +579,16 @@ impl App {
                                 }
                             }
                         });
-                    let rect = frame.response.rect.shrink(1.0_f32);
-                    ui.painter().line_segment(
-                        [
-                            rect.left_top() + egui::vec2(1.5_f32, 7.0_f32),
-                            rect.left_bottom() + egui::vec2(1.5_f32, -7.0_f32),
-                        ],
-                        Stroke::new(3.0_f32, ink),
-                    );
+                    let r = frame.response.rect;
+                    if r.height() > 16.0_f32 {
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
+                            egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
+                        );
+                        ui.painter().rect_filled(bar, 2, ink);
+                    }
                 });
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
             }
         });
         if resume_all {

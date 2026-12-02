@@ -121,11 +121,16 @@ impl Window {
                 let Some(result)=&self.report else {ui.spinner();return;};
                 let (list,selected)=match result {
                     Ok(pair)=>pair,
-                    Err(problem)=>{ui.colored_label(theme::ACCENT,problem);reload|=ui.button("Try again").clicked();return;}
+                    Err(problem)=>{ui.colored_label(theme::palette(ui).ink(theme::ACCENT),problem);reload|=ui.button("Try again").clicked();return;}
                 };
                 let count=list["total"].as_u64().unwrap_or(0) as usize;
                 if let Some(activities)=list["tree"]["activities"].as_array() {
-                    ui.collapsing(format!("Run scope  ·  {} activities",activities.len()),|ui|{
+                    ui.collapsing(
+                        format!(
+                            "Run scope  ·  {}",
+                            counted(activities.len() as u64, "activity", "activities")
+                        ),
+                        |ui| {
                         egui::ScrollArea::vertical().id_salt("run-scope").max_height(205.).show(ui,|ui|{
                             for node in activities {
                                 ui.push_id(s(node,"work"),|ui|{
@@ -151,7 +156,7 @@ impl Window {
                 }
                 if count>1 {
                     ui.horizontal_wrapped(|ui|{
-                        if let Some(next)=pages(ui,"activities",self.list_offset,count){
+                        if let Some(next)=pages(ui,"activity","activities",self.list_offset,count){
                             self.list_offset=next;self.exchange_offset=0;self.selected=None;reload=true;
                         }
                         for item in list["items"].as_array().into_iter().flatten() {
@@ -182,10 +187,10 @@ impl Window {
                 ui.columns(2,|cols|{
                     for (col,(name,id,color,brief)) in cols.iter_mut().zip(endpoints) {
                         egui::Frame::new().fill(theme::palette(col).header).inner_margin(10).corner_radius(6)
-                            .stroke(Stroke::new(1.,color.gamma_multiply(0.45))).show(col,|ui|{
+                            .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45))).show(col,|ui|{
                                 ui.set_min_width((col_width-26.).max(50.));
                                 ui.set_max_width((col_width-22.).max(60.));
-                                ui.label(RichText::new(name).strong().color(color));
+                                ui.label(RichText::new(name).strong().color(theme::palette(ui).ink(color)));
                                 let title=work_name(status,id);
                                 ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
                                     ui.add(egui::Label::new(excerpt(title,92)).wrap()).on_hover_text(title);
@@ -204,7 +209,7 @@ impl Window {
                 let total=correspondence["total"].as_u64().unwrap_or(0) as usize;
                 ui.horizontal_wrapped(|ui|{
                     ui.strong("Correspondence");
-                    if let Some(next)=pages(ui,"exchanges",self.exchange_offset,total){
+                    if let Some(next)=pages(ui,"exchange","exchanges",self.exchange_offset,total){
                         self.exchange_offset=next;reload=true;
                     }
                 });
@@ -245,9 +250,15 @@ fn person<'a>(status: &'a Value, id: &'a str) -> &'a str {
         .and_then(|r| r["body"]["label"].as_str())
         .unwrap_or(id)
 }
-fn pages(ui: &mut Ui, label: &str, offset: usize, total: usize) -> Option<usize> {
+fn pages(
+    ui: &mut Ui,
+    singular: &str,
+    plural: &str,
+    offset: usize,
+    total: usize,
+) -> Option<usize> {
     if total <= PAGE {
-        ui.small(format!("{total} {label}"));
+        ui.small(counted(total as u64, singular, plural));
         return None;
     }
     let next = ui
@@ -350,7 +361,7 @@ fn draw_exchange(ui: &mut Ui, status: &Value, assets: &[Value], item: &Value, ac
                     "Edition declined"
                 })
                 .strong()
-                .color(color),
+                .color(theme::palette(ui).ink(color)),
             );
         }
         if let Some(title) = body["title"].as_str() {

@@ -157,8 +157,8 @@ fn multiline(ui: &mut Ui, value: &mut String, hint: &str) {
 fn dialog_contents(ui: &mut Ui, scroll: bool, identity: egui::Id, fresh: bool, show: impl FnOnce(&mut Ui)) {
     if scroll {
         let mut area = egui::ScrollArea::vertical().id_salt(identity);
-        if fresh { area = area.vertical_scroll_offset(0.); }
-        area.max_height((ui.ctx().content_rect().height() - 100.).max(80.))
+        if fresh { area = area.vertical_scroll_offset(0.0_f32); }
+        area.max_height((ui.ctx().content_rect().height() - 100.0_f32).max(80.0_f32))
             .auto_shrink([false, true])
             .show(ui, show);
     } else {
@@ -260,7 +260,7 @@ impl App {
         }
         let review = &self.snapshot.status["delivery_reviews"][reference];
         if edition_review::summary(ui, review) {
-            ui.label(s(review, "reason"));
+            ui.add(egui::Label::new(s(review, "reason")).wrap());
         } else {
             ui.small("No operator review recorded");
         }
@@ -292,14 +292,15 @@ impl App {
         let invitation = matches!(draft, Dialog::Activity { .. });
         // Invitation owns its normal-height body scrolling; other forms must
         // remain scrollable even when a draft grows after the window opens.
-        let scroll = !invitation || ctx.content_rect().height() < 370.;
+        let scroll = !invitation || ctx.content_rect().height() < 370.0_f32;
         // Resize width excludes the frame, margins and vertical scrollbar.
-        let width=(ctx.content_rect().width()-40.).max(1.);
-        let title = if width < 360. {
+        let width = (ctx.content_rect().width() - 40.0_f32).max(1.0_f32);
+        let title = if width < 360.0_f32 {
             match &draft {
                 Dialog::Settings(_) => "Settings",
                 Dialog::Reasoning { .. } => "Reasoning",
                 Dialog::Resume(_) => "Participation",
+                Dialog::ResumeAll(_) => "Resume all",
                 Dialog::Review(_) => "Review",
                 Dialog::Agreement(_) => "Agreement",
                 Dialog::Activity { social: true, .. } => "Conversation",
@@ -313,16 +314,16 @@ impl App {
         } else { draft.title() };
         // Persisted dimensions were measured at the previous zoom. Clamp every
         // dialog, not only settings, so its close control stays reachable.
-        let mut window=egui::Window::new(title).min_width(1.).max_width(width);
+        let mut window = egui::Window::new(title).min_width(1.0_f32).max_width(width);
         if invitation {
             let bounds = ctx.content_rect();
-            let initial = egui::vec2(552.0_f32.min(width), 575.0_f32.min((bounds.height()-84.).max(64.)));
-            window = window.default_pos(bounds.center()-initial*0.5).default_height(initial.y);
+            let initial = egui::vec2(552.0_f32.min(width), 575.0_f32.min((bounds.height() - 84.0_f32).max(64.0_f32)));
+            window = window.default_pos(bounds.center() - initial * 0.5_f32).default_height(initial.y);
         }
         let window_id = if invitation { "studio-invitation" } else if matches!(draft, Dialog::Resume(_) | Dialog::ResumeAll(_)) {
             let bounds = ctx.content_rect();
-            let initial = egui::vec2(510.0_f32.min(width), 460.0_f32.min((bounds.height()-84.).max(64.)));
-            window = window.default_pos(bounds.center()-initial*0.5).default_height(initial.y);
+            let initial = egui::vec2(510.0_f32.min(width), 460.0_f32.min((bounds.height() - 84.0_f32).max(64.0_f32)));
+            window = window.default_pos(bounds.center() - initial * 0.5_f32).default_height(initial.y);
             if matches!(draft, Dialog::ResumeAll(_)) { "studio-resume-all" } else { "studio-participation-choice" }
         } else { "studio-dialog" };
         window
@@ -364,14 +365,25 @@ impl App {
                         seed,
                         provider,
                     } => {
-                        ui.strong("Display name");
-                        ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                        ui.strong("Initial character");
-                        multiline(
-                            ui,
-                            seed,
-                            "Describe temperament, personality and tendencies…",
-                        );
+                        let name_label = ui.strong("Persona name");
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("Name this persona…")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(name_label.id);
+                        ui.add_space(4.0_f32);
+                        let char_label = ui.strong("Starting character");
+                        ui.add(
+                            egui::TextEdit::multiline(seed)
+                                .hint_text(
+                                    "Describe their traits, temperament, voice, and behavioral tendencies…",
+                                )
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(char_label.id);
+                        ui.add_space(4.0_f32);
                         ui.strong("Use the provider settings of");
                         let has_provider = self.choose_person(ui, provider, |_| true);
                         if let Some(p) = self
@@ -379,13 +391,20 @@ impl App {
                             .iter()
                             .find(|p| p["body"]["id"] == *provider)
                         {
-                            ui.small(format!(
-                                "{} · {}",
-                                s(&p["body"]["provider"], "model"),
-                                s(&p["body"]["provider"], "effort")
-                            ));
+                            let settings = &p["body"]["provider"];
+                            let model = s(settings, "model");
+                            let effort = s(settings, "effort");
+                            let summary = match (model.is_empty(), effort.is_empty()) {
+                                (false, false) => format!("{model} · {effort} reasoning"),
+                                (false, true) => model.to_owned(),
+                                (true, false) => format!("{effort} reasoning"),
+                                (true, true) => String::new(),
+                            };
+                            if !summary.is_empty() {
+                                ui.small(summary);
+                            }
                         }
-                        ui.add_space(8.);
+                        ui.add_space(8.0_f32);
                         if ui
                             .add_enabled(
                                 !name.trim().is_empty()
@@ -404,6 +423,16 @@ impl App {
                         }
                     }
                     Dialog::ActivityState { work, expected, reopen, reason } => {
+                        let activity_name = self.work_name(work);
+                        if !activity_name.is_empty() && activity_name != *work {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(home::short_text(&activity_name, 80)).strong(),
+                                )
+                                .wrap(),
+                            )
+                            .on_hover_text(&activity_name);
+                        }
                         ui.label(if *reopen {
                             "Reopening allows fresh invitations. Each participant chooses whether to return."
                         } else {
@@ -412,8 +441,18 @@ impl App {
                         if !*reopen {
                             self.responsibilities.closing_outside(ui, work);
                         }
-                        ui.small(expected.as_str());
-                        multiline(ui,reason,"Reason for this change…");
+                        if !expected.trim().is_empty() {
+                            let basis = expected
+                                .rsplit_once('@')
+                                .map(|(_, rev)| rev.trim())
+                                .filter(|rev| !rev.is_empty())
+                                .map_or_else(
+                                    || "Based on current brief".to_owned(),
+                                    |rev| format!("Based on brief {rev}"),
+                                );
+                            ui.small(basis).on_hover_text(expected.as_str());
+                        }
+                        multiline(ui, reason, "Reason for this change…");
                         if ui.add_enabled(!reason.trim().is_empty(),theme::primary(if *reopen {"Reopen activity"} else {"End activity"})).clicked() {
                             command=Some(if *reopen {
                                 Command::Reopen { work:work.clone(),reason:reason.clone(),expected:Some(expected.clone()) }
@@ -496,7 +535,8 @@ impl App {
                     ui.label(if matches!(draft,Dialog::Render(_)) {"Running compiler…"} else {"Saving…"});
                 }
                 if let Some(error) = &self.error {
-                    ui.colored_label(Color32::LIGHT_RED, error);
+                    let color = ui.visuals().error_fg_color;
+                    ui.add(egui::Label::new(egui::RichText::new(error.as_str()).color(color)).wrap());
                 }
             }));
         if open {
@@ -539,7 +579,9 @@ impl App {
             .map(|r| &r["body"])
             .filter(|p| include(s(p, "id")))
             .collect();
+        let combo_width = ui.available_width().min(ui.spacing().combo_width);
         egui::ComboBox::from_id_salt("dialog-person")
+            .width(combo_width)
             .selected_text(if person.is_empty() {
                 if choices.is_empty() { "No eligible personas" } else { "Choose a persona…" }
             } else {
@@ -552,7 +594,14 @@ impl App {
             });
         let eligible = choices.iter().any(|p| p["id"] == *person);
         if !eligible && !person.is_empty() {
-            ui.colored_label(theme::ACCENT, "This person is no longer eligible. The draft has not been redirected.");
+            let color = ui.visuals().warn_fg_color;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("This persona is no longer eligible. The draft has not been redirected.")
+                        .color(color),
+                )
+                .wrap(),
+            );
         }
         eligible
     }
@@ -565,7 +614,7 @@ impl App {
         let command = connection.show(ui, self);
         ui.separator();
         ui.strong("Appearance");
-        let dark = ui.horizontal(|ui| {
+        let dark = ui.horizontal_wrapped(|ui| {
             let graphite = ui.selectable_value(&mut self.layout.dark, true, "Graphite").changed();
             let paper = ui.selectable_value(&mut self.layout.dark, false, "Paper").changed();
             graphite || paper
@@ -573,8 +622,8 @@ impl App {
         let zoom = ui
             .add(
                 egui::Slider::new(&mut self.layout.scale, theme::MIN_ZOOM..=theme::MAX_ZOOM)
-                    .text(if ui.available_width() < 360. { "Scale" } else { "Interface scale" })
-                    .step_by(0.05),
+                    .text(if ui.available_width() < 360.0_f32 { "Scale" } else { "Interface scale" })
+                    .step_by(0.05_f64),
             )
             .changed();
         if dark || zoom {
@@ -599,7 +648,7 @@ impl App {
         });
         ui.separator();
         ui.strong("Workspace location");
-        ui.label(self.root.display().to_string());
+        ui.add(egui::Label::new(self.root.display().to_string()).wrap());
         if ui.button("Copy location").clicked() {
             ctx.copy_text(self.root.display().to_string());
         }

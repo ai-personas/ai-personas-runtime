@@ -155,18 +155,18 @@ pub(super) fn markers(ui: &mut Ui, history: &Value, action: &mut Option<Action>)
         let (rect, response) = ui.allocate_exact_size(egui::vec2(17., 18.), egui::Sense::click());
         let p = rect.center();
         let (color, direction, sign) = match s(row, "direction") {
-            "sent" => (TEAL, "Sent", 1.),
-            "received" => (PURPLE, "Received", -1.),
-            _ => (theme::palette(ui).muted, "Activity-wide", 0.),
+            "sent" => (TEAL, "Sent", 1.0_f32),
+            "received" => (PURPLE, "Received", -1.0_f32),
+            _ => (theme::palette(ui).muted, "Activity-wide", 0.0_f32),
         };
         if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, 3., theme::palette(ui).hover);
+            ui.painter().rect_filled(rect, 3.0_f32, theme::palette(ui).hover);
         }
         if sign == 0. {
             ui.painter().rect_stroke(
                 egui::Rect::from_center_size(p, egui::vec2(8., 8.)),
-                2.,
-                Stroke::new(1.4, color),
+                2.0_f32,
+                Stroke::new(1.4_f32, color),
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -175,7 +175,7 @@ pub(super) fn markers(ui: &mut Ui, history: &Value, action: &mut Option<Action>)
                     p + egui::vec2(-5. * sign, 0.),
                     p + egui::vec2(4. * sign, 0.),
                 ],
-                Stroke::new(1.7, color),
+                Stroke::new(1.7_f32, color),
             );
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![

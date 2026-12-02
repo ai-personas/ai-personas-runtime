@@ -56,6 +56,31 @@ pub struct App {
     library_filter: String,
 }
 
+fn onboarding_error(code: auth::onboarding::Code) -> String {
+    use auth::onboarding::Code;
+    match code {
+        Code::CredentialUnavailable => {
+            "Codex account credentials are unavailable. Check your Codex executable and account paths, or sign in first.".into()
+        }
+        Code::CatalogueUnavailable => {
+            "Could not load models from Codex. Check your Codex executable and account paths, or enter a model manually.".into()
+        }
+        Code::CredentialExpired => "Saved credentials have expired. Sign in again.".into(),
+        Code::Denied => "Authorization was denied.".into(),
+        Code::Cancelled => "Connection cancelled.".into(),
+        Code::Timeout => "Connection timed out. Try again.".into(),
+        Code::Network => "Network or protocol connection is unavailable.".into(),
+        Code::Busy => "Credential store is busy. Try again.".into(),
+        other => {
+            let mut text = other.to_string().replace('_', " ");
+            if let Some(first) = text.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{text}.")
+        }
+    }
+}
+
 fn base_directory(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable)
         .filter(|p| !p.is_empty())
@@ -71,8 +96,8 @@ fn base_directory(variable: &str, fallback: &str) -> PathBuf {
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let p = theme::palette(ui);
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        let title = ui.label(RichText::new(label).size(13.0).strong().color(p.text));
+        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        let title = ui.label(RichText::new(label).size(13.0_f32).strong().color(p.text));
         ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
             .labelled_by(title.id);
     });
@@ -88,8 +113,8 @@ fn path_field(
 ) {
     let p = theme::palette(ui);
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        let title = ui.label(RichText::new(label).size(13.0).strong().color(p.text));
+        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        let title = ui.label(RichText::new(label).size(13.0_f32).strong().color(p.text));
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(button_label).clicked() {
@@ -102,7 +127,7 @@ fn path_field(
                     *value = path.display().to_string();
                 }
             }
-            let width = ui.available_width().max(1.0);
+            let width = ui.available_width().max(1.0_f32);
             let size = egui::vec2(width, ui.spacing().interact_size.y);
             ui.add_sized(size, egui::TextEdit::singleline(value).hint_text(hint))
                 .labelled_by(title.id);
@@ -116,13 +141,30 @@ fn onboarding_card(
     title: &str,
     subtitle: &str,
     badge: Option<(&str, Color32)>,
+    completed: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
     let p = theme::palette(ui);
-    let accent_ink = p.ink(p.accent);
-    egui::Frame::new()
-        .fill(p.panel)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
+    let dark = ui.visuals().dark_mode;
+    let accent_hue = if completed { theme::GREEN } else { p.accent };
+    let accent_ink = p.ink(accent_hue);
+    let fill = if completed {
+        p.panel
+            .lerp_to_gamma(theme::GREEN, if dark { 0.045_f32 } else { 0.032_f32 })
+    } else {
+        p.panel
+    };
+    let border = if completed {
+        p.border.lerp_to_gamma(
+            if dark { theme::GREEN } else { accent_ink },
+            if dark { 0.34_f32 } else { 0.24_f32 },
+        )
+    } else {
+        p.border
+    };
+    let card = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, border))
         .corner_radius(10)
         .inner_margin(egui::Margin::symmetric(20, 18))
         .show(ui, |ui| {
@@ -135,24 +177,48 @@ fn onboarding_card(
                     });
                 }
             });
-            ui.add_space(2.0);
-            ui.label(design::display(title, 28.0).color(p.text));
+            ui.add_space(2.0_f32);
+            ui.label(design::display(title, 28.0_f32).color(p.text));
             if !subtitle.is_empty() {
-                ui.add_space(2.0);
+                ui.add_space(2.0_f32);
                 ui.add(
-                    egui::Label::new(RichText::new(subtitle).size(13.5).color(p.muted)).wrap(),
+                    egui::Label::new(RichText::new(subtitle).size(13.5_f32).color(p.muted)).wrap(),
                 );
             }
-            ui.add_space(10.0);
+            ui.add_space(10.0_f32);
             let rule = ui.available_rect_before_wrap();
             ui.painter().hline(
                 rule.x_range(),
                 rule.top(),
-                egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7)),
+                egui::Stroke::new(1.0_f32, fill.lerp_to_gamma(border, 0.7_f32)),
             );
-            ui.add_space(12.0);
+            ui.add_space(12.0_f32);
             contents(ui);
         });
+    let rect = card.response.rect;
+    if rect.width() > 28.0_f32 {
+        let hairline = egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left() + 10.0_f32, rect.top() + 1.0_f32),
+            egui::Pos2::new(rect.right() - 10.0_f32, rect.top() + 3.5_f32),
+        );
+        let hairline_color = if completed {
+            accent_ink
+        } else if dark {
+            p.accent.lerp_to_gamma(p.panel, 0.22_f32)
+        } else {
+            p.ink(p.accent).lerp_to_gamma(p.accent, 0.45_f32)
+        };
+        ui.painter().rect_filled(
+            hairline,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 2,
+                se: 2,
+            },
+            hairline_color,
+        );
+    }
 }
 
 fn recent_directory() -> PathBuf {
@@ -176,6 +242,8 @@ struct SavedWorkspace {
     opened: Option<std::time::SystemTime>,
     editable: bool,
     people: Vec<(String, String)>,
+    tasks: usize,
+    deliveries: usize,
 }
 
 fn read_library(ctx: &egui::Context) -> mpsc::Receiver<Vec<SavedWorkspace>> {
@@ -188,7 +256,7 @@ fn read_library(ctx: &egui::Context) -> mpsc::Receiver<Vec<SavedWorkspace>> {
     rx
 }
 
-fn saved_people(path: &std::path::Path) -> rusqlite::Result<Vec<(String, String)>> {
+fn saved_summary(path: &std::path::Path) -> rusqlite::Result<(Vec<(String, String)>, usize, usize)> {
     let database = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     database.busy_timeout(std::time::Duration::from_millis(80))?;
     let mut query = database.prepare(
@@ -197,7 +265,20 @@ fn saved_people(path: &std::path::Path) -> rusqlite::Result<Vec<(String, String)
          ORDER BY 2 COLLATE NOCASE, h.id",
     )?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    rows.collect()
+    let people = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let tasks = database
+        .query_row("SELECT COUNT(*) FROM heads WHERE kind='work'", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize;
+    let deliveries = database
+        .query_row("SELECT COUNT(*) FROM heads WHERE kind='delivery'", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize;
+    Ok((people, tasks, deliveries))
 }
 
 fn saved_workspaces() -> Vec<SavedWorkspace> {
@@ -222,8 +303,12 @@ fn saved_workspaces() -> Vec<SavedWorkspace> {
     items.into_iter().map(|(path, (_, opened))| {
         let database = path.join("neural.sqlite");
         let editable = database.is_file();
-        let people = if editable { saved_people(&database).unwrap_or_default() } else { Vec::new() };
-        SavedWorkspace { path, opened, editable, people }
+        let (people, tasks, deliveries) = if editable {
+            saved_summary(&database).unwrap_or_default()
+        } else {
+            (Vec::new(), 0, 0)
+        };
+        SavedWorkspace { path, opened, editable, people, tasks, deliveries }
     }).collect()
 }
 
@@ -232,7 +317,7 @@ impl App {
         let ctx = &cc.egui_ctx;
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
-        theme::apply(ctx, true, 1.0);
+        theme::apply(ctx, true, 1.0_f32);
         let (tx, rx) = mpsc::channel();
         let base = base_directory("XDG_STATE_HOME", ".local/state")
             .join("ai-personas/editable-workspaces");
@@ -294,6 +379,28 @@ impl App {
         app
     }
 
+    fn refresh_default_paths(&mut self) {
+        let trimmed_state = self.state_root.trim();
+        if !trimmed_state.is_empty() && !journal::expand(&PathBuf::from(trimmed_state)).exists() {
+            return;
+        }
+        let name = match journal::id("workspace") {
+            Ok(id) => id,
+            Err(err) => {
+                self.error = Some(err);
+                "new-workspace".to_owned()
+            }
+        };
+        let state_root = base_directory("XDG_STATE_HOME", ".local/state")
+            .join("ai-personas/editable-workspaces")
+            .join(&name);
+        let working = base_directory("XDG_DATA_HOME", ".local/share")
+            .join("ai-personas/workspaces")
+            .join(&name);
+        self.state_root = state_root.to_string_lossy().into_owned();
+        self.working_directory = working.to_string_lossy().into_owned();
+    }
+
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
         if !root.join("neural.sqlite").is_file() && root.join("progress.json").is_file() {
             let opened = std::env::current_exe().and_then(|exe| {
@@ -346,7 +453,7 @@ impl App {
                     ctx.request_repaint();
                 },
             )
-            .map_err(|e| format!("Account connection: {e:?}"));
+            .map_err(|e| format!("Account connection: {}", onboarding_error(e)));
             let _ = tx.send(Update::Account(result));
             ctx.request_repaint();
         });
@@ -368,7 +475,7 @@ impl App {
                 c.codex_home.as_ref(),
                 cancel,
             )
-            .map_err(|e| format!("Model discovery: {e:?}"))
+            .map_err(|e| format!("Model discovery: {}", onboarding_error(e)))
             .and_then(|models| serde_json::to_value(models).map_err(|e| e.to_string()));
             let _ = tx.send(Update::Models(result));
             ctx.request_repaint();
@@ -403,7 +510,7 @@ impl App {
                         .is_some()
                 {
                     return Err(
-                        "Choose an empty saved-progress folder, or open its existing workspace."
+                        "Choose an empty workspace state folder, or open its existing workspace."
                             .into(),
                     );
                 }
@@ -469,30 +576,281 @@ impl App {
         }
     }
 
-    fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.available_width() >= 860.0 {
-            let gap = ui.spacing().item_spacing.x;
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 22.0;
-                ui.columns(2, |columns| {
-                    columns[0].spacing_mut().item_spacing.x = gap;
-                    columns[1].spacing_mut().item_spacing.x = gap;
-                    self.setup_people(&mut columns[0]);
-                    self.setup_connection(&mut columns[1], ctx);
-                    columns[1].add_space(16.0);
-                    self.setup_workspace(&mut columns[1], ctx);
-                });
-            });
+    fn setup_progress(&self) -> SetupProgress {
+        let mut missing: Vec<&'static str> = Vec::new();
+        let has_operator = !self.operator.trim().is_empty();
+        if !has_operator {
+            missing.push("your author name");
+        }
+        let has_personas = !self.personas.is_empty();
+        let all_named = self
+            .personas
+            .iter()
+            .all(|persona| !persona.name.trim().is_empty());
+        let all_seeded = self
+            .personas
+            .iter()
+            .all(|persona| !persona.profile.trim().is_empty());
+        if !has_personas {
+            missing.push("at least one persona");
         } else {
-            self.setup_people(ui);
-            ui.add_space(16.0);
-            self.setup_connection(ui, ctx);
-            ui.add_space(16.0);
-            self.setup_workspace(ui, ctx);
+            if !all_named {
+                missing.push("every persona's name");
+            }
+            if !all_seeded {
+                missing.push("every persona's starting character");
+            }
+        }
+        let ensemble_ready = has_operator && has_personas && all_named && all_seeded;
+
+        let connection_ready = match self.provider_route {
+            1 => {
+                if self.platform_key.trim().is_empty() {
+                    missing.push("private key file");
+                }
+                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
+                    missing.push("model and reasoning effort");
+                }
+                !self.platform_key.trim().is_empty()
+                    && !self.model.trim().is_empty()
+                    && !self.effort.trim().is_empty()
+            }
+            2 => {
+                if self.provider_file.trim().is_empty() {
+                    missing.push("provider configuration file");
+                }
+                !self.provider_file.trim().is_empty()
+            }
+            _ => {
+                if self.codex.executable.trim().is_empty() {
+                    missing.push("Codex executable");
+                }
+                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
+                    missing.push("model and reasoning effort");
+                }
+                !self.codex.executable.trim().is_empty()
+                    && !self.model.trim().is_empty()
+                    && !self.effort.trim().is_empty()
+            }
+        };
+
+        let has_working = !self.working_directory.trim().is_empty();
+        let has_state = !self.state_root.trim().is_empty();
+        if !has_working {
+            missing.push("working folder");
+        }
+        if !has_state {
+            missing.push("workspace state folder");
+        }
+        let workspace_ready = has_working && has_state;
+
+        SetupProgress {
+            ensemble_ready,
+            connection_ready,
+            workspace_ready,
+            missing,
         }
     }
 
-    fn setup_people(&mut self, ui: &mut egui::Ui) {
+    fn setup_onboarding_strip(&self, ui: &mut egui::Ui, progress: &SetupProgress) {
+        let p = theme::palette(ui);
+        let active_step = if !progress.ensemble_ready {
+            0usize
+        } else if !progress.connection_ready {
+            1usize
+        } else if !progress.workspace_ready {
+            2usize
+        } else {
+            3usize
+        };
+
+        let persona_count = self.personas.len();
+        let persona_noun = if persona_count == 1 {
+            "persona"
+        } else {
+            "personas"
+        };
+        let step1_detail = if progress.ensemble_ready {
+            format!("{persona_count} {persona_noun} · by {}", self.operator.trim())
+        } else if self.operator.trim().is_empty() {
+            "Add your author name and starting traits".to_owned()
+        } else if self.personas.is_empty() {
+            "Add at least one starting persona".to_owned()
+        } else if self
+            .personas
+            .iter()
+            .any(|persona| persona.name.trim().is_empty())
+        {
+            let name_noun = if persona_count == 1 { "name" } else { "names" };
+            format!("{persona_count} {persona_noun} · finish persona {name_noun}")
+        } else {
+            format!("{persona_count} {persona_noun} · add starting character")
+        };
+        let (step1_status, step1_color) = if progress.ensemble_ready {
+            ("Ready", theme::GREEN)
+        } else if self.personas.is_empty() {
+            ("Add persona", theme::ACCENT)
+        } else {
+            ("In progress", theme::ACCENT)
+        };
+
+        let codex_connected = self.provider_route == 0 && self.account["connected"] == true;
+        let (step2_status, step2_color) = if codex_connected && progress.connection_ready {
+            ("Connected", theme::GREEN)
+        } else if progress.connection_ready {
+            ("Configured", theme::GREEN)
+        } else if codex_connected {
+            ("Choose model", theme::ACCENT)
+        } else {
+            ("Setup needed", theme::ACCENT)
+        };
+        let step2_detail = match self.provider_route {
+            1 => {
+                if !self.model.trim().is_empty() {
+                    if self.effort.trim().is_empty() {
+                        format!("OpenAI API · {}", self.model.trim())
+                    } else {
+                        format!(
+                            "OpenAI API · {} ({})",
+                            self.model.trim(),
+                            self.effort.trim()
+                        )
+                    }
+                } else {
+                    "Choose private key file and model".to_owned()
+                }
+            }
+            2 => {
+                let file_hint = std::path::Path::new(self.provider_file.trim())
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty());
+                if let Some(name) = file_hint {
+                    format!("Config · {name}")
+                } else {
+                    "Choose provider configuration file".to_owned()
+                }
+            }
+            _ => {
+                if !self.model.trim().is_empty() {
+                    if self.effort.trim().is_empty() {
+                        format!("Codex · {}", self.model.trim())
+                    } else {
+                        format!("Codex · {} ({})", self.model.trim(), self.effort.trim())
+                    }
+                } else if codex_connected {
+                    "Signed in · load and choose a model".to_owned()
+                } else {
+                    "Connect Codex account and pick model".to_owned()
+                }
+            }
+        };
+
+        let (step3_status, step3_color) = if progress.missing.is_empty() {
+            ("Ready to create", theme::GREEN)
+        } else if progress.workspace_ready {
+            ("Paths set", theme::GREEN)
+        } else {
+            ("Needs paths", theme::ACCENT)
+        };
+        let folder_hint = std::path::Path::new(self.working_directory.trim())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty());
+        let step3_detail = if !progress.workspace_ready {
+            "Choose working and workspace state folders".to_owned()
+        } else if let Some(name) = folder_hint {
+            format!("Working folder · {name}")
+        } else {
+            "Working and workspace state folders ready".to_owned()
+        };
+
+        let steps = [
+            OnboardingStepSpec {
+                number: "01",
+                title: "Ensemble",
+                detail: step1_detail,
+                status_text: step1_status,
+                status_color: step1_color,
+                complete: progress.ensemble_ready,
+                active: active_step == 0,
+            },
+            OnboardingStepSpec {
+                number: "02",
+                title: "Connection",
+                detail: step2_detail,
+                status_text: step2_status,
+                status_color: step2_color,
+                complete: progress.connection_ready,
+                active: active_step == 1,
+            },
+            OnboardingStepSpec {
+                number: "03",
+                title: "Workspace",
+                detail: step3_detail,
+                status_text: step3_status,
+                status_color: step3_color,
+                complete: progress.workspace_ready,
+                active: active_step == 2,
+            },
+        ];
+
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(11)
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if ui.available_width() >= 720.0_f32 {
+                    let gap = ui.spacing().item_spacing.x;
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        ui.columns(3, |cols| {
+                            for (col, step) in cols.iter_mut().zip(&steps) {
+                                col.spacing_mut().item_spacing.x = gap;
+                                paint_onboarding_step_cell(col, step);
+                            }
+                        });
+                    });
+                } else {
+                    for (idx, step) in steps.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(6.0_f32);
+                        }
+                        paint_onboarding_step_cell(ui, step);
+                    }
+                }
+            });
+    }
+
+    fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let progress = self.setup_progress();
+        self.setup_onboarding_strip(ui, &progress);
+        ui.add_space(16.0_f32);
+        if ui.available_width() >= 860.0_f32 {
+            let gap = ui.spacing().item_spacing.x;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0_f32;
+                ui.columns(2, |columns| {
+                    columns[0].spacing_mut().item_spacing.x = gap;
+                    columns[1].spacing_mut().item_spacing.x = gap;
+                    self.setup_people(&mut columns[0], progress.ensemble_ready);
+                    self.setup_connection(&mut columns[1], ctx, progress.connection_ready);
+                    columns[1].add_space(16.0_f32);
+                    self.setup_workspace(&mut columns[1], ctx, &progress);
+                });
+            });
+        } else {
+            self.setup_people(ui, progress.ensemble_ready);
+            ui.add_space(16.0_f32);
+            self.setup_connection(ui, ctx, progress.connection_ready);
+            ui.add_space(16.0_f32);
+            self.setup_workspace(ui, ctx, &progress);
+        }
+    }
+
+    fn setup_people(&mut self, ui: &mut egui::Ui, ready: bool) {
         let p = theme::palette(ui);
         let count_badge = format!(
             "{} {}",
@@ -503,7 +861,9 @@ impl App {
                 "personas"
             }
         );
-        let badge_color = if self.personas.is_empty() {
+        let badge_color = if ready {
+            theme::GREEN
+        } else if self.personas.is_empty() {
             theme::ACCENT
         } else {
             p.accent
@@ -514,6 +874,7 @@ impl App {
             "Starting ensemble",
             "Name the author credit and seed the initial personas for this workspace.",
             Some((count_badge.as_str(), badge_color)),
+            ready,
             |ui| self.setup_people_body(ui),
         );
     }
@@ -525,27 +886,33 @@ impl App {
         if self.operator.trim().is_empty() {
             ui.label(
                 RichText::new("Required to attribute starting profiles.")
-                    .size(12.0)
+                    .size(12.0_f32)
                     .color(p.ink(theme::ACCENT)),
             );
         } else {
             ui.label(
                 RichText::new("Recorded as the author of each starting profile.")
-                    .size(12.0)
+                    .size(12.0_f32)
                     .color(p.muted),
             );
         }
-        ui.add_space(10.0);
+        ui.add_space(10.0_f32);
         let mut remove = None;
         for (i, persona) in self.personas.iter_mut().enumerate() {
             let color = neural::persona_color(&format!("persona-{}", i + 1));
             let ink = p.ink(color);
             ui.push_id(i, |ui| {
                 let card = egui::Frame::new()
-                    .fill(p.panel.lerp_to_gamma(color, if dark { 0.085 } else { 0.055 }))
+                    .fill(p.panel.lerp_to_gamma(
+                        color,
+                        if dark { 0.085_f32 } else { 0.055_f32 },
+                    ))
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        p.border.lerp_to_gamma(color, if dark { 0.34 } else { 0.28 }),
+                        p.border.lerp_to_gamma(
+                            color,
+                            if dark { 0.34_f32 } else { 0.28_f32 },
+                        ),
                     ))
                     .corner_radius(9)
                     .inner_margin(egui::Margin {
@@ -557,36 +924,69 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            let (mark, _) = ui
-                                .allocate_exact_size(egui::Vec2::splat(52.0), egui::Sense::hover());
+                            let (mark, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(52.0_f32),
+                                egui::Sense::hover(),
+                            );
                             design::persona_mark(ui, mark, &persona.name, color);
-                            ui.add_space(4.0);
+                            ui.add_space(4.0_f32);
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("PERSONA {}", i + 1))
-                                            .monospace()
-                                            .size(11.0)
-                                            .strong()
-                                            .color(ink),
-                                    );
-                                    design::action_at_right(ui, |ui| {
+                                let header_row = egui::vec2(
+                                    ui.available_width().max(1.0_f32),
+                                    ui.spacing().interact_size.y.max(24.0_f32),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    header_row,
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
                                         if ui.small_button("Remove").clicked() {
                                             remove = Some(i);
                                         }
-                                    });
-                                });
-                                ui.add_space(2.0);
+                                        let left_w = ui.available_width().max(1.0_f32);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(left_w, header_row.y),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("PERSONA {}", i + 1))
+                                                        .monospace()
+                                                        .size(11.0_f32)
+                                                        .strong()
+                                                        .color(ink),
+                                                );
+                                                let trimmed_name = persona.name.trim();
+                                                if !trimmed_name.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("·")
+                                                            .size(12.0_f32)
+                                                            .color(p.muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            design::display(
+                                                                trimmed_name,
+                                                                20.0_f32,
+                                                            )
+                                                            .color(ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(2.0_f32);
                                 field(ui, "Persona name", &mut persona.name);
                             });
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(8.0_f32);
                         let char_label = ui
                             .horizontal(|ui| {
                                 let label = ui.label(
                                     RichText::new("Starting character")
-                                        .size(13.0)
+                                        .size(13.0_f32)
                                         .strong()
                                         .color(p.text),
                                 );
@@ -595,13 +995,14 @@ impl App {
                                     if trimmed_len == 0 {
                                         ui.label(
                                             RichText::new("Required")
-                                                .size(11.5)
+                                                .size(11.5_f32)
                                                 .color(p.ink(theme::ACCENT)),
                                         );
                                     } else {
+                                        let char_noun = if trimmed_len == 1 { "char" } else { "chars" };
                                         ui.label(
-                                            RichText::new(format!("{trimmed_len} chars"))
-                                                .size(11.5)
+                                            RichText::new(format!("{trimmed_len} {char_noun}"))
+                                                .size(11.5_f32)
                                                 .color(p.muted),
                                         );
                                     }
@@ -609,27 +1010,27 @@ impl App {
                                 label
                             })
                             .inner;
-                        ui.add_space(2.0);
+                        ui.add_space(2.0_f32);
                         ui.add(
                             egui::TextEdit::multiline(&mut persona.profile)
                                 .desired_rows(4)
                                 .desired_width(f32::INFINITY)
                                 .hint_text(
-                                    "Describe their traits, voice and tendencies, including OCEAN or VAD if useful.",
+                                    "Describe their traits, temperament, voice, and behavioral tendencies.",
                                 ),
                         )
                         .labelled_by(char_label.id);
                     });
                 let rect = card.response.rect;
-                if rect.height() > 22.0 {
+                if rect.height() > 22.0_f32 {
                     let bar = egui::Rect::from_min_max(
-                        egui::Pos2::new(rect.left() + 1.0, rect.top() + 9.0),
-                        egui::Pos2::new(rect.left() + 4.0, rect.bottom() - 9.0),
+                        egui::Pos2::new(rect.left() + 2.0_f32, rect.top() + 9.0_f32),
+                        egui::Pos2::new(rect.left() + 5.0_f32, rect.bottom() - 9.0_f32),
                     );
                     ui.painter().rect_filled(bar, 2, ink);
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(8.0_f32);
         }
         if let Some(i) = remove {
             self.personas.remove(i);
@@ -644,11 +1045,11 @@ impl App {
                     ui.set_min_width(ui.available_width());
                     ui.label(
                         RichText::new("Add at least one persona to initialize this workspace.")
-                            .size(13.0)
+                            .size(13.0_f32)
                             .color(p.ink(theme::ACCENT)),
                     );
                 });
-            ui.add_space(8.0);
+            ui.add_space(8.0_f32);
         }
         if ui.button("+  Add persona").clicked() {
             self.personas.push(PersonaDraft {
@@ -658,21 +1059,9 @@ impl App {
         }
     }
 
-    fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let route_ready = match self.provider_route {
-            1 => {
-                !self.platform_key.trim().is_empty()
-                    && !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
-            }
-            2 => !self.provider_file.trim().is_empty(),
-            _ => {
-                !self.model.trim().is_empty()
-                    && !self.effort.trim().is_empty()
-                    && !self.codex.executable.trim().is_empty()
-            }
-        };
-        let badge = if self.provider_route == 0 && self.account["connected"] == true && route_ready {
+    fn setup_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, route_ready: bool) {
+        let badge = if self.provider_route == 0 && self.account["connected"] == true && route_ready
+        {
             ("Connected", theme::GREEN)
         } else if route_ready {
             ("Configured", theme::GREEN)
@@ -687,6 +1076,7 @@ impl App {
             "Model connection",
             "Select how personas authenticate and reach a reasoning model.",
             Some(badge),
+            route_ready,
             |ui| self.setup_connection_body(ui, ctx),
         );
     }
@@ -707,7 +1097,7 @@ impl App {
                     ui.selectable_value(&mut self.provider_route, 2, "Configuration file");
                 });
             });
-        ui.add_space(10.0);
+        ui.add_space(10.0_f32);
         if self.provider_route == 1 {
             path_field(
                 ui,
@@ -717,22 +1107,22 @@ impl App {
                 "Choose key file…",
                 false,
             );
-            ui.add_space(2.0);
+            ui.add_space(2.0_f32);
             ui.add(
                 egui::Label::new(
                     RichText::new(
                         "Use a private text file containing your key or an existing Studio credential file.",
                     )
-                    .size(12.5)
+                    .size(12.5_f32)
                     .color(p.muted),
                 )
                 .wrap(),
             );
-            ui.add_space(8.0);
-            if ui.available_width() >= 340.0 {
+            ui.add_space(8.0_f32);
+            if ui.available_width() >= 340.0_f32 {
                 let gap = ui.spacing().item_spacing.x;
                 ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = 12.0_f32;
                     ui.columns(2, |cols| {
                         cols[0].spacing_mut().item_spacing.x = gap;
                         cols[1].spacing_mut().item_spacing.x = gap;
@@ -742,7 +1132,7 @@ impl App {
                 });
             } else {
                 field(ui, "Model", &mut self.model);
-                ui.add_space(6.0);
+                ui.add_space(6.0_f32);
                 field(ui, "Reasoning effort", &mut self.effort);
             }
         } else if self.provider_route == 2 {
@@ -754,13 +1144,13 @@ impl App {
                 "Choose file…",
                 false,
             );
-            ui.add_space(2.0);
+            ui.add_space(2.0_f32);
             ui.add(
                 egui::Label::new(
                     RichText::new(
                         "Uses that file's model, reasoning and credential references from this process's environment.",
                     )
-                    .size(12.5)
+                    .size(12.5_f32)
                     .color(p.muted),
                 )
                 .wrap(),
@@ -771,12 +1161,12 @@ impl App {
                     RichText::new(
                         "Use your Codex account connection. Persona reasoning calls the provider directly.",
                     )
-                    .size(13.0)
+                    .size(13.0_f32)
                     .color(p.muted),
                 )
                 .wrap(),
             );
-            ui.add_space(6.0);
+            ui.add_space(6.0_f32);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Check account").clicked() {
                     self.account_action(ctx, None);
@@ -792,7 +1182,7 @@ impl App {
                 }
             });
             if !self.account.is_null() {
-                ui.add_space(8.0);
+                ui.add_space(8.0_f32);
                 let connected = self.account["connected"] == true;
                 let tint = if connected {
                     theme::GREEN
@@ -801,13 +1191,16 @@ impl App {
                 };
                 let tint_ink = p.ink(tint);
                 egui::Frame::new()
-                    .fill(p.panel.lerp_to_gamma(tint, if dark { 0.14 } else { 0.09 }))
+                    .fill(
+                        p.panel
+                            .lerp_to_gamma(tint, if dark { 0.10_f32 } else { 0.09_f32 }),
+                    )
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         if dark {
-                            tint.gamma_multiply(0.42)
+                            tint.gamma_multiply(0.42_f32)
                         } else {
-                            tint_ink.gamma_multiply(0.28)
+                            tint_ink.gamma_multiply(0.28_f32)
                         },
                     ))
                     .corner_radius(7)
@@ -817,10 +1210,10 @@ impl App {
                         if connected {
                             ui.horizontal_wrapped(|ui| {
                                 let (dot, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(8.0),
+                                    egui::Vec2::splat(8.0_f32),
                                     egui::Sense::hover(),
                                 );
-                                ui.painter().circle_filled(dot.center(), 4.0, tint_ink);
+                                ui.painter().circle_filled(dot.center(), 4.0_f32, tint_ink);
                                 ui.label(
                                     RichText::new(format!(
                                         "Connected: {}",
@@ -828,7 +1221,7 @@ impl App {
                                             .as_str()
                                             .unwrap_or("Codex account")
                                     ))
-                                    .size(13.0)
+                                    .size(13.0_f32)
                                     .strong()
                                     .color(p.text),
                                 );
@@ -845,7 +1238,7 @@ impl App {
                                     RichText::new(
                                         "Sign in with a ChatGPT account to use this connection.",
                                     )
-                                    .size(13.0)
+                                    .size(13.0_f32)
                                     .color(tint_ink),
                                 )
                                 .wrap(),
@@ -854,10 +1247,15 @@ impl App {
                     });
             }
             if let Some(models) = self.models["models"].as_array() {
-                ui.add_space(8.0);
+                ui.add_space(8.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Model").size(12.5).strong().color(p.text));
+                        ui.label(
+                            RichText::new("Model")
+                                .size(12.5_f32)
+                                .strong()
+                                .color(p.text),
+                        );
                         egui::ComboBox::from_id_salt("new-model")
                             .selected_text(if self.model.is_empty() {
                                 "Choose a model"
@@ -888,7 +1286,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("Reasoning effort")
-                                    .size(12.5)
+                                    .size(12.5_f32)
                                     .strong()
                                     .color(p.text),
                             );
@@ -915,11 +1313,12 @@ impl App {
                 });
             }
             if !self.model.is_empty() {
-                ui.add_space(8.0);
-                let effort_label = if self.effort.trim().is_empty() {
-                    "effort unset"
+                ui.add_space(8.0_f32);
+                let effort = self.effort.trim();
+                let summary = if effort.is_empty() {
+                    format!("{}  ·  effort unset", self.model)
                 } else {
-                    self.effort.trim()
+                    format!("{}  ·  {effort} reasoning", self.model)
                 };
                 egui::Frame::new()
                     .fill(p.header)
@@ -932,87 +1331,46 @@ impl App {
                             ui.label(
                                 RichText::new("ACTIVE MODEL")
                                     .monospace()
-                                    .size(10.5)
+                                    .size(10.5_f32)
                                     .color(p.ink(p.accent)),
                             );
                             ui.label(
-                                RichText::new(format!("{}  ·  {} reasoning", self.model, effort_label))
-                                    .size(13.0)
+                                RichText::new(summary)
+                                    .size(13.0_f32)
                                     .strong()
                                     .color(p.text),
                             );
                         });
                     });
             }
-            ui.add_space(6.0);
+            ui.add_space(6.0_f32);
             ui.collapsing("Connection and manual model settings", |ui| {
-                ui.add_space(4.0);
+                ui.add_space(4.0_f32);
                 field(ui, "Codex executable", &mut self.codex.executable);
-                ui.add_space(4.0);
+                ui.add_space(4.0_f32);
                 field(ui, "Account home", &mut self.codex.host_home);
-                ui.add_space(4.0);
+                ui.add_space(4.0_f32);
                 field(ui, "Codex home", &mut self.codex.codex_home);
-                ui.add_space(4.0);
+                ui.add_space(4.0_f32);
                 field(ui, "Model", &mut self.model);
-                ui.add_space(4.0);
+                ui.add_space(4.0_f32);
                 field(ui, "Reasoning effort", &mut self.effort);
             });
         }
     }
 
-    fn setup_workspace(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let p = theme::palette(ui);
-        let mut missing: Vec<&'static str> = Vec::new();
-        if self.operator.trim().is_empty() {
-            missing.push("your author name");
-        }
-        if self.personas.is_empty() {
-            missing.push("at least one persona");
-        } else {
-            if self.personas.iter().any(|persona| persona.name.trim().is_empty()) {
-                missing.push("every persona's name");
-            }
-            if self
-                .personas
-                .iter()
-                .any(|persona| persona.profile.trim().is_empty())
-            {
-                missing.push("every persona's starting character");
-            }
-        }
-        match self.provider_route {
-            1 => {
-                if self.platform_key.trim().is_empty() {
-                    missing.push("private key file");
-                }
-                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort");
-                }
-            }
-            2 => {
-                if self.provider_file.trim().is_empty() {
-                    missing.push("provider configuration file");
-                }
-            }
-            _ => {
-                if self.codex.executable.trim().is_empty() {
-                    missing.push("Codex executable");
-                }
-                if self.model.trim().is_empty() || self.effort.trim().is_empty() {
-                    missing.push("model and reasoning effort");
-                }
-            }
-        }
-        if self.working_directory.trim().is_empty() {
-            missing.push("working folder");
-        }
-        if self.state_root.trim().is_empty() {
-            missing.push("saved-progress folder");
-        }
-        let badge = if missing.is_empty() {
+    fn setup_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        progress: &SetupProgress,
+    ) {
+        let badge = if progress.missing.is_empty() {
             ("Ready to create", theme::GREEN)
+        } else if progress.workspace_ready {
+            ("Paths set", theme::GREEN)
         } else {
-            ("Incomplete", p.muted)
+            ("Needs paths", theme::ACCENT)
         };
         onboarding_card(
             ui,
@@ -1020,7 +1378,8 @@ impl App {
             "Workspace locations",
             "Choose the project folder and where saved workspace state is stored.",
             Some(badge),
-            |ui| self.setup_workspace_body(ui, ctx, &missing),
+            progress.workspace_ready,
+            |ui| self.setup_workspace_body(ui, ctx, &progress.missing),
         );
     }
 
@@ -1039,37 +1398,37 @@ impl App {
             "Browse…",
             true,
         );
-        ui.add_space(2.0);
+        ui.add_space(2.0_f32);
         ui.add(
             egui::Label::new(
                 RichText::new(
                     "Choose the folder containing the files this group can import. Deliveries can be exported from the studio.",
                 )
-                .size(12.5)
+                .size(12.5_f32)
                 .color(p.muted),
             )
             .wrap(),
         );
-        ui.add_space(6.0);
-        ui.collapsing("Saved progress location", |ui| {
-            ui.add_space(4.0);
+        ui.add_space(6.0_f32);
+        ui.collapsing("Workspace state location", |ui| {
+            ui.add_space(4.0_f32);
             path_field(
                 ui,
-                "New saved-progress folder",
+                "New workspace state folder",
                 &mut self.state_root,
                 "Empty folder for saved workspace state",
                 "Browse…",
                 true,
             );
         });
-        ui.add_space(12.0);
+        ui.add_space(12.0_f32);
         let rule = ui.available_rect_before_wrap();
         ui.painter().hline(
             rule.x_range(),
             rule.top(),
-            egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7)),
+            egui::Stroke::new(1.0_f32, p.panel.lerp_to_gamma(p.border, 0.7_f32)),
         );
-        ui.add_space(12.0);
+        ui.add_space(12.0_f32);
         let valid = missing.is_empty();
         if !valid {
             egui::Frame::new()
@@ -1082,28 +1441,28 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("Still needed: {}.", missing.join(", ")))
-                                .size(12.5)
+                                .size(12.5_f32)
                                 .color(p.ink(theme::ACCENT)),
                         )
                         .wrap(),
                     );
                 });
-            ui.add_space(10.0);
+            ui.add_space(10.0_f32);
         }
         let mut create_clicked = false;
         ui.scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(16.0, 8.0);
+            ui.spacing_mut().button_padding = egui::vec2(16.0_f32, 8.0_f32);
             create_clicked = ui
                 .add_enabled(valid, theme::primary("Create workspace"))
                 .clicked();
         });
-        ui.add_space(6.0);
+        ui.add_space(6.0_f32);
         ui.add(
             egui::Label::new(
                 RichText::new(
                     "Creating a workspace makes no reasoning calls. Add a task and start work when ready.",
                 )
-                .size(12.5)
+                .size(12.5_f32)
                 .color(p.muted),
             )
             .wrap(),
@@ -1112,6 +1471,236 @@ impl App {
             self.create(ctx);
         }
     }
+}
+
+struct SetupProgress {
+    ensemble_ready: bool,
+    connection_ready: bool,
+    workspace_ready: bool,
+    missing: Vec<&'static str>,
+}
+
+struct OnboardingStepSpec<'a> {
+    number: &'a str,
+    title: &'a str,
+    detail: String,
+    status_text: &'a str,
+    status_color: Color32,
+    complete: bool,
+    active: bool,
+}
+
+fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let (r, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0_f32), egui::Sense::hover());
+    let ui_ref: &egui::Ui = ui;
+    let painter = ui_ref.painter();
+
+    let state_hue = if step.complete {
+        theme::GREEN
+    } else if step.active {
+        p.accent
+    } else {
+        p.border
+    };
+    let state_ink = if step.complete || step.active {
+        p.ink(state_hue)
+    } else {
+        p.muted
+    };
+
+    let fill = if step.complete {
+        p.panel
+            .lerp_to_gamma(theme::GREEN, if dark { 0.06_f32 } else { 0.045_f32 })
+    } else if step.active {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.075_f32 } else { 0.045_f32 })
+    } else {
+        p.panel
+    };
+    let border = if step.complete {
+        if dark {
+            theme::GREEN.gamma_multiply(0.42_f32)
+        } else {
+            p.ink(theme::GREEN).gamma_multiply(0.28_f32)
+        }
+    } else if step.active {
+        if dark {
+            p.accent.gamma_multiply(0.48_f32)
+        } else {
+            p.ink(p.accent).gamma_multiply(0.32_f32)
+        }
+    } else {
+        p.border
+    };
+    painter.rect(
+        r,
+        8,
+        fill,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    if r.width() > 24.0_f32 {
+        let bar = egui::Rect::from_min_max(
+            egui::Pos2::new(r.left() + 8.0_f32, r.top() + 1.0_f32),
+            egui::Pos2::new(r.right() - 8.0_f32, r.top() + 3.5_f32),
+        );
+        let bar_color = if step.complete || step.active {
+            state_ink
+        } else {
+            p.panel.lerp_to_gamma(p.border, 0.55_f32)
+        };
+        painter.rect_filled(
+            bar,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 2,
+                se: 2,
+            },
+            bar_color,
+        );
+    }
+
+    let badge_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(r.left() + 26.0_f32, r.center().y + 1.0_f32),
+        egui::Vec2::splat(28.0_f32),
+    );
+    let badge_fill = if step.complete {
+        p.panel
+            .lerp_to_gamma(theme::GREEN, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else if step.active {
+        p.panel
+            .lerp_to_gamma(p.accent, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else {
+        p.header
+    };
+    let badge_border = if step.complete || step.active {
+        border
+    } else {
+        p.border
+    };
+    painter.rect(
+        badge_rect,
+        8,
+        badge_fill,
+        egui::Stroke::new(1.0_f32, badge_border),
+        egui::StrokeKind::Inside,
+    );
+    if step.complete {
+        let c = badge_rect.center();
+        painter.add(egui::Shape::line(
+            vec![
+                egui::Pos2::new(c.x - 5.0_f32, c.y + 0.5_f32),
+                egui::Pos2::new(c.x - 1.5_f32, c.y + 4.0_f32),
+                egui::Pos2::new(c.x + 5.5_f32, c.y - 3.5_f32),
+            ],
+            egui::Stroke::new(1.8_f32, state_ink),
+        ));
+    } else {
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            step.number,
+            egui::FontId::monospace(11.5_f32),
+            state_ink,
+        );
+    }
+
+    let text_left = badge_rect.right() + 10.0_f32;
+    let text_right = r.right() - 12.0_f32;
+    let total_text_w = (text_right - text_left).max(1.0_f32);
+
+    let pill_ink = p.ink(step.status_color);
+    let pill_galley = egui::WidgetText::from(
+        RichText::new(step.status_text)
+            .size(11.0_f32)
+            .strong()
+            .color(pill_ink),
+    )
+    .into_galley(
+        ui_ref,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let pill_w = pill_galley.size().x + 12.0_f32;
+    let pill_h = 20.0_f32;
+    let show_pill = total_text_w > pill_w + 68.0_f32;
+    let title_max_w = if show_pill {
+        (total_text_w - pill_w - 8.0_f32).max(1.0_f32)
+    } else {
+        total_text_w
+    };
+    let title_y = r.top() + 15.0_f32;
+    let title_galley = egui::WidgetText::from(
+        RichText::new(step.title)
+            .size(14.0_f32)
+            .strong()
+            .color(p.text),
+    )
+    .into_galley(
+        ui_ref,
+        Some(egui::TextWrapMode::Truncate),
+        title_max_w,
+        egui::TextStyle::Body,
+    );
+    let title_h = title_galley.size().y;
+    painter.galley(egui::Pos2::new(text_left, title_y), title_galley, p.text);
+
+    if show_pill {
+        let pill_cy = title_y + title_h * 0.5_f32;
+        let pill_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(text_right - pill_w, pill_cy - pill_h * 0.5_f32),
+            egui::Pos2::new(text_right, pill_cy + pill_h * 0.5_f32),
+        );
+        let pill_fill = p
+            .panel
+            .lerp_to_gamma(step.status_color, if dark { 0.18_f32 } else { 0.11_f32 });
+        let pill_border = if dark {
+            step.status_color.gamma_multiply(0.38_f32)
+        } else {
+            pill_ink.gamma_multiply(0.26_f32)
+        };
+        painter.rect(
+            pill_rect,
+            10,
+            pill_fill,
+            egui::Stroke::new(1.0_f32, pill_border),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::Pos2::new(
+                pill_rect.center().x - pill_galley.size().x * 0.5_f32,
+                pill_rect.center().y - pill_galley.size().y * 0.5_f32,
+            ),
+            pill_galley,
+            pill_ink,
+        );
+    }
+
+    let detail_galley = egui::WidgetText::from(
+        RichText::new(step.detail.as_str())
+            .size(12.0_f32)
+            .color(p.muted),
+    )
+    .into_galley(
+        ui_ref,
+        Some(egui::TextWrapMode::Truncate),
+        total_text_w,
+        egui::TextStyle::Body,
+    );
+    let detail_y = (r.bottom() - 14.0_f32 - detail_galley.size().y)
+        .max(title_y + title_h + 5.0_f32);
+    painter.galley(egui::Pos2::new(text_left, detail_y), detail_galley, p.muted);
+
+    response.on_hover_text(format!(
+        "Step {} · {}: {} ({})",
+        step.number, step.title, step.detail, step.status_text
+    ));
 }
 
 impl Drop for App {
@@ -1144,7 +1733,7 @@ impl eframe::App for App {
                 self.library_read=Some(read_library(ctx));
                 self.create_mode=false;
                 self.error=None;
-                theme::apply(ctx, self.library_dark, 1.0);
+                theme::apply(ctx, self.library_dark, 1.0_f32);
             }
             return;
         }
@@ -1160,13 +1749,16 @@ impl App {
             let err_hue = Color32::from_rgb(237, 133, 130);
             let err_ink = p.ink(err_hue);
             egui::Frame::new()
-                .fill(p.panel.lerp_to_gamma(err_hue, if dark { 0.14 } else { 0.09 }))
+                .fill(p.panel.lerp_to_gamma(
+                    err_hue,
+                    if dark { 0.14_f32 } else { 0.09_f32 },
+                ))
                 .stroke(egui::Stroke::new(
                     1.0_f32,
                     if dark {
-                        err_hue.gamma_multiply(0.45)
+                        err_hue.gamma_multiply(0.45_f32)
                     } else {
-                        err_ink.gamma_multiply(0.30)
+                        err_ink.gamma_multiply(0.30_f32)
                     },
                 ))
                 .corner_radius(8)
@@ -1175,12 +1767,12 @@ impl App {
                     ui.set_min_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
-                            RichText::new(error.as_str()).size(13.5).color(err_ink),
+                            RichText::new(error.as_str()).size(13.5_f32).color(err_ink),
                         )
                         .wrap(),
                     );
                 });
-            ui.add_space(8.0);
+            ui.add_space(8.0_f32);
         }
         let login_url = ["url", "auth_url", "verification_url"]
             .into_iter()
@@ -1213,18 +1805,18 @@ impl App {
                     }
                     if let Some(code) = &login_code {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Code:").size(13.0).color(p.muted));
+                            ui.label(RichText::new("Code:").size(13.0_f32).color(p.muted));
                             ui.label(
                                 RichText::new(code.as_str())
                                     .monospace()
                                     .strong()
-                                    .size(14.0)
+                                    .size(14.0_f32)
                                     .color(p.ink(p.accent)),
                             );
                         });
                     }
                 });
-            ui.add_space(8.0);
+            ui.add_space(8.0_f32);
         }
     }
 }

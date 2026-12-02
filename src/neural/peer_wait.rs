@@ -10,26 +10,177 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-fn has_active_execution(exec: &Value) -> bool {
-    exec["inference"].as_array().is_some_and(|a| !a.is_empty())
-        || exec["unfinished_effects"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        || exec["background_jobs"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
+/// Check whether an event `(kind, target)` emitted in this activity will actually
+/// wake a waiting peer under `store::wait_signal` / `store::matching_event`.
+/// Only checks the inbox filter (`on_events` or completely unfiltered wait);
+/// `on_peer_publication` and `on_peer_settled` are checked separately.
+pub(super) fn wait_matches_inbox_event(
+    continuation: &Value,
+    peer: &str,
+    kind: &str,
+    target: &str,
+    from_peer: bool,
+) -> bool {
+    if target != peer && target != "*" {
+        return false;
+    }
+    let on_events = continuation["on_events"].as_array();
+    let on_peer_settled = continuation["on_peer_settled"].as_array();
+    let on_peer_publication = continuation["on_peer_publication"].as_array();
+    let has_events = on_events.is_some_and(|a| !a.is_empty());
+    let has_settled = on_peer_settled.is_some_and(|a| !a.is_empty());
+    let has_publication = on_peer_publication.is_some_and(|a| !a.is_empty());
+    // Mirrors store::wait_signal: only a completely unfiltered wait defaults to any inbox arrival.
+    let check_inbox = has_events || (!has_settled && !has_publication);
+    if !check_inbox {
+        return false;
+    }
+    if !has_events {
+        return kind != "appraisal_selected";
+    }
+    let target_matches_peer = target == peer
+        || (target == "*"
+            && matches!(
+                kind,
+                "message" | "handoff_resolved" | "agreement_proposed" | "agreement_response"
+            ));
+    let incoming_peer_message = from_peer
+        && target_matches_peer
+        && matches!(
+            kind,
+            "message"
+                | "reply"
+                | "handoff_offered"
+                | "handoff_resolved"
+                | "contribution_proposal"
+                | "agreement_proposed"
+                | "agreement_response"
+                | "asset_feedback"
+                | "request_reply"
+                | "request_delivery"
+                | "requester_message"
+                | "requester_review"
+                | "request_declined"
+                | "request_left"
+        );
+    let status = matches!(kind, "request_joined" | "request_declined" | "request_left");
+    let returned = matches!(
+        kind,
+        "request_reply" | "request_delivery" | "request_declined" | "request_left"
+    );
+    on_events
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|requested| {
+            requested == kind
+                || (requested == "peer_message" && incoming_peer_message)
+                || (requested == "result_review" && kind == "package_review")
+                || (matches!(requested, "delivery" | "result_delivery")
+                    && matches!(kind, "delivery" | "request_delivery"))
+                || (requested == "request_status" && status)
+                || (requested == "request_return" && returned)
+        })
 }
 
-fn wakes_peer(ops: &[Operation], peer: &str) -> bool {
-    ops.iter().any(|op| match op.tool.as_str() {
-        "peer.message" => {
-            matches!(op.input["to"].as_str(), Some(to) if to == peer || to == "*")
+fn wait_matches_publication(continuation: &Value, actor: &str, pub_kind: &str) -> bool {
+    continuation["on_peer_publication"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|watch| watch["peer"] == actor && watch["kind"] == pub_kind)
+}
+
+fn peer_watches_actor_settlement(
+    continuation: &Value,
+    work: &str,
+    actor: &str,
+    actor_revision: i64,
+) -> bool {
+    let prefix = format!("participation:{work}/{actor}@");
+    continuation["on_peer_settled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|basis| {
+            basis
+                .strip_prefix(&prefix)
+                .and_then(|rev| rev.parse::<i64>().ok())
+                .is_some_and(|rev| rev > 0 && rev <= actor_revision)
+        })
+}
+
+fn has_active_execution(exec: &Value, work: &str, peer: &str, continuation: &Value) -> bool {
+    exec["inference"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|item| item["work"].as_str().is_none_or(|w| w == work))
+    }) || (wait_matches_inbox_event(continuation, peer, "tool_result", peer, false)
+        && exec["unfinished_effects"].as_array().is_some_and(|a| {
+            a.iter().any(|item| {
+                item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
+            })
+        }))
+        || exec["background_jobs"].as_array().is_some_and(|a| {
+            a.iter().any(|item| {
+                item["work"].as_str().is_none_or(|w| w == work) && item["state"] != "uncertain"
+            })
+        })
+}
+
+fn op_event_for_peer<'a>(
+    op: &'a Operation,
+    peer: &'a str,
+) -> Option<(&'static str, &'a str, Option<&'static str>)> {
+    match op.tool.as_str() {
+        "peer.message" => match op.input["to"].as_str() {
+            Some(to) if to == peer || to == "*" => Some(("message", to, None)),
+            _ => None,
+        },
+        "work.handoff" => match op.input["kind"].as_str() {
+            Some("offer") if op.input["to"].as_str() == Some(peer) => {
+                Some(("handoff_offered", peer, None))
+            }
+            Some("answer" | "withdraw") => Some(("handoff_resolved", "*", None)),
+            _ => None,
+        },
+        "work.propose_agreement" => Some(("agreement_proposed", "*", None)),
+        "work.agreement_position" => Some(("agreement_response", "*", None)),
+        "peer.invite" if op.input["persona"].as_str() == Some(peer) => {
+            Some(("contribution_proposal", peer, None))
         }
-        "work.handoff" => {
-            op.input["kind"] == "offer" && op.input["to"].as_str() == Some(peer)
-        }
-        "work.propose_agreement" => true,
-        _ => false,
+        "result.deliver" => Some(("delivery", "*", Some("delivery"))),
+        "result.review" => Some(("package_review", "*", Some("package_review"))),
+        "work.outcome" => Some(("outcome_changed", "*", None)),
+        "work.commitment" => Some(("commitment_changed", "*", None)),
+        "work.assume" => Some(("responsibility_accepted", "*", None)),
+        "peer.respond" if op.input["accept"] == true => Some(("invitation_response", "*", None)),
+        _ => None,
+    }
+}
+
+fn wakes_peer(ops: &[Operation], snapshot: &Snapshot, peer: &str, continuation: &Value) -> bool {
+    if ops.is_empty() {
+        return false;
+    }
+    // Adopting this Wait decision settles `actor` at a newer revision and wakes any peer
+    // watching `actor` via `on_peer_settled`, regardless of whether an op emits a peer event
+    // (e.g. `asset.save` / `asset.register`). Requiring non-empty `ops` prevents empty-op
+    // mutual `on_peer_settled` ping-pong.
+    if peer_watches_actor_settlement(
+        continuation,
+        &snapshot.work,
+        &snapshot.actor,
+        snapshot.participation_revision,
+    ) {
+        return true;
+    }
+    ops.iter().any(|op| {
+        let Some((kind, target, pub_kind)) = op_event_for_peer(op, peer) else {
+            return false;
+        };
+        wait_matches_inbox_event(continuation, peer, kind, target, true)
+            || pub_kind.is_some_and(|pk| wait_matches_publication(continuation, &snapshot.actor, pk))
     })
 }
 
@@ -37,14 +188,6 @@ fn wakes_peer(ops: &[Operation], peer: &str) -> bool {
 /// A settlement follows a specific ready, explicitly resumed, or actively
 /// executing / same-turn woken waiting edition. A publication follows an issuer,
 /// whose next public notice need not come from that edition.
-pub(super) fn validate(
-    snapshot: &Snapshot,
-    triggers: &[String],
-    publications: &[PeerPublication],
-) -> Result<()> {
-    validate_with_ops(snapshot, triggers, publications, &[])
-}
-
 pub(super) fn validate_with_ops(
     snapshot: &Snapshot,
     triggers: &[String],
@@ -76,9 +219,14 @@ pub(super) fn validate_with_ops(
                 && (p["continuation"]["kind"] == "ready"
                     || p["resume_requested"] == true
                     || (p["continuation"]["kind"] == "wait"
-                        && (has_active_execution(&p["execution"]) || wakes_peer(ops, peer))))
+                        && (has_active_execution(
+                            &p["execution"],
+                            &snapshot.work,
+                            peer,
+                            &p["continuation"],
+                        ) || wakes_peer(ops, snapshot, peer, &p["continuation"]))))
         }) {
-            return Err(failure("Use the exact participation reference of an accepted peer who is ready, has resume_requested=true, or is waiting with active execution or a waking operation sent in this decision. An unresumed stopped or idle waiting peer has not undertaken another decision."));
+            return Err(failure("Use the exact participation reference of an accepted peer who is ready, has resume_requested=true, or is waiting with active execution in this activity or an operation in this decision that actually matches that peer's wait filters (on_events / on_peer_publication / on_peer_settled). An unresumed stopped peer, or a waiting peer whose wait filter will not wake on your operations, has not undertaken another decision."));
         }
     }
     for publication in publications {
@@ -182,10 +330,6 @@ pub(super) fn publication_event(
 /// Wake a peer-publication wait cleanly if any watched peer has moved to stop,
 /// departed, declined, or been closed at a participation revision strictly newer
 /// than this wait's basis.
-pub(super) fn publication_peer_stopped(db: &Connection, part: &Participation) -> Result<bool> {
-    Ok(publication_peer_stopped_ref(db, part)?.is_some())
-}
-
 pub(super) fn publication_peer_stopped_ref(
     db: &Connection,
     part: &Participation,

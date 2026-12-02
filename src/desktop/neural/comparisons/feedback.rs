@@ -132,11 +132,7 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
         ui.push_id(&item["experience"].as_str(), |ui| {
             let notice = &item["notice"];
             let author = persona_label(status, s(item, "from"));
-            let destination = if item["to"] == "*" {
-                "activity"
-            } else {
-                persona_label(status, s(item, "to"))
-            };
+            let destination = participant_label(status, s(item, "to"));
             if item["kind"] == "delivery_check" {
                 ui.strong(format!(
                     "{} · Receiving check · {author} → {destination}",

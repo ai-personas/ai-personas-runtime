@@ -194,7 +194,9 @@ pub(super) fn leave(
     let actor = &snapshot.actor;
     let call = &snapshot.invocation;
     if !part.accepted
+        || part.declined
         || part.departure.is_some()
+        || part.closed_by_activity.is_some()
         || action.reason.trim().is_empty()
         || action
             .additional_remaining
@@ -246,7 +248,9 @@ pub(super) fn assume(
     action: TakeResponsibility,
 ) -> Result<Value> {
     if !part.accepted
+        || part.declined
         || part.departure.is_some()
+        || part.closed_by_activity.is_some()
         || action.reason.trim().is_empty()
         || !snapshot.supplied_references.contains(&action.outcome)
     {
@@ -256,6 +260,7 @@ pub(super) fn assume(
     }
     let record = store::exact(db, &action.outcome)?;
     if record.reference.kind != "outcome"
+        || record.reference.handle() != action.outcome
         || record.body["work"] != snapshot.work
         || !record.body["owner"].is_null()
         || !(record.body["released_by_departure"].is_string()
@@ -274,7 +279,7 @@ pub(super) fn assume(
     body["prior_outcome"] = json!(action.outcome);
     body["accepted_responsibility"] = json!(proof);
     body.as_object_mut()
-        .expect("outcome record")
+        .ok_or_else(|| failure("Invalid outcome body"))?
         .remove("accepted_handoff");
     let next = store::write(
         db,
@@ -353,6 +358,7 @@ pub(super) fn request_resume(
         return Err(failure("Participation does not match this activity and persona."));
     }
     if let Some(reason) = resume_block(&part) { return Err(failure(reason)); }
+    if operator.trim().is_empty() { return Err(failure("An operator name is required for attribution.")); }
     if reason.trim().is_empty() { return Err(failure("Give an attributed reason to resume.")); }
     // A timer or arrival can already have admitted a waiting participant even
     // though its last accepted continuation is still wait. Do not stale that call.
@@ -383,6 +389,9 @@ pub(super) fn change_activity(
         return Err(failure(
             "The activity changed. Inspect its current revision first",
         ));
+    }
+    if operator.trim().is_empty() {
+        return Err(failure("An operator name is required for attribution"));
     }
     if reason.trim().is_empty() {
         return Err(failure("Give a reason for changing this activity"));
@@ -505,11 +514,13 @@ pub fn responsibilities(db: &Connection, work: &str) -> Result<Value> {
             "current_commitment":context::commitment(db,work,actor)?,"departure":p.body["departure"],"closed_by_activity":p.body["closed_by_activity"]}));
     }
     let outside_steps = super::human_requests::register::observations(db, work)?;
+    let mut departures = store::in_work(db, "departure", work)?;
+    departures.sort_by_key(|d| d.body["at_unix"].as_i64().unwrap_or(0));
     Ok(
         json!({"work":work,"brief":activity.reference.handle(),"phase":activity.body["phase"],
         "kind":activity.body["kind"],"human_roles":super::task_roles::entries(db,work)?,
         "brief_requester":activity.body["requester"],"outside_steps":outside_steps,"dissolutions":closures,"members":members,"outcomes":outcomes,"ownership":ownership,
-        "offers":handoff::offers(db,Some(work))?,"departures":store::in_work(db,"departure",work)?,
+        "offers":handoff::offers(db,Some(work))?,"departures":departures,
         "responsibility_acceptances":store::in_work(db,"responsibility_acceptance",work)?,
         "unsettled_effects":unsettled(db,work,None)?,"open_jobs":open_jobs(db,work)?,"unsettled_inference":unsettled_inference(db,work)?}),
     )

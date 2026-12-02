@@ -21,7 +21,7 @@ impl App {
             .find(|item| item["reference"] == delivery);
         egui::Frame::new()
             .fill(p.panel)
-            .stroke(Stroke::new(1., accent.gamma_multiply(0.65)))
+            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.65_f32)))
             .corner_radius(7)
             .inner_margin(14)
             .show(ui, |ui| {
@@ -35,7 +35,7 @@ impl App {
                     ui.small(format!("Prepared by {}", self.label(issuer)));
                 });
                 if let Some(summary) = package {
-                    ui.add(egui::Label::new(design::display(s(summary, "title"), 26.)).wrap());
+                    ui.add(egui::Label::new(design::display(s(summary, "title"), 26.0_f32)).wrap());
                     ui.label(s(summary, "supported_use"));
                     ui.horizontal_wrapped(|ui| {
                         theme::badge(
@@ -48,14 +48,14 @@ impl App {
                         ui.small(counted(files as u64, "issued file", "issued files"));
                     });
                 }
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
                 ui.label(design::caption("Instructions for this issue", p.muted));
                 ui.add(
                     egui::Label::new(s(packet, "instructions"))
                         .wrap()
                         .selectable(true),
                 );
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(theme::primary("Save field packet…"))

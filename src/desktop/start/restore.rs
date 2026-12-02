@@ -31,7 +31,7 @@ fn location(ui: &mut egui::Ui, title: &str, path: &mut String, folder: bool) -> 
                 picked = true;
             }
         }
-        let size = egui::vec2(ui.available_width().max(1.), ui.spacing().interact_size.y);
+        let size = egui::vec2(ui.available_width().max(1.0_f32), ui.spacing().interact_size.y);
         ui.add_sized(size, egui::TextEdit::singleline(path)
             .hint_text(if folder { "Folder path" } else { "Archive path" }))
             .labelled_by(label.id).changed() || picked
@@ -43,21 +43,21 @@ impl App {
         let Some(mut form) = self.restore_desk.take() else { return };
         let mut open = true;
         let mut submit = false;
-        let width = (ctx.content_rect().width() - 60.).clamp(1., 520.);
+        let width = (ctx.content_rect().width() - 60.0_f32).clamp(1.0_f32, 520.0_f32);
         egui::Window::new("Restore workspace").open(&mut open).collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).resizable(false)
-            .min_width(1.).max_width(width).default_width(width)
+            .min_width(1.0_f32).max_width(width).default_width(width)
             .show(ctx, |ui| {
                 ui.set_width(width);
                 egui::ScrollArea::vertical().id_salt("restore-locations")
-                    .max_height((ctx.content_rect().height() - 175.).max(48.))
+                    .max_height((ctx.content_rect().height() - 175.0_f32).max(48.0_f32))
                     .auto_shrink([false, true]).show(ui, |ui| {
-                        ui.label(design::display("Restore a society", 28.));
-                        ui.label("Bring its people, decisions and issued work into a new workspace.");
-                        ui.add_space(8.);
+                        ui.label(design::display("Restore a workspace", 28.0_f32));
+                        ui.label("Bring its personas, decisions, and issued work into a new workspace.");
+                        ui.add_space(8.0_f32);
                         let mut edited = location(ui, "Workspace archive", &mut form.archive, false);
                         edited |= location(ui, "Destination parent folder", &mut form.destination, true);
-                        ui.add_space(6.);
+                        ui.add_space(6.0_f32);
                         ui.strong("Project files for future work");
                         edited |= ui.radio_value(&mut form.select_project, false, "Use the folder saved in the archive").changed();
                         edited |= ui.radio_value(&mut form.select_project, true, "Use a different project folder").changed();
@@ -67,7 +67,7 @@ impl App {
                         }
                         if edited { self.error = None; }
                         if let Some(path) = form.destination() {
-                            ui.add_space(6.);
+                            ui.add_space(6.0_f32);
                             ui.add(egui::Label::new(format!("Restore to {}", path.display())).wrap());
                         }
                         if let Some(error) = &self.error { ui.colored_label(ui.visuals().error_fg_color, error); }

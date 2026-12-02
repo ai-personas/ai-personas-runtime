@@ -550,7 +550,7 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
             Ok(p) => {
                 item.tasks = p.needs.iter().filter(|n| n["work"].is_string()).count();
                 item.sessions = p.session_history.len() + usize::from(p.session.is_some());
-                item.summary = p
+                let summary = p
                     .needs
                     .iter()
                     .rev()
@@ -559,10 +559,8 @@ pub fn discover(current: &Path) -> Vec<SavedWorkspace> {
                         "No tasks yet"
                     } else {
                         "Exploration and conversation"
-                    })
-                    .chars()
-                    .take(240)
-                    .collect();
+                    });
+                item.summary = crate::desktop::document::truncate_words(summary, 240);
                 if let Some(runtime) = &p.runtime {
                     let db = Path::new(&runtime.path).join("state.sqlite3");
                     item.ready = db.is_file();

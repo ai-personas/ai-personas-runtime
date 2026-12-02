@@ -51,8 +51,8 @@ pub fn run() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Persona Studio")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("art/studio-mark.png")).expect("embedded Studio icon"))
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([780.0, 560.0])
+            .with_inner_size([1440.0_f32, 900.0_f32])
+            .with_min_inner_size([780.0_f32, 560.0_f32])
             .with_app_id("org.ai-personas.desktop"),
         ..Default::default()
     };

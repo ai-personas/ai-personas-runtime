@@ -146,10 +146,10 @@ impl Window {
             "Search retained library"
         };
         egui::Window::new(title).id(egui::Id::new("neural-library-search")).open(&mut open)
-            .default_width(620.).resizable(true).show(ctx,|ui|{
+            .default_width(620.0_f32).resizable(true).show(ctx,|ui|{
                 if let Some(reference)=self.document.as_ref().or(self.same_content.as_ref()){ui.small(reference);}
                 let edit=ui.horizontal(|ui|{
-                    let edit=ui.add(egui::TextEdit::singleline(&mut self.term).hint_text(if self.document.is_some(){"Text or pattern…"}else{"Name, cue or qualification…"}).desired_width((ui.available_width()-83.).clamp(85.,470.)));
+                    let edit=ui.add(egui::TextEdit::singleline(&mut self.term).hint_text(if self.document.is_some(){"Text or pattern…"}else{"Name, cue or qualification…"}).desired_width((ui.available_width()-83.0_f32).clamp(85.0_f32,470.0_f32)));
                     let submit=ui.add_enabled(self.document.is_none() || !self.term.is_empty(),theme::primary("Search")).clicked()
                         || (edit.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)));
                     (edit.changed(),submit)
@@ -164,7 +164,7 @@ impl Window {
                 if edit.0 || changed{self.clear();}
                 if edit.1{self.offset=0;self.search(ctx,root);}
                 if self.pending.is_some(){ui.spinner();}
-                if let Some(reason)=&self.error{ui.colored_label(theme::ACCENT,reason);}
+                if let Some(reason)=&self.error{ui.colored_label(theme::palette(ui).ink(theme::ACCENT),reason);}
                 if let Some((text,range))=&self.excerpt{
                     let base=text["range"][0].as_u64().unwrap_or(0) as usize;
                     if let Some(raw)=text["text"].as_str(){
@@ -177,23 +177,32 @@ impl Window {
                         });
                         let (a,b)=(range[0].saturating_sub(base),range[1].saturating_sub(base));
                         let mut job=egui::text::LayoutJob::default();
-                        let format=egui::TextFormat{font_id:egui::FontId::monospace(13.),color:ui.visuals().text_color(),..Default::default()};
+                        let format=egui::TextFormat{font_id:egui::FontId::monospace(13.0_f32),color:ui.visuals().text_color(),..Default::default()};
                         if let (Some(before),Some(hit),Some(after))=(raw.get(..a),raw.get(a..b),raw.get(b..)){
-                            job.append(before,0.,format.clone());
-                            job.append(hit,0.,egui::TextFormat{background:ui.visuals().selection.bg_fill,..format.clone()});
-                            job.append(after,0.,format);
-                        }else{job.append(raw,0.,format);}
-                        egui::ScrollArea::vertical().id_salt("found-text").max_height(132.).show(ui,|ui|{ui.add(egui::Label::new(job).wrap().selectable(true));});
+                            job.append(before,0.0_f32,format.clone());
+                            job.append(hit,0.0_f32,egui::TextFormat{background:ui.visuals().selection.bg_fill,..format.clone()});
+                            job.append(after,0.0_f32,format);
+                        }else{job.append(raw,0.0_f32,format);}
+                        egui::ScrollArea::vertical().id_salt("found-text").max_height(132.0_f32).show(ui,|ui|{ui.add(egui::Label::new(job).wrap().selectable(true));});
                     }
                 }
                 let Some(report)=&self.report else{return;};
                 if report["searchable"]==false{ui.label(s(report,"reason"));return;}
-                let total=report["total"].as_u64().unwrap_or(0) as usize;
-                let items=report["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let total = report["total"].as_u64().unwrap_or(0);
+                let items = report["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 ui.separator();
-                ui.small(if items.is_empty(){format!("{total} matches")}else{format!("{}–{} of {total} matches",self.offset+1,self.offset+items.len())});
+                let matches = counted(total, "match", "matches");
+                ui.small(if items.is_empty() {
+                    matches
+                } else {
+                    format!(
+                        "{}–{} of {matches}",
+                        number((self.offset + 1) as u64),
+                        number((self.offset + items.len()) as u64)
+                    )
+                });
                 let mut next=None;let mut read=None;let mut find=None;
-                egui::ScrollArea::vertical().id_salt("search-hits").max_height(270.).show(ui,|ui|{
+                egui::ScrollArea::vertical().id_salt("search-hits").max_height(270.0_f32).show(ui,|ui|{
                     for (i,item) in items.iter().enumerate(){
                         ui.push_id(i,|ui|{
                             if self.document.is_some(){

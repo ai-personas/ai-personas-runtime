@@ -17,6 +17,7 @@ struct Release {
     package: SheetDelivery,
     work: String,
     mandate: Option<String>,
+    #[serde(default)]
     evidence: Vec<String>,
     #[serde(default)]
     review_inputs: Vec<String>,
@@ -27,6 +28,7 @@ struct Release {
 #[derive(Deserialize)]
 struct Brief {
     original_need: String,
+    #[serde(default)]
     amendments: Vec<Amendment>,
 }
 
@@ -221,14 +223,19 @@ fn finding(
             differences.join(" · ")
         },
     );
-    if item.listed_in_reviews {
-        field(
+    match (item.listed_in_reviews, item.cited_as_evidence) {
+        (true, true) => field(
+            html,
+            "At issue",
+            "Named by the issuer as a review of this edition and cited as evidence",
+        ),
+        (true, false) => field(
             html,
             "At issue",
             "Named by the issuer as a review of this edition",
-        );
-    } else if item.cited_as_evidence {
-        field(html, "At issue", "Cited by the issuer as evidence");
+        ),
+        (false, true) => field(html, "At issue", "Cited by the issuer as evidence"),
+        (false, false) => {}
     }
     references(
         html,

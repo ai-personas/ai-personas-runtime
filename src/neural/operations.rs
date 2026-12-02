@@ -143,14 +143,21 @@ pub fn package_paths(
     }
     Ok(paths)
 }
-fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> {
+fn resolve_value(
+    value: &mut Value,
+    aliases: &BTreeMap<String, String>,
+    missing: &dyn Fn(&str) -> String,
+) -> Result<()> {
     match value {
         Value::String(s) if s.starts_with('$') => {
-            *s=aliases.get(&s[1..]).ok_or_else(||failure(format!("unavailable local reference {s}; use the ID of an earlier operation that returned a reusable reference")))?.clone();
+            *s = aliases
+                .get(&s[1..])
+                .ok_or_else(|| failure(missing(s.as_str())))?
+                .clone();
         }
         Value::Array(a) => {
             for v in a {
-                resolve(v, aliases)?;
+                resolve_value(v, aliases, missing)?;
             }
         }
         Value::Object(m) => {
@@ -172,15 +179,17 @@ fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> 
                     "deliveries",
                     "evidence",
                     "development",
+                    "agreement",
+                    "previous",
                 ]
                 .contains(&key.as_str())
                 {
-                    resolve(v, aliases)?;
+                    resolve_value(v, aliases, missing)?;
                 } else if v.is_object() {
-                    resolve(v, aliases)?;
+                    resolve_value(v, aliases, missing)?;
                 } else if let Value::Array(items) = v {
                     for item in items.iter_mut().filter(|item| item.is_object()) {
-                        resolve(item, aliases)?;
+                        resolve_value(item, aliases, missing)?;
                     }
                 }
             }
@@ -188,6 +197,78 @@ fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> 
         _ => {}
     }
     Ok(())
+}
+fn resolve(value: &mut Value, aliases: &BTreeMap<String, String>) -> Result<()> {
+    resolve_value(value, aliases, &|s| {
+        format!("unavailable local reference {s}; use the ID of an earlier operation that returned a reusable reference")
+    })
+}
+fn unavailable_alias_diagnostic(
+    raw_ref: &str,
+    operations: &[Operation],
+    current_ordinal: Option<usize>,
+) -> String {
+    let id = &raw_ref[1..];
+    let Some((target_ordinal, target_op)) = operations
+        .iter()
+        .enumerate()
+        .find(|(_, op)| op.id == id)
+    else {
+        return format!(
+            "unavailable local reference {raw_ref}: no operation with ID {id:?} exists in this decision; use the ID of an earlier alias-returning internal operation or an earlier unconditional workspace.write (overwrite=true, no expected_sha256)"
+        );
+    };
+    if let Some(cur) = current_ordinal {
+        if target_ordinal == cur {
+            return format!(
+                "unavailable local reference {raw_ref}: operation {id:?} ({}) cannot reference itself; only earlier operations in this decision can supply a $id alias",
+                target_op.tool
+            );
+        }
+        if target_ordinal > cur {
+            return format!(
+                "unavailable local reference {raw_ref}: operation {id:?} ({}) appears later in this decision (index {target_ordinal} after {cur}); place the producing operation earlier so its $id is available first",
+                target_op.tool
+            );
+        }
+    }
+    match target_op.tool.as_str() {
+        "workspace.edit" => format!(
+            "unavailable local reference {raw_ref}: earlier operation {id:?} is workspace.edit, whose resulting bytes depend on the live file on disk and are only known after host execution; wait for its receipt on the next decision before referencing its object, or use an unconditional workspace.write (overwrite=true, no expected_sha256) or asset.save"
+        ),
+        "workspace.write" => {
+            let condition = match decode::<tools::WorkspaceWrite>(&target_op.input) {
+                Ok(w) if !w.overwrite && w.expected_sha256.is_some() => {
+                    "overwrite=false and expected_sha256 is set"
+                }
+                Ok(w) if !w.overwrite => "overwrite=false",
+                Ok(w) if w.expected_sha256.is_some() => "expected_sha256 is set",
+                _ => "overwrite=false or expected_sha256 is set",
+            };
+            format!(
+                "unavailable local reference {raw_ref}: earlier workspace.write {id:?} is conditional ({condition}), so it may be rejected on disk and does not bind a same-turn $id alias; use overwrite=true without expected_sha256 for a same-turn object:<sha256> alias, wait for its receipt on the next decision, or use asset.save"
+            )
+        }
+        tool if tools::is_external(tool) => format!(
+            "unavailable local reference {raw_ref}: earlier operation {id:?} ({tool}) is an external effect whose output is produced after adoption and arrives on the next decision; wait for its receipt before referencing its output (for same-turn references, use an internal write like asset.save / asset.register or an unconditional workspace.write)"
+        ),
+        tool if !returns_alias(tool) => format!(
+            "unavailable local reference {raw_ref}: earlier internal operation {id:?} ({tool}) does not return a reusable $id reference; only internal writes that issue a handle (such as asset.save, asset.register, asset.organize, work.outcome, result.deliver, human.request, development.update) or an unconditional workspace.write bind a same-turn $id alias"
+        ),
+        tool => format!(
+            "unavailable local reference {raw_ref}: earlier operation {id:?} ({tool}) did not produce a reusable reference in this decision"
+        ),
+    }
+}
+fn resolve_with_diagnostics(
+    value: &mut Value,
+    aliases: &BTreeMap<String, String>,
+    operations: &[Operation],
+    current_ordinal: Option<usize>,
+) -> Result<()> {
+    resolve_value(value, aliases, &|s| {
+        unavailable_alias_diagnostic(s, operations, current_ordinal)
+    })
 }
 pub(super) fn resolve_operation(op: &mut Operation, aliases: &BTreeMap<String, String>) -> Result<()> {
     if matches!(op.tool.as_str(), "command.run" | "command.local") {
@@ -205,8 +286,69 @@ pub(super) fn resolve_operation(op: &mut Operation, aliases: &BTreeMap<String, S
     }
     Ok(())
 }
+fn resolve_operation_with_diagnostics(
+    op: &mut Operation,
+    aliases: &BTreeMap<String, String>,
+    operations: &[Operation],
+    current_ordinal: Option<usize>,
+) -> Result<()> {
+    if matches!(op.tool.as_str(), "command.run" | "command.local") {
+        if let Some(delivery) = op.input.get_mut("receiving").and_then(|s| s.get_mut("delivery")) {
+            resolve_with_diagnostics(delivery, aliases, operations, current_ordinal)?;
+        }
+        if let Some(files) = op.input.get_mut("files").and_then(Value::as_object_mut) {
+            for reference in files.values_mut() {
+                resolve_with_diagnostics(reference, aliases, operations, current_ordinal)?;
+            }
+        }
+        if let Some(stdin) = op.input.get_mut("stdin") {
+            resolve_with_diagnostics(stdin, aliases, operations, current_ordinal)?;
+        }
+    } else if op.tool == "command.install" {
+        if let Some(source) = op.input.get_mut("source") {
+            resolve_with_diagnostics(source, aliases, operations, current_ordinal)?;
+        }
+    } else {
+        resolve_with_diagnostics(&mut op.input, aliases, operations, current_ordinal)?;
+    }
+    Ok(())
+}
 pub(super) fn returns_alias(tool: &str) -> bool {
     matches!(tool, "asset.save" | "asset.register" | "asset.organize" | "work.outcome" | "development.update" | "relationship.record" | "relationship.retire" | "result.review" | "result.deliver" | "human.request" | "human.issue_packet" | "human.withdraw" | "work.propose_agreement" | "work.agreement_position")
+}
+
+/// An unconditional `workspace.write` (`overwrite == true` and no `expected_sha256`)
+/// pre-stores its exact authored UTF-8 bytes as `object:<sha256>` during adoption
+/// so later operations in the same turn can reference it by `$id`.
+pub(super) fn same_turn_write_alias(
+    db: &Connection,
+    raw: &Value,
+) -> Result<Option<(String, String)>> {
+    if raw["tool"] != "workspace.write" {
+        return Ok(None);
+    }
+    let Some(id) = raw["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(w) = serde_json::from_value::<tools::WorkspaceWrite>(raw["input"].clone()) else {
+        return Ok(None);
+    };
+    if !w.overwrite
+        || w.expected_sha256.is_some()
+        || validate_workspace_relative_path(&w.path, "workspace.write").is_err()
+    {
+        return Ok(None);
+    }
+    let digest = crate::store::sha256_bytes(w.text.as_bytes());
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)",
+        [&digest],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(Some((id.to_owned(), format!("object:{digest}"))))
 }
 
 pub(super) fn apply_organization(body: &mut Value, previous: &str, actor: &str, work: &str, change: &tools::AssetMetadata) {
@@ -325,8 +467,9 @@ pub(super) fn candidate(
     probes: Value,
     development: Option<&str>,
 ) -> Result<Value> {
-    package.canonicalize();
     let contract = FeatureContract::standard();
+    package.validate(&contract).map_err(failure)?;
+    package.canonicalize();
     let numerical = package.numerical_digest(&contract).map_err(failure)?;
     let prior_numerical = package.predecessor.as_deref().map(|prior| {
         store::object::<ModelPackage>(db, prior)?.numerical_digest(&contract).map_err(failure)
@@ -355,6 +498,7 @@ fn internal(
     persona: &mut Persona,
     part: &mut Participation,
     operation: &Operation,
+    same_turn_writes: &BTreeSet<String>,
 ) -> Result<Value> {
     let input = &operation.input;
     let actor = &snapshot.actor;
@@ -496,7 +640,11 @@ fn internal(
             if !x.reference.starts_with("object:") {
                 return Err(failure("Register the exact object reference returned with the retained bytes"));
             }
-            let previous = if snapshot.supplied_references.contains(&x.reference) { None } else {
+            let previous = if snapshot.supplied_references.contains(&x.reference)
+                || same_turn_writes.contains(&x.reference)
+            {
+                None
+            } else {
                 Some(capture::previous(db, snapshot, &x.reference)?.ok_or_else(|| failure("Read or select the receipt containing this object before registering its bytes. For an earlier command output, command.history with its exact object reference finds the retained capture; select the matching command_run receipt in next_context.references. You need not rerun the command or recapture the current file."))?)
             };
             let source = context::byte_resource_for(db, Some(actor), &x.reference)?;
@@ -569,41 +717,148 @@ fn internal(
                 }
                 Appraisal { features, reconsideration: None }
             };
+            fn round3(v: f64) -> f64 {
+                let r = (v * 1000.0).round() / 1000.0;
+                if r == 0.0 { 0.0 } else { r }
+            }
+            fn hidden_pre_activations(
+                package: &ModelPackage,
+                contract: &FeatureContract,
+                appraisal: &Appraisal,
+            ) -> Vec<f64> {
+                let mut input_vec = Vec::with_capacity(contract.inputs.len() * 2);
+                for axis in &contract.inputs {
+                    match appraisal.features.get(&axis.id).and_then(|f| f.value) {
+                        Some(value) => {
+                            input_vec.extend([if value == 0.0 { 0.0 } else { value }, 1.0]);
+                        }
+                        None => input_vec.extend([0.0, 0.0]),
+                    }
+                }
+                let mut sums = vec![0.0_f64; package.hidden_units];
+                for p in &package.parameters {
+                    match p.tensor {
+                        crate::persona_model::Tensor::Hidden => {
+                            if let (Some(slot), Some(&x)) =
+                                (sums.get_mut(p.row), input_vec.get(p.column))
+                            {
+                                *slot += p.value * x;
+                            }
+                        }
+                        crate::persona_model::Tensor::HiddenBias => {
+                            if let Some(slot) = sums.get_mut(p.row) {
+                                *slot += p.value;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                sums.into_iter().map(round3).collect()
+            }
             let diagnostic_cases: &[(&str, &[(&str, f64)])] = &[
                 ("high_ambiguity_high_consequence", &[("ambiguity", 0.8), ("consequence", 0.8), ("uncertainty", 0.6), ("reversibility", -0.5), ("arousal", 0.4)]),
                 ("peer_collaboration_opportunity", &[("peer_relevance", 0.8), ("social_opportunity", 0.7), ("integration_gap", 0.6), ("valence", 0.4)]),
                 ("criticism_and_conflict", &[("evidence_conflict", 0.8), ("criticism", 0.7), ("consequence", 0.5), ("valence", -0.5), ("dominance", 0.3)]),
                 ("stalled_repetition", &[("repetition", 0.8), ("progress", -0.6), ("feasible_work", 0.6), ("arousal", -0.3)]),
+                ("calm_clear_routine", &[("ambiguity", -0.7), ("uncertainty", -0.7), ("urgency", -0.6), ("reversibility", 0.7), ("progress", 0.6), ("valence", 0.3), ("arousal", -0.4), ("dominance", 0.4)]),
+                ("moderate_novel_obligation", &[("novelty", 0.45), ("obligation_gap", 0.45), ("urgency", 0.4), ("ambiguity", 0.35), ("uncertainty", 0.35), ("consequence", 0.4), ("reversibility", -0.25), ("feasible_work", 0.45), ("integration_gap", 0.4), ("peer_relevance", 0.35), ("social_opportunity", 0.25), ("progress", 0.15), ("repetition", -0.5), ("evidence_conflict", -0.4), ("criticism", -0.5), ("valence", 0.2), ("arousal", 0.3), ("dominance", 0.2)]),
+                ("moderate_friction_and_strain", &[("uncertainty", 0.35), ("ambiguity", 0.4), ("novelty", -0.3), ("evidence_conflict", 0.4), ("consequence", 0.4), ("reversibility", -0.3), ("urgency", 0.35), ("peer_relevance", 0.35), ("obligation_gap", 0.4), ("feasible_work", 0.35), ("progress", -0.35), ("repetition", 0.4), ("integration_gap", 0.35), ("social_opportunity", -0.25), ("criticism", 0.35), ("valence", -0.35), ("arousal", 0.35), ("dominance", -0.35)]),
             ];
             let mut diagnostic_probes = serde_json::Map::new();
             let mut max_saturated_axes = 0usize;
+            let mut max_probe_shift = 0.0_f64;
+            let mut fired_hidden = BTreeSet::new();
+            for (idx, &act) in baseline.hidden.iter().enumerate() {
+                if act > 0.0 {
+                    fired_hidden.insert(idx);
+                }
+            }
             for (name, pairs) in diagnostic_cases {
-                let ev = package.evaluate(&contract, &make_probe(pairs)).map_err(failure)?;
+                let probe = make_probe(pairs);
+                let ev = package.evaluate(&contract, &probe).map_err(failure)?;
+                for (idx, &act) in ev.hidden.iter().enumerate() {
+                    if act > 0.0 {
+                        fired_hidden.insert(idx);
+                    }
+                }
                 let sat = ev.outputs.values().filter(|o| o.value.abs() >= 0.90).count();
                 max_saturated_axes = max_saturated_axes.max(sat);
+                for (axis, out) in &ev.outputs {
+                    if let Some(base_out) = baseline.outputs.get(axis) {
+                        max_probe_shift = max_probe_shift.max((out.value - base_out.value).abs());
+                    }
+                }
                 let rounded: BTreeMap<String, f64> = ev
                     .outputs
                     .iter()
-                    .map(|(k, o)| (k.clone(), (o.value * 1000.0).round() / 1000.0))
+                    .map(|(k, o)| (k.clone(), round3(o.value)))
                     .collect();
-                diagnostic_probes.insert((*name).to_owned(), json!(rounded));
+                let hidden_activations: Vec<f64> =
+                    ev.hidden.iter().map(|&v| round3(v)).collect();
+                let pre_activations = hidden_pre_activations(&package, &contract, &probe);
+                let probe_inputs: BTreeMap<String, f64> = pairs
+                    .iter()
+                    .map(|&(axis, val)| (axis.to_owned(), val))
+                    .collect();
+                diagnostic_probes.insert(
+                    (*name).to_owned(),
+                    json!({
+                        "inputs": probe_inputs,
+                        "outputs": rounded,
+                        "hidden_activations": hidden_activations,
+                        "hidden_pre_activations": pre_activations,
+                    }),
+                );
             }
             let connections = package.appraisal_connections(&contract).map_err(failure)?;
             let vad_connected: Vec<&str> = ["valence", "arousal", "dominance"]
                 .into_iter()
                 .filter(|axis| connections.get(*axis).is_some_and(|s| !s.is_empty()))
                 .collect();
+            let pos_biases = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Bias && p.value > 0.0).count();
+            let neg_biases = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Bias && p.value < 0.0).count();
             let pos_direct = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Direct && p.value > 0.0).count();
             let neg_direct = package.parameters.iter().filter(|p| p.tensor == crate::persona_model::Tensor::Direct && p.value < 0.0).count();
+            let hidden_with_inputs: BTreeSet<usize> = package
+                .parameters
+                .iter()
+                .filter(|p| p.tensor == crate::persona_model::Tensor::Hidden && p.value != 0.0)
+                .map(|p| p.row)
+                .collect();
+            let active_hidden_units = package
+                .parameters
+                .iter()
+                .filter(|p| p.tensor == crate::persona_model::Tensor::Output && p.value != 0.0 && hidden_with_inputs.contains(&p.column))
+                .map(|p| p.column)
+                .collect::<BTreeSet<_>>()
+                .len();
             let base_sat = baseline.outputs.values().filter(|o| o.value.abs() >= 0.90).count();
+            let baseline_spread = if baseline.outputs.is_empty() {
+                0.0
+            } else {
+                let mut min_v = f64::INFINITY;
+                let mut max_v = f64::NEG_INFINITY;
+                for out in baseline.outputs.values() {
+                    min_v = min_v.min(out.value);
+                    max_v = max_v.max(out.value);
+                }
+                ((max_v - min_v) * 1000.0).round() / 1000.0
+            };
+            let max_probe_shift_rounded = (max_probe_shift * 1000.0).round() / 1000.0;
             let diagnostics = json!({
                 "hidden_units": package.hidden_units,
+                "active_hidden_units": active_hidden_units,
+                "hidden_units_fired_in_probes": fired_hidden.len(),
                 "parameter_count": package.parameters.len(),
+                "positive_biases": pos_biases,
+                "negative_biases": neg_biases,
                 "positive_direct_weights": pos_direct,
                 "negative_direct_weights": neg_direct,
                 "vad_connected_inputs": vad_connected,
+                "baseline_spread": baseline_spread,
                 "baseline_axes_at_or_above_0_9": base_sat,
                 "max_probe_axes_at_or_above_0_9": max_saturated_axes,
+                "max_probe_shift_from_baseline": max_probe_shift_rounded,
             });
             candidate(
                 db,
@@ -628,7 +883,9 @@ fn internal(
             check_references(db, &x.patch.evidence)?;
             if let Some(question)=&x.development {
                 let dev_record = super::development::owned(db,actor,question)?;
-                if !super::development::observed(snapshot,question) && !store::written_by(db, &dev_record, call)? {
+                if !super::development::observed(snapshot,question)
+                    && !super::development::observed_development_input(db, snapshot, question, &dev_record.body)?
+                    && !store::written_by(db, &dev_record, call)? {
                     return Err(failure("Read your current development question before proposing the patch"));
                 }
             } else if snapshot.development_version>0 {
@@ -716,6 +973,9 @@ fn internal(
         }
         "peer.message" => {
             let x: tools::Message = decode(input)?;
+            if x.text.trim().is_empty() {
+                return Err(failure("peer.message requires nonblank text"));
+            }
             check_references(db, &x.references)?;
             if x.to == "*" {
                 if x.references.iter().any(|r| r.starts_with("relationship:")) {
@@ -742,11 +1002,14 @@ fn internal(
                 }
                 return Ok(receipt);
             }
+            let origin = super::activity_requests::origin(db, work)?;
+            let requester = origin.as_ref().filter(|o| o.requester == x.to);
+            if x.to == *actor && requester.is_none() {
+                return Err(failure("peer.message cannot be addressed to yourself; address another participant, \"user\", or \"*\""));
+            }
             for reference in x.references.iter().filter(|r|r.starts_with("relationship:")) {
                 super::relationships::attachment(db,actor,&x.to,reference)?;
             }
-            let origin = super::activity_requests::origin(db, work)?;
-            let requester = origin.as_ref().filter(|o| o.requester == x.to);
             if x.to != "user" && requester.is_none() {
                 store::required(db, "participation", &format!("{work}/{}", x.to))?;
             }
@@ -1195,6 +1458,363 @@ fn switch_model(
     Ok(())
 }
 
+fn parse_stance_axis<'a>(raw: &str, contract: &'a FeatureContract) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|c: char| matches!(c, '↑' | '↓' | '+' | '-' | '•' | '*' | ' '))
+        .trim();
+    let lower = stripped.to_ascii_lowercase();
+    let first_token = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    if matches!(lower.as_str(), "none" | "n/a" | "na" | "null" | "nil")
+        || matches!(first_token, "none" | "na" | "null" | "nil" | "no")
+        || lower.starts_with("n/a")
+    {
+        return None;
+    }
+    if let Some(axis) = contract.outputs.iter().find(|a| a.id == first_token) {
+        return Some(axis.id.as_str());
+    }
+    let mut matched: Option<&'a str> = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if let Some(axis) = contract.outputs.iter().find(|a| a.id == token) {
+            match matched {
+                None => matched = Some(axis.id.as_str()),
+                Some(prev) if prev == axis.id.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    matched
+}
+
+fn is_boilerplate_effect(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized: String = trimmed
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if matches!(
+        normalized.as_str(),
+        "" | "none"
+            | "n/a"
+            | "na"
+            | "null"
+            | "nil"
+            | "tbd"
+            | "todo"
+            | "ok"
+            | "okay"
+            | "yes"
+            | "no"
+            | "same"
+            | "unchanged"
+            | "default"
+            | "normal"
+            | "standard"
+            | "nothing"
+            | "no effect"
+            | "no change"
+            | "not applicable"
+            | "no discretionary effect"
+            | "none applicable"
+            | "same as before"
+            | "no special effect"
+            | "continue as normal"
+            | "proceed normally"
+            | "business as usual"
+            | "standard behavior"
+    ) {
+        return true;
+    }
+    let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    let has_non_ascii_alpha = trimmed.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
+    if has_non_ascii_alpha {
+        alnum_chars < 6
+    } else {
+        let words = trimmed
+            .split(|c: char| c.is_whitespace() || matches!(c, '—' | '–' | '/' | ';' | ','))
+            .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+            .count();
+        words < 3 || alnum_chars < 10
+    }
+}
+
+fn validate_character_stance(
+    snapshot: &Snapshot,
+    decision: &DecisionV4,
+    stance: &CharacterStance,
+) -> Result<()> {
+    const MAX_LEADING_DRIVES: usize = 4;
+    const MAX_RESTRAINED_AXES: usize = 6;
+    let contract = FeatureContract::standard();
+    if stance.leading_drives.is_empty() || stance.leading_drives.len() > MAX_LEADING_DRIVES {
+        return Err(failure(
+            "character_stance.leading_drives must list 1 to 4 distinct output inclination axes from character_state",
+        ));
+    }
+    if stance.restrained_axes.len() > MAX_RESTRAINED_AXES {
+        return Err(failure(
+            "character_stance.restrained_axes must list at most 6 distinct output inclination axes from character_state (use [] if none apply)",
+        ));
+    }
+    let mut leading = BTreeSet::new();
+    for raw in &stance.leading_drives {
+        let Some(axis) = parse_stance_axis(raw, &contract) else {
+            return Err(failure(format!(
+                "character_stance.leading_drives entry {raw:?} does not name a valid output inclination axis from character_state.inclinations"
+            )));
+        };
+        if !leading.insert(axis) {
+            return Err(failure(format!(
+                "character_stance.leading_drives repeats axis '{axis}'; list each driving axis once"
+            )));
+        }
+    }
+    let mut restrained = BTreeSet::new();
+    for raw in &stance.restrained_axes {
+        let Some(axis) = parse_stance_axis(raw, &contract) else {
+            return Err(failure(format!(
+                "character_stance.restrained_axes entry {raw:?} does not name a valid output inclination axis from character_state.inclinations (use [] if no axes are restrained)"
+            )));
+        };
+        if leading.contains(axis) {
+            return Err(failure(format!(
+                "character_stance cannot list '{axis}' in both leading_drives and restrained_axes on the same turn"
+            )));
+        }
+        if !restrained.insert(axis) {
+            return Err(failure(format!(
+                "character_stance.restrained_axes repeats axis '{axis}'; list each restrained axis once"
+            )));
+        }
+    }
+    let effect = stance.discretionary_effect.trim();
+    if is_boilerplate_effect(effect) {
+        return Err(failure(
+            "character_stance.discretionary_effect must be a concrete sentence naming how your active drives and restraints shape this turn's discretionary actions or communication (not blank or boilerplate)",
+        ));
+    }
+    let effect_lower = effect.to_ascii_lowercase();
+    if effect_lower == decision.work.reason.trim().to_ascii_lowercase() {
+        return Err(failure(
+            "character_stance.discretionary_effect must explain how your character shapes this turn's discretionary choices rather than repeating work.reason verbatim",
+        ));
+    }
+    if stance
+        .leading_drives
+        .iter()
+        .chain(&stance.restrained_axes)
+        .any(|item| item.trim().to_ascii_lowercase() == effect_lower)
+    {
+        return Err(failure(
+            "character_stance.discretionary_effect must describe the concrete discretionary effect on this turn rather than merely repeating an axis label",
+        ));
+    }
+    if let Some(state) = snapshot.data.get("character_state").filter(|v| v.is_object()) {
+        if let Some(inclinations) = state.get("inclinations").and_then(Value::as_object) {
+            let values: BTreeMap<&str, f64> = inclinations
+                .iter()
+                .filter_map(|(k, v)| v.as_f64().map(|n| (k.as_str(), n)))
+                .collect();
+            if !values.is_empty() {
+                let mut sorted_desc: Vec<f64> = values.values().copied().collect();
+                sorted_desc.sort_by(|a, b| b.total_cmp(a));
+                let highest = sorted_desc[0];
+                let lowest = sorted_desc[sorted_desc.len() - 1];
+                let mean = sorted_desc.iter().sum::<f64>() / sorted_desc.len() as f64;
+                // Relative-rank escapes: a persona whose whole profile sits low may still
+                // lead with its strongest axes (as many as it may list), and one whose
+                // whole profile sits high may still be restrained by its weakest ones.
+                let nth_high = sorted_desc
+                    .get(MAX_LEADING_DRIVES - 1)
+                    .copied()
+                    .unwrap_or(lowest);
+                let third_low = sorted_desc
+                    .len()
+                    .checked_sub(3)
+                    .and_then(|idx| sorted_desc.get(idx).copied())
+                    .unwrap_or(highest);
+                // Matches the |delta| >= 0.03 band at which projection surfaces recent_shifts;
+                // tanh compression keeps meaningful situational movement small.
+                const MEANINGFUL_SHIFT: f64 = 0.03;
+
+                let pole_axes = |key: &str| -> BTreeSet<&str> {
+                    state
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| item.get("axis").and_then(Value::as_str))
+                        .collect()
+                };
+                let dominant_poles = pole_axes("dominant_poles");
+                let restrained_poles = pole_axes("restrained_poles");
+
+                let shift_deltas = |key: &str| -> BTreeMap<&str, f64> {
+                    state
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| {
+                            let axis = item.get("axis").and_then(Value::as_str)?;
+                            let delta = item.get("delta").and_then(Value::as_f64)?;
+                            Some((axis, delta))
+                        })
+                        .collect()
+                };
+                let situational = shift_deltas("situational_shifts");
+                let recent = shift_deltas("recent_shifts");
+                let shifted_up = |axis: &str| {
+                    situational.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+                        || recent.get(axis).is_some_and(|&d| d >= MEANINGFUL_SHIFT)
+                };
+                let shifted_down = |axis: &str| {
+                    situational.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+                        || recent.get(axis).is_some_and(|&d| d <= -MEANINGFUL_SHIFT)
+                };
+
+                for &axis in &leading {
+                    if let Some(&val) = values.get(axis) {
+                        // An upward shift excuses a restrained axis only while it is no
+                        // longer deeply restrained relative to genuine positive drives.
+                        let excused_by_shift = shifted_up(axis) && !(val <= -0.50 && highest >= 0.20);
+                        let is_relative_high = val >= nth_high - 1e-9;
+                        if val < 0.0 && restrained_poles.contains(axis) && !excused_by_shift {
+                            return Err(failure(format!(
+                                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is one of your restrained_poles in character_state without a meaningful upward shift; cite dominant or positively shifted axes instead"
+                            )));
+                        }
+                        if val <= -0.20 && !is_relative_high && !excused_by_shift {
+                            return Err(failure(format!(
+                                "character_stance.leading_drives names '{axis}' ({val:+.2}), which is currently restrained in character_state without a meaningful positive shift; cite active leading or positively shifted axes instead"
+                            )));
+                        }
+                    }
+                }
+                for &axis in &restrained {
+                    if let Some(&val) = values.get(axis) {
+                        let down = shifted_down(axis);
+                        if dominant_poles.contains(axis) && !down {
+                            return Err(failure(format!(
+                                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is one of your dominant_poles in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
+                            )));
+                        }
+                        let is_relative_low = restrained_poles.contains(axis)
+                            || (val <= third_low + 1e-9 && highest - val >= 0.15)
+                            || (val <= mean - 0.15
+                                && highest - val >= 0.30
+                                && !dominant_poles.contains(axis));
+                        if val >= 0.45 && !is_relative_low && !down {
+                            return Err(failure(format!(
+                                "character_stance.restrained_axes names '{axis}' ({val:+.2}), which is currently a dominant positive drive in character_state without a downward shift; cite low/restrained or downward-shifted axes instead (or [])"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject a wait that nothing in the runtime can end: no other participant is
+/// active, the work remains unfinished, and the persona neither set its own
+/// timer, woke anyone, started anything that will report back, nor waits on a
+/// sub-activity return. This forces no particular action; the persona
+/// still chooses to continue, set a timer, wake a peer, or stop honestly.
+fn validate_wait_can_end(
+    snapshot: &Snapshot,
+    decision: &DecisionV4,
+    wake_at_unix: Option<i64>,
+    on_events: &[String],
+) -> Result<()> {
+    if wake_at_unix.is_some()
+        || snapshot.data["work"]["record"]["kind"] == "social"
+        || snapshot.data["participation"]["accepted"] != true
+    {
+        return Ok(());
+    }
+    let room = &snapshot.data["decision_continuity"]["room_activity"];
+    if room["all_other_participants_inactive"] != true {
+        return Ok(());
+    }
+    let unfinished = room["unfinished_outcomes_count"].as_u64().unwrap_or(0) > 0;
+    let no_deliveries = snapshot.data["deliveries"].as_array().is_some_and(|d| d.is_empty());
+    if !unfinished && !no_deliveries {
+        return Ok(());
+    }
+    // Sub-activity returns are owned by personas who will act; a human may never
+    // answer, so a human-only wait needs its own wake_at_unix.
+    if on_events
+        .iter()
+        .any(|e| e.starts_with("request_") || e.starts_with("requester_"))
+    {
+        return Ok(());
+    }
+    let wakes_someone = decision.operations.iter().any(|op| {
+        tools::is_external(&op.tool)
+            || matches!(
+                op.tool.as_str(),
+                "peer.message"
+                    | "peer.invite"
+                    | "peer.respond"
+                    | "work.request"
+                    | "work.respond"
+                    | "work.handoff"
+                    | "work.propose_agreement"
+                    | "work.agreement_position"
+                    | "result.review"
+                    | "result.deliver"
+            )
+    });
+    if wakes_someone {
+        return Ok(());
+    }
+    if snapshot.data["background_jobs"].as_array().is_some_and(|j| !j.is_empty()) {
+        return Ok(());
+    }
+    let own_effects_pending = snapshot.data["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["persona"] == snapshot.actor.as_str())
+        .any(|p| {
+            p["execution"]["unfinished_effects"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        });
+    if own_effects_pending {
+        return Ok(());
+    }
+    Err(failure(
+        "No other participant is active and work remains unfinished; a wait without wake_at_unix can only be ended by a human who may never respond, idling the whole activity. Continue (ready), wait with an explicit wake_at_unix to reconsider, wake a peer, or stop with an honest disposition.",
+    ))
+}
+
+fn validate_workspace_relative_path(path: &str, tool: &str) -> Result<()> {
+    if path.trim().is_empty()
+        || path.contains(['\0', '\\'])
+        || path.split('/').any(|c| matches!(c, "" | "." | ".."))
+    {
+        return Err(failure(format!(
+            "{tool} requires a clean relative file path inside the workspace (no leading /, backslashes, empty segments, or . / ..): {path:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Read both authorities inside the same transaction that records their effects.
 /// Reopening an already adopted call returns its original choice.
 pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
@@ -1231,23 +1851,23 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if decision.version!=4{return Err(failure("DecisionV4.version must be 4 and next_context must explicitly contain references, tools and working_note; ModelPackage.version is separately 1"));}
         if decision.work.reason.trim().is_empty(){return Err(failure("work judgment needs a reason"));}
         if snapshot.model.is_some() {
-            let Some(stance) = &decision.character_stance else {
-                return Err(failure("Active-character decisions require character_stance ({leading_drives, restrained_axes, discretionary_effect}) reflecting character_state"));
-            };
-            if stance.leading_drives.is_empty()
-                || stance.leading_drives.iter().any(|s| s.trim().is_empty())
-                || stance.restrained_axes.iter().any(|s| s.trim().is_empty())
-                || stance.discretionary_effect.trim().is_empty()
-            {
-                return Err(failure("character_stance needs at least one nonblank leading_drives item, nonblank restrained_axes items, and a nonblank discretionary_effect"));
+            let stance_required = snapshot.development_version >= 19
+                && snapshot.data["active_character_cue"].is_object();
+            if let Some(stance) = &decision.character_stance {
+                validate_character_stance(snapshot, decision, stance)?;
+            } else if stance_required {
+                return Err(failure(
+                    "Active-character decisions require character_stance ({leading_drives, restrained_axes, discretionary_effect}) reflecting character_state",
+                ));
             }
         }
         check_references(db,&decision.work.evidence)?;
         super::work_choice::validate(db, snapshot, decision)?;
         match &decision.continuation {Continuation::Ready{purpose} if purpose.trim().is_empty()=>return Err(failure("ready needs a purpose")),Continuation::Wait{reason,..}|Continuation::Stop{reason} if reason.trim().is_empty()=>return Err(failure("waiting/stopping needs a reason")),_=>{}}
-        if let Continuation::Wait{on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
+        if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
+            validate_wait_can_end(snapshot, decision, *wake_at_unix, on_events)?;
         }
         let switching=!matches!(decision.next_model,NextModel::Preserve);
         if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata, not observed candidate/assessment bodies. Recover the needed evidence before activating or rolling back a character model."));}
@@ -1275,20 +1895,21 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             if op.id.trim().is_empty() || !ids.insert(&op.id) {
                 return Err(failure(format!("operations[{ordinal}].id is duplicate or blank")));
             }
-            if auto_assess.is_some() && op.id == "trial_auto_assess" {
-                return Err(failure("Operation ID trial_auto_assess is reserved when proposing an auto-assessed personal trial"));
+            if op.id == "trial_auto_assess" {
+                return Err(failure("Operation ID trial_auto_assess is reserved for runtime-queued personal trial assessments"));
             }
             tools::validate(&op.tool, &op.input)
                 .map_err(|error| failure(format!("operations[{ordinal}] ({}): {error}", op.tool)))?;
         }
         let mut aliases=BTreeMap::new();
+        let mut same_turn_writes=BTreeSet::new();
         let mut described_tools: Vec<String> = Vec::new();
         for (ordinal,raw) in decision.operations.iter().enumerate() {
             let mut op=raw.clone();
-            resolve_operation(&mut op,&aliases)?;
+            resolve_operation_with_diagnostics(&mut op,&aliases,&decision.operations,Some(ordinal))?;
             if part.departure.is_some(){return Err(failure("work.leave ends your operations in this activity; issue it last and stop"));}
             if persona.model.is_none()&&!matches!(op.tool.as_str(),"persona.initialize"|"persona.read"|"tools.search"|"tools.describe"|"asset.read") {return Err(failure("initialize and activate your character before accepting or doing work"));}
-            if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"work.outcomes"|"work.deliveries"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
+            if persona.model.is_some()&&!part.accepted&&!matches!(op.tool.as_str(),"human.requests"|"peer.respond"|"persona.read"|"persona.evaluate"|"tools.search"|"tools.describe"|"asset.read"|"asset.list"|"asset.search"|"asset.history"|"asset.deliveries"|"asset.find"|"asset.zip_members"|"asset.read_zip_text"|"asset.compare_zips"|"history.search"|"experience.search"|"experience.images"|"development.search"|"relationship.contacts"|"relationship.history"|"persona.revision_uses"|"persona.paths"|"persona.replay_input"|"peer.message"|"work.briefs"|"work.requests"|"work.sources"|"work.agreements"|"work.outcomes"|"work.deliveries"|"result.reviews"|"result.prior_checks"|"result.after_issue") {return Err(failure("accept your invitation before ordinary work"));}
             if part.declined{return Err(failure("declined participation cannot perform operations"));}
             if op.tool == "tools.describe" {
                 if let Ok(desc) = decode::<tools::Describe>(&op.input) {
@@ -1299,8 +1920,17 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
                 validate_external(db,&persona,&op,snapshot.development_version)?;
                 let operation=store::put(db,&op)?;
                 db.execute("INSERT INTO outbox VALUES(?1,?2,?3,?4,?5,?6,'pending',NULL)",params![id("effect")?,snapshot.invocation,ordinal as i64,snapshot.work,snapshot.actor,operation])?;
+                if op.tool == "workspace.write" {
+                    let w: tools::WorkspaceWrite = decode(&op.input)?;
+                    if w.overwrite && w.expected_sha256.is_none() {
+                        let digest = store::put_bytes(db, "text/plain; charset=utf-8", w.text.as_bytes())?;
+                        let reference = format!("object:{digest}");
+                        aliases.insert(op.id.clone(), reference.clone());
+                        same_turn_writes.insert(reference);
+                    }
+                }
             }else{
-                let result=internal(db,snapshot,&mut persona,&mut part,&op)
+                let result=internal(db,snapshot,&mut persona,&mut part,&op,&same_turn_writes)
                     .map_err(|error|failure(format!("Operation {} ({}): {error}",op.id,op.tool)))?;
                 if returns_alias(&op.tool) {if let Some(r)=result["reference"].as_str(){aliases.insert(op.id.clone(),r.to_owned());}}
                 let digest=store::put(db,&result)?;
@@ -1309,7 +1939,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         }
         part.appraisal_use = super::character::select_appraisal(db, snapshot, &persona, &mut part, decision)?;
         switch_model(db,snapshot,&mut persona,&mut part,&decision.next_model)?;
-        let mut refs=serde_json::to_value(&decision.next_context.references)?;resolve(&mut refs,&aliases)?;part.context=decode(&refs)?;
+        let mut refs=serde_json::to_value(&decision.next_context.references)?;
+        resolve_with_diagnostics(&mut refs,&aliases,&decision.operations,None)?;
+        part.context=decode(&refs)?;
         for selection in &mut part.context {
             if let ContextResource::Considered { reference, considered } = selection {
                 if snapshot.development_version < 7 || snapshot.model.is_none() {
@@ -1331,6 +1963,9 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
             }
         }
         if part.departure.is_some()&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("Formally leaving requires an explicit stop for this participation"));}
+        if part.departure.is_some() && auto_assess.is_some() {
+            return Err(failure("Cannot queue an automatic personal trial assessment while leaving this activity; set assess=false or leave separately"));
+        }
         if part.declined&&!matches!(decision.continuation,Continuation::Stop{..}){return Err(failure("declining requires an explicit stop for this participation"));}
         let origin = if snapshot.model.is_some() && decision.reply.is_some() {
             super::activity_requests::origin(db,&snapshot.work)?
@@ -1437,19 +2072,24 @@ pub fn validate_external(db: &Connection, persona: &Persona, op: &Operation, ver
         "workspace.list" => {let _:tools::ListDirectory=decode(&op.input)?;}
         "workspace.write" => {
             let w: tools::WorkspaceWrite = decode(&op.input)?;
-            if w.path.trim().is_empty() {
-                return Err(failure("workspace.write requires a relative path"));
-            }
+            validate_workspace_relative_path(&w.path, "workspace.write")?;
             if let Some(sha) = &w.expected_sha256 {
-                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(failure("expected_sha256 must be a 64-character hex SHA-256 digest"));
+                if sha.len() != 64
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(failure(
+                        "expected_sha256 must be a 64-character lowercase hex SHA-256 digest",
+                    ));
                 }
             }
         }
         "workspace.edit" => {
             let e: tools::WorkspaceEdit = decode(&op.input)?;
-            if e.path.trim().is_empty() || e.old_text.is_empty() {
-                return Err(failure("workspace.edit requires a relative path and non-empty old_text"));
+            validate_workspace_relative_path(&e.path, "workspace.edit")?;
+            if e.old_text.is_empty() {
+                return Err(failure("workspace.edit requires non-empty old_text"));
             }
         }
         "workspace.find" => {

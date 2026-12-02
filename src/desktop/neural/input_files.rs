@@ -17,7 +17,7 @@ pub(super) struct Picker {
 impl Picker {
     fn visible_rows(ui: &Ui) -> usize {
         let window = ui.ctx().content_rect();
-        if window.width() < 830. && window.height() < 730. {
+        if window.width() < 830.0_f32 && window.height() < 730.0_f32 {
             2
         } else {
             3
@@ -36,7 +36,7 @@ impl Picker {
 
     pub(super) fn button(&mut self, ui: &mut Ui, file_count: usize) {
         if self.pending.is_some() {
-            ui.add(egui::Spinner::new().size(13.));
+            ui.add(egui::Spinner::new().size(13.0_f32));
             ui.small("Adding files…");
             return;
         }
@@ -123,7 +123,7 @@ impl Picker {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.path)
                         .hint_text("Local file path")
-                        .desired_width((ui.available_width() - 100.).clamp(60., 430.)),
+                        .desired_width((ui.available_width() - 100.0_f32).clamp(60.0_f32, 430.0_f32)),
                 );
                 if std::mem::take(&mut self.focus_path) {
                     field.request_focus();
@@ -144,12 +144,12 @@ impl Picker {
         }
         if let Some(issue) = &self.issue {
             let dismiss = ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 20.),
+                egui::vec2(ui.available_width(), 20.0_f32),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     let clicked = ui.small_button("Dismiss").clicked();
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width().max(1.), 20.),
+                        egui::vec2(ui.available_width().max(1.0_f32), 20.0_f32),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.add(
@@ -176,13 +176,13 @@ impl Picker {
         let p = theme::palette(ui);
         let mut remove = None;
         let rows = files.len().min(Self::visible_rows(ui)) as f32;
-        let height = rows * 20. + (rows - 1.) * ui.spacing().item_spacing.y;
+        let height = rows * 20.0_f32 + (rows - 1.0_f32) * ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .id_salt("attached-files")
             .max_height(height)
             .min_scrolled_height(height)
             .auto_shrink([false, true])
-            .show_rows(ui, 20., files.len(), |ui, rows| {
+            .show_rows(ui, 20.0_f32, files.len(), |ui, rows| {
                 for index in rows {
                     let file = &files[index];
                     let name = file.name();
@@ -192,7 +192,7 @@ impl Picker {
                         .any(|other| other.name() == name && other.sha256() != file.sha256());
                     ui.push_id((name, file.sha256()), |ui| {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 20.),
+                            egui::vec2(ui.available_width(), 20.0_f32),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 let button = ui.small_button("Remove");
@@ -219,10 +219,10 @@ impl Picker {
                                     .on_hover_text(file.sha256());
                                 }
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width().max(1.), 20.),
+                                    egui::vec2(ui.available_width().max(1.0_f32), 20.0_f32),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        if ui.available_width() > 140. {
+                                        if ui.available_width() > 140.0_f32 {
                                             theme::glyph(ui, Icon::Files, p.muted);
                                         }
                                         ui.add(egui::Label::new(name).truncate()).on_hover_text(

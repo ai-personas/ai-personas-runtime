@@ -9,12 +9,22 @@ use serde_json::{json, Value};
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterStance {
-    /// 1-3 active dominant or shifted axes from character_state currently pulling your priorities.
+    /// 1-3 distinct output inclination axis IDs from character_state.inclinations
+    /// (e.g. "verification", "exploration", optionally with value like "verification +0.82")
+    /// currently pulling your priorities.
+    #[schemars(length(min = 1))]
+    #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub leading_drives: Vec<String>,
-    /// 0-3 low/restrained axes from character_state currently restraining, abbreviating, or deferring behavior.
+    /// 0-3 distinct low/restrained output inclination axis IDs from character_state.inclinations
+    /// currently restraining, abbreviating, or deferring behavior (use [] when none apply;
+    /// never write "none" or repeat leading_drives).
     #[serde(default)]
+    #[schemars(extend("items" = {"type": "string", "minLength": 1}))]
     pub restrained_axes: Vec<String>,
-    /// One concise sentence naming the concrete discretionary effect on this turn's actions or communication.
+    /// One concise, concrete sentence naming how those drives and restraints shape this turn's
+    /// discretionary actions, priorities, or communication (never boilerplate or a verbatim copy
+    /// of work.reason).
+    #[schemars(length(min = 1))]
     pub discretionary_effect: String,
 }
 
@@ -33,7 +43,8 @@ pub struct DecisionV4 {
     /// leading drives, restrained axes, and concrete discretionary effect BEFORE operations and reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_stance: Option<CharacterStance>,
-    /// Optional when offered: your disposition of independent work. Neither an appraisal nor a wake condition.
+    /// Optional ONLY when decision_continuity.work_choice_on_wait is present (omit or set null
+    /// otherwise): your disposition of independent work. Neither an appraisal nor a wake condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_choice: Option<WorkChoice>,
     pub persona_maintenance: PersonalMaintenance,
@@ -64,12 +75,25 @@ pub struct DecisionV4 {
 
 /// An initial character has no earlier experience or active appraisal. Once
 /// active, publish the same field obligations that adoption actually checks.
-/// Keep the active schema invariant across turns so the developer prefix caches cleanly.
+/// Keep the active schema invariant across turns (ignoring `_work_choice_available`
+/// for active decisions; adoption enforces eligibility via `work_choice_on_wait`)
+/// so the developer prefix caches cleanly across Turn 1 and later turns.
 pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> super::Result<Value> {
     let mut schema = serde_json::to_value(schemars::schema_for!(DecisionV4))?;
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$schema");
         obj.remove("title");
+    }
+    if let Some(stance_props) = schema
+        .pointer_mut("/$defs/CharacterStance/properties")
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(leading) = stance_props.get_mut("leading_drives").and_then(Value::as_object_mut) {
+            leading.insert("maxItems".into(), json!(4));
+        }
+        if let Some(restrained) = stance_props.get_mut("restrained_axes").and_then(Value::as_object_mut) {
+            restrained.insert("maxItems".into(), json!(6));
+        }
     }
     if active {
         let required = schema["required"]
@@ -77,11 +101,49 @@ pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> sup
             .ok_or_else(|| super::failure("Decision schema is missing its required fields"))?;
         required.push(json!("character_stance"));
         required.push(json!("considered_experience"));
+        let (stance_ref, stance_ptr) = if schema
+            .get("$defs")
+            .and_then(|defs| defs.get("CharacterStance"))
+            .is_some()
+        {
+            ("#/$defs/CharacterStance", "/$defs/CharacterStance")
+        } else {
+            ("#/definitions/CharacterStance", "/definitions/CharacterStance")
+        };
         schema["properties"]["character_stance"] = json!({
-            "$ref": "#/definitions/CharacterStance",
+            "$ref": stance_ref,
             "description": "Required for every active-character decision: state leading drives, restrained axes, and concrete discretionary effect before operations and reply."
         });
+        if let Some(stance_def) = schema
+            .pointer_mut(stance_ptr)
+            .and_then(Value::as_object_mut)
+        {
+            let stance_required = stance_def
+                .entry("required")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| {
+                    super::failure("CharacterStance schema is missing its required fields")
+                })?;
+            if !stance_required
+                .iter()
+                .any(|item| item.as_str() == Some("restrained_axes"))
+            {
+                stance_required.push(json!("restrained_axes"));
+            }
+            if let Some(restrained) = stance_def
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+                .and_then(|props| props.get_mut("restrained_axes"))
+                .and_then(Value::as_object_mut)
+            {
+                restrained.remove("default");
+            }
+        }
         schema["properties"]["considered_experience"]["type"] = json!("array");
+        if let Some(obj) = schema["properties"]["considered_experience"].as_object_mut() {
+            obj.remove("default");
+        }
         // persona.evaluate is itself an explicit appraisal choice. It can
         // replace next_context.appraisal, but never considered_experience.
         schema["if"] = json!({"properties":{"operations":{"not":{"contains":{
@@ -90,15 +152,16 @@ pub(super) fn decision_schema(active: bool, _work_choice_available: bool) -> sup
         schema["then"] = json!({"properties":{"next_context":{
             "required":["appraisal"],"properties":{"appraisal":{"type":"object"}}
         }}});
+        // Always include the pursue->ready constraint and allow nullable work_choice on active
+        // decisions so the developer prefix does not mutate between turn 1 and later turns;
+        // adoption enforces eligibility against decision_continuity.work_choice_on_wait.
+        schema["allOf"] = json!([{
+            "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
+                "independent":{"properties":{"kind":{"const":"pursue"}}}
+            }}}},
+            "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
+        }]);
     }
-    // Always include the pursue->ready constraint and allow nullable work_choice so the
-    // developer prefix does not mutate between turn 1 and later turns; adoption enforces eligibility.
-    schema["allOf"] = json!([{
-        "if":{"required":["work_choice"],"properties":{"work_choice":{"type":"object","properties":{
-            "independent":{"properties":{"kind":{"const":"pursue"}}}
-        }}}},
-        "then":{"properties":{"continuation":{"properties":{"kind":{"const":"ready"}}}}}
-    }]);
     Ok(schema)
 }
 
@@ -133,7 +196,7 @@ pub struct WorkJudgment {
 pub struct WorkChoice {
     /// Which part of the original need is still open, or what resolved it? Distinguish establishing a result from investigating it.
     pub open_result: String,
-    /// An exact observation in this input (e.g. new_events[].experience, a shown outcome, or work.reference for the mandate). A link inside a note isn't a read.
+    /// An exact colon-delimited handle supplied as an observation in this input (such as a shown experience, outcome, or work handle — never a JSON field path). A link inside a note isn't a read.
     pub basis: String,
     /// Your own choice about independent work on that result.
     pub independent: IndependentWork,
@@ -369,7 +432,7 @@ pub enum Continuation {
         /// Use delivery (also result_delivery) for an edition published here or returned to you here, delivery_check for a receiving run on one of your editions, or package_review (also result_review) for a published package finding in this activity or a peer’s published finding returned to you here on your exact edition. A finding is not a delivery acceptance. All triggers are alternatives.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_events: Vec<String>,
-        /// Optional exact participation references from participants in this input. Each must be another accepted peer here who is ready or has resume_requested=true. Wake if any one subsequently chooses wait or stop, even if they return to their old wait without sending a message. Observe the choice, not task completion. With only this selection, unrelated events do not wake you.
+        /// Optional exact participation references from participants in this input. Each must be another accepted peer here who is ready, has resume_requested=true, or is waiting with active execution or a waking operation sent in this decision. Wake if any one subsequently chooses wait or stop, even if they return to their old wait without sending a message. Observe the choice, not task completion. With only this selection, unrelated events do not wake you.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         on_peer_settled: Vec<String>,
         /// Wake on a new public edition or finding in this activity from a specific accepted peer. Other issuers and private returns do not match. All event, peer and time conditions are alternatives; this does not request work from the peer or filter your inbox.
@@ -419,7 +482,9 @@ impl InitializeModel {
                 .collect();
             for edit in &self.named_parameters {
                 let resolved = edit.resolve(contract)?;
-                if !resolved.value.is_finite() {
+                if !resolved.value.is_finite()
+                    || resolved.expected.is_some_and(|v| !v.is_finite())
+                {
                     return Err("nonfinite value in named_parameters".into());
                 }
                 let key = (resolved.tensor, resolved.row, resolved.column);
@@ -434,8 +499,10 @@ impl InitializeModel {
                 });
             }
         }
-        package.canonicalize();
+        // Validate raw coordinates and uniqueness BEFORE stripping zeros so out-of-bounds
+        // or duplicate zero-valued parameters are cleanly rejected rather than silently dropped.
         package.validate(contract)?;
+        package.canonicalize();
         Ok(package)
     }
 }

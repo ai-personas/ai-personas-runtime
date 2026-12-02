@@ -208,7 +208,7 @@ impl Window {
                 }
                 if let Some(posted) = &self.posted {
                     ui.horizontal(|ui| {
-                        ui.colored_label(TEAL, "Report published");
+                        ui.colored_label(theme::palette(ui).ink(TEAL), "Report published");
                         if ui.small_button("Open record").clicked() {
                             inspect = Some(posted.clone());
                         }

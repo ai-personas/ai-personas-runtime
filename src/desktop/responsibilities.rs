@@ -203,8 +203,8 @@ impl App {
             rule["Quorum"]["eligible"].as_array(),
         ) {
             ui.label(format!(
-                "Result decision rule: quorum of {minimum} from {} eligible personas",
-                eligible.len()
+                "Result decision rule: quorum of {minimum} from {}",
+                counted(eligible.len() as u64, "eligible persona", "eligible personas")
             ));
             ui.horizontal_wrapped(|ui| {
                 ui.weak("Eligible:");

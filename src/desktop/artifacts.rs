@@ -5,7 +5,10 @@ use eframe::{egui, glow};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, OnceLock,
+    },
 };
 
 #[path = "artifact_load.rs"]
@@ -73,8 +76,31 @@ struct ArchiveEntry {
     size: u64,
     note: Option<String>,
 }
+static LOCAL_MARKDOWN_IMAGES_CACHED: AtomicBool = AtomicBool::new(false);
+
+struct SupportRoute {
+    label: &'static str,
+    extensions: String,
+    availability: Result<(), String>,
+}
+
+fn support_routes() -> &'static [SupportRoute] {
+    static ROUTES: OnceLock<Vec<SupportRoute>> = OnceLock::new();
+    ROUTES.get_or_init(|| {
+        native_preview::ROUTES
+            .iter()
+            .map(|route| SupportRoute {
+                label: route.label,
+                extensions: route.extensions.join(", "),
+                availability: route.availability(),
+            })
+            .collect()
+    })
+}
+
 enum Body {
     Image(egui::ColorImage, String),
+    UploadedImage(String),
     Animation(sequence::Sequence),
     Text(String, bool),
     Html(super::html_view::Document),
@@ -233,7 +259,7 @@ impl Viewer {
             texture: None,
             animation: Default::default(),
             show_stitch_travel: false,
-            image_zoom: 1.0,
+            image_zoom: 1.0_f32,
             image_pan: egui::Vec2::ZERO,
             white_paper: true,
             source_text: false,
@@ -348,7 +374,7 @@ impl Viewer {
         self.error = None;
         self.animation = Default::default();
         self.show_stitch_travel = false;
-        self.image_zoom = 1.0;
+        self.image_zoom = 1.0_f32;
         self.image_pan = egui::Vec2::ZERO;
         self.source_text = false;
         self.text_page = 0;
@@ -394,7 +420,7 @@ impl Viewer {
         self.error = None;
         self.texture = None;
         self.native_info.clear();
-        self.image_zoom = 1.0;
+        self.image_zoom = 1.0_f32;
         self.image_pan = egui::Vec2::ZERO;
         if self.tx.send(Request::NativePage(self.serial, document, page, self.cancel.clone())).is_err() {
             self.loading = false;
@@ -461,19 +487,31 @@ impl Viewer {
                 Response::Preview(id, result) if id == self.serial => {
                     self.loading = false;
                     match result {
-                        Ok(decoded) => {
-                            if let Body::Parameters(_, _, datasets) = &decoded.body {
+                        Ok(Decoded { body, note }) => {
+                            if let Body::Parameters(_, _, datasets) = &body {
                                 self.table = data_view::TableView::with_header(datasets.first().and_then(|d| d.header));
                             }
-                            if let Body::Bytes(page) = &decoded.body { self.source_text = page.prefer_text; }
-                            if matches!(&decoded.body, Body::Database(_)) {
+                            if let Body::Bytes(page) = &body { self.source_text = page.prefer_text; }
+                            if matches!(&body, Body::Database(_)) {
                                 self.table = data_view::TableView::with_header(Some(true));
                             }
-                            if let Body::Image(image, _) = &decoded.body {
-                                self.texture = Some(ctx.load_texture("artifact-preview", image.clone(), egui::TextureOptions::LINEAR));
+                            // Only workspace Markdown renders local `file://` images via egui's
+                            // global image cache; drop stale cached bytes before re-rendering it.
+                            if matches!(&body, Body::Text(_, true))
+                                && matches!(&self.source, Some(Source::File(_)))
+                                && LOCAL_MARKDOWN_IMAGES_CACHED.swap(false, Ordering::AcqRel)
+                            {
+                                ctx.forget_all_images();
                             }
-                            self.native_document = match &decoded.body { Body::Native(document) => Some(document.clone()), _ => None };
-                            self.decoded = Some(decoded);
+                            let body = match body {
+                                Body::Image(image, info) => {
+                                    self.texture = Some(ctx.load_texture("artifact-preview", image, egui::TextureOptions::LINEAR));
+                                    Body::UploadedImage(info)
+                                }
+                                other => other,
+                            };
+                            self.native_document = match &body { Body::Native(document) => Some(document.clone()), _ => None };
+                            self.decoded = Some(Decoded { body, note });
                             if let Some(document) = self.native_document() {
                                 self.white_paper = document.white_background;
                                 self.load_native_page(document, 0);
@@ -493,21 +531,26 @@ impl Viewer {
                 Response::NativePage(id, result) if id == self.serial => {
                     self.loading = false;
                     match result {
-                        Ok(page) => {
-                            if let Body::Image(image, info) = &page.body {
-                                let sampling = if self.native_document.as_ref().is_some_and(|doc| doc.pdf_count().is_some()) {
-                                    page_view::SAMPLING
-                                } else { egui::TextureOptions::LINEAR };
-                                self.texture = Some(ctx.load_texture("native-page", image.clone(), sampling));
-                                self.native_info = info.clone();
-                            } else {
-                                self.texture = None;
-                                self.model.reset();
-                                if let Body::Parameters(_, _, datasets) = &page.body {
-                                    self.table = data_view::TableView::with_header(datasets.first().and_then(|d| d.header));
+                        Ok(Decoded { body, note }) => {
+                            let body = match body {
+                                Body::Image(image, info) => {
+                                    let sampling = if self.native_document.as_ref().is_some_and(|doc| doc.pdf_count().is_some()) {
+                                        page_view::SAMPLING
+                                    } else { egui::TextureOptions::LINEAR };
+                                    self.texture = Some(ctx.load_texture("native-page", image, sampling));
+                                    self.native_info = info.clone();
+                                    Body::UploadedImage(info)
                                 }
-                            }
-                            self.decoded = Some(page);
+                                other => {
+                                    self.texture = None;
+                                    self.model.reset();
+                                    if let Body::Parameters(_, _, datasets) = &other {
+                                        self.table = data_view::TableView::with_header(datasets.first().and_then(|d| d.header));
+                                    }
+                                    other
+                                }
+                            };
+                            self.decoded = Some(Decoded { body, note });
                         }
                         Err(error) => self.error = Some(error),
                     }
@@ -544,12 +587,12 @@ impl Viewer {
                 ui.label("Any readable file can be inspected in pages of hexadecimal bytes or text.");
                 ui.label("TAR packages use Python 3. Additional archive formats use the system libarchive library.");
                 ui.separator();
-                for route in native_preview::ROUTES {
+                for route in support_routes() {
                     ui.strong(route.label);
-                    ui.weak(route.extensions.join(", "));
-                    match route.availability() {
+                    ui.weak(route.extensions.as_str());
+                    match &route.availability {
                         Ok(()) => { ui.label("Executable found; rendering is checked when the file opens."); }
-                        Err(reason) => { ui.label(reason); }
+                        Err(reason) => { ui.label(reason.as_str()); }
                     }
                 }
                 ui.weak("Every regular file can be inspected as paged bytes. Use Actions to open the original in another application.");
@@ -572,7 +615,8 @@ impl Viewer {
             if self.loading && self.source.is_none() {
                 ui.weak("Preparing file list…");
             } else if self.error.is_none() && !self.cancelled {
-                ui.weak(format!("{} files", self.catalog.files.len()));
+                let n = self.catalog.files.len();
+                ui.weak(format!("{n} {}", if n == 1 { "file" } else { "files" }));
             }
             if !self.recorded
                 && ui
@@ -591,7 +635,9 @@ impl Viewer {
             });
         }
         if !self.initialized {
-            ui.ctx().forget_all_images();
+            if LOCAL_MARKDOWN_IMAGES_CACHED.swap(false, Ordering::AcqRel) {
+                ui.ctx().forget_all_images();
+            }
             self.scan(root, recorded);
         }
         ui.add(egui::Label::new(egui::RichText::new(&self.catalog.note).small().weak()).truncate())
@@ -602,7 +648,7 @@ impl Viewer {
             });
         ui.separator();
         let mut open = None;
-        egui::SidePanel::left("produced-file-browser").default_width(205.0).width_range(155.0..=350.0).frame(egui::Frame::new().inner_margin(6).fill(theme::palette(ui).panel)).show_inside(ui,|ui|{
+        egui::SidePanel::left("produced-file-browser").default_width(205.0_f32).width_range(155.0_f32..=350.0_f32).frame(egui::Frame::new().inner_margin(6).fill(theme::palette(ui).panel)).show_inside(ui,|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Find files…").desired_width(f32::INFINITY));
             let kinds=["All formats","Images & drawings","3D geometry","Documents & code","Data & parameters","Packages","Other formats","Electronics","Audio & video"];
             egui::ComboBox::from_id_salt("artifact-kind").selected_text(kinds[self.kind]).width(ui.available_width()).show_ui(ui,|ui|{for (i,name) in kinds.iter().enumerate(){ui.selectable_value(&mut self.kind,i,*name);}});
@@ -632,21 +678,20 @@ impl Viewer {
                     ui.horizontal(|ui|{
                         theme::glyph(ui,theme::Icon::Folder,theme::ACCENT);
                         let name=folder.file_name().unwrap_or_default().to_string_lossy();
-                        if ui.add_sized([ui.available_width(),22.0],egui::Button::new(name).right_text("").frame(false).truncate()).clicked(){self.folder=folder;}
+                        if ui.add_sized([ui.available_width(), 22.0_f32], egui::Button::new(name).right_text("").frame(false).truncate()).clicked(){self.folder=folder;}
                     });
                 }
                 for index in entries {
                     let e=&self.catalog.files[index];
                     let label=e.path.file_name().unwrap_or_default().to_string_lossy();
                     let selected=self.selected.as_ref()==Some(&e.path);
-                    let response=ui.add_sized([ui.available_width(),23.0],egui::Button::new(label).right_text(egui::RichText::new(size_label(e.size)).small().weak()).selected(selected).frame(selected).truncate());
+                    let response=ui.add_sized([ui.available_width(), 23.0_f32], egui::Button::new(label).right_text(egui::RichText::new(size_label(e.size)).small().weak()).selected(selected).frame(selected).truncate());
                     if response.on_hover_text(format!("{}\n{}",e.path.display(),size_label(e.size))).clicked(){open=Some(index);}
                 }
                 if self.catalog.files.is_empty() && !self.loading && self.error.is_none() && !self.cancelled {ui.weak(if self.recorded{"No delivered or cited files yet. Check Workspace files for other produced work."}else{"No visible files in the working folder."});}
             });
         });
         if let Some(index) = open {
-            ui.ctx().forget_all_images();
             let entry = &self.catalog.files[index];
             self.selected = Some(entry.path.clone());
             self.details = entry.details.clone();
@@ -668,7 +713,7 @@ impl Viewer {
         }
         match self.decoded.as_ref().map(|d| &d.body) {
             Some(Body::Animation(_)) => "Animated image",
-            Some(Body::Image(..)) => "Image",
+            Some(Body::Image(..) | Body::UploadedImage(_)) => "Image",
             Some(Body::Text(_, true)) => "Markdown document",
             Some(Body::Html(_)) => "HTML document",
             Some(Body::Text(..)) => "Source text",
@@ -700,21 +745,21 @@ impl Viewer {
                 }
             }
             back = ui.button("←  Back to archive").clicked();
-            ui.add_space(4.);
+            ui.add_space(4.0_f32);
         }
         if show_header {
             ui.horizontal(|ui| {
                 if let Some(source) = &self.source {
                     let p = theme::palette(ui);
                     let name = source.name();
-                    let (stamp, _) = ui.allocate_exact_size(egui::vec2(39., 43.), egui::Sense::hover());
+                    let (stamp, _) = ui.allocate_exact_size(egui::vec2(39.0_f32, 43.0_f32), egui::Sense::hover());
                     design::file_stamp(ui, stamp, &extension(Path::new(&name)));
-                    let available = (ui.available_width()-82.).max(18.);
-                    ui.allocate_ui_with_layout(egui::vec2(available, 43.), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let available = (ui.available_width() - 82.0_f32).max(18.0_f32);
+                    ui.allocate_ui_with_layout(egui::vec2(available, 43.0_f32), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_min_width(available);
-                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
                         ui.label(design::caption(self.preview_kind(), p.muted));
-                        ui.add(egui::Label::new(design::display(&name, 27.)).truncate()).on_hover_text(source.label());
+                        ui.add(egui::Label::new(design::display(&name, 27.0_f32)).truncate()).on_hover_text(source.label());
                     });
                     ui.menu_button("Actions", |ui| {
                         if ui.button("Reload preview").clicked() {
@@ -748,7 +793,7 @@ impl Viewer {
                     });
                 }
             });
-            if self.source.is_some() { ui.add_space(6.); }
+            if self.source.is_some() { ui.add_space(6.0_f32); }
         }
         if self.source.as_ref().is_some_and(|s| category(Path::new(&s.name())) == 8)
             || self.native_document.as_ref().is_some_and(|d| d.media) || matches!(self.decoded.as_ref().map(|d|&d.body), Some(Body::Wave(_))) {
@@ -792,7 +837,7 @@ impl Viewer {
         if let Some(details) = &self.details {
             ui.collapsing("Source & qualifications", |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(170.0)
+                    .max_height(170.0_f32)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(egui::RichText::new(details).monospace())
@@ -830,11 +875,11 @@ impl Viewer {
                     ui.weak(&document.labels[0]);
                 }
                 ui.menu_button("Rendering details", |ui| {
-                    ui.set_max_width(440.);
+                    ui.set_max_width(440.0_f32);
                     ui.add(egui::Label::new(&document.summary).wrap());
                     if !document.diagnostics.trim().is_empty() {
                         ui.separator();
-                        egui::ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(150.0_f32).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(&document.diagnostics).monospace()).wrap().selectable(true));
                         });
                     }
@@ -895,7 +940,7 @@ impl Viewer {
             return;
         }
         let Some(decoded) = &self.decoded else {
-            ui.add_space(35.0);
+            ui.add_space(35.0_f32);
             ui.heading("Preview produced files");
             ui.label("Select an image, drawing, document, model, or package.");
             ui.weak("Images · documents · data · 3D · electronics · media · packages. Viewer support lists optional renderers.");
@@ -915,18 +960,21 @@ impl Viewer {
         let mut archive_entry = None;
         match &decoded.body {
             Body::Animation(sequence) => sequence.ui(ui, &mut self.animation, &mut self.texture, &mut self.image_zoom, &mut self.image_pan, &mut self.white_paper),
-            Body::Image(_, info) => image_preview(ui, self.texture.as_ref(), &mut self.image_zoom, &mut self.image_pan, &mut self.white_paper, info, self.orientation),
+            Body::Image(_, info) | Body::UploadedImage(info) => image_preview(ui, self.texture.as_ref(), &mut self.image_zoom, &mut self.image_pan, &mut self.white_paper, info, self.orientation),
             Body::Native(_) => image_preview(ui, self.texture.as_ref(), &mut self.image_zoom, &mut self.image_pan, &mut self.white_paper, &self.native_info, self.orientation),
             Body::Mesh(mesh) => self.model.ui(ui, mesh),
             Body::Wasm(module, size) => {
                 ui.heading("WebAssembly module");
-                ui.small(format!("{} bytes · Static interface",size));
+                ui.small(format!(
+                    "{size} {} · Static interface",
+                    if *size == 1 { "byte" } else { "bytes" }
+                ));
                 if module.compute_exports && module.imports.is_empty() {
                     ui.label("Declares the compute.wasm.v1 interface");
                 }
                 egui::ScrollArea::vertical().id_salt("module-interface").show(ui, |ui| {
                     for (heading, entries) in [("Exports", &module.exports),("Imports", &module.imports)] {
-                        ui.add_space(8.);
+                        ui.add_space(8.0_f32);
                         ui.strong(format!("{heading} · {}",entries.len()));
                         ui.separator();
                         for (name, kind) in entries {
@@ -963,6 +1011,9 @@ impl Viewer {
                                 Some(Source::File(path)) => path.parent(),
                                 _ => None,
                             };
+                            if base.is_some() && shown.contains("![") {
+                                LOCAL_MARKDOWN_IMAGES_CACHED.store(true, Ordering::Relaxed);
+                            }
                             document::markdown_at(ui, shown, base);
                         } else {
                             let language = self
@@ -1033,7 +1084,11 @@ impl Viewer {
                 }
             }
             Body::Archive(format, entries) => {
-                ui.label(format!("{} entries in this package", entries.len()));
+                let n = entries.len();
+                ui.label(format!(
+                    "{n} {} in this package",
+                    if n == 1 { "entry" } else { "entries" }
+                ));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.archive_filter)
                         .hint_text("Find a file inside the package…")
@@ -1192,29 +1247,29 @@ impl Viewer {
 }
 fn image_preview(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>, zoom: &mut f32, pan: &mut egui::Vec2, white: &mut bool, info: &str, orientation: Orientation) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Fit").clicked() { *zoom = 1.0; *pan = egui::Vec2::ZERO; }
-        ui.add(egui::Slider::new(&mut *zoom, 0.2..=8.0).logarithmic(true).show_value(false).text("Zoom"));
+        if ui.button("Fit").clicked() { *zoom = 1.0_f32; *pan = egui::Vec2::ZERO; }
+        ui.add(egui::Slider::new(&mut *zoom, 0.2_f32..=8.0_f32).logarithmic(true).show_value(false).text("Zoom"));
         ui.checkbox(&mut *white, "White background");
         ui.weak(info);
     });
-    let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(40.0, 40.0)), egui::Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(ui.available_size().max(egui::vec2(40.0_f32, 40.0_f32)), egui::Sense::click_and_drag());
     let painter = ui.painter().with_clip_rect(rect);
     let p = theme::palette(ui);
     let surface = if *white { egui::Color32::from_rgb(229, 228, 220) } else { egui::Color32::from_rgb(46, 48, 46) };
     painter.rect_filled(rect, 8, surface);
     if response.dragged() { *pan += ui.input(|i| i.pointer.delta()); }
-    if response.hovered() { *zoom = (*zoom * (ui.input(|i| i.smooth_scroll_delta.y) * 0.003).exp()).clamp(0.2, 8.0); }
-    if response.double_clicked() { *zoom = 1.0; *pan = egui::Vec2::ZERO; }
+    if response.hovered() { *zoom = (*zoom * (ui.input(|i| i.smooth_scroll_delta.y) * 0.003_f32).exp()).clamp(0.2_f32, 8.0_f32); }
+    if response.double_clicked() { *zoom = 1.0_f32; *pan = egui::Vec2::ZERO; }
     if let Some(texture) = texture {
         let size = orientation.size(texture.size_vec2());
-        let pad = (rect.width().min(rect.height()) * 0.035).min(18.);
+        let pad = (rect.width().min(rect.height()) * 0.035_f32).min(18.0_f32);
         let stage = rect.shrink(pad);
         let factor = (stage.width() / size.x).min(stage.height() / size.y) * *zoom;
         let target = egui::Rect::from_center_size(rect.center() + *pan, size * factor);
         if *white { painter.rect_filled(target, 0, egui::Color32::WHITE); }
         orientation.paint(&painter, texture.id(), target);
     }
-    painter.rect_stroke(rect, 8, egui::Stroke::new(1.,p.border),egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, 8, egui::Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
 }
 impl Drop for Viewer {
     fn drop(&mut self) { self.cancel.cancel(); }
@@ -1231,7 +1286,8 @@ fn category(path: &Path) -> usize {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "ico" | "dxf" | "qoi" | "tga" | "hdr" | "dds" | "avif" | "heic" | "exr" | "jxl" | "psd" | "jp2" | "pcx" | "ppm" | "pgm" => 1,
         "stl" | "obj" | "glb" | "gltf" | "step" | "stp" | "iges" | "igs" | "blend" | "fcstd" => 2,
         "csv" | "tsv" | "json" | "h5" | "hdf5" | "hdf" | "sqlite" | "sqlite3" | "db" | "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" => 4,
-        "vcd" | "kicad_pcb" | "kicad_sch" | "brd" | "sch" | "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gko" | "gml" | "gm1" | "drl" | "xln" => 7,
+        "vcd" | "kicad_pcb" | "kicad_sch" | "brd" | "sch" | "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" | "exc" => 7,
+        ext if ext.strip_prefix('g').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) => 7,
         "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "mp4" | "mov" | "webm" | "avi" | "mkv" | "m4v" | "mid" | "midi" | "opus" | "aif" | "aiff" | "mpg" | "mpeg" | "ogv" | "wmv" | "flv" => 8,
         "bin" | "dwg" | "wasm" => 6,
         _ => 3,
@@ -1266,9 +1322,9 @@ pub(super) fn source_page<'a>(ui: &mut egui::Ui, text: &'a str, page: &mut usize
 
 fn size_label(size: u64) -> String {
     if size >= 1024 * 1024 {
-        format!("{:.1} MiB", size as f64 / 1048576.0)
+        format!("{:.1} MiB", size as f64 / 1_048_576.0_f64)
     } else if size >= 1024 {
-        format!("{:.1} KiB", size as f64 / 1024.0)
+        format!("{:.1} KiB", size as f64 / 1024.0_f64)
     } else {
         format!("{size} B")
     }

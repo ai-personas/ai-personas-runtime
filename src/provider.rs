@@ -633,6 +633,7 @@ pub struct Usage {
     pub cache_write_30m_input_tokens: Option<u64>,
     pub cache_write_12h_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub actual_cost_microusd: Option<u64>,
 }

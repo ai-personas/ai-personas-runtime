@@ -81,7 +81,7 @@ impl Stream {
     pub fn error_event(&self) -> Option<&[u8]> {
         match self {
             Self::Responses { collector, .. } => collector.error_event(),
-            Self::Messages(_) => None,
+            Self::Messages(c) => c.remote_error_event.as_deref(),
         }
     }
     pub fn receipt(&self, r: &mut AttemptReceipt, failed: bool) {
@@ -109,6 +109,7 @@ impl Stream {
                 r.reported_terminal_status = c.stop_reason.as_ref().map(|reason| if reason == "tool_use" {
                     ReportedTerminalStatus::Completed
                 } else { ReportedTerminalStatus::Incomplete });
+                r.stream_diagnostic = c.diagnostic.clone();
                 r.response_id = c.id.as_deref().and_then(RetainedResponseId::from_wire);
                 r.response_id_sha256 = c.id.as_ref().map(|id| digest(id.as_bytes()));
                 r.reported_model = c.reported_model.clone();
@@ -122,6 +123,32 @@ impl Stream {
                 }
             }
         }
+    }
+}
+
+const ERROR_TYPES: &[&str] = &[
+    "overloaded_error",
+    "api_error",
+    "rate_limit_error",
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "request_too_large",
+    "billing_error",
+    "server_error",
+    "service_unavailable_error",
+    "insufficient_quota",
+];
+
+fn sanitize_error_type(value: Option<&Value>) -> (Option<&'static str>, Option<String>) {
+    match value {
+        None | Some(Value::Null) => (None, None),
+        Some(Value::String(s)) => match ERROR_TYPES.iter().copied().find(|label| *label == s.as_str()) {
+            Some(label) => (Some(label), None),
+            None => (Some("unrecognized"), Some(digest(s.as_bytes()))),
+        },
+        Some(_) => (Some("non_string"), None),
     }
 }
 
@@ -141,6 +168,8 @@ pub(super) struct Messages {
     stop_reason: Option<String>,
     stopped: bool,
     usage: Usage,
+    diagnostic: Option<StreamDiagnostic>,
+    remote_error_event: Option<Vec<u8>>,
 }
 impl Messages {
     fn progress_receipt(&self) -> Value {
@@ -167,7 +196,8 @@ impl Messages {
     fn new(model: &str) -> Self {
         Self { model:model.into(), reported_model:None, id:None, line:vec![], data:vec![], event:None,
             observed:0, events:0, blocks:BTreeMap::new(), partial:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
-            stop_reason:None, stopped:false, usage:Usage::default() }
+            stop_reason:None, stopped:false, usage:Usage::default(),
+            diagnostic:None, remote_error_event:None }
     }
     fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         self.observed = self.observed.checked_add(bytes.len() as u64).ok_or(Failure::Unrepresentable)?;
@@ -180,7 +210,7 @@ impl Messages {
                     let data = std::mem::take(&mut self.data);
                     let value = crate::files::parse_json_unique(&data).map_err(|_| Failure::Protocol)?;
                     if self.event.as_deref().is_some_and(|event| value["type"].as_str() != Some(event)) { return Err(Failure::Protocol); }
-                    self.consume(value)?;
+                    self.consume(value, data)?;
                 }
                 self.event = None;
             } else if let Some(data) = line.strip_prefix(b"data:") {
@@ -194,13 +224,39 @@ impl Messages {
         }
         Ok(())
     }
-    fn consume(&mut self, v: Value) -> Result<(), Failure> {
+    fn observe_error(&mut self, v: &Value, raw: Vec<u8>) {
+        self.remote_error_event = Some(raw);
+        let error_type = v
+            .get("error")
+            .filter(|error| error.is_object())
+            .and_then(|error| error.get("type"));
+        let (remote_error_type, remote_error_type_sha256) = sanitize_error_type(error_type);
+        self.diagnostic = Some(StreamDiagnostic {
+            stage: "event",
+            event_index: Some(self.events),
+            event_type: Some("error"),
+            event_type_sha256: None,
+            remote_error_type,
+            remote_error_code: None,
+            remote_error_type_sha256,
+            remote_error_code_sha256: None,
+            incomplete_reason: None,
+            incomplete_reason_sha256: None,
+            item_status: None,
+            rule: "provider_error",
+            field: None,
+        });
+    }
+    fn consume(&mut self, v: Value, raw: Vec<u8>) -> Result<(), Failure> {
         self.events = self.events.checked_add(1).ok_or(Failure::Unrepresentable)?;
         let kind = v["type"].as_str().ok_or(Failure::Protocol)?;
         if kind == "ping" { return Ok(()); }
         if self.stopped { return Err(Failure::Protocol); }
         match kind {
-            "error" => return Err(Failure::RemoteFailure),
+            "error" => {
+                self.observe_error(&v, raw);
+                return Err(Failure::RemoteFailure);
+            }
             "message_start" => {
                 if self.id.is_some() || v["message"]["role"] != "assistant" || v["message"]["type"] != "message"
                     || !v["message"]["content"].as_array().is_some_and(Vec::is_empty) { return Err(Failure::Protocol); }

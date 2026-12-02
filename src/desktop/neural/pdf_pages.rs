@@ -134,8 +134,8 @@ impl Pages {
                 self.orientation.paint(ui.painter(), texture.id(), bounds);
                 ui.painter().rect_stroke(
                     bounds,
-                    0.,
-                    Stroke::new(1., theme::palette(ui).border),
+                    0.0_f32,
+                    Stroke::new(1.0_f32, theme::palette(ui).border),
                     egui::StrokeKind::Outside,
                 );
             };
@@ -179,7 +179,7 @@ fn page_frame(ui: &Ui) -> egui::Frame {
     let p = theme::palette(ui);
     egui::Frame::new()
         .fill(p.header)
-        .stroke(Stroke::new(1., p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(5)
         .inner_margin(2)
 }

@@ -83,8 +83,8 @@ impl Reader {
             if report.observations().chars().nth(480).is_some() {
                 ui.collapsing("Read full field report", |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("field-observations")
-                        .max_height(180.)
+                        .id_salt(("field-observations", reference))
+                        .max_height(180.0_f32)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(report.observations())
@@ -97,10 +97,11 @@ impl Reader {
             let missing = report.missing_evidence(files);
             if !missing.is_empty() {
                 ui.label("Attach these original evidence files before sending");
+                let row_height = ui.text_style_height(&egui::TextStyle::Small).max(16.0_f32);
                 egui::ScrollArea::vertical()
-                    .id_salt("field-evidence")
-                    .max_height(75.)
-                    .show_rows(ui, 16., missing.len(), |ui, rows| {
+                    .id_salt(("field-evidence", reference))
+                    .max_height(75.0_f32)
+                    .show_rows(ui, row_height, missing.len(), |ui, rows| {
                         for index in rows {
                             let file = missing[index];
                             ui.add(
@@ -130,7 +131,7 @@ impl Reader {
             ui.horizontal_wrapped(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.path)
-                        .desired_width((ui.available_width() - 115.).clamp(74., 340.))
+                        .desired_width((ui.available_width() - 115.0_f32).clamp(74.0_f32, 340.0_f32))
                         .hint_text("Local field report path"),
                 );
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

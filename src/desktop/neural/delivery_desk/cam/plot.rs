@@ -41,7 +41,7 @@ pub struct Plot {
 pub fn format(path: &str) -> Option<&'static str> {
     let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "drl" | "xln" => Some("Excellon"),
+        "drl" | "xln" | "exc" => Some("Excellon"),
         "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
         | "gbp" | "gko" | "gml" | "gm1" => Some("Gerber"),
         _ if ext

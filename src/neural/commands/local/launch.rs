@@ -8,16 +8,45 @@ pub(in crate::neural) fn receiving_launcher() -> Option<PathBuf> {
     std::env::var_os(RECEIVER).map(PathBuf::from)
 }
 
-fn executable(program: &str, cwd: &Path) -> Result<PathBuf> {
-    let accessible = |path: &Path| {
-        path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
     };
-    let path = if program.contains('/') {
-        Some(cwd.join(program)).filter(|p| accessible(p))
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -> Result<PathBuf> {
+    let path = if program.is_empty() || matches!(program, "." | "..") {
+        None
+    } else if program.contains('/') {
+        Some(cwd.join(program)).filter(|p| is_executable_file(p))
     } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| cwd.join(dir).join(program))
-            .find(|p| accessible(p))
+        environment
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_os_str())
+            .filter(|v| !v.is_empty())
+            .and_then(|search_path| {
+                std::env::split_paths(search_path)
+                    .map(|dir| cwd.join(dir).join(program))
+                    .find(|p| is_executable_file(p))
+            })
     };
     path.ok_or_else(|| failure(format!("Local executable {program:?} was not found or is not executable")))
 }
@@ -42,7 +71,12 @@ fn observe_launcher(path: &Path, setting: &str) -> Result<Value> {
 }
 
 pub(super) fn prepare(
-    program: &str, cwd: &Path, outer: Option<&Path>, receiver: Option<&Path>, host: &mut Value,
+    program: &str,
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    outer: Option<&Path>,
+    receiver: Option<&Path>,
+    host: &mut Value,
 ) -> Result<Command> {
     let target = if let Some(receiver) = receiver {
         let record = observe_launcher(receiver, RECEIVER)?;
@@ -51,7 +85,7 @@ pub(super) fn prepare(
         host["receiving_launcher"] = record;
         receiver.to_owned()
     } else {
-        let target = executable(program, cwd)?;
+        let target = executable(program, cwd, environment)?;
         host["resolved_executable"] = json!(target.canonicalize()?);
         if let Ok(mut file) = File::open(&target) {
             host["executable_sha256_before_launch"] = json!(digest(&mut file)?);

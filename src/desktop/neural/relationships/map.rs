@@ -207,7 +207,7 @@ impl MapContact {
         );
         egui::Button::new(job)
             .fill(palette.panel)
-            .stroke(Stroke::new(1., palette.border))
+            .stroke(Stroke::new(1.0_f32, palette.border))
             .corner_radius(7)
             .wrap()
     }
@@ -218,7 +218,7 @@ fn graph(ui: &mut Ui, contacts: &[MapContact], owner: &str, owner_name: &str) ->
     let height = if contacts.len() > 2 { 228. } else { 149. };
     let (bounds, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let palette = theme::palette(ui);
-    ui.painter().rect_filled(bounds, 9., palette.field);
+    ui.painter().rect_filled(bounds, 9.0_f32, palette.field);
     let center = bounds.center();
     let node_width = (width * 0.30).min(275.);
     let mut selected = None;
@@ -249,7 +249,7 @@ fn graph(ui: &mut Ui, contacts: &[MapContact], owner: &str, owner_name: &str) ->
     let ink = palette.ink(persona_color(owner));
     ui.painter().circle_filled(center, 28., palette.header);
     ui.painter()
-        .circle_stroke(center, 28., Stroke::new(2., ink));
+        .circle_stroke(center, 28.0_f32, Stroke::new(2.0_f32, ink));
     let initial = owner_name.chars().next().unwrap_or('?').to_uppercase();
     ui.painter().text(
         center,
@@ -278,7 +278,7 @@ fn connection(ui: &Ui, from: egui::Pos2, to: egui::Pos2, contact: &MapContact) {
         if contact.shared > 0 {
             ui.painter().extend(egui::Shape::dashed_line(
                 &[start, to],
-                Stroke::new(1., palette.muted),
+                Stroke::new(1.0_f32, palette.muted),
                 4.,
                 4.,
             ));
@@ -286,7 +286,7 @@ fn connection(ui: &Ui, from: egui::Pos2, to: egui::Pos2, contact: &MapContact) {
         return;
     }
     ui.painter()
-        .line_segment([start, to], Stroke::new(1.25, palette.muted));
+        .line_segment([start, to], Stroke::new(1.25_f32, palette.muted));
     let middle = start + (to - start) * 0.5;
     for (count, direction, color) in [(contact.sent, dir, TEAL), (contact.received, -dir, PURPLE)] {
         if count == 0 {

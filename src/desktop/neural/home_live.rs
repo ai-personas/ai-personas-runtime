@@ -189,7 +189,7 @@ impl App {
         let p = theme::palette(ui);
         let mut all = all_choice.unwrap_or(prioritize_work);
         ui.horizontal_wrapped(|ui| {
-            ui.label(design::display("Persona ensemble", 29.));
+            ui.label(design::display("Persona ensemble", 29.0_f32));
             if !people.is_empty() {
                 ui.label(
                     RichText::new(counted(people.len() as u64, "person", "people"))
@@ -267,13 +267,13 @@ impl App {
             summary.push("No live calls or tools".into());
         }
         ui.label(RichText::new(summary.join("  ·  ")).small().color(p.muted));
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         let now = ai_personas::neural::now();
         let mut action = None;
         if all {
-            let columns = if ui.available_width() >= 970. {
+            let columns = if ui.available_width() >= 970.0_f32 {
                 3
-            } else if ui.available_width() >= 600. {
+            } else if ui.available_width() >= 600.0_f32 {
                 2
             } else {
                 1
@@ -305,15 +305,10 @@ impl App {
                         } else {
                             counted(count as u64, "activity", "activities")
                         };
-                        if design::persona_tab(
-                            ui,
-                            person.name,
-                            &detail,
-                            self.color(id),
-                            *id == focus,
-                        )
-                        .on_hover_text(format!("Focus on {}", person.name))
-                        .clicked()
+                        if self
+                            .home_persona_tab(ui, id, person.name, &detail, *id == focus)
+                            .on_hover_text(format!("Focus on {}", person.name))
+                            .clicked()
                         {
                             focus = (*id).to_owned();
                         }
@@ -323,12 +318,12 @@ impl App {
             if people.len() > 8 {
                 egui::ScrollArea::vertical()
                     .id_salt("ensemble-tabs")
-                    .max_height(120.)
+                    .max_height(120.0_f32)
                     .show(ui, &mut tabs);
             } else {
                 tabs(ui);
             }
-            ui.add_space(5.);
+            ui.add_space(5.0_f32);
             if let Some((id, person)) = people.iter().find(|(id, _)| *id == focus) {
                 ui.push_id(("home-person", id), |ui| {
                     self.home_person(ui, id, person, now, &mut action)
@@ -381,13 +376,13 @@ impl App {
         };
         let frame = egui::Frame::new()
             .fill(p.panel)
-            .stroke(Stroke::new(if admitted { 1.6 } else { 1. }, outline))
+            .stroke(Stroke::new(if admitted { 1.6_f32 } else { 1.0_f32 }, outline))
             .corner_radius(9)
             .inner_margin(13);
         frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             self.home_person_identity(ui, id, person, action);
-            ui.add_space(3.);
+            ui.add_space(3.0_f32);
             ui.separator();
             let mut projects: Vec<_> = person.work.iter().collect();
             projects.sort_by_key(|(work, observations)| {
@@ -469,6 +464,70 @@ impl App {
         });
     }
 
+    fn home_persona_tab(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        name: &str,
+        detail: &str,
+        selected: bool,
+    ) -> egui::Response {
+        let p = theme::palette(ui);
+        let color = self.color(id);
+        let name_galley = egui::WidgetText::from(RichText::new(name).strong().size(15.0_f32))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                104.0_f32,
+                egui::TextStyle::Button,
+            );
+        let detail_galley = egui::WidgetText::from(RichText::new(detail).size(12.0_f32))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                104.0_f32,
+                egui::TextStyle::Small,
+            );
+        let width = (name_galley.size().x.max(detail_galley.size().x) + 56.0_f32)
+            .min(ui.clip_rect().width().max(90.0_f32));
+        let (r, response) =
+            ui.allocate_exact_size(egui::vec2(width, 48.0_f32), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                name,
+            )
+        });
+        let active = response.hovered() || response.has_focus() || selected;
+        let fill = if active {
+            p.panel.lerp_to_gamma(color, 0.18_f32)
+        } else {
+            p.panel
+        };
+        let edge = if active { p.ink(color) } else { p.border };
+        ui.painter()
+            .rect(r, 7, fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        let mark = egui::Rect::from_min_size(
+            r.min + egui::vec2(7.0_f32, 8.0_f32),
+            egui::Vec2::splat(32.0_f32),
+        );
+        self.paint_persona_sigil(ui, mark, id, None);
+        let x = r.left() + 45.0_f32;
+        ui.painter().galley(
+            egui::pos2(x, r.center().y - name_galley.size().y + 1.0_f32),
+            name_galley,
+            p.text,
+        );
+        ui.painter().galley(
+            egui::pos2(x, r.center().y + 2.0_f32),
+            detail_galley,
+            p.muted,
+        );
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
     fn home_person_identity(
         &self,
         ui: &mut Ui,
@@ -477,7 +536,7 @@ impl App {
         action: &mut Option<Action>,
     ) {
         let p = theme::palette(ui);
-        let name = design::display(person.name, 30.);
+        let name = design::display(person.name, 30.0_f32);
         let Some(profile) = person.profile else {
             ui.horizontal(|ui| {
                 theme::glyph(ui, Icon::People, p.muted);
@@ -486,21 +545,43 @@ impl App {
             });
             return;
         };
+        let admitted = person
+            .work
+            .keys()
+            .any(|work| self.runner_observation.has_worker(work, id));
         ui.horizontal(|ui| {
             let label = format!("Open {}’s profile", person.name);
-            let mark = avatar(ui, person.name, self.color(id), 58.);
+            let (rect, mark) =
+                ui.allocate_exact_size(egui::vec2(58.0_f32, 58.0_f32), egui::Sense::click());
+            self.paint_persona_sigil(ui, rect, id, None);
             mark.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
             });
-            if mark.has_focus() {
-                ui.painter()
-                    .circle_stroke(mark.rect.center(), 20., Stroke::new(2., p.accent));
+            if mark.has_focus() || mark.hovered() || admitted {
+                let halo_color = if mark.has_focus() {
+                    p.accent
+                } else if mark.hovered() {
+                    p.ink(self.color(id))
+                } else {
+                    p.ink(self.color(id)).gamma_multiply(0.75_f32)
+                };
+                let halo_width = if mark.has_focus() { 2.0_f32 } else { 1.5_f32 };
+                ui.painter().rect_stroke(
+                    rect.expand(2.0_f32),
+                    15,
+                    Stroke::new(halo_width, halo_color),
+                    egui::StrokeKind::Outside,
+                );
             }
-            if mark.on_hover_text(&label).clicked() {
+            if mark
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(&label)
+                .clicked()
+            {
                 *action = Some(Action::Profile(id.into(), ProfileView::Overview));
             }
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
+                ui.spacing_mut().item_spacing.y = 1.0_f32;
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let pointer = egui::Sense::click() - egui::Sense::focusable_noninteractive();
                 if ui
@@ -542,7 +623,7 @@ impl App {
         let mut resource = None;
         for (n, observation) in observations.iter().enumerate() {
             if n > 0 {
-                ui.add_space(4.);
+                ui.add_space(4.0_f32);
             }
             ui.push_id(("observation", s(observation.record(), "id")), |ui| {
                 observation_line(ui, *observation, now, worker, &mut resource);
@@ -592,12 +673,12 @@ impl App {
         let small = egui::TextStyle::Small.resolve(ui.style());
         copy.append(
             &format!("{label}  "),
-            0.,
+            0.0_f32,
             egui::TextFormat::simple(small.clone(), p.accent),
         );
         copy.append(
             &home::short_text(note, 320),
-            0.,
+            0.0_f32,
             egui::TextFormat::simple(small, p.muted),
         );
         copy.wrap.max_rows = 2;
@@ -667,12 +748,12 @@ impl App {
         let p = theme::palette(ui);
         ui.push_id(work, |ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.),
+                egui::vec2(ui.available_width(), 32.0_f32),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     if member {
                         let button =
-                            ui.add(egui::Button::new("Message").min_size(egui::vec2(74., 32.)));
+                            ui.add(egui::Button::new("Message").min_size(egui::vec2(74.0_f32, 32.0_f32)));
                         button.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::Button,
@@ -694,7 +775,7 @@ impl App {
                         }
                     }
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width().max(1.), 32.),
+                        egui::vec2(ui.available_width().max(1.0_f32), 32.0_f32),
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                         |ui| {
                             theme::glyph(ui, icon, p.muted);
@@ -709,7 +790,7 @@ impl App {
                 },
             );
             let copy = RichText::new(home::short_text(title, 480))
-                .size(16.)
+                .size(16.0_f32)
                 .strong()
                 .color(if activity.is_some() {
                     p.accent

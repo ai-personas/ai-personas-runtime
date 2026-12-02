@@ -4,7 +4,7 @@ use ai_personas::neural::{
     cli::Command,
     geometry::profile::{Axis, Profile},
 };
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Ui};
+use eframe::egui::{self, Pos2, Rect, Sense, Stroke, Ui};
 use serde_json::Value;
 use std::{path::Path, sync::mpsc};
 
@@ -93,7 +93,7 @@ impl Window {
                 for i in 0..3 {
                     if let (Some(a), Some(b)) = (g["minimum"][i].as_f64(), g["maximum"][i].as_f64())
                     {
-                        self.coordinates[i] = ((a + b) / 2.).to_string();
+                        self.coordinates[i] = ((a + b) / 2.0_f64).to_string();
                     }
                 }
                 self.bounds = Some(value);
@@ -116,8 +116,8 @@ impl Window {
         egui::Window::new("Mesh line profile")
             .id(egui::Id::new("studio-mesh-line"))
             .open(&mut visible)
-            .default_width(660.)
-            .default_height(520.)
+            .default_width(660.0_f32)
+            .default_height(520.0_f32)
             .show(ctx, |ui| {
                 if let Some(path) = &self.member {
                     ui.strong(path);
@@ -156,7 +156,7 @@ impl Window {
                         for index in [u, v] {
                             ui.label(["X", "Y", "Z"][index]);
                             changed |= ui.add(egui::TextEdit::singleline(&mut self.coordinates[index])
-                                .desired_width(92.)).changed();
+                                .desired_width(92.0_f32)).changed();
                             let lo = geometry["minimum"][index].as_f64().unwrap_or_default();
                             let hi = geometry["maximum"][index].as_f64().unwrap_or_default();
                             ui.small(format!("{} … {}", number(lo), number(hi)));
@@ -196,7 +196,7 @@ impl Window {
                     }
                 });
                 if profile["classified"] != true {
-                    ui.colored_label(theme::ACCENT, "Surface positions only");
+                    ui.colored_label(theme::palette(ui).accent, "Surface positions only");
                     let validation = if profile["mesh_validation"]["passed"] == true { "passed" } else { "failed" };
                     ui.label(format!("Mesh edge validation {validation} · {} coplanar faces · {} mixed-direction contacts",
                         profile["coplanar_faces"], profile["mixed_direction_contacts"]));
@@ -220,7 +220,7 @@ impl Window {
                         }
                         return;
                     }
-                    egui::Grid::new("mesh-profile-table").striped(true).spacing([22.,5.]).show(ui, |ui| {
+                    egui::Grid::new("mesh-profile-table").striped(true).spacing([22.0_f32, 5.0_f32]).show(ui, |ui| {
                         for heading in ["Region", "From", "To", "Span"] {
                             ui.strong(heading);
                         }
@@ -246,7 +246,7 @@ impl Window {
     }
 }
 fn number(v: f64) -> String {
-    if v != 0. && (v.abs() < 0.0001 || v.abs() >= 1e8) {
+    if v != 0.0_f64 && (v.abs() < 0.0001 || v.abs() >= 1e8) {
         format!("{v:.5e}")
     } else {
         format!("{v:.5}")
@@ -260,13 +260,14 @@ fn profile_strip(ui: &mut Ui, lo: f64, hi: f64, spans: &[Value], selected: &mut 
         return;
     }
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 35.0_f32), Sense::click());
     let band = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + 6.),
-        Pos2::new(rect.right(), rect.bottom() - 4.),
+        Pos2::new(rect.left(), rect.top() + 6.0_f32),
+        Pos2::new(rect.right(), rect.bottom() - 4.0_f32),
     );
+    let p = theme::palette(ui);
     let painter = ui.painter();
-    painter.rect_filled(band, 2., theme::palette(ui).field);
+    painter.rect_filled(band, 2.0_f32, p.field);
     let at = |x: f64| rect.left() + (((x - lo) / (hi - lo)) as f32) * rect.width();
     let pointer = response.hover_pos();
     let mut hover = None;
@@ -279,28 +280,28 @@ fn profile_strip(ui: &mut Ui, lo: f64, hi: f64, spans: &[Value], selected: &mut 
             Pos2::new(at(b), band.bottom()),
         );
         let fill = match span["region"].as_str() {
-            Some("inside") => TEAL,
-            Some("outside") => theme::palette(ui).field,
-            _ => theme::ACCENT,
+            Some("inside") => p.ink(TEAL),
+            Some("outside") => p.field,
+            _ => p.accent,
         };
-        painter.rect_filled(r, 0., fill);
+        painter.rect_filled(r, 0.0_f32, fill);
         painter.vline(
             r.left(),
             band.y_range(),
-            Stroke::new(1., theme::palette(ui).muted),
+            Stroke::new(1.0_f32, p.muted),
         );
         if let Some(pos) = pointer.filter(|pos| r.contains(*pos)) {
             hover = Some((i, pos.x));
         }
         if *selected == Some(i) {
-            painter.hline(r.x_range(), band.bottom(), Stroke::new(3., Color32::WHITE));
+            painter.hline(r.x_range(), band.bottom(), Stroke::new(3.0_f32, p.text));
         }
     }
     if let Some((i, x)) = hover {
         painter.vline(
             x,
             band.y_range(),
-            Stroke::new(1.5, ui.visuals().text_color()),
+            Stroke::new(1.5_f32, ui.visuals().text_color()),
         );
         if response.clicked() {
             *selected = Some(i);

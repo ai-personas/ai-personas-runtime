@@ -25,11 +25,11 @@ impl App {
     pub(super) fn my_work(&mut self, ui: &mut Ui) {
         let operator = self.operator.trim();
         eyebrow(ui, "My work  /  Local operator");
-        ui.label(design::display(operator, 26.));
         if operator.is_empty() {
             ui.weak("This window has no operator name.");
             return;
         }
+        ui.label(design::display(operator, 26.0_f32));
         if self.snapshot.status.is_null() {
             ui.weak(if self.error.is_some() {
                 "Workspace data unavailable."
@@ -39,7 +39,7 @@ impl App {
             return;
         }
         ui.label("Your declared roles and the requests you’re following through on. Taking a role does not accept a delivery.");
-        ui.add_space(9.);
+        ui.add_space(10.0_f32);
 
         let tasks = self.home_index.roles_for(operator);
         let steps = self.home_index.steps_for(operator);
@@ -50,16 +50,30 @@ impl App {
                 ui.set_width(ui.available_width());
                 panel_heading(ui, Icon::Task, TEAL, "My task roles", tasks.len());
                 *page = (*page).min(last_page(tasks.len(), PER_PAGE));
-                for (i, &(a, j)) in tasks.iter().skip(*page * PER_PAGE).take(PER_PAGE).enumerate() {
-                    if i > 0 { divider(ui); }
-                    let activity = &self.home_index.activities[a];
-                    let role = &activity.roles[j];
+                for (i, &(a, j)) in tasks
+                    .iter()
+                    .skip(*page * PER_PAGE)
+                    .take(PER_PAGE)
+                    .enumerate()
+                {
+                    let Some(activity) = self.home_index.activities.get(a) else {
+                        continue;
+                    };
+                    let Some(role) = activity.roles.get(j) else {
+                        continue;
+                    };
+                    if i > 0 {
+                        divider(ui);
+                    }
                     ui.push_id(&role.reference, |ui| self.my_task(ui, activity, role, open));
                 }
                 if tasks.is_empty() {
                     ui.label("No current task role under this name.");
                     ui.weak("On a task, open Participate → Responsibility board → Choose my part… to own the follow-through or contribute.");
-                    if ui.small_button("Find an activity…").clicked() { *open = Some(Open::FindActivity); }
+                    ui.add_space(4.0_f32);
+                    if ui.small_button("Find an activity…").clicked() {
+                        *open = Some(Open::FindActivity);
+                    }
                 }
                 pager(ui, page, tasks.len(), PER_PAGE, "task roles");
             });
@@ -69,44 +83,99 @@ impl App {
                 ui.set_width(ui.available_width());
                 panel_heading(ui, Icon::Questions, PURPLE, "Outside steps I hold", steps.len());
                 *page = (*page).min(last_page(steps.len(), PER_PAGE));
-                for (i, &idx) in steps.iter().skip(*page * PER_PAGE).take(PER_PAGE).enumerate() {
-                    if i > 0 { divider(ui); }
-                    let r = &self.records("human_requests")[idx];
+                let requests = self.records("human_requests");
+                for (i, &idx) in steps
+                    .iter()
+                    .skip(*page * PER_PAGE)
+                    .take(PER_PAGE)
+                    .enumerate()
+                {
+                    let Some(r) = requests.get(idx) else {
+                        continue;
+                    };
+                    if i > 0 {
+                        divider(ui);
+                    }
                     let b = &r["body"];
-                    ui.push_id(inbox::handle(r), |ui| {
-                        ui.horizontal(|ui| theme::badge(ui, "In progress", PURPLE));
-                        if title_link(ui, s(b,"title"), &inbox::handle(r)).clicked() {
-                            *open = Some(Open::Request(s(&r["reference"],"id").into()));
+                    let handle = inbox::handle(r);
+                    ui.push_id(&handle, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge(ui, "In progress", PURPLE);
+                        });
+                        let title = s(b, "title");
+                        let display_title = if title.is_empty() {
+                            handle.as_str()
+                        } else {
+                            title
+                        };
+                        if title_link(ui, display_title, &handle).clicked() {
+                            *open = Some(Open::Request(s(&r["reference"], "id").into()));
                         }
-                        provenance(ui, "From", self.label(s(b,"requester")), self.home_activity_title(s(b,"work")));
+                        provenance(
+                            ui,
+                            "From",
+                            self.label(s(b, "requester")),
+                            self.home_activity_title(s(b, "work")),
+                        );
                         let last = &b["last_report"];
-                        if let Some(text) = last["text"].as_str().filter(|t| !t.is_empty()) {
-                            ui.small(format!("Last note from {} · {}", s(last,"human"), short_text(text, 140))).on_hover_text(text);
+                        if let Some(text) = last["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                            let author = s(last, "human");
+                            let limit = row_limit(ui, 1.6_f32);
+                            let note_line = if author.is_empty() {
+                                format!("Last note · {}", short_text(text, limit))
+                            } else {
+                                format!("Last note from {author} · {}", short_text(text, limit))
+                            };
+                            ui.add(egui::Label::new(RichText::new(note_line).small()).wrap())
+                                .on_hover_ui(|ui| {
+                                    ui.set_max_width(360.0_f32);
+                                    ui.add(egui::Label::new(text).wrap());
+                                });
                         }
                     });
                 }
-                if steps.is_empty() { ui.weak("You haven’t taken an active outside step. A task role doesn’t put requests in your name."); }
+                if steps.is_empty() {
+                    ui.weak("You haven’t taken an active outside step. A task role doesn’t put requests in your name.");
+                }
                 pager(ui, page, steps.len(), PER_PAGE, "outside steps");
-                ui.add_space(6.);
-                if ui.link("Browse the field desk →").clicked() { *open = Some(Open::FieldDesk); }
+                ui.add_space(6.0_f32);
+                if ui.link("Browse the field desk →").clicked() {
+                    *open = Some(Open::FieldDesk);
+                }
             });
         };
-        if ui.available_width() >= 810. {
-            ui.columns(2, |cols| {
-                show_tasks(&mut cols[0], &mut pages.tasks, &mut open);
-                show_steps(&mut cols[1], &mut pages.steps, &mut open);
+        let width = ui.available_width();
+        if width >= 810.0_f32 {
+            let gap = 16.0_f32;
+            let left = (width - gap) * 0.5_f32;
+            let spacing = ui.spacing().item_spacing.x;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    ui.set_width(left);
+                    show_tasks(ui, &mut pages.tasks, &mut open);
+                });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    ui.set_width(width - left - gap);
+                    show_steps(ui, &mut pages.steps, &mut open);
+                });
             });
         } else {
             show_tasks(ui, &mut pages.tasks, &mut open);
-            ui.add_space(8.);
+            ui.add_space(10.0_f32);
             show_steps(ui, &mut pages.steps, &mut open);
         }
+        ui.add_space(8.0_f32);
         self.home.my_work = pages;
         match open {
             Some(Open::Board(work)) => self.open_task_board(&work),
             Some(Open::Receipts(r)) => self.open_role_receipts(ui.ctx(), r),
             Some(Open::Edition(r, work)) => self.open_home_delivery(&r, &work),
-            Some(Open::Report(r, work)) => self.package_reviews.write_for(ui.ctx(), &self.root, &work, &r),
+            Some(Open::Report(r, work)) => {
+                self.package_reviews.write_for(ui.ctx(), &self.root, &work, &r)
+            }
             Some(Open::Request(id)) => self.show_human_request(&id),
             Some(Open::FieldDesk) => {
                 self.inbox.active_list();
@@ -118,15 +187,26 @@ impl App {
     }
 
     fn my_task(&self, ui: &mut Ui, activity: &Activity, role: &HumanRole, open: &mut Option<Open>) {
-        ui.horizontal(|ui| theme::badge(ui, role.label, TEAL));
+        ui.horizontal_wrapped(|ui| {
+            theme::badge(ui, role.label, TEAL);
+            if role.brief != activity.brief {
+                theme::badge(ui, "Brief updated", theme::ACCENT);
+            }
+        });
         if title_link(ui, &activity.title, "Open responsibility board").clicked() {
             *open = Some(Open::Board(activity.id.clone()));
         }
-        ui.label(short_text(&role.note, 240))
-            .on_hover_text(&role.note);
-        if role.brief != activity.brief {
-            ui.weak("The brief has changed since this role was recorded.");
+        if !role.note.trim().is_empty() {
+            ui.add(egui::Label::new(short_text(&role.note, 240)).wrap())
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(360.0_f32);
+                    ui.add(egui::Label::new(&role.note).wrap());
+                });
         }
+        if role.brief != activity.brief {
+            ui.small("The brief has changed since this role was recorded.");
+        }
+        ui.add_space(2.0_f32);
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Responsibility board →").clicked() {
                 *open = Some(Open::Board(activity.id.clone()));
@@ -142,7 +222,7 @@ impl App {
         if activity.deliveries.is_empty() {
             return;
         }
-        ui.add_space(3.);
+        ui.add_space(4.0_f32);
         egui::CollapsingHeader::new(format!(
             "Deliveries on this task · {}",
             activity.deliveries.len()
@@ -158,26 +238,53 @@ impl App {
                 .data(|d| d.get_temp::<usize>(key))
                 .unwrap_or(0)
                 .min(last_page(total, PER_PAGE));
-            for &i in activity
+            let deliveries = self.records("deliveries");
+            for (idx, &i) in activity
                 .deliveries
                 .iter()
                 .skip(page * PER_PAGE)
                 .take(PER_PAGE)
+                .enumerate()
             {
-                let r = &self.records("deliveries")[i];
+                let Some(r) = deliveries.get(i) else {
+                    continue;
+                };
+                if idx > 0 {
+                    ui.add_space(4.0_f32);
+                }
                 let reference = inbox::handle(r);
                 ui.push_id(&reference, |ui| {
                     let b = &r["body"];
-                    if ui
-                        .link(short_text(s(b, "title"), row_limit(ui, 1.8)))
-                        .on_hover_text(format!("{}\n{reference}", s(b, "title")))
-                        .clicked()
-                    {
+                    let title = s(b, "title");
+                    let display_title = if title.is_empty() {
+                        reference.as_str()
+                    } else {
+                        title
+                    };
+                    let prev_wrap = ui.style().wrap_mode;
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    let link = ui
+                        .link(short_text(display_title, row_limit(ui, 1.8_f32)))
+                        .on_hover_text(format!("{display_title}\n{reference}"));
+                    ui.style_mut().wrap_mode = prev_wrap;
+                    if link.clicked() {
                         *open = Some(Open::Edition(reference.clone(), activity.id.clone()));
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.small(format!("By {} · {}", self.label(s(b, "owner")), edition_scope(s(b, "scope"))));
-                        if ui.small_button("Record my check…").on_hover_text("Publish a finding and optional evidence files on this edition, without accepting it.").clicked() {
+                        let owner = s(b, "owner");
+                        let by = if owner.is_empty() {
+                            "Unknown"
+                        } else {
+                            self.label(owner)
+                        };
+                        ui.small(format!("By {by} · {}", edition_scope(s(b, "scope"))));
+                        if ui
+                            .small_button("Record my check…")
+                            .on_hover_text(
+                                "Publish a finding and optional evidence files on this edition, without accepting it.",
+                            )
+                            .clicked()
+                        {
                             *open = Some(Open::Report(reference.clone(), activity.id.clone()));
                         }
                     });

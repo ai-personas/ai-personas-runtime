@@ -218,7 +218,7 @@ impl Book {
                     .show(ui, |ui| {
                         egui::Frame::new()
                             .fill(p.panel)
-                            .stroke(egui::Stroke::new(1., p.border))
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
                             .inner_margin(24)
                             .corner_radius(8)
                             .show(ui, |ui| {
@@ -299,7 +299,7 @@ fn formula_view(ui: &mut Ui, sheet: &str, cells: &[formulas::Cell], entry: &mut 
         .show(ui, |ui| {
             egui::Frame::new()
                 .fill(p.panel)
-                .stroke(egui::Stroke::new(1., p.border))
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
                 .inner_margin(10)
                 .corner_radius(6)
                 .show(ui, |ui| {

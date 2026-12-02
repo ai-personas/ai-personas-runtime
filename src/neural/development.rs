@@ -89,6 +89,7 @@ pub struct Revisit {
     /// Optional exact event kind to surface when it next arrives in the named work.
     #[serde(default)]
     pub event_kind: Option<String>,
+    /// Optional bare activity ID you participate in (e.g. work-..., not a work:...@rev handle).
     #[serde(default)]
     pub work: Option<String>,
 }
@@ -96,11 +97,12 @@ pub struct Revisit {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
-    /// Exact current development revision to revise, or null to open a question.
+    /// Exact current development revision to revise, or null/omitted to open a question.
+    #[serde(default)]
     pub base: Option<String>,
     pub question: String,
     pub interpretation: String,
-    /// Exact experience:event-N@1 or experience:call-ID@1 observations. Put a character-use receipt in follow_up.character_use.
+    /// Exact experience:event-N@1 or experience:call-ID@1 observations. Put candidate/assessment handles in candidate_review and character-use receipts in follow_up.character_use.
     pub evidence: Vec<String>,
     #[serde(default)]
     pub contrary_evidence: Vec<String>,
@@ -108,8 +110,9 @@ pub struct Update {
     pub prediction: String,
     /// Alternatives such as new knowledge, a different tool or transient affect.
     pub alternatives: String,
-    /// practice_observed records a question_observation on a named action. With no adoption, supported plus a consistent observation alone supports only that practice. A judgment about an adopted character needs follow_up; a matched no_effect needs candidate_review and its assessment.
+    /// practice_observed records a question_observation on a named action. With no adoption, supported plus a consistent observation alone supports only that practice. For an inactive candidate comparison, use assessed, rejected, or no_effect with candidate_review. A judgment about an adopted character (supported/regressed/no_effect) needs follow_up.
     pub disposition: Disposition,
+    #[serde(default)]
     pub revisit: Option<Revisit>,
     /// A scoped judgment after a real decision using the adopted character.
     #[serde(default)]
@@ -127,6 +130,7 @@ pub struct Update {
 #[serde(deny_unknown_fields)]
 pub struct CandidateReview {
     pub candidate: String,
+    #[serde(default)]
     pub assessment: Option<String>,
     pub reason: String,
     pub scope: String,
@@ -156,6 +160,8 @@ pub(in crate::neural) fn observed_record<'a>(snapshot: &'a Snapshot, reference: 
         } else if e["kind"] == "personal_trial_proposed"
             && e["actor"] == snapshot.actor
             && e["target"] == snapshot.actor
+            && e["body"]["development"] == reference
+            && e["supplied_result"]["development"] == reference
         {
             Some(&e["supplied_result"]["development_record"])
         } else {
@@ -168,8 +174,71 @@ pub(in crate::neural) fn observed_record<'a>(snapshot: &'a Snapshot, reference: 
 }
 
 pub(super) fn observed(snapshot: &Snapshot, reference: &str) -> bool {
-    observed_record(snapshot, reference).is_some() || (snapshot.data["context_recovery"].is_null()
-        && snapshot.data["new_events"].as_array().into_iter().flatten().any(|e| e["experience"] == reference))
+    observed_record(snapshot, reference).is_some()
+        || experience_basis(snapshot, reference).is_some()
+        || (snapshot.data["context_recovery"].is_null()
+            && snapshot.data["new_events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|e| e["experience"] == reference))
+}
+
+/// Verify that an exact immutable development revision reached the owner in this
+/// input or in an earlier accepted decision under the same active model and epoch.
+pub(super) fn observed_development_input(
+    db: &Connection,
+    current: &Snapshot,
+    reference: &str,
+    expected_body: &Value,
+) -> Result<bool> {
+    if observed_record(current, reference) == Some(expected_body) {
+        return Ok(true);
+    }
+    if !current.data["context_recovery"].is_null() {
+        return Ok(false);
+    }
+    let mut statement = db.prepare(
+        "SELECT i.id,i.snapshot,i.receipt FROM invocations i JOIN objects o ON o.digest=i.snapshot
+         WHERE i.actor=?1 AND i.state='accepted' AND i.receipt IS NOT NULL
+           AND i.rowid < (SELECT rowid FROM invocations WHERE id=?2)
+           AND instr(CAST(o.bytes AS TEXT),?3)>0
+         ORDER BY i.rowid DESC",
+    )?;
+    let mut rows = statement.query(params![current.actor, current.invocation, reference])?;
+    while let Some(row) = rows.next()? {
+        let call: String = row.get(0)?;
+        let source: String = row.get(1)?;
+        let stored: Snapshot = store::object(db, &source)?;
+        if stored.actor == current.actor
+            && stored.epoch == current.epoch
+            && stored.model == current.model
+            && super::character::saw_record(&stored, reference, "development")
+            && observed_record(&stored, reference) == Some(expected_body)
+        {
+            let receipt: String = row.get(2)?;
+            let attempt: Value = store::object(db, &receipt)?;
+            if attempt["response_completed"] != true || attempt["audit"]["invocation_id"] != call {
+                continue;
+            }
+            let prompt = super::context::prompt(db, &stored)?;
+            if attempt["audit"]["prompt_sha256"] != crate::store::sha256_bytes(prompt.as_bytes()) {
+                continue;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn retained_evidence(body: &Value, reference: &str) -> bool {
+    ["evidence", "contrary_evidence"].iter().any(|field| {
+        body["interpretation"][*field]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r == reference))
+    }) || body["origin_experiences"]
+        .as_array()
+        .is_some_and(|refs| refs.iter().any(|r| r == reference))
 }
 
 fn revisit_condition(db: &Connection, actor: &str, revisit: &Revisit) -> Result<()> {
@@ -177,12 +246,18 @@ fn revisit_condition(db: &Connection, actor: &str, revisit: &Revisit) -> Result<
         || revisit
             .event_kind
             .as_ref()
-            .is_some_and(|s| s.trim().is_empty())
+            .is_some_and(|s| s.trim().is_empty() || s.trim() != s.as_str())
     {
-        return Err(failure("Provide a concrete revisit condition"));
+        return Err(failure(
+            "Provide a concrete nonblank revisit condition (and an exact nonblank event_kind if set)",
+        ));
     }
     if let Some(work) = &revisit.work {
-        store::required(db, "participation", &format!("{work}/{actor}"))?;
+        store::required(db, "participation", &format!("{work}/{actor}")).map_err(|_| {
+            failure(format!(
+                "revisit.work must be a bare activity ID you participate in (e.g. work-..., without work: prefix or @revision), or null; received {work}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -202,6 +277,20 @@ pub(in crate::neural) fn experience_basis(snapshot: &Snapshot, reference: &str) 
     else if experience::recall::supplied(snapshot, reference) { Some("recalled_pair") }
     else if experience::action::observed(snapshot, reference) { Some("action_with_return") }
     else if deliberation::observed(snapshot, reference).is_some() || deliberation::choice_observed(snapshot, reference) { Some("before_action") }
+    else if snapshot.development_version >= 6
+        && snapshot.model.is_some()
+        && !reference.starts_with("experience:event-")
+        && (snapshot.data["decision_continuity"]["recent_work_decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|d| d["decision"] == reference && d["status"].is_string() && d["continuation"].is_string())
+            || (snapshot.data["latest_user_communication"]["decision"] == reference
+                && snapshot.data["latest_user_communication"]["author"] == snapshot.actor
+                && snapshot.data["latest_user_communication"]["record"].is_object()))
+    {
+        Some("previous_choice")
+    }
     else { None }
 }
 
@@ -221,7 +310,14 @@ pub(super) fn distinguish_prior_citations(snapshot: &mut Snapshot) {
 
 pub(super) fn observed_experience(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<()> {
     if !reference.starts_with("experience:") {
-        return Err(failure(format!("Expected an experience:event-N@1 or experience:call-ID@1 observation, received {reference}. Cite the character-use receipt in follow_up.character_use.")));
+        if reference.starts_with("candidate:") || reference.starts_with("assessment:") {
+            return Err(failure(format!(
+                "Expected an experience:event-N@1 or experience:call-ID@1 observation, received {reference}. Put candidate and assessment handles in candidate_review, and cite the observed assessment tool_result event (experience:event-N@1) or retained question evidence in evidence."
+            )));
+        }
+        return Err(failure(format!(
+            "Expected an experience:event-N@1 or experience:call-ID@1 observation, received {reference}. Cite candidate/assessment handles in candidate_review and character-use receipts in follow_up.character_use."
+        )));
     }
     experience::metadata(db, Some(&snapshot.actor), reference)?;
     if experience_basis(snapshot, reference).is_none() {
@@ -310,7 +406,24 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     let evidence=decision.considered_experience.as_ref().ok_or_else(||failure(
         "Supply considered_experience with the exact experiences you considered, or an explicit empty list"))?;
     for r in evidence {
-        observed_experience(db, snapshot, r)?;
+        if let Err(err) = observed_experience(db, snapshot, r) {
+            if let PersonalMaintenance::Trial(disp) = &decision.persona_maintenance {
+                let trial::Disposition::Trial(t) = disp.as_ref();
+                if let Some(base_ref) = &t.base {
+                    if let Ok(base_rec) = store::exact(db, base_ref) {
+                        if base_rec.reference.kind == "development"
+                            && base_rec.body["owner"] == snapshot.actor
+                            && retained_evidence(&base_rec.body, r)
+                        {
+                            return Err(failure(format!(
+                                "{r} is already retained on base question {base_ref}; do not repeat older unread events in considered_experience (list only experiences observed in THIS input, such as the assessment tool_result event, or [] if none)."
+                            )));
+                        }
+                    }
+                }
+            }
+            return Err(err);
+        }
     }
     let PersonalMaintenance::Ordinary(Maintenance::Defer {
         reason,
@@ -321,17 +434,16 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     else {
         return Ok(());
     };
-    let revisit = revisit
-        .as_ref()
-        .ok_or_else(|| failure("A character deferral needs a revisit condition"))?;
-    revisit_condition(db, &snapshot.actor, revisit)?;
     let legacy_reference = question
         .as_deref()
         .filter(|q| q.starts_with("development:"));
-    let (key, revision, mut body) = match base.as_deref().or(legacy_reference) {
+    let base_reference = base.as_deref().or(legacy_reference);
+    let (key, revision, mut body) = match base_reference {
         Some(reference) => {
             let current = owned(db, &snapshot.actor, reference)?;
-            if !observed(snapshot, reference) && examination_source(snapshot, &current).is_none() {
+            if !observed_development_input(db, snapshot, reference, &current.body)?
+                && examination_source(snapshot, &current).is_none()
+            {
                 return Err(failure(format!("The question already persists. Choose no_change to leave it pending, or read {reference} with asset.read before revising its deferral.")));
             }
             (
@@ -348,9 +460,36 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
             "interpretation":{"question":question.as_deref().filter(|q|!q.trim().is_empty()).unwrap_or(reason),"evidence":evidence}}),
         ),
     };
+    let revisit = if let Some(revisit) = revisit {
+        revisit_condition(db, &snapshot.actor, revisit)?;
+        revisit.clone()
+    } else if base_reference.is_some() {
+        let existing: Option<Revisit> =
+            serde_json::from_value(body["interpretation"]["revisit"].clone()).ok();
+        match existing {
+            Some(existing) if revisit_condition(db, &snapshot.actor, &existing).is_ok() => existing,
+            _ => {
+                return Err(failure(
+                    "A character deferral needs revisit: {condition: \"...\"} describing when to reconsider (or choose no_change if no open question needs tracking)",
+                ));
+            }
+        }
+    } else {
+        return Err(failure(
+            "A character deferral needs revisit: {condition: \"...\"} describing when to reconsider (or choose no_change if no open question needs tracking)",
+        ));
+    };
     if let Some(fields) = body.as_object_mut() { fields.remove("closure"); fields.remove("disposition_subject"); }
+    if base_reference.is_some() {
+        if let Some(text) = question
+            .as_deref()
+            .filter(|q| !q.trim().is_empty() && !q.starts_with("development:"))
+        {
+            body["interpretation"]["question"] = json!(text);
+        }
+    }
     body["interpretation"]["disposition"] = json!("awaiting_evidence");
-    body["interpretation"]["revisit"] = serde_json::to_value(revisit)?;
+    body["interpretation"]["revisit"] = serde_json::to_value(&revisit)?;
     body["deferral"] =
         json!({"decision":snapshot.invocation,"reason":reason,"considered_experience":evidence});
     body["revisit_after_event"] = json!(snapshot.observation_through.unwrap_or(snapshot.cursor));
@@ -367,8 +506,14 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
 
 pub(super) fn close(db: &Connection, snapshot: &Snapshot, choice: Close) -> Result<Value> {
     let current = owned(db, &snapshot.actor, &choice.base)?;
-    if !observed(snapshot, &choice.base) || choice.reason.trim().is_empty() {
-        return Err(failure("Read the current question and give your reason for closing it"));
+    if choice.reason.trim().is_empty() {
+        return Err(failure("Give your reason for closing this development question"));
+    }
+    if !observed_development_input(db, snapshot, &choice.base, &current.body)? {
+        return Err(failure(format!(
+            "Read the current question {} with asset.read before closing it",
+            choice.base
+        )));
     }
     if current.body["interpretation"]["disposition"] == "closed" {
         return Err(failure("This question is already closed"));
@@ -389,21 +534,30 @@ pub(super) fn update(db: &Connection, snapshot: &Snapshot, update: Update) -> Re
 }
 
 fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&Value>) -> Result<Value> {
-    if [
-        &update.question,
-        &update.interpretation,
-        &update.prediction,
-        &update.alternatives,
+    let blank: Vec<&str> = [
+        ("question", &update.question),
+        ("interpretation", &update.interpretation),
+        ("prediction", &update.prediction),
+        ("alternatives", &update.alternatives),
     ]
-    .iter()
-    .any(|text| text.trim().is_empty())
-        || update.evidence.is_empty()
-    {
-        return Err(failure("A development question needs observed experience, interpretation, prediction and alternative causes"));
+    .into_iter()
+    .filter(|(_, text)| text.trim().is_empty())
+    .map(|(name, _)| name)
+    .collect();
+    if !blank.is_empty() {
+        return Err(failure(format!(
+            "A development question requires nonblank {}",
+            blank.join(", ")
+        )));
+    }
+    if update.evidence.is_empty() {
+        return Err(failure(
+            "A development question needs at least one exact experience:event-N@1 or experience:call-ID@1 observation in evidence",
+        ));
     }
     if matches!(update.disposition, Disposition::AwaitingEvidence) && update.revisit.is_none() {
         return Err(failure(
-            "Retain the condition for revisiting a deferred question",
+            "Retain the condition for revisiting a deferred question in revisit: {condition: \"...\"}",
         ));
     }
     if let Some(revisit) = &update.revisit {
@@ -411,10 +565,15 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
     }
     let (key, revision, mut body) = if let Some(base) = &update.base {
         let prior = owned(db, &snapshot.actor, base)?;
-        if observed_record(snapshot, base) != Some(&prior.body) {
-            return Err(failure(
-                "Read your current development question before revising it",
-            ));
+        let base_seen = if update.follow_up.is_some() || update.question_observation.is_some() {
+            observed_record(snapshot, base) == Some(&prior.body)
+        } else {
+            observed_development_input(db, snapshot, base, &prior.body)?
+        };
+        if !base_seen {
+            return Err(failure(format!(
+                "Read your current development question {base} with asset.read before revising it"
+            )));
         }
         (prior.reference.id, prior.reference.revision, prior.body)
     } else {
@@ -426,12 +585,7 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
         )
     };
     for reference in update.evidence.iter().chain(&update.contrary_evidence) {
-        let retained = ["evidence", "contrary_evidence"].iter().any(|field| {
-            body["interpretation"][*field]
-                .as_array()
-                .is_some_and(|refs| refs.iter().any(|r| r == reference))
-        });
-        if !retained {
+        if !(update.base.is_some() && retained_evidence(&body, reference)) {
             observed_experience(db, snapshot, reference)?;
         }
     }
@@ -443,33 +597,53 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
         let origin = candidate.body["development"]
             .as_str()
             .ok_or_else(|| failure("Candidate has no development question"))?;
-        if candidate.reference.kind != "candidate"
-            || candidate.body["owner"] != snapshot.actor
-            || store::exact(db, origin)?.reference.id != key
-            || review.reason.trim().is_empty()
-            || review.scope.trim().is_empty()
-        {
+        let origin_record = store::exact(db, origin)?;
+        if candidate.reference.kind != "candidate" || candidate.body["owner"] != snapshot.actor {
+            return Err(failure(format!(
+                "Candidate {} does not belong to you",
+                review.candidate
+            )));
+        }
+        if origin_record.reference.id != key {
+            let current_origin = store::required(db, "development", &origin_record.reference.id)
+                .map(|r| r.reference.handle())
+                .unwrap_or_else(|_| origin.to_owned());
+            return Err(failure(format!(
+                "Candidate {} belongs to development question {}; pass {} as base when reviewing it",
+                review.candidate, origin_record.reference.id, current_origin
+            )));
+        }
+        if review.reason.trim().is_empty() || review.scope.trim().is_empty() {
             return Err(failure(
-                "Review the observed candidate for this question and give the scope and reason",
+                "candidate_review requires nonblank reason and scope",
             ));
         }
         // An immutable case already seen under this generation need not be re-read
         // just to write a negative finding. Use the same receipt boundary as adoption.
         let candidate_input = super::character::observed_input(db, snapshot, &review.candidate, "candidate")?
-            .ok_or_else(|| failure("Read the exact candidate before reviewing it; a search or an unseen pointer is not a candidate observation"))?;
+            .ok_or_else(|| failure(format!(
+                "Read the exact candidate {} with persona.read before reviewing it; a search or an unseen pointer is not a candidate observation",
+                review.candidate
+            )))?;
         let mut assessment_input = None;
         if let Some(reference) = &review.assessment {
             let assessment = store::exact(db, reference)?;
             if assessment.reference.kind != "assessment"
+                || assessment.body["owner"] != snapshot.actor
                 || assessment.body["candidate"] != review.candidate
                 || assessment.body["completed"] != true
             {
-                return Err(failure(
-                    "Read the completed comparison for this exact candidate",
-                ));
+                return Err(failure(format!(
+                    "Assessment {reference} is not a completed comparison for candidate {}",
+                    review.candidate
+                )));
             }
             assessment_input = super::character::observed_input(db, snapshot, reference, "assessment")?;
-            if assessment_input.is_none() { return Err(failure("Read the completed comparison for this exact candidate")); }
+            if assessment_input.is_none() {
+                return Err(failure(format!(
+                    "Read the completed assessment {reference} with persona.read before citing it in candidate_review"
+                )));
+            }
             super::assessment::verify(db,&assessment)?;
         }
         if !body["candidate_reviews"].is_array() {
@@ -481,7 +655,7 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
         Disposition::Rejected | Disposition::Assessed
     ) {
         return Err(failure(
-            "Identify the exact candidate and reason in candidate_review",
+            "Disposition assessed or rejected requires candidate_review: {candidate, assessment, reason, scope}",
         ));
     }
     if let Some(follow_up) = &update.follow_up {
@@ -503,7 +677,7 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
                 .as_ref()
                 .is_some_and(|r| r.assessment.is_some()))
     {
-        return Err(failure("For an effect of an adopted character, supply follow_up with its later use and outcome. For a matched probe with no effect, supply candidate_review with the exact assessment. For just the result of a named practice, use practice_observed and question_observation."));
+        return Err(failure("For an effect of an adopted character, supply follow_up with its later character_use and outcome. For an inactive candidate comparison (before adoption), use disposition assessed, rejected, or no_effect with candidate_review (and assessment for no_effect). For just the result of a named practice, use practice_observed and question_observation."));
     }
     if !matches!(update.disposition, Disposition::Closed) {
         if let Some(fields) = body.as_object_mut() { fields.remove("closure"); }
@@ -553,14 +727,21 @@ pub(super) fn follow_up_record(
             "Describe the observed behavior, its scope and what happened to earlier strengths",
         ));
     }
+    if !follow_up.character_use.starts_with("character_use:") {
+        return Err(failure(format!(
+            "follow_up.character_use expects an exact character_use:call-ID@1 record (received {}); find it via persona.revision_uses or by reading the later decision with asset.read",
+            follow_up.character_use
+        )));
+    }
     let usage = store::exact(db, &follow_up.character_use)?;
     if usage.reference.kind != "character_use"
         || usage.body["owner"] != snapshot.actor
         || !observed(snapshot, &follow_up.character_use)
     {
-        return Err(failure(
-            "Read the exact character-use record of your later decision",
-        ));
+        return Err(failure(format!(
+            "Read the exact character-use record {} with asset.read or next_context.references before filing a follow_up",
+            follow_up.character_use
+        )));
     }
     let adoption = item["adoptions"]
         .as_array()
@@ -590,18 +771,28 @@ pub(super) fn follow_up_record(
 
 /// Validate the temporal direction independently of how the earlier decision was found.
 fn consequence(db:&Connection,s:&Snapshot,decision:&str,outcome:&str)->Result<(String,String)> {
+    consequence_for_trial(db, s, decision, outcome, false)
+}
+
+pub(super) fn consequence_for_trial(
+    db: &Connection,
+    s: &Snapshot,
+    decision: &str,
+    outcome: &str,
+    allow_retained_outcome: bool,
+) -> Result<(String, String)> {
     let source=experience::metadata(db,Some(&s.actor),decision)?;
     let call=source["invocation"].as_str().filter(|_|source["kind"]=="accepted_decision" && source["actor"]==s.actor)
         .ok_or_else(||failure("Choose your own earlier acting decision"))?;
     let work=source["work"].as_str().ok_or_else(||failure("Missing source activity"))?;
-    let (event,boundary)=subsequent_event(db,s,call,outcome)?;
+    let (event,boundary)=subsequent_event_checked(db,s,call,outcome,allow_retained_outcome)?;
     let link=experience::responses_to_call(db,&s.actor,work,call)?.into_iter().find(|r|r["experience"]==outcome);
     let own_result=event["work"]==work && event["actor"]==s.actor && event["target"]==s.actor && event["kind"]=="tool_result";
     let relation=if own_result && event["invocation"]==call {"operation_result"}
         else if let Some(relation)=link.as_ref().and_then(|r|r["relation"].as_str()){relation}
         else if own_result {"later_tool_observation"}
         else if event["work"]==work && (event["actor"]!=s.actor || event["invocation"].is_null()) && (event["target"]==s.actor || event["target"]=="*") {"later_received_in_activity"}
-        else{return Err(failure("Read the earlier decision's outcome_sources_now and linked_responses_now. Choose its actual tool result, a linked response, or a later tool or incoming observation from its activity—not the receipt for looking it up here"))};
+        else{return Err(failure("Read the earlier decision's outcome_sources_now and linked_responses_now. Choose its actual tool result, a linked response, or a later tool or incoming observation from its activity—not what you sent or the receipt for looking it up here"))};
     Ok((relation.to_owned(),boundary))
 }
 
@@ -611,17 +802,33 @@ fn subsequent_event(
     call: &str,
     outcome: &str,
 ) -> Result<(Value, String)> {
+    subsequent_event_checked(db, snapshot, call, outcome, false)
+}
+
+fn subsequent_event_checked(
+    db: &Connection,
+    snapshot: &Snapshot,
+    call: &str,
+    outcome: &str,
+    allow_retained_outcome: bool,
+) -> Result<(Value, String)> {
     let boundary = store::required(db, "decision_effects", call)?;
     let after = boundary.body["last_event"]
         .as_i64()
         .ok_or_else(|| failure("Missing accepted event boundary"))?;
-    observed_experience(db, snapshot, outcome)?;
+    if !allow_retained_outcome {
+        observed_experience(db, snapshot, outcome)?;
+    }
     let event = experience::metadata(db, Some(&snapshot.actor), outcome)?;
     let sequence = outcome
         .strip_prefix("experience:event-")
         .and_then(|v| v.strip_suffix("@1"))
         .and_then(|v| v.parse::<i64>().ok())
-        .ok_or_else(|| failure("Point to the observed outcome event"))?;
+        .ok_or_else(|| {
+            failure(format!(
+                "Expected an observed outcome event handle (experience:event-N@1), received {outcome}"
+            ))
+        })?;
     if sequence <= after && !(event["invocation"] == call && event["kind"] == "tool_result") {
         return Err(failure(
             "The cited outcome must be a result of the decision or arrive after that decision. Read the earlier choice and inspect its outcome_sources_now and linked_responses_now, not just the evidence it used before acting.",
@@ -742,7 +949,7 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             }
         }
     }
-    let mut candidates_by_question: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut candidates_by_question: BTreeMap<String, Vec<(Value, String)>> = BTreeMap::new();
     {
         let mut stmt = db.prepare(
             "SELECT h.id,h.revision,h.digest FROM heads h JOIN objects o ON h.digest=o.digest
@@ -762,9 +969,11 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             if body["owner"] != actor || body["model"] == persona.body["model"] {
                 continue;
             }
-            let Some(question_id) = body["development"]
-                .as_str()
-                .and_then(|d| d.strip_prefix("development:"))
+            let Some(origin_dev) = body["development"].as_str() else {
+                continue;
+            };
+            let Some(question_id) = origin_dev
+                .strip_prefix("development:")
                 .and_then(|rest| rest.split('@').next())
             else {
                 continue;
@@ -777,12 +986,15 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             candidates_by_question
                 .entry(question_id.to_owned())
                 .or_default()
-                .push(json!({
-                    "candidate": handle,
-                    "model": body["model"],
-                    "predecessor_matches_active": body["predecessor"] == persona.body["model"],
-                    "assessments": assessments,
-                }));
+                .push((
+                    json!({
+                        "candidate": handle,
+                        "model": body["model"],
+                        "predecessor_matches_active": body["predecessor"] == persona.body["model"],
+                        "assessments": assessments,
+                    }),
+                    origin_dev.to_owned(),
+                ));
         }
     }
     let mut statement = db.prepare("SELECT h.id FROM heads h JOIN objects o ON h.digest=o.digest
@@ -822,7 +1034,8 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             }
         }
         pending.sort_by_key(|response| response["sequence"].as_i64());
-        let mut entry = json!({"reference":record.reference.handle(),"origin_work":record.body["origin_work"],
+        let current_handle = record.reference.handle();
+        let mut entry = json!({"reference":&current_handle,"origin_work":record.body["origin_work"],
             "question":detail["question"],"disposition":detail["disposition"],"revisit":revisit,
             "last_adoption":last.map(|a|json!({"candidate":a["candidate"],"model":a["model"],"epoch":a["epoch"],"decision":a["decision"],
                 "revision_uses":a["decision"].as_str().map(|id|format!("experience:{id}@1"))})),
@@ -833,10 +1046,27 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             "matching_experience":matching.map(|n|format!("experience:event-{n}@1")),
             "later_feedback":feedback.map(|n|format!("experience:event-{n}@1"))});
         if !matches!(detail["disposition"].as_str(), Some("closed" | "no_change")) {
-            let candidates = candidates_by_question
+            let reviews = record.body["candidate_reviews"].as_array();
+            let candidates: Vec<Value> = candidates_by_question
                 .get(&key)
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .map(|(cand, origin_dev)| {
+                    let mut cand = cand.clone();
+                    if let Some(disp) = reviews.and_then(|rows| {
+                        rows.iter()
+                            .rev()
+                            .find(|r| r["review"]["candidate"] == cand["candidate"])
+                            .map(|r| &r["disposition"])
+                    }) {
+                        cand["reviewed_disposition"] = disp.clone();
+                    }
+                    if origin_dev != &current_handle {
+                        cand["question_changed_since_proposal"] = json!(true);
+                    }
+                    cand
+                })
+                .collect();
             entry["candidates"] = json!(candidates);
         }
         if let Some(subject) = record.body.get("disposition_subject") { entry["disposition_subject"] = subject.clone(); }

@@ -2,10 +2,11 @@ use super::*;
 
 // Unknown stream labels are retained as digests rather than free-form provider
 // text. Recognize only the exact documented label, never an error-message substring.
-fn quota_label(diagnostic: &Value, field: &str) -> bool {
-    diagnostic[field] == "insufficient_quota"
+fn stream_label(diagnostic: &Value, field: &str, label: &str) -> bool {
+    diagnostic[field] == label
         || (diagnostic[field] == "unrecognized"
-            && diagnostic[format!("{field}_sha256")] == ai_personas::store::sha256_bytes(b"insufficient_quota"))
+            && diagnostic[format!("{field}_sha256")]
+                == ai_personas::store::sha256_bytes(label.as_bytes()))
 }
 
 fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<Value> {
@@ -20,16 +21,23 @@ fn failed_attempt(db: &Connection, call: &str, digest: &str) -> neural::Result<V
         && (http["error_type"] == "insufficient_quota" || http["error_code"] == "insufficient_quota"))
         || (stream["stage"] == "event"
             && matches!(stream["event_type"].as_str(), Some("error" | "response.error" | "response.failed"))
-            && (quota_label(stream, "remote_error_type") || quota_label(stream, "remote_error_code")));
+            && (stream_label(stream, "remote_error_type", "insufficient_quota")
+                || stream_label(stream, "remote_error_code", "insufficient_quota")));
     let connection = receipt["audit"]["transport_profile"].as_str()
         .and_then(crate::desktop::providers::transport_label).unwrap_or("Model provider");
+    let overloaded_stream = receipt["http_status"] == 200
+        && receipt["reported_terminal_status"].is_null()
+        && stream["stage"] == "event"
+        && matches!(stream["event_type"].as_str(), Some("error" | "response.error"))
+        && (stream_label(stream, "remote_error_type", "overloaded_error")
+            || stream_label(stream, "remote_error_type", "api_error")
+            || stream_label(stream, "remote_error_type", "service_unavailable_error")
+            || stream_label(stream, "remote_error_type", "server_error")
+            || stream_label(stream, "remote_error_code", "server_is_overloaded")
+            || stream_label(stream, "remote_error_code", "server_error"));
     let summary = if quota {
         Some(format!("{connection}: insufficient quota"))
-    } else if receipt["http_status"] == 200 && receipt["reported_terminal_status"].is_null()
-        && stream["stage"] == "event" && stream["event_type"] == "error"
-        && stream["remote_error_type"] == "service_unavailable_error"
-        && stream["remote_error_code"] == "server_is_overloaded"
-    {
+    } else if overloaded_stream {
         Some(format!("{connection}: provider reported an overloaded server"))
     } else if receipt["http_status"] == 200 && receipt["reported_terminal_status"].is_null()
         && stream["stage"] == "event" && stream["event_type"] == "response.output_item.added"

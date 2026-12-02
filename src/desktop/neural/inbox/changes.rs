@@ -150,7 +150,7 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
         ));
         ui.small(format!("Issued by {issuer}"));
     });
-    ui.add(egui::Label::new(design::display(&r.delivery_title, 22.)).wrap());
+    ui.add(egui::Label::new(design::display(&r.delivery_title, 22.0_f32)).wrap());
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!(
             "Request editions {} → {}",
@@ -168,7 +168,7 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
             open = Some(Open::Delivery(r.delivery.clone()));
         }
     });
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(instructions, false, "File changes");
         ui.selectable_value(instructions, true, "Instructions at issue");
@@ -177,7 +177,7 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
     if *instructions {
         ui.label(design::caption("With this packet", p.muted));
         ui.add(egui::Label::new(&r.instructions).wrap().selectable(true));
-        ui.add_space(8.);
+        ui.add_space(8.0_f32);
         ui.label(design::caption("Original outside step", p.muted));
         ui.strong(&r.request_title);
         ui.add(egui::Label::new(&r.action).wrap().selectable(true));
@@ -189,7 +189,7 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
         ui.small("Files are compared by path and revision, not by ZIP contents. Removing an attachment does not change the earlier delivery.");
         files(ui, r, &mut open);
     }
-    ui.add_space(5.);
+    ui.add_space(5.0_f32);
     ui.horizontal_wrapped(|ui| {
         if ui.button("Save issue record…").on_hover_text("Save this edition’s request sheet and original files. Do not substitute the current packet.").clicked() {
             open = Some(Open::SaveRecord);
@@ -253,16 +253,16 @@ impl App {
         let mut visible = true;
         let mut retry = false;
         let mut open = None;
-        let viewport = ctx.content_rect().shrink(6.);
+        let viewport = ctx.content_rect().shrink(6.0_f32);
         let chrome = theme::titled_window_chrome(ctx);
-        let available = (viewport.size() - chrome).max(egui::vec2(1., 1.));
-        let size = egui::vec2(570., 495.).min(available);
+        let available = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
+        let size = egui::vec2(570.0_f32, 495.0_f32).min(available);
         egui::Window::new("Field packet changes")
             .id(egui::Id::new(("field-packet-changes", r.event)))
             .open(&mut visible)
             .default_size(size)
-            .default_pos(viewport.center() - (size + chrome) / 2.)
-            .min_size(egui::vec2(200., 100.).min(available))
+            .default_pos(viewport.center() - (size + chrome) / 2.0_f32)
+            .min_size(egui::vec2(200.0_f32, 100.0_f32).min(available))
             .max_size(available)
             .constrain_to(viewport)
             .vscroll(true)

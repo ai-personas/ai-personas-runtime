@@ -53,8 +53,15 @@ impl Wave {
     pub fn ui(&self, ui: &mut Ui) {
         let p = theme::palette(ui);
         ui.label(format!(
-            "{:.2} seconds  ·  {} Hz  ·  {} channels",
-            self.duration, self.rate, self.channels
+            "{:.2} seconds  ·  {} Hz  ·  {} {}",
+            self.duration,
+            self.rate,
+            self.channels,
+            if self.channels == 1 {
+                "channel"
+            } else {
+                "channels"
+            }
         ));
         ui.add_space(8.);
         let (r, _) = ui.allocate_exact_size(
@@ -69,10 +76,10 @@ impl Wave {
         for i in 0..=4 {
             let x = plot.left() + plot.width() * i as f32 / 4.;
             ui.painter()
-                .vline(x, plot.y_range(), Stroke::new(1., p.border));
+                .vline(x, plot.y_range(), Stroke::new(1.0_f32, p.border));
         }
         ui.painter()
-            .hline(plot.x_range(), plot.center().y, Stroke::new(1., p.border));
+            .hline(plot.x_range(), plot.center().y, Stroke::new(1.0_f32, p.border));
         for (i, &(low, high)) in self.peaks.iter().enumerate() {
             let x = plot.left() + plot.width() * i as f32 / self.peaks.len() as f32;
             ui.painter().line_segment(
@@ -113,9 +120,19 @@ impl Score {
             tracks: Vec::new(),
             duration: 0,
             unit: match midi.header.timing {
-                midly::Timing::Metrical(t) => format!("{} ticks / quarter note", t.as_int()),
+                midly::Timing::Metrical(t) => {
+                    let ticks = t.as_int();
+                    format!(
+                        "{ticks} {} / quarter note",
+                        if ticks == 1 { "tick" } else { "ticks" }
+                    )
+                }
                 midly::Timing::Timecode(fps, sub) => {
-                    format!("{} fps · {sub} ticks / frame", fps.as_f32())
+                    format!(
+                        "{} fps · {sub} {} / frame",
+                        fps.as_f32(),
+                        if sub == 1 { "tick" } else { "ticks" }
+                    )
                 }
             },
         };
@@ -171,9 +188,15 @@ impl Score {
     pub fn ui(&self, ui: &mut Ui) {
         let p = theme::palette(ui);
         ui.label(format!(
-            "{} notes  ·  {} tracks  ·  {}",
+            "{} {}  ·  {} {}  ·  {}",
             self.notes.len(),
+            if self.notes.len() == 1 { "note" } else { "notes" },
             self.tracks.len(),
+            if self.tracks.len() == 1 {
+                "track"
+            } else {
+                "tracks"
+            },
             self.unit
         ));
         if self.notes.is_empty() {
@@ -236,7 +259,7 @@ impl Score {
             ui.painter().vline(
                 plot.left() + i as f32 * plot.width() / 8.,
                 plot.y_range(),
-                Stroke::new(1., p.border),
+                Stroke::new(1.0_f32, p.border),
             );
         }
         let x = |tick: u64| {

@@ -61,12 +61,14 @@ pub fn prior_checks(db: &Connection, actor: Option<&str>, query: &PriorChecks) -
             "WITH issues(ref,body) AS (
             SELECT 'delivery:'||v.id||'@'||v.revision,CAST(o.bytes AS TEXT)
             FROM versions v JOIN objects o ON o.digest=v.digest WHERE v.kind='delivery'
+            AND json_valid(CAST(o.bytes AS TEXT))
         ), candidates(ref,slip) AS ({candidates})
         {EVENTS} JOIN objects notice ON notice.digest=e.digest
-        JOIN candidates c ON c.ref=json_extract(CAST(notice.bytes AS TEXT),'$.delivery')
-            AND c.slip IS json_extract(CAST(notice.bytes AS TEXT),'$.dispatch')
+        JOIN candidates c ON
+            c.ref=CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.delivery') END
+            AND c.slip IS CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.dispatch') END
         WHERE e.kind='delivery_check' AND e.seq<?4 AND (?1 IS NULL OR {VISIBLE})
-        AND json_extract(CAST(notice.bytes AS TEXT),'$.process_started')=1 ORDER BY e.seq DESC"
+        AND CASE WHEN json_valid(CAST(notice.bytes AS TEXT)) THEN json_extract(CAST(notice.bytes AS TEXT),'$.process_started') END=1 ORDER BY e.seq DESC"
         );
         let mut stmt = db.prepare(&sql)?;
         let mut rows = stmt.query(params![actor, query.delivery, key, selected.issue.sequence])?;

@@ -358,7 +358,7 @@ fn result_row(
     }
     if response.has_focus() {
         ui.painter()
-            .rect_stroke(rect, 5, Stroke::new(1., p.accent), egui::StrokeKind::Inside);
+            .rect_stroke(rect, 5, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
     }
     if !narrow {
         let icon = egui::Rect::from_center_size(

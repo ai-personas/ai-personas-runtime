@@ -102,7 +102,10 @@ impl Window {
         for (i, row) in items.iter().enumerate() {
             ui.push_id(i, |ui| {
                 if row["kind"] == "unavailable" {
-                    ui.colored_label(theme::ACCENT, "Input unavailable · not counted as received");
+                    ui.colored_label(
+                        theme::palette(ui).ink(theme::ACCENT),
+                        "Input unavailable · not counted as received",
+                    );
                     ui.small(s(row, "reason"));
                 } else {
                     ui.horizontal_wrapped(|ui| {

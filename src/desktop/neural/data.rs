@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone)]
@@ -20,6 +20,8 @@ pub(super) struct Character {
     pub previous: Option<ModelPackage>,
     pub numerical: String,
     pub baseline: Evaluation,
+    pub epoch1: Option<ModelPackage>,
+    pub epoch1_baseline: Option<Evaluation>,
 }
 #[derive(Default)]
 pub(super) struct Snapshot {
@@ -46,6 +48,99 @@ pub(super) struct Preview {
     pub metadata: Value,
 }
 
+#[derive(Default)]
+struct SnapshotCache {
+    characters: BTreeMap<(String, String), Character>,
+    evaluations: BTreeMap<String, Evaluation>,
+}
+
+fn standard_contract() -> &'static FeatureContract {
+    static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
+    CONTRACT.get_or_init(FeatureContract::standard)
+}
+
+/// Walk the `predecessor` digest chain on a cache miss to locate the genesis
+/// Epoch 1 package and evaluate its unknown-input baseline once. Returns
+/// `(None, None)` when the persona is still on Epoch 1 or no verified genesis
+/// can be reached within the hop guard.
+fn resolve_epoch1(
+    db: &Connection,
+    contract: &FeatureContract,
+    cache: &SnapshotCache,
+    actor: &str,
+    model_digest: &str,
+    prev_digest: Option<&str>,
+    previous: Option<&ModelPackage>,
+) -> (Option<ModelPackage>, Option<Evaluation>) {
+    let (Some(prev_digest), Some(prev_model)) = (prev_digest, previous) else {
+        return (None, None);
+    };
+    if prev_digest == model_digest {
+        return (None, None);
+    }
+    if let Some(prev_cached) = cache
+        .characters
+        .get(&(actor.to_owned(), prev_digest.to_owned()))
+    {
+        if prev_cached.model.predecessor.is_none() {
+            return (
+                Some(prev_cached.model.clone()),
+                Some(prev_cached.baseline.clone()),
+            );
+        }
+        if let (Some(e1), Some(e1_base)) = (&prev_cached.epoch1, &prev_cached.epoch1_baseline) {
+            return (Some(e1.clone()), Some(e1_base.clone()));
+        }
+    }
+    const MAX_PREDECESSOR_HOPS: usize = 64;
+    let mut visited = BTreeSet::new();
+    visited.insert(model_digest.to_owned());
+    visited.insert(prev_digest.to_owned());
+    let mut current = prev_model.clone();
+    // `model -> previous` is hop 1; step at most MAX_PREDECESSOR_HOPS - 1 more times.
+    for _ in 1..MAX_PREDECESSOR_HOPS {
+        let Some(next_digest) = current.predecessor.as_deref() else {
+            return match current.evaluate(contract, &Appraisal::default()) {
+                Ok(baseline) => (Some(current), Some(baseline)),
+                Err(_) => (None, None),
+            };
+        };
+        if !visited.insert(next_digest.to_owned()) {
+            return (None, None);
+        }
+        if let Some(cached) = cache
+            .characters
+            .get(&(actor.to_owned(), next_digest.to_owned()))
+        {
+            if cached.model.predecessor.is_none() {
+                return (Some(cached.model.clone()), Some(cached.baseline.clone()));
+            }
+            if let (Some(e1), Some(e1_base)) = (&cached.epoch1, &cached.epoch1_baseline) {
+                return (Some(e1.clone()), Some(e1_base.clone()));
+            }
+            current = cached.model.clone();
+            continue;
+        }
+        let Ok(package) = store::object::<ModelPackage>(db, next_digest) else {
+            return (None, None);
+        };
+        if package.validate(contract).is_err()
+            || package.persona != actor
+            || package.digest().ok().as_deref() != Some(next_digest)
+        {
+            return (None, None);
+        }
+        current = package;
+    }
+    if current.predecessor.is_none() {
+        return match current.evaluate(contract, &Appraisal::default()) {
+            Ok(baseline) => (Some(current), Some(baseline)),
+            Err(_) => (None, None),
+        };
+    }
+    (None, None)
+}
+
 /// data_version changes when another connection commits. Keep this observer
 /// outside the read transaction so quiet workspaces can stay open cheaply.
 #[derive(Default)]
@@ -53,12 +148,16 @@ pub(super) struct Monitor {
     connection: Option<Connection>,
     version: Option<i64>,
     appraisal_deadline: Option<i64>,
+    cache: SnapshotCache,
+    working_directory: PathBuf,
+    last_toolchain_scan: Option<std::time::Instant>,
 }
 
 pub(super) struct Refresh {
     pub runner: neural::live::RunnerObservation,
     pub snapshot: Option<Snapshot>,
     pub streams: BTreeMap<String, neural::live::Progress>,
+    pub toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
 }
 
 impl Monitor {
@@ -70,17 +169,38 @@ impl Monitor {
         }
         let version = self.connection.as_ref().unwrap().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
         let deadline_reached = self.appraisal_deadline.is_some_and(|time| neural::now() >= time);
+        let mut dir_changed = false;
         let snapshot = if self.version == Some(version) && !deadline_reached {
             None
         } else {
-            let fresh = snapshot(root, after, known)?;
+            let fresh = snapshot_with_cache(root, after, known, &mut self.cache)?;
             self.appraisal_deadline = fresh.appraisal_provenance.values()
                 .map(|provenance| &provenance["reconsideration"])
                 .filter(|review| review["time_reached"] == false)
                 .filter_map(|review| review["at_unix"].as_i64())
                 .min();
             self.version = Some(version);
+            if self.working_directory != fresh.directory {
+                self.working_directory = fresh.directory.clone();
+                dir_changed = true;
+            }
             Some(fresh)
+        };
+        let toolchain = if dir_changed
+            || self
+                .last_toolchain_scan
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+        {
+            self.last_toolchain_scan = Some(std::time::Instant::now());
+            let scanned = if self.working_directory.as_os_str().is_empty() {
+                ai_personas::neural::context::WorkspaceToolchain::default()
+            } else {
+                ai_personas::neural::context::scan_workspace_toolchain(&self.working_directory)
+                    .unwrap_or_default()
+            };
+            Some(scanned)
+        } else {
+            None
         };
         let calls = snapshot.as_ref().map_or(active, |s| &s.active);
         let db = self.connection.as_ref().unwrap();
@@ -100,7 +220,7 @@ impl Monitor {
                 }
                 Some((id.to_owned(), progress))
             }).collect();
-        Ok(Refresh { snapshot, streams, runner })
+        Ok(Refresh { snapshot, streams, runner, toolchain })
     }
 }
 
@@ -124,7 +244,17 @@ fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
     Ok(json!({"matched":source.is_some(), "source":source, "entry":entry}))
 }
 
+#[allow(dead_code)]
 pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<String>) -> neural::Result<Snapshot> {
+    snapshot_with_cache(root, after, known_decisions, &mut SnapshotCache::default())
+}
+
+fn snapshot_with_cache(
+    root: &Path,
+    after: i64,
+    known_decisions: &BTreeSet<String>,
+    cache: &mut SnapshotCache,
+) -> neural::Result<Snapshot> {
     let db = open(root)?;
     let mut status = store::status(&db)?;
     provider_failures::for_holds(&db, &mut status)?;
@@ -229,8 +359,8 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
         assets.push(json!({"reference":asset.reference.handle(),"body":asset.body,"size":size,"media":media,"created":created,"revision":asset.reference.revision,"current":current.contains(&asset.reference.handle())}));
     }
     assets.sort_by_key(|a| std::cmp::Reverse(a["created"].as_i64().unwrap_or(0)));
-    let contract = FeatureContract::standard();
     let mut characters = BTreeMap::new();
+    let mut active_character_keys = BTreeSet::new();
     let mut inference_recovery = BTreeMap::new();
     for p in status["personas"].as_array().into_iter().flatten() {
         let actor = p["body"]["id"].as_str().unwrap_or("");
@@ -238,34 +368,67 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
             inference_recovery.insert(actor.to_owned(), recovery);
         }
         if let Some(digest) = p["body"]["model"].as_str() {
-            let model: ModelPackage = store::object(&db, digest)?;
-            let baseline = model
-                .evaluate(&contract, &Appraisal::default())
-                .map_err(neural::failure)?;
-            if model.persona!=actor || model.digest().map_err(neural::failure)?!=digest {
-                return Err(neural::failure("Character package owner or fingerprint differs"));
-            }
-            let previous = model.predecessor.as_deref().map(|digest| -> neural::Result<_> {
-                let package:ModelPackage=store::object(&db,digest)?;
-                package.validate(&contract).map_err(neural::failure)?;
-                if package.persona!=actor || package.digest().map_err(neural::failure)?!=digest {
-                    return Err(neural::failure("Predecessor is not an exact model of this persona"));
+            let key = (actor.to_owned(), digest.to_owned());
+            let character = if let Some(cached) = cache.characters.get(&key) {
+                cached.clone()
+            } else {
+                let contract = standard_contract();
+                let model: ModelPackage = store::object(&db, digest)?;
+                let baseline = model
+                    .evaluate(contract, &Appraisal::default())
+                    .map_err(neural::failure)?;
+                if model.persona != actor || model.digest().map_err(neural::failure)? != digest {
+                    return Err(neural::failure("Character package owner or fingerprint differs"));
                 }
-                Ok(package)
-            }).transpose()?;
-            let numerical=model.numerical_digest(&contract).map_err(neural::failure)?;
-            characters.insert(
-                p["body"]["id"].as_str().unwrap_or("").into(),
-                Character { model, previous, numerical, baseline },
-            );
+                let previous = model.predecessor.as_deref().map(|prev_digest| -> neural::Result<_> {
+                    if let Some(prev_cached) = cache.characters.get(&(actor.to_owned(), prev_digest.to_owned())) {
+                        return Ok(prev_cached.model.clone());
+                    }
+                    let package: ModelPackage = store::object(&db, prev_digest)?;
+                    package.validate(contract).map_err(neural::failure)?;
+                    if package.persona != actor || package.digest().map_err(neural::failure)? != prev_digest {
+                        return Err(neural::failure("Predecessor is not an exact model of this persona"));
+                    }
+                    Ok(package)
+                }).transpose()?;
+                let (epoch1, epoch1_baseline) = resolve_epoch1(
+                    &db,
+                    contract,
+                    cache,
+                    actor,
+                    digest,
+                    model.predecessor.as_deref(),
+                    previous.as_ref(),
+                );
+                let numerical = model.numerical_digest(contract).map_err(neural::failure)?;
+                let built = Character {
+                    model,
+                    previous,
+                    numerical,
+                    baseline,
+                    epoch1,
+                    epoch1_baseline,
+                };
+                cache.characters.insert(key.clone(), built.clone());
+                built
+            };
+            active_character_keys.insert(key);
+            characters.insert(actor.to_owned(), character);
         }
     }
+    cache.characters.retain(|key, _| active_character_keys.contains(key));
     let mut evaluations = BTreeMap::new();
     let mut appraisal_provenance = BTreeMap::new();
     for p in status["participation"].as_array().into_iter().flatten() {
         if let Some(reference) = p["body"]["last_evaluation"].as_str() {
             if let Some(digest) = reference.strip_prefix("object:") {
-                let evaluation: Evaluation = store::object(&db, digest)?;
+                let evaluation = if let Some(cached) = cache.evaluations.get(reference) {
+                    cached.clone()
+                } else {
+                    let loaded: Evaluation = store::object(&db, digest)?;
+                    cache.evaluations.insert(reference.to_owned(), loaded.clone());
+                    loaded
+                };
                 let participation: neural::protocol::Participation =
                     serde_json::from_value(p["body"].clone())?;
                 let observed=neural::context::appraisal_context(&db,&participation)?;
@@ -299,17 +462,19 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
             }
         }
     }
+    cache.evaluations.retain(|reference, _| evaluations.contains_key(reference));
     let candidates = store::list(&db, "candidate")?
         .into_iter()
         .map(|r| json!({"reference":r.reference.handle(),"body":r.body}))
         .collect();
-    let mut assessments=Vec::new();
+    let mut assessments = Vec::new();
     let mut assessment_heads = db.prepare("SELECT h.id,h.revision,h.digest FROM heads h JOIN versions v
         ON (h.kind,h.id,h.revision)=(v.kind,v.id,v.revision) WHERE h.kind='assessment' ORDER BY v.created DESC,v.rowid DESC")?;
     for row in assessment_heads.query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))? {
         let (id,revision,digest) = row?;
         let body: Value = store::object(&db,&digest)?;
-        let mut cases=Vec::new();
+        let mut cases = Vec::new();
+        let mut max_projection: Option<u64> = None;
         for case in body["observations"].as_array().into_iter().flatten() {
             let arms=case["arms"].as_array().into_iter().flatten().map(|arm|{
                 let outputs=arm["evaluation"]["outputs"].as_object().map(|axes|axes.iter()
@@ -317,12 +482,30 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
                 json!({"arm":arm["arm"],"response":arm["response"],"state":arm["state"],"error":arm["error"],
                     "outputs":outputs,"option_inclinations":arm["option_inclinations"],"receipt":arm["receipt"]})
             }).collect::<Vec<_>>();
+            let case_projection = case["replay_projection"]
+                .as_u64()
+                .or_else(|| case["origin"]["replay_projection"].as_u64())
+                .or_else(|| matched_replay_projection(&db, &case["matched_input"]))
+                .or_else(|| {
+                    case["arms"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find_map(|arm| matched_replay_projection(&db, &arm["matched_input"]))
+                });
+            if let Some(proj) = case_projection {
+                max_projection = Some(max_projection.map_or(proj, |cur| cur.max(proj)));
+            }
             cases.push(json!({"origin":case["origin"],"situation":case["probe"]["situation"],"matched_input":case["matched_input"],
-                "image_count":case["image_count"],"arms":arms}));
+                "replay_projection":case_projection,"image_count":case["image_count"],"arms":arms}));
         }
+        let replay_projection = body["replay_projection"]
+            .as_u64()
+            .or_else(|| matched_replay_projection(&db, &body["matched_input"]))
+            .or(max_projection);
         assessments.push(json!({"reference":format!("assessment:{id}@{revision}"),"owner":body["owner"],"kind":body["comparison_kind"],
             "candidate":body["candidate"],"completed":body["completed"],"interruption":body["interruption"],
-            "cases":cases}));
+            "replay_projection":replay_projection,"cases":cases}));
     }
     // Completion can arrive out of dispatch order, including decisions that
     // emit no events. Inspect accepted headers and project each unseen response
@@ -363,36 +546,80 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
             let digest: Option<String> = db.query_row("SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'", rusqlite::params![invocation,work,actor], |r| r.get(0)).optional()?;
             digest.map(|d| store::object(&db,&d)).transpose()?
         } else { None };
-        character_decisions.push(json!({"character_use":character_use,"basis":basis,"has_image_inputs":has_image_inputs,"deferred_questions":deferred_questions,"trial":trial,
+        let character_stance = decision
+            .get("character_stance")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let entry = json!({"character_use":character_use,"basis":basis,"has_image_inputs":has_image_inputs,"deferred_questions":deferred_questions,"trial":trial,
             "invocation":invocation,"actor":actor,"work":work,"accepted":accepted,"accepted_utc":accepted_utc,"order":order,
             "response":format!("object:{response}"),"request":format!("object:{request}"),
             "judgment":decision["work"],"continuation":decision["continuation"],
             "maintenance":decision["persona_maintenance"],"behavior":decision["behavior"],"next_model":decision["next_model"],
             "next_appraisal":decision["next_context"]["appraisal"],"pre_action":pre_action,
-            "operations":operations,
-        }));
+            "operations":operations,"character_stance":character_stance,
+        });
+        character_decisions.push(entry);
     }
-    let mut q = db.prepare("SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,
-        CASE WHEN json_extract(CAST(o.bytes AS TEXT),'$.purpose')='pre_decision_appraisal' THEN 'appraisal'
-             WHEN i.state LIKE 'probe_%' OR json_type(CAST(o.bytes AS TEXT),'$.source_invocation')='text' THEN 'assessment'
-             WHEN json_type(CAST(o.bytes AS TEXT),'$.data.context_recovery')='object' THEN 'context_recovery'
-             WHEN json_type(CAST(o.bytes AS TEXT),'$.model')='text' THEN 'ordinary'
-             WHEN json_type(CAST(o.bytes AS TEXT),'$.model')='null' THEN 'initialization' ELSE 'unknown' END,
-        CASE WHEN json_extract(CAST(o.bytes AS TEXT),'$.invocation')=i.id
-              AND json_extract(CAST(o.bytes AS TEXT),'$.actor')=i.actor
-              AND json_extract(CAST(o.bytes AS TEXT),'$.work')=i.work
-              AND json_type(CAST(o.bytes AS TEXT),'$.persona_revision')='integer'
-             THEN json_extract(CAST(o.bytes AS TEXT),'$.persona_revision') END
+    let mut q = db.prepare(
+        "SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,o.bytes
         FROM invocations i JOIN objects o ON o.digest=i.snapshot
         WHERE i.state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched','uncertain')
-        ORDER BY i.created,i.rowid")?;
-    let calls = q.query_map([], |r| Ok((json!({"id":r.get::<_,String>(0)?, "actor":r.get::<_,String>(1)?,
-        "work":r.get::<_,String>(2)?, "state":r.get::<_,String>(3)?, "created":r.get::<_,i64>(4)?,
-        "updated":r.get::<_,i64>(5)?, "stage":r.get::<_,String>(6)?}), r.get::<_,Option<i64>>(7)?)))?;
+        ORDER BY i.created,i.rowid",
+    )?;
+    let calls = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Vec<u8>>(6)?,
+        ))
+    })?;
     let mut active = Vec::new();
     let mut uncertain_calls = Vec::new();
     for call in calls {
-        let (mut call, revision) = call?;
+        let (id, actor, work, state, created, updated, bytes) = call?;
+        let payload = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        let stage = if payload.get("purpose").and_then(Value::as_str) == Some("pre_decision_appraisal") {
+            "appraisal"
+        } else if state.starts_with("probe_")
+            || payload.get("source_invocation").is_some_and(Value::is_string)
+        {
+            "assessment"
+        } else if payload
+            .get("data")
+            .and_then(|d| d.get("context_recovery"))
+            .is_some_and(Value::is_object)
+        {
+            "context_recovery"
+        } else if payload.get("model").is_some_and(Value::is_string) {
+            "ordinary"
+        } else if payload.get("model").is_some_and(Value::is_null) {
+            "initialization"
+        } else {
+            "unknown"
+        };
+        let revision = if state != "uncertain"
+            && payload.get("invocation").and_then(Value::as_str) == Some(id.as_str())
+            && payload.get("actor").and_then(Value::as_str) == Some(actor.as_str())
+            && payload.get("work").and_then(Value::as_str) == Some(work.as_str())
+        {
+            payload.get("persona_revision").and_then(Value::as_i64)
+        } else {
+            None
+        };
+        let mut call = json!({
+            "id": id,
+            "actor": actor,
+            "work": work,
+            "state": state,
+            "created": created,
+            "updated": updated,
+            "stage": stage,
+        });
         if call["state"] == "uncertain" {
             uncertain_calls.push(call);
             continue;
@@ -479,6 +706,16 @@ pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<Strin
     })
 }
 
+fn matched_replay_projection(db: &Connection, value: &Value) -> Option<u64> {
+    if let Some(proj) = value["replay_projection"].as_u64() {
+        return Some(proj);
+    }
+    let digest = value.as_str()?.strip_prefix("object:")?;
+    store::object::<Value>(db, digest)
+        .ok()
+        .and_then(|shared| shared["replay_projection"].as_u64())
+}
+
 /// Read the actual decision and explicitly linked responses only when the
 /// operator opens an encounter. These later records never enter a probe.
 pub(super) fn comparison_encounter(root: &Path, decision: &str, matched: Option<&str>) -> neural::Result<Value> {
@@ -496,8 +733,9 @@ pub(super) fn comparison_encounter(root: &Path, decision: &str, matched: Option<
         let digest = reference.strip_prefix("object:").ok_or_else(||neural::failure("Missing matched input digest"))?;
         store::object::<Value>(&db, digest)
     }).transpose()?.unwrap_or_default();
+    let replay_projection = shared["replay_projection"].as_u64();
     Ok(json!({"actor":record["actor"],"work":record["body"]["work"],"situation":shared["data"]["situation"],
-        "images":shared["image_blobs"],
+        "images":shared["image_blobs"],"replay_projection":replay_projection,
         "decision":decision,"receipt":record["provider_receipt"],"outgoing":read_events(&record["outgoing"])?,
         "feedback":read_events(&actual["linked_responses_now"])?}))
 }
@@ -555,6 +793,39 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
         (if count == 0 { "Closed working sources".into() } else {
             format!("Kept {} for later decisions", super::counted(count as u64, "source", "sources"))
         }, false)
+    } else if body["tool"] == "workspace.write" {
+        let verb = if result["created_or_updated"] == "updated" {
+            "Updated"
+        } else {
+            "Wrote"
+        };
+        let path = result["path"].as_str().filter(|p| !p.is_empty());
+        let label = match (path, result["bytes"].as_u64()) {
+            (Some(path), Some(bytes)) => format!("{verb} {path} ({})", super::size(bytes)),
+            (Some(path), None) => format!("{verb} {path}"),
+            (None, Some(bytes)) => format!("{verb} file ({})", super::size(bytes)),
+            (None, None) => format!("{verb} file"),
+        };
+        (label, result["success"] == false)
+    } else if body["tool"] == "workspace.edit" {
+        let path = result["path"].as_str().filter(|p| !p.is_empty());
+        let detail = match (result["replacements"].as_u64(), result["bytes"].as_u64()) {
+            (Some(n), Some(bytes)) => Some(format!(
+                "{}, {}",
+                super::counted(n, "replacement", "replacements"),
+                super::size(bytes)
+            )),
+            (Some(n), None) => Some(super::counted(n, "replacement", "replacements")),
+            (None, Some(bytes)) => Some(super::size(bytes)),
+            (None, None) => None,
+        };
+        let label = match (path, detail) {
+            (Some(path), Some(detail)) => format!("Edited {path} ({detail})"),
+            (Some(path), None) => format!("Edited {path}"),
+            (None, Some(detail)) => format!("Edited file ({detail})"),
+            (None, None) => "Edited file".to_owned(),
+        };
+        (label, result["success"] == false)
     } else if matches!(body["tool"].as_str(), Some("command.run" | "command.local")) {
         let run=&result["result"];
         let label=match (run["error"].as_str(),run["exit_code"].as_i64(),run["outputs_complete"].as_bool()) {
@@ -628,6 +899,20 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
     if body["tool"]=="workspace.open" && !problem {
         projection["project_view"]=result["view"].clone();
         projection["open_sources"]=result["files"].clone();
+    }
+    if matches!(body["tool"].as_str(), Some("workspace.write" | "workspace.edit")) && !problem {
+        if let Some(path) = result["path"].as_str().filter(|p| !p.is_empty()) {
+            projection["file_path"] = json!(path);
+        }
+        if let Some(object) = result["object"].as_str().filter(|r| r.starts_with("object:")) {
+            projection["file_reference"] = json!(object);
+            projection["object"] = json!(object);
+        }
+        for key in ["bytes", "sha256", "created_or_updated", "replacements"] {
+            if !result[key].is_null() {
+                projection[key] = result[key].clone();
+            }
+        }
     }
     if body["tool"] == "web.fetch" {
         for key in ["requested_url", "final_url", "content_type", "received_bytes", "failure"] {

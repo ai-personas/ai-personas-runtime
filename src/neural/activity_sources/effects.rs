@@ -84,6 +84,10 @@ pub(super) fn observe(
         .flatten()
         .enumerate()
     {
+        if let Some((write_id, reference)) = operations::same_turn_write_alias(catalog.db, raw)? {
+            aliases.insert(write_id, reference);
+            continue;
+        }
         let Some(id) = raw["id"].as_str() else {
             continue;
         };
@@ -165,7 +169,7 @@ pub(super) fn observe(
             if let Some(reference) = result["reference"].as_str() {
                 if matches!(op.tool.as_str(), "asset.save" | "asset.register" | "asset.organize" | "work.outcome") {
                     let record = store::exact(catalog.db, reference)?;
-                    if !Choice::matches_edition(catalog.db, snapshot, &op, &record, &result)? {
+                    if !Choice::matches_edition(catalog.db, accepted, &op, &record, &result)? {
                         // Do not use the address for later operations. Absence
                         // of an alias is not itself a failed external effect.
                         continue;

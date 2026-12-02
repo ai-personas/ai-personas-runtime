@@ -12,13 +12,109 @@ enum Action {
     CharacterLab,
 }
 
+fn membership_status_tint(state: &str, muted: Color32) -> Color32 {
+    match state {
+        "Ready to continue" | "Participating" => TEAL,
+        "Chose to wait" => theme::ACCENT,
+        "Resume requested" => PURPLE,
+        "Invited" => theme::BLUE,
+        _ => muted,
+    }
+}
+
+fn activity_kind_label(kind: &str) -> Option<&'static str> {
+    match kind {
+        "task" => Some("Task"),
+        "social" => Some("Conversation"),
+        _ => None,
+    }
+}
+
+fn status_pill(ui: &mut Ui, text: &str, color: Color32, with_dot: bool, hover: &str) {
+    let p = theme::palette(ui);
+    let ink = p.ink(color);
+    let max_text_w = (ui.max_rect().width() - 20.0_f32).max(40.0_f32);
+    let galley = egui::WidgetText::from(RichText::new(text).size(12.0_f32)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(7.0_f32, 2.5_f32);
+    let dot_w = if with_dot { 9.0_f32 } else { 0.0_f32 };
+    let size = egui::vec2(
+        (galley.size().x + dot_w + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        6,
+        ink.gamma_multiply(0.11_f32),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.32_f32)),
+        egui::StrokeKind::Inside,
+    );
+    let text_x = if with_dot {
+        let dot_center = egui::pos2(rect.left() + pad.x + 3.0_f32, rect.center().y);
+        ui.painter().circle_filled(dot_center, 3.0_f32, ink);
+        rect.left() + pad.x + dot_w
+    } else {
+        rect.left() + pad.x
+    };
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
+    }
+}
+
+fn mono_format_pill(ui: &mut Ui, text: &str, color: Color32) {
+    let ink = theme::palette(ui).ink(color);
+    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(36.0_f32);
+    let galley = egui::WidgetText::from(
+        RichText::new(text)
+            .monospace()
+            .strong()
+            .size(10.5_f32),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(6.0_f32, 2.0_f32);
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(36.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5,
+        ink.gamma_multiply(0.12_f32),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.36_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+}
+
 impl App {
     pub(super) fn profile_overview(&mut self, ui: &mut Ui, person: &Value) {
         let id = s(person, "id");
         let person_name = self.label(id).to_owned();
         let hue = self.color(id);
         let p = theme::palette(ui);
-        let hue_ink = p.ink(hue);
         let projects = self.observed_projects(id);
         let records = self.records("participation");
         let participations: Vec<&Value> = self
@@ -62,9 +158,14 @@ impl App {
             &owned_deliveries,
             &mut action,
         );
-        ui.add_space(10.);
+        ui.add_space(10.0_f32);
 
-        section(ui, "Current work", "");
+        let current_detail = if projects.is_empty() {
+            String::new()
+        } else {
+            projects.len().to_string()
+        };
+        section(ui, "Current work", &current_detail);
         if projects.is_empty() {
             let message = if matches!(
                 self.runner_observation,
@@ -79,10 +180,50 @@ impl App {
             ui.weak(message);
         }
         for (work, observations) in &projects {
+            let live_worker = self.runner_observation.has_worker(work, id);
+            let has_unresolved = observations.iter().any(|obs| {
+                matches!(obs, home_live::Observation::UnresolvedCall(_))
+                    || matches!(obs, home_live::Observation::Tool(tool) if tool["state"] == "uncertain")
+            });
+            let (status_label, status_tint, show_dot, status_hover) = if live_worker {
+                (
+                    "Live now",
+                    TEAL,
+                    true,
+                    "A runner worker is actively executing for this persona on this activity",
+                )
+            } else if has_unresolved {
+                (
+                    "Needs attention",
+                    theme::ACCENT,
+                    false,
+                    "An unresolved call or uncertain tool outcome is recorded on this activity",
+                )
+            } else {
+                (
+                    "Recorded work",
+                    theme::BLUE,
+                    false,
+                    "Recorded calls or queued tools on this activity without an active worker",
+                )
+            };
+            let kind_label = self
+                .home_index
+                .activity(work)
+                .and_then(|a| activity_kind_label(&a.kind));
+            let part_opt = participations
+                .iter()
+                .copied()
+                .find(|part| s(part, "work") == *work);
+            let stripe_ink = p.ink(status_tint);
+
             ui.push_id(("profile-current", work), |ui| {
                 let resp = egui::Frame::new()
                     .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border.lerp_to_gamma(hue, 0.22)))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        p.border.lerp_to_gamma(status_tint, 0.28_f32),
+                    ))
                     .corner_radius(8)
                     .inner_margin(egui::Margin {
                         left: 16,
@@ -91,9 +232,45 @@ impl App {
                         bottom: 12,
                     })
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        let w = ui.available_width();
+                        ui.set_width(w);
+                        ui.set_max_width(w);
                         self.profile_activity_header(ui, work, id, &mut action);
-                        ui.add_space(5.);
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            status_pill(ui, status_label, status_tint, show_dot, status_hover);
+                            if let Some(kind) = kind_label {
+                                status_pill(ui, kind, p.muted, false, "Activity type");
+                            }
+                            if let Some(part) = part_opt {
+                                let m_state = self.home_membership_state(part);
+                                let summary = self.membership_summary(part);
+                                if !live_worker
+                                    && matches!(
+                                        m_state,
+                                        "Resume requested" | "Chose to wait" | "Ready to continue"
+                                    )
+                                {
+                                    status_pill(
+                                        ui,
+                                        m_state,
+                                        membership_status_tint(m_state, p.muted),
+                                        false,
+                                        "Current participation state",
+                                    );
+                                }
+                                if let Some((_, control_note)) = summary.split_once("  ·  ") {
+                                    status_pill(
+                                        ui,
+                                        control_note,
+                                        theme::ACCENT,
+                                        false,
+                                        "Scheduling control is active on this scope",
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(5.0_f32);
                         if let Some(reference) =
                             self.work_observations(ui, id, work, observations, now)
                         {
@@ -102,24 +279,24 @@ impl App {
                     })
                     .response;
                 let r = resp.rect;
-                if r.height() > 16.0 {
+                if r.height() > 16.0_f32 {
                     let bar = egui::Rect::from_min_max(
-                        egui::pos2(r.left() + 3.0, r.top() + 7.0),
-                        egui::pos2(r.left() + 6.5, r.bottom() - 7.0),
+                        egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
+                        egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
                     );
-                    ui.painter().rect_filled(bar, 2, hue_ink);
+                    ui.painter().rect_filled(bar, 2, stripe_ink);
                 }
-                ui.add_space(5.);
+                ui.add_space(6.0_f32);
             });
         }
 
         if !owned_deliveries.is_empty() {
-            ui.add_space(10.);
+            ui.add_space(10.0_f32);
             self.profile_latest_deliveries(ui, &person_name, &owned_deliveries, &mut action);
         }
 
         if !other.is_empty() {
-            ui.add_space(10.);
+            ui.add_space(10.0_f32);
             let title = if projects.is_empty() {
                 "Activities"
             } else {
@@ -128,27 +305,83 @@ impl App {
             section(ui, title, &other.len().to_string());
             let mut participation = |ui: &mut Ui, part: &Value| {
                 let work = s(part, "work");
+                let state = self.home_membership_state(part);
+                let state_tint = membership_status_tint(state, p.muted);
+                let summary = self.membership_summary(part);
+                let kind_label = self
+                    .home_index
+                    .activity(work)
+                    .and_then(|a| activity_kind_label(&a.kind));
+                let stripe_color = if state_tint == p.muted {
+                    p.border
+                } else {
+                    p.ink(state_tint)
+                };
                 ui.push_id(("profile-participation", work), |ui| {
-                    card(ui).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        self.profile_activity_header(ui, work, id, &mut action);
-                        ui.add_space(3.);
-                        ui.horizontal_wrapped(|ui| {
-                            theme::badge(
-                                ui,
-                                &self.membership_summary(part),
-                                theme::palette(ui).muted,
-                            );
-                        });
-                        if let Some(reason) = part["continuation"]["reason"]
-                            .as_str()
-                            .or(part["continuation"]["purpose"].as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            ui.label(excerpt(reason, 225)).on_hover_text(reason);
-                        }
-                    });
-                    ui.add_space(5.);
+                    let resp = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 12,
+                            top: 11,
+                            bottom: 11,
+                        })
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_width(w);
+                            ui.set_max_width(w);
+                            self.profile_activity_header(ui, work, id, &mut action);
+                            ui.add_space(4.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                status_pill(
+                                    ui,
+                                    state,
+                                    state_tint,
+                                    false,
+                                    "Current participation status",
+                                );
+                                if let Some((_, control_note)) = summary.split_once("  ·  ") {
+                                    status_pill(
+                                        ui,
+                                        control_note,
+                                        theme::ACCENT,
+                                        false,
+                                        "Scheduling control is active on this scope",
+                                    );
+                                }
+                                if let Some(kind) = kind_label {
+                                    status_pill(ui, kind, p.muted, false, "Activity type");
+                                }
+                            });
+                            if let Some(reason) = part["continuation"]["reason"]
+                                .as_str()
+                                .or(part["continuation"]["purpose"].as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                ui.add_space(3.0_f32);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(excerpt(reason, 225))
+                                            .size(theme::SMALL_TEXT)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                )
+                                .on_hover_text(reason);
+                            }
+                        })
+                        .response;
+                    let r = resp.rect;
+                    if r.height() > 16.0_f32 {
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
+                            egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
+                        );
+                        ui.painter().rect_filled(bar, 2, stripe_color);
+                    }
+                    ui.add_space(6.0_f32);
                 });
             };
             let shown = other.len().min(6);
@@ -222,14 +455,20 @@ impl App {
                 number(verified as u64),
                 if active_library_files > 0 {
                     format!("{} current in library", number(active_library_files as u64))
+                } else if verified == 1 {
+                    "Verified contribution".to_owned()
                 } else if verified > 0 {
                     "Verified contributions".to_owned()
                 } else {
                     "No authored files yet".to_owned()
                 },
                 format!(
-                    "{} verified file contributions ({} current in library)\nClick to open Authored files",
-                    number(verified as u64),
+                    "{} ({} current in library)\nClick to open Authored files",
+                    counted(
+                        verified as u64,
+                        "verified file contribution",
+                        "verified file contributions"
+                    ),
                     number(active_library_files as u64),
                 ),
             ),
@@ -241,22 +480,47 @@ impl App {
                     "Checking catalogue…".to_owned()
                 },
                 format!(
-                    "{} current library files owned by this persona\nClick to open Authored files",
-                    number(active_library_files as u64),
+                    "{} owned by this persona\nClick to open Authored files",
+                    counted(
+                        active_library_files as u64,
+                        "current library file",
+                        "current library files"
+                    ),
                 ),
             ),
         };
 
         let package_count = owned_deliveries.len();
-        let checked_packages = owned_deliveries
-            .iter()
-            .filter(|d| !self.home_index.receiving_checks(&inbox::handle(d)).is_empty())
-            .count();
+        let mut checked_packages = 0usize;
+        let mut passed_packages = 0usize;
+        let mut issue_packages = 0usize;
+        for d in owned_deliveries {
+            let tally = self.receiving_check_tally(&inbox::handle(d), None);
+            if tally.total > 0 {
+                checked_packages += 1;
+                if tally.all_passed() {
+                    passed_packages += 1;
+                } else if tally.issues > 0 {
+                    issue_packages += 1;
+                }
+            }
+        }
         let package_files: usize = owned_deliveries
             .iter()
             .map(|d| d["body"]["artifacts"].as_array().map_or(0, Vec::len))
             .sum();
-        let packages_sub = if checked_packages > 0 {
+        let packages_sub = if issue_packages > 0 {
+            format!(
+                "{} · {}",
+                counted(issue_packages as u64, "check issue", "check issues"),
+                counted(package_files as u64, "file", "files")
+            )
+        } else if passed_packages > 0 && passed_packages == checked_packages {
+            format!(
+                "{passed_packages} passed · {}",
+                counted(package_files as u64, "file", "files")
+            )
+        } else if checked_packages > 0 {
             format!(
                 "{checked_packages} checked · {}",
                 counted(package_files as u64, "file", "files")
@@ -266,11 +530,25 @@ impl App {
         } else {
             "No packages issued yet".to_owned()
         };
+        let check_summary = if checked_packages > 0 {
+            let mut bits = vec![format!(
+                "{} with receiving checks",
+                number(checked_packages as u64)
+            )];
+            if passed_packages > 0 {
+                bits.push(format!("{passed_packages} all passed"));
+            }
+            if issue_packages > 0 {
+                bits.push(format!("{issue_packages} with issues"));
+            }
+            format!(", {}", bits.join(", "))
+        } else {
+            String::new()
+        };
         let packages_hover = format!(
-            "{} issued ({} packaged files, {} with receiving checks)\nClick to open Delivered packages",
+            "{} issued ({}{check_summary})\nClick to open Delivered packages",
             counted(package_count as u64, "package", "packages"),
-            number(package_files as u64),
-            number(checked_packages as u64),
+            counted(package_files as u64, "packaged file", "packaged files"),
         );
 
         let activities_big = format!("{live_activities} / {total_activities}");
@@ -288,7 +566,12 @@ impl App {
             "No invitations yet".to_owned()
         };
         let activities_hover = format!(
-            "{live_activities} live observed · {open_activities} open · {total_activities} total activities"
+            "{live_activities} live observed · {open_activities} open · {}",
+            counted(
+                total_activities as u64,
+                "total activity",
+                "total activities"
+            )
         );
         let activities_tint = if live_activities > 0 {
             TEAL
@@ -324,7 +607,8 @@ impl App {
         let dev_big = format!("{open_questions}Q · {trials_count}T");
         let dev_sub = if total_questions > open_questions {
             format!(
-                "{total_questions} questions · {}",
+                "{} · {}",
+                counted(total_questions as u64, "question", "questions"),
                 counted(trials_count as u64, "trial", "trials")
             )
         } else if total_questions > 0 || trials_count > 0 {
@@ -342,7 +626,18 @@ impl App {
             "No questions or trials".to_owned()
         };
         let dev_hover = format!(
-            "{open_questions} open of {total_questions} development questions · {trials_count} character trials · {decisions_count} accepted decisions\nClick to open Character Lab"
+            "{open_questions} open of {} · {} · {}\nClick to open Character Lab",
+            counted(
+                total_questions as u64,
+                "development question",
+                "development questions"
+            ),
+            counted(trials_count as u64, "character trial", "character trials"),
+            counted(
+                decisions_count as u64,
+                "accepted decision",
+                "accepted decisions"
+            ),
         );
 
         let stats: [(&str, String, String, String, Color32, Option<Action>); 4] = [
@@ -380,53 +675,72 @@ impl App {
             ),
         ];
 
-        let avail = (ui.available_width() - 6.0).max(120.0);
-        let cols = if avail >= 820.0 {
+        let avail = ui.available_width().floor().max(120.0_f32);
+        let cols = if avail >= 820.0_f32 {
             4
-        } else if avail >= 380.0 {
+        } else if avail >= 380.0_f32 {
             2
         } else {
             1
         };
-        let gap = 8.0;
-        let tile_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
-            .max(100.0)
-            .floor();
+        let gap = 8.0_f32;
+        let usable = (avail - gap * (cols - 1) as f32).max(0.0_f32);
+        let base_tile_w = (usable / cols as f32).floor().max(100.0_f32);
+        let remainder = if base_tile_w * cols as f32 <= usable {
+            (usable - base_tile_w * cols as f32).floor() as usize
+        } else {
+            0
+        };
+        let pad_x = 11_i8;
+        let base_spacing_x = ui.spacing().item_spacing.x;
 
         for row in stats.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for (eyebrow_txt, big, sub, hover_txt, tint, target_action) in row {
+                for (col_idx, (eyebrow_txt, big, sub, hover_txt, tint, target_action)) in
+                    row.iter().enumerate()
+                {
+                    let tile_w = base_tile_w + if col_idx < remainder { 1.0_f32 } else { 0.0_f32 };
+                    let inner_w = (tile_w - 2.0_f32 * f32::from(pad_x)).max(60.0_f32);
                     let ink = p.ink(*tint);
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = base_spacing_x;
                         ui.set_width(tile_w);
+                        ui.set_max_width(tile_w);
                         let resp = egui::Frame::new()
                             .fill(p.panel)
                             .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(8)
-                            .inner_margin(egui::Margin::symmetric(11, 9))
+                            .inner_margin(egui::Margin::symmetric(pad_x, 9))
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(*eyebrow_txt)
                                             .monospace()
-                                            .size(10.0)
+                                            .size(10.0_f32)
                                             .color(p.muted)
-                                            .extra_letter_spacing(0.6),
+                                            .extra_letter_spacing(0.6_f32),
                                     )
                                     .truncate(),
                                 );
-                                ui.add_space(2.0);
+                                ui.add_space(2.0_f32);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(big.as_str()).size(21.0).strong().color(ink),
+                                        RichText::new(big.as_str())
+                                            .size(21.0_f32)
+                                            .strong()
+                                            .color(ink),
                                     )
                                     .truncate(),
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(sub.as_str()).size(11.5).color(p.muted),
+                                        RichText::new(sub.as_str())
+                                            .size(11.5_f32)
+                                            .color(p.muted),
                                     )
                                     .truncate(),
                                 );
@@ -448,17 +762,17 @@ impl App {
                                 ui.painter().rect_stroke(
                                     r,
                                     8,
-                                    Stroke::new(1.0_f32, ink.gamma_multiply(0.75)),
+                                    Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32)),
                                     egui::StrokeKind::Inside,
                                 );
                             }
                             interact = interact.on_hover_cursor(egui::CursorIcon::PointingHand);
                         }
-                        if r.width() > 16.0 {
+                        if r.width() > 16.0_f32 {
                             ui.painter().line_segment(
                                 [
-                                    egui::pos2(r.left() + 8.0, r.top() + 1.0),
-                                    egui::pos2(r.right() - 8.0, r.top() + 1.0),
+                                    egui::pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
+                                    egui::pos2(r.right() - 8.0_f32, r.top() + 1.0_f32),
                                 ],
                                 Stroke::new(2.0_f32, ink),
                             );
@@ -473,7 +787,7 @@ impl App {
                     });
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(6.0_f32);
         }
     }
 
@@ -489,14 +803,13 @@ impl App {
         }
         let p = theme::palette(ui);
         let heading = format!("Latest deliveries by {person_name}");
-        let all_label = if ui.available_width() >= 480.0 {
+        let all_label = if ui.available_width() >= 480.0_f32 {
             format!("Delivered packages ({}) →", owned_deliveries.len())
         } else {
             format!("All packages ({}) →", owned_deliveries.len())
         };
-        if ui.available_width() >= 460.0 {
+        if ui.available_width() >= 460.0_f32 {
             ui.horizontal(|ui| {
-                ui.strong(&heading);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .link(RichText::new(&all_label).small())
@@ -505,11 +818,16 @@ impl App {
                     {
                         *action = Some(Action::ProfileTab(ProfileView::Packages));
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&heading).strong()).truncate())
+                            .on_hover_text(&heading);
+                    });
                 });
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(&heading);
+                ui.add(egui::Label::new(RichText::new(&heading).strong()).truncate())
+                    .on_hover_text(&heading);
                 if ui
                     .link(RichText::new(&all_label).small())
                     .on_hover_text("View all packages delivered by this persona")
@@ -519,7 +837,7 @@ impl App {
                 }
             });
         }
-        ui.add_space(7.0);
+        ui.add_space(7.0_f32);
 
         let asset_paths: BTreeMap<&str, &str> = self
             .snapshot
@@ -528,18 +846,27 @@ impl App {
             .map(|a| (s(a, "reference"), s(&a["body"], "path")))
             .collect();
         let recent = &owned_deliveries[..owned_deliveries.len().min(2)];
-        let avail = (ui.available_width() - 6.0).max(160.0);
-        let cols = if recent.len() >= 2 && avail >= 680.0 {
+        let avail = ui.available_width().floor().max(160.0_f32);
+        let cols = if recent.len() >= 2 && avail >= 680.0_f32 {
             2
         } else {
             1
         };
-        let gap = 8.0;
-        let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32)
-            .max(150.0)
-            .floor();
+        let gap = 8.0_f32;
+        let usable = (avail - gap * (cols - 1) as f32).max(0.0_f32);
+        let base_card_w = (usable / cols as f32).floor().max(150.0_f32);
+        let remainder = if base_card_w * cols as f32 <= usable {
+            (usable - base_card_w * cols as f32).floor() as usize
+        } else {
+            0
+        };
+        let pad_x = 12_i8;
+        let base_spacing_x = ui.spacing().item_spacing.x;
 
-        let draw_delivery = |ui: &mut Ui, delivery: &Value, action: &mut Option<Action>| {
+        let draw_delivery = |ui: &mut Ui,
+                             delivery: &Value,
+                             inner_w: f32,
+                             action: &mut Option<Action>| {
             let b = &delivery["body"];
             let href = inbox::handle(delivery);
             let work = s(b, "work");
@@ -550,7 +877,7 @@ impl App {
                 title_txt
             };
             let (scope_label, scope_tint) = delivery_desk::scope(b);
-            let checks = self.home_index.receiving_checks(&href).len();
+            let check_badge = self.receiving_check_summary_badge(&href, None, false);
             let files: Vec<&str> = b["artifacts"]
                 .as_array()
                 .into_iter()
@@ -570,21 +897,31 @@ impl App {
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .inner_margin(egui::Margin::symmetric(pad_x, 10))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.horizontal_wrapped(|ui| {
-                            theme::badge(ui, scope_label, scope_tint);
+                            status_pill(
+                                ui,
+                                scope_label,
+                                scope_tint,
+                                false,
+                                "Delivery completion scope",
+                            );
                             if let Some((_, rev)) = href.rsplit_once('@') {
-                                theme::badge(ui, &format!("v{rev}"), p.muted);
+                                status_pill(ui, &format!("v{rev}"), p.muted, false, &href);
                             }
-                            if checks > 0 {
-                                theme::badge(ui, &format!("✓ {checks} checked"), theme::GREEN);
+                            if let Some((ref label, col, ref hover)) = check_badge {
+                                status_pill(ui, label, col, false, hover);
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(4.0_f32);
                         let mut job = egui::WidgetText::from(
-                            RichText::new(display_title).size(14.5).strong().color(p.text),
+                            RichText::new(display_title)
+                                .size(14.5_f32)
+                                .strong()
+                                .color(p.text),
                         )
                         .into_layout_job(
                             ui.style(),
@@ -610,14 +947,14 @@ impl App {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(excerpt(&activity_name, 74))
-                                        .size(11.5)
+                                        .size(11.5_f32)
                                         .color(p.muted),
                                 )
                                 .truncate(),
                             )
                             .on_hover_text(&activity_name);
                         }
-                        ui.add_space(5.0);
+                        ui.add_space(5.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(counted(files.len() as u64, "file", "files"))
@@ -625,15 +962,21 @@ impl App {
                                     .color(p.muted),
                             );
                             for (tag, (n, col)) in counts.iter().take(5) {
-                                theme::badge(ui, &format!("{n} {tag}"), *col);
+                                mono_format_pill(ui, &format!("{n} {tag}"), *col);
                             }
                             if counts.len() > 5 {
                                 ui.label(
-                                    RichText::new(format!("+{} types", counts.len() - 5))
-                                        .small()
-                                        .color(p.muted),
+                                    RichText::new(format!(
+                                        "+{}",
+                                        counted((counts.len() - 5) as u64, "type", "types")
+                                    ))
+                                    .small()
+                                    .color(p.muted),
                                 );
                             }
+                        });
+                        ui.add_space(4.0_f32);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("Open package →")
                                 .on_hover_text(format!("Inspect {display_title} in Delivery Desk"))
@@ -645,11 +988,11 @@ impl App {
                     })
                     .response;
                 let r = frame_resp.rect;
-                if r.width() > 16.0 {
+                if r.width() > 16.0_f32 {
                     ui.painter().line_segment(
                         [
-                            egui::pos2(r.left() + 8.0, r.top() + 1.0),
-                            egui::pos2(r.right() - 8.0, r.top() + 1.0),
+                            egui::pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
+                            egui::pos2(r.right() - 8.0_f32, r.top() + 1.0_f32),
                         ],
                         Stroke::new(2.0_f32, p.ink(scope_tint)),
                     );
@@ -660,21 +1003,27 @@ impl App {
         if cols == 2 {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for delivery in recent {
+                for (col_idx, delivery) in recent.iter().enumerate() {
+                    let card_w = base_card_w + if col_idx < remainder { 1.0_f32 } else { 0.0_f32 };
+                    let inner_w = (card_w - 2.0_f32 * f32::from(pad_x)).max(120.0_f32);
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = base_spacing_x;
                         ui.set_width(card_w);
-                        draw_delivery(ui, delivery, action);
+                        ui.set_max_width(card_w);
+                        draw_delivery(ui, delivery, inner_w, action);
                     });
                 }
             });
         } else {
+            let inner_w = (base_card_w - 2.0_f32 * f32::from(pad_x)).max(120.0_f32);
             for (i, delivery) in recent.iter().enumerate() {
                 ui.vertical(|ui| {
-                    ui.set_width(card_w);
-                    draw_delivery(ui, delivery, action);
+                    ui.set_width(base_card_w);
+                    ui.set_max_width(base_card_w);
+                    draw_delivery(ui, delivery, inner_w, action);
                 });
                 if i + 1 < recent.len() {
-                    ui.add_space(6.0);
+                    ui.add_space(6.0_f32);
                 }
             }
         }
@@ -695,7 +1044,7 @@ impl App {
         let title = |ui: &mut Ui| {
             // The activity title can be the full original brief. Keep actions and
             // the live reply in reach for activities with a multi-paragraph brief.
-            let mut job = egui::WidgetText::from(RichText::new(name).strong().size(16.))
+            let mut job = egui::WidgetText::from(RichText::new(name).strong().size(16.0_f32))
                 .into_layout_job(
                     ui.style(),
                     egui::FontSelection::Default,
@@ -710,39 +1059,23 @@ impl App {
             return;
         };
         let member = activity.members.iter().any(|person| person == id);
-        let mut actions = |ui: &mut Ui| {
-            ui.horizontal_wrapped(|ui| {
-                let person = self.label(id);
-                let mut button = |caption: &str, description: String| {
-                    let response = ui.button(caption);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            &description,
-                        )
-                    });
-                    response.on_hover_text(description).clicked()
-                };
-                if button("Timeline", format!("Open {person}’s timeline in {name}")) {
-                    *action = Some(Action::Timeline(work.into()));
-                }
-                if member && button("Message", format!("Message {person} in {name}")) {
-                    *action = Some(Action::Message(work.into()));
-                }
-                if button(
-                    "Earlier work",
-                    format!("Files from earlier activities used by {person} in {name}"),
-                ) {
-                    *action = Some(Action::EarlierWork(work.into()));
-                }
+        let person = self.label(id);
+        let action_button = |ui: &mut Ui, caption: &str, description: String| {
+            let response = ui.button(caption);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    ui.is_enabled(),
+                    &description,
+                )
             });
+            response.on_hover_text(description).clicked()
         };
-        if ui.available_width() >= 650. {
+        if ui.available_width() >= 650.0_f32 {
             ui.horizontal_top(|ui| {
                 let spacing = ui.spacing();
-                let per_button = 2. * spacing.button_padding.x + spacing.item_spacing.x;
-                let mut actions_width = spacing.item_spacing.x + 4.;
+                let per_button = 2.0_f32 * spacing.button_padding.x + spacing.item_spacing.x;
+                let mut actions_width = spacing.item_spacing.x + 10.0_f32;
                 for caption in ["Timeline", "Message", "Earlier work"] {
                     if member || caption != "Message" {
                         let text = egui::WidgetText::from(caption).into_galley(
@@ -754,20 +1087,60 @@ impl App {
                         actions_width += text.size().x + per_button;
                     }
                 }
-                let title_width = ui.available_width() - actions_width;
+                let title_width = (ui.available_width() - actions_width).max(140.0_f32);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(title_width, 0.),
+                    egui::vec2(title_width, 0.0_f32),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_min_width(title_width);
+                        ui.set_width(title_width);
+                        ui.set_max_width(title_width);
                         title(ui);
                     },
                 );
-                actions(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if action_button(
+                        ui,
+                        "Earlier work",
+                        format!("Files from earlier activities used by {person} in {name}"),
+                    ) {
+                        *action = Some(Action::EarlierWork(work.into()));
+                    }
+                    if member
+                        && action_button(ui, "Message", format!("Message {person} in {name}"))
+                    {
+                        *action = Some(Action::Message(work.into()));
+                    }
+                    if action_button(
+                        ui,
+                        "Timeline",
+                        format!("Open {person}’s timeline in {name}"),
+                    ) {
+                        *action = Some(Action::Timeline(work.into()));
+                    }
+                });
             });
         } else {
             title(ui);
-            actions(ui);
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                if action_button(
+                    ui,
+                    "Timeline",
+                    format!("Open {person}’s timeline in {name}"),
+                ) {
+                    *action = Some(Action::Timeline(work.into()));
+                }
+                if member && action_button(ui, "Message", format!("Message {person} in {name}")) {
+                    *action = Some(Action::Message(work.into()));
+                }
+                if action_button(
+                    ui,
+                    "Earlier work",
+                    format!("Files from earlier activities used by {person} in {name}"),
+                ) {
+                    *action = Some(Action::EarlierWork(work.into()));
+                }
+            });
         }
     }
 }

@@ -248,9 +248,9 @@ impl Preview {
     fn show(&mut self, ctx: &egui::Context, root: &Path, exporting: bool) -> (bool, bool) {
         self.poll(ctx, root);
         let viewport = ctx.content_rect();
-        let max_width = (viewport.width() - 30.).max(150.);
-        let width = max_width.min(655.);
-        let height = (viewport.height() - 100.).clamp(120., 780.);
+        let max_width = (viewport.width() - 30.0_f32).max(150.0_f32);
+        let width = max_width.min(655.0_f32);
+        let height = (viewport.height() - 100.0_f32).clamp(120.0_f32, 780.0_f32);
         let mut open = true;
         let mut close = false;
         let mut save = false;
@@ -260,14 +260,14 @@ impl Preview {
             .collapsible(false)
             .resizable([true, false])
             .fade_out(false)
-            .min_width(max_width.min(250.))
+            .min_width(max_width.min(250.0_f32))
             .default_width(width)
             .default_height(height)
             .max_width(max_width)
             .max_height(height)
             .default_pos(egui::pos2(
-                viewport.center().x - width * 0.5,
-                viewport.top() + 26.,
+                viewport.center().x - width * 0.5_f32,
+                viewport.top() + 26.0_f32,
             ))
             .show(ctx, |ui| {
                 ui.set_max_height(height);
@@ -279,8 +279,10 @@ impl Preview {
                         let top = ui.cursor().top();
                         ui.set_min_width(width.min(ui.available_width()));
                         ui.add(
-                            egui::Label::new(RichText::new(&self.source.path).size(21.).strong())
-                                .wrap(),
+                            egui::Label::new(
+                                RichText::new(&self.source.path).size(21.0_f32).strong(),
+                            )
+                            .wrap(),
                         );
                         let origin = if self.source.package.is_some() {
                             "Issued package"
@@ -294,7 +296,7 @@ impl Preview {
                             .map(|(_, n)| format!("Revision {n}"))
                             .unwrap_or_else(|| "Exact object".into());
                         ui.small(format!("{origin}  ·  {edition}"));
-                        ui.add_space(4.);
+                        ui.add_space(4.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             save = ui
                                 .add_enabled(
@@ -355,7 +357,7 @@ impl Preview {
                                 }
                             });
                         if self.document.is_some() {
-                            ui.add_space(5.);
+                            ui.add_space(5.0_f32);
                             let original = self.pages.page;
                             if shortcuts {
                                 ui.input_mut(|i| {
@@ -376,9 +378,10 @@ impl Preview {
                                 self.request(ctx, root);
                             }
                         }
-                        ui.add_space(5.);
-                        self.pages.height_limit =
-                            Some((height - (ui.cursor().top() - top) - 8.).max(100.));
+                        ui.add_space(5.0_f32);
+                        self.pages.height_limit = Some(
+                            (height - (ui.cursor().top() - top) - 8.0_f32).max(100.0_f32),
+                        );
                         match &self.state {
                             State::Working(_) if self.document.is_some() => self.pages.loading(ui),
                             State::Working(_) => {

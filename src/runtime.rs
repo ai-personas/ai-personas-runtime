@@ -74,7 +74,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 mod host_import;
@@ -6205,13 +6205,8 @@ pub(crate) fn runtime_control_configuration(object: &s::StoredObject) -> Result<
     Ok(config)
 }
 
-/// Structural storage guard, not semantic judgment. The bound counts every
-/// serialized state field plus conservative growth for every possible remaining
-/// pause/ending. Reasons can expand sixfold in JSON. The additional 4096 bytes
-/// per part cover bounded identities, tags and counters. Current authority
-/// references are counted separately from their actual serialized size.
-/// Both controls are counted for open work; paused work still needs an ending.
-/// No existing history is subtracted or reclaimed to make this bound fit.
+/// Structural control requirements, not semantic judgment. Both controls are
+/// required for open work; paused work still needs an ending.
 pub(crate) fn runtime_control_requirements(
     object: &s::StoredObject,
 ) -> s::Result<Vec<s::RuntimeControlRequirement>> {
@@ -6225,9 +6220,10 @@ pub(crate) fn runtime_control_requirements(
             .pointer("/board/works")
             .and_then(Value::as_object)
             .ok_or_else(|| held("work board unavailable"))?;
-        let personas = object.body["personas"]
-            .as_object()
-            .ok_or_else(|| held("persona state unavailable"))?;
+        require(
+            object.body["personas"].is_object(),
+            "persona state unavailable",
+        )?;
         let metadata = object.body["work_meta"]
             .as_object()
             .ok_or_else(|| held("work metadata unavailable"))?;
@@ -6246,59 +6242,26 @@ pub(crate) fn runtime_control_requirements(
                 let phase: w::Phase = serde_json::from_value(work["phase"].clone())?;
                 let pause = matches!(phase, w::Phase::Open);
                 let ending = matches!(phase, w::Phase::Open | w::Phase::Paused { .. });
-                let participants = work["participants"]
-                    .as_object()
-                    .ok_or_else(|| held("participant state unavailable"))?
-                    .len() as u64;
-                // Authority references are retained data, not bounded caller
-                // identities. Both the phase attribution and operator event
-                // copy the current reference, including for legacy works.
-                let authority_growth = if ending {
+                require(
+                    work["participants"].is_object(),
+                    "participant state unavailable",
+                )?;
+                if ending {
                     let revision = work["current_mandate"]
                         .as_u64()
                         .ok_or_else(|| held("current mandate unavailable"))?;
-                    let authority = work["mandates"]
-                        .get(revision.to_string())
-                        .and_then(|mandate| mandate.get("authority"))
-                        .ok_or_else(|| held("current authority unavailable"))?;
-                    u64::try_from(serde_json::to_vec(authority)?.len())
-                        .ok()
-                        .and_then(|bytes| bytes.checked_mul(2))
-                        .ok_or_else(|| invalid("control authority growth overflow"))?
-                } else {
-                    0
-                };
-                // Pause changes phase, version, focus permits and the operator
-                // event only. It never copies its reason into participant
-                // continuations; only ending does that. Retain the existing
-                // conservative allowance for each actual changed part.
-                let control_growth = |participant_parts: u64| {
-                    participant_parts
-                        .checked_add(4)
-                        .and_then(|n| n.checked_mul(6 * 4096 + 4096))
-                        .and_then(|n| {
-                            (personas.len() as u64)
-                                .checked_mul(2)
-                                .and_then(|p| n.checked_add(p))
-                        })
-                        .and_then(|n| n.checked_add(320))
-                        .and_then(|n| n.checked_add(authority_growth))
-                        .ok_or_else(|| invalid("control snapshot growth overflow"))
-                };
-                let pause_growth = if pause { control_growth(0)? } else { 0 };
-                let ending_growth = if ending {
-                    control_growth(participants)?
-                } else {
-                    0
-                };
-                let growth_bytes = pause_growth
-                    .checked_add(ending_growth)
-                    .ok_or_else(|| invalid("control snapshot growth overflow"))?;
+                    require(
+                        work["mandates"]
+                            .get(revision.to_string())
+                            .and_then(|mandate| mandate.get("authority"))
+                            .is_some(),
+                        "current authority unavailable",
+                    )?;
+                }
                 Ok(s::RuntimeControlRequirement {
                     work: id.clone(),
                     pause,
                     ending,
-                    growth_bytes,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -6698,7 +6661,6 @@ fn trace_exposure_with_validated<'a, const RETAIN: bool>(
                 | f::BindingDisposition::Cite { references: required } => {
                     pending.extend(required.iter().map(std::borrow::Cow::Borrowed))
                 }
-                #[allow(unreachable_patterns)]
                 _ => (),
             }
         }

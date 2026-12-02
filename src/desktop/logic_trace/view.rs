@@ -67,10 +67,25 @@ impl View {
         } else {
             "Timescale not declared".into()
         };
+        let signals = trace.signals.len();
+        let declarations = trace.declarations.len();
         ui.small(format!(
-            "{} identifiers · {} declarations · {total} assignments · {clock}",
-            trace.signals.len(),
-            trace.declarations.len()
+            "{signals} {} · {declarations} {} · {total} {} · {clock}",
+            if signals == 1 {
+                "identifier"
+            } else {
+                "identifiers"
+            },
+            if declarations == 1 {
+                "declaration"
+            } else {
+                "declarations"
+            },
+            if total == 1 {
+                "assignment"
+            } else {
+                "assignments"
+            },
         ));
         if total == 0 {
             ui.label(
@@ -115,7 +130,7 @@ impl View {
         });
         let r = &trace.records[self.cursor];
         let sig = &trace.signals[r.signal];
-        egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1., p.border)).inner_margin(10).corner_radius(7).show(ui, |ui| {
+        egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border)).inner_margin(10).corner_radius(7).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(design::caption("Cursor",p.muted));
@@ -196,8 +211,12 @@ impl View {
                     let value = trace.state(d.signal, self.cursor + 1);
                     let label = format!("{}  ·  [{}]  {}", short(&value), sig.code, d.path);
                     let details = format!(
-                        "{} · {} bits · identifier {}\n{} = {value}",
-                        d.kind, sig.width, sig.code, d.path
+                        "{} · {} {} · identifier {}\n{} = {value}",
+                        d.kind,
+                        sig.width,
+                        if sig.width == 1 { "bit" } else { "bits" },
+                        sig.code,
+                        d.path
                     );
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), height),

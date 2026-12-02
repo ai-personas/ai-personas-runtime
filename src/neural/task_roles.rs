@@ -29,7 +29,16 @@ fn entry(r: &store::Record) -> Value {
 }
 
 pub(super) fn entries(db: &Connection, work: &str) -> Result<Vec<Value>> {
-    Ok(store::in_work(db, KIND, work)?.iter().map(entry).collect())
+    fn sort_key(r: &Value) -> (bool, bool, &str) {
+        (
+            r["state"] != "active",
+            r["role"] != "owner",
+            r["operator"].as_str().unwrap_or(""),
+        )
+    }
+    let mut rows: Vec<Value> = store::in_work(db, KIND, work)?.iter().map(entry).collect();
+    rows.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    Ok(rows)
 }
 
 /// Called inside the same immediate transaction as the operator's request receipt.
@@ -43,8 +52,17 @@ pub(super) fn choose(
     role: Role,
     note: &str,
 ) -> Result<Value> {
+    if operator.trim().is_empty() {
+        return Err(failure(
+            "An operator name is required before choosing a task role",
+        ));
+    }
     let task = store::open_activity(db, work)?;
-    if task.body["kind"] == "social" || task.reference.handle() != brief {
+    if task.body["kind"].as_str().is_some_and(|k| k != "task")
+        || task.body["phase"] != "open"
+        || task.body["id"] != work
+        || task.reference.handle() != brief
+    {
         return Err(failure(
             "Select the current brief of an open task before choosing your part",
         ));

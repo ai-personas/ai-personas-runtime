@@ -56,6 +56,7 @@ impl Numerics {
         common: &Appraisal,
         routes: &[Route],
         projection: u64,
+        reappraised: bool,
     ) -> Result<Self> {
         if (condition == Condition::Omitted) != package.is_none() {
             return Err(failure("Numerical comparison arm and package differ"));
@@ -79,13 +80,19 @@ impl Numerics {
             .features
             .values()
             .any(|f| f.value.is_some());
-        let evaluation = if contextual {
+        let evaluation = if projection >= 12 {
+            if effective == &baseline {
+                baseline_eval.clone()
+            } else {
+                p.evaluate(contract, effective).map_err(failure)?
+            }
+        } else if contextual {
             p.evaluate(contract, effective).map_err(failure)?
         } else {
             baseline_eval.clone()
         };
-        let (character_state, active_character_cue) = if projection >= 11 {
-            let state = crate::persona_model::projection::character_state(
+        let (character_state, active_character_cue) = if projection >= 12 {
+            let mut state = crate::persona_model::projection::character_state(
                 p,
                 contract,
                 &evaluation,
@@ -93,7 +100,32 @@ impl Numerics {
                 contextual,
             )
             .map_err(failure)?;
+            // A retrospective reappraisal's prose interpretation belongs to the
+            // authorizing probe, never to the isolated counterfactual arms.
+            if reappraised {
+                if let Some(affect) = state
+                    .get_mut("modeled_affect")
+                    .and_then(Value::as_object_mut)
+                {
+                    for entry in affect.values_mut() {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.remove("interpretation");
+                        }
+                    }
+                }
+            }
             let cue = crate::persona_model::projection::recency_cue(&state);
+            (Some(state), Some(cue))
+        } else if projection == 11 {
+            let state = crate::persona_model::projection::character_state_v11(
+                p,
+                contract,
+                &evaluation,
+                &baseline_eval,
+                contextual,
+            )
+            .map_err(failure)?;
+            let cue = crate::persona_model::projection::recency_cue_v11(&state);
             (Some(state), Some(cue))
         } else if projection >= 10 {
             let state = crate::persona_model::projection::character_state_v10(

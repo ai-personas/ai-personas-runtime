@@ -22,34 +22,50 @@ pub struct Palette {
     pub hover: Color32,
     pub selection: Color32,
     pub accent: Color32,
+    /// Recessed optical aperture well inside persona sigils and instruments.
+    pub plinth: Color32,
+    /// 1px top inner bevel and lens catchlight sheen.
+    pub specular: Color32,
+    /// Ultra-fine Swiss grid and calibration dividers.
+    pub hairline: Color32,
+    /// Warm honey amber for evolution orbits and active highlights.
+    pub amber: Color32,
 }
 impl Palette {
     pub fn new(dark: bool) -> Self {
         if dark {
             Self {
-                canvas: Color32::from_rgb(28, 30, 33),
-                panel: Color32::from_rgb(39, 42, 45),
-                header: Color32::from_rgb(49, 52, 55),
-                field: Color32::from_rgb(31, 33, 36),
-                border: Color32::from_rgb(65, 69, 74),
-                text: Color32::from_rgb(240, 239, 230),
-                muted: Color32::from_rgb(181, 186, 190),
-                hover: Color32::from_rgb(57, 61, 65),
-                selection: Color32::from_rgb(77, 60, 51),
+                canvas: Color32::from_rgb(27, 29, 31),
+                panel: Color32::from_rgb(38, 40, 43),
+                header: Color32::from_rgb(47, 50, 54),
+                field: Color32::from_rgb(29, 31, 34),
+                border: Color32::from_rgb(64, 67, 72),
+                text: Color32::from_rgb(243, 240, 232),
+                muted: Color32::from_rgb(180, 182, 184),
+                hover: Color32::from_rgb(55, 58, 62),
+                selection: Color32::from_rgb(77, 59, 50),
                 accent: Color32::from_rgb(244, 174, 139),
+                plinth: Color32::from_rgb(23, 25, 28),
+                specular: Color32::from_rgba_unmultiplied(255, 249, 238, 18),
+                hairline: Color32::from_rgb(52, 55, 59),
+                amber: Color32::from_rgb(232, 178, 94),
             }
         } else {
             Self {
-                canvas: Color32::from_rgb(246, 245, 240),
-                panel: Color32::from_rgb(255, 254, 250),
-                header: Color32::from_rgb(239, 237, 229),
-                field: Color32::from_rgb(248, 247, 243),
-                border: Color32::from_rgb(214, 213, 203),
-                text: Color32::from_rgb(40, 43, 38),
-                muted: Color32::from_rgb(92, 96, 86),
-                hover: Color32::from_rgb(231, 230, 221),
-                selection: Color32::from_rgb(241, 220, 205),
+                canvas: Color32::from_rgb(245, 242, 235),
+                panel: Color32::from_rgb(253, 252, 248),
+                header: Color32::from_rgb(237, 234, 224),
+                field: Color32::from_rgb(249, 247, 241),
+                border: Color32::from_rgb(212, 208, 198),
+                text: Color32::from_rgb(34, 35, 32),
+                muted: Color32::from_rgb(90, 91, 83),
+                hover: Color32::from_rgb(230, 227, 217),
+                selection: Color32::from_rgb(241, 219, 203),
                 accent: Color32::from_rgb(144, 63, 41),
+                plinth: Color32::from_rgb(236, 231, 220),
+                specular: Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+                hairline: Color32::from_rgb(225, 220, 209),
+                amber: Color32::from_rgb(130, 82, 14),
             }
         }
     }
@@ -60,7 +76,7 @@ impl Palette {
         let foreground = egui::Rgba::from(color);
         let surface = luminance(self.header.into());
         let value = luminance(foreground);
-        let contrast = 5.5;
+        let contrast = 5.5_f32;
         if (value.max(surface) + 0.05) >= contrast * (value.min(surface) + 0.05) {
             return color;
         }
@@ -84,7 +100,7 @@ pub fn titled_window_chrome(ctx: &egui::Context) -> egui::Vec2 {
     let heading = egui::TextStyle::Heading.resolve(&style);
     let title_height = ctx.fonts_mut(|fonts| fonts.row_height(&heading)).max(style.spacing.interact_size.y);
     frame.total_margin().sum()
-        + egui::vec2(0., title_height + frame.inner_margin.sum().y + frame.stroke.width)
+        + egui::vec2(0.0, title_height + frame.inner_margin.sum().y + frame.stroke.width)
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -110,6 +126,11 @@ pub fn install_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, name.into());
     }
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(1, "DejaVu Sans Mono".into());
     let display = "Instrument Serif";
     fonts.font_data.insert(display.into(), egui::FontData::from_static(include_bytes!("fonts/InstrumentSerif-Regular.ttf")).into());
     let mut faces = fonts.families[&egui::FontFamily::Proportional].clone();
@@ -139,7 +160,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     ] {
         style.text_styles.insert(text, FontId::proportional(size));
     }
-    style.text_styles.insert(egui::TextStyle::Heading, FontId::new(28., egui::FontFamily::Name("Studio display".into())));
+    style.text_styles.insert(egui::TextStyle::Heading, FontId::new(28.0, egui::FontFamily::Name("Studio display".into())));
     style
         .text_styles
         .insert(egui::TextStyle::Monospace, FontId::monospace(MONO_TEXT));
@@ -154,12 +175,13 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.selection.bg_fill = p.selection;
     v.selection.stroke = Stroke::new(1.0_f32, if dark { Color32::WHITE } else { p.text });
     v.hyperlink_color = p.accent;
-    v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+    v.text_cursor.stroke = Stroke::new(2.0_f32, p.accent);
     v.warn_fg_color = p.ink(ACCENT);
     v.error_fg_color = p.ink(Color32::from_rgb(237, 133, 130));
     v.window_corner_radius = egui::CornerRadius::same(9);
     v.menu_corner_radius = egui::CornerRadius::same(6);
     v.window_stroke = Stroke::new(1.0_f32, p.border);
+    v.disabled_alpha = 0.62_f32;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.noninteractive.bg_fill = p.panel;
@@ -167,11 +189,11 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(5);
     v.widgets.inactive.weak_bg_fill = p.header;
     v.widgets.inactive.bg_fill = p.header;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.2_f32));
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
     v.widgets.active.weak_bg_fill = p.selection;
     v.widgets.active.bg_fill = p.selection;
@@ -227,14 +249,34 @@ pub fn header(ui: &mut Ui, icon: Icon, title: &str, detail: &str) {
 }
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     let color = palette(ui).ink(color);
-    egui::Frame::new()
+    let rich = RichText::new(text).size(SMALL_TEXT).color(color);
+    let frame = egui::Frame::new()
         .fill(color.gamma_multiply(0.10))
-        .stroke(Stroke::new(0.75, color.gamma_multiply(0.28)))
+        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.28)))
         .inner_margin(egui::Margin::symmetric(6, 2))
-        .corner_radius(6)
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(SMALL_TEXT).color(color));
-        });
+        .corner_radius(6);
+    let text_size = egui::WidgetText::from(rich.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size();
+    let desired = text_size + frame.total_margin().sum();
+    ui.allocate_ui_with_layout(
+        desired,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            frame.show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(rich)
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
+                );
+            });
+        },
+    );
 }
 pub fn primary(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(Color32::from_rgb(35, 29, 26)).strong())
@@ -245,7 +287,7 @@ pub fn primary(label: &str) -> egui::Button<'_> {
 pub fn property(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.add_sized(
-            [100.0, 24.0],
+            [100.0_f32, 24.0_f32],
             egui::Label::new(RichText::new(label).small().weak()),
         );
         ui.add(egui::Label::new(value).wrap());
@@ -286,7 +328,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             stroke,
         ));
     };
-    let box_at = |x, y, w, h| {
+    let box_at = |x: f32, y: f32, w: f32, h: f32| {
         painter.rect_stroke(
             Rect::from_min_max(at(x, y), at(x + w, y + h)),
             1,
@@ -405,7 +447,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
         ui.painter().rect_stroke(
             rect,
             5,
-            Stroke::new(1.0, palette(ui).accent),
+            Stroke::new(1.0_f32, palette(ui).accent),
             egui::StrokeKind::Inside,
         );
     }

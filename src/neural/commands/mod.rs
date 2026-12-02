@@ -46,7 +46,7 @@ impl Engine {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Install {
-    /// python installs CPython 3.12 with its bundled standard library; ngspice installs a circuit simulator; wasi installs any retained Preview 1 command.
+    /// Portable sandboxed WASI/WASM engine for command.run: python (CPython 3.12 WASI with bundled stdlib), ngspice (WASM circuit simulator), or wasi (any retained WASI Preview 1 command). For general host or workspace packages and CLI tools, use command.local with directory:"workspace".
     #[arg(value_enum)]
     pub engine: Engine,
     /// Exact asset or object. Required for wasi. Optional matching offline copy for a published release.

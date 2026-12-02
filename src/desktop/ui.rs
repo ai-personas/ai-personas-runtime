@@ -497,8 +497,8 @@ impl App {
                     // measured at that zoom in this pass uses the old scale
                     // and shrinks or enlarges the window on every reopen.
                     self.restore_window_size = Some(egui::vec2(
-                        self.preferences.width.clamp(780.0, 2400.0),
-                        self.preferences.height.clamp(560.0, 1600.0),
+                        self.preferences.width.clamp(780.0_f32, 2400.0_f32),
+                        self.preferences.height.clamp(560.0_f32, 1600.0_f32),
                     ));
                     ctx.request_repaint();
                 }
@@ -562,7 +562,7 @@ impl App {
     fn startup(&mut self, ui: &mut Ui) {
         theme::header(ui, Icon::Workspaces, "Open workspace", "");
         self.banner(ui);
-        ui.add_space(16.0);
+        ui.add_space(16.0_f32);
         if self.busy {
             ui.horizontal(|ui| {
                 ui.label("Opening workspace…");
@@ -750,7 +750,7 @@ impl App {
             }
             if let Some(code) = &self.auth_code {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(code).monospace().size(24.0));
+                    ui.label(RichText::new(code).monospace().size(24.0_f32));
                     if ui.button("Copy code").clicked() {
                         ui.ctx().copy_text(code.clone());
                     }
@@ -769,7 +769,7 @@ impl App {
             return;
         }
         theme::header(ui, Icon::Settings, "Workspace setup", "");
-        ui.add_space(6.0);
+        ui.add_space(6.0_f32);
         ui.horizontal_wrapped(|ui| {
             for (i, label) in ["Account & model", "Personas", "Workspace"]
                 .iter()
@@ -787,7 +787,7 @@ impl App {
         match self.setup_step {
             0 => {
                 self.account(ui);
-                ui.add_space(22.0);
+                ui.add_space(22.0_f32);
                 ui.heading("Choose a model");
                 ui.label("Choose the workspace default. Each persona can use its own configured provider and model.");
                 model_picker(
@@ -807,7 +807,7 @@ impl App {
                 {
                     self.send(Action::Models);
                 }
-                ui.add_space(12.0);
+                ui.add_space(12.0_f32);
                 if ui
                     .add_enabled(
                         !self.model.is_empty() && !self.effort.is_empty(),
@@ -948,7 +948,7 @@ impl App {
                 });
             }
         }
-        ui.add_space(22.0);
+        ui.add_space(22.0_f32);
         ui.collapsing("Open an existing runtime", |ui| {
             field(
                 ui,
@@ -1093,7 +1093,7 @@ impl App {
                 let response = egui::Frame::new()
                     .fill(colors.panel)
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if highlighted { theme::BLUE } else { colors.border },
                     ))
                     .inner_margin(10)
@@ -1149,7 +1149,7 @@ impl App {
                     self.scroll_to_message = false;
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(4.0_f32);
         }
     }
     fn persona_label(&self, id: &str) -> String {
@@ -1271,7 +1271,10 @@ impl App {
             return;
         }
         if let Some(steps) = self.view.inspection["settings"]["steps"].as_u64() {
-            ui.label(format!("{steps} recorded call attempts in this runtime"));
+            ui.label(format!(
+                "{} in this runtime",
+                counted(steps, "recorded call attempt", "recorded call attempts")
+            ));
         }
         for (index, a) in models_at(&self.view.result, "persona_activity").iter().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1402,8 +1405,12 @@ impl App {
                     outcome["steps_after"].as_u64(),
                 ) {
                     ui.label(format!(
-                        "{} call attempts in this session",
-                        after.saturating_sub(before)
+                        "{} in this session",
+                        counted(
+                            after.saturating_sub(before),
+                            "call attempt",
+                            "call attempts"
+                        )
                     ));
                 }
             }
@@ -1438,7 +1445,7 @@ impl App {
             Dialog::Account => "Account",
             Dialog::OpenWorkspace => "Open workspace",
         };
-        egui::Window::new(title).open(&mut open).collapsible(false).default_width(660.0).max_height(660.0).vscroll(true).show(ctx,|ui|{
+        egui::Window::new(title).open(&mut open).collapsible(false).default_width(660.0_f32).max_height(660.0_f32).vscroll(true).show(ctx,|ui|{
             self.banner(ui);
             match &dialog{
                 Dialog::Task=>{field(ui,"What would you like your personas to work on?",&mut self.text,true);ui.label("Starting runs the selected models using your account.");
@@ -1495,14 +1502,14 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Settings").open(&mut open).default_width(680.0).max_height(720.0).vscroll(true).show(ctx,|ui|{
+        egui::Window::new("Settings").open(&mut open).default_width(680.0_f32).max_height(720.0_f32).vscroll(true).show(ctx,|ui|{
             self.banner(ui);
             theme::header(ui, Icon::Settings, "Interface", "");
             let mut dark=matches!(self.preferences.appearance,Appearance::Dark);
             let mut changed=ui.checkbox(&mut dark,"Dark appearance").changed();
             ui.horizontal_wrapped(|ui| {
                 changed |= ui.add(egui::Slider::new(&mut self.preferences.zoom,theme::MIN_ZOOM..=theme::MAX_ZOOM).text("Text & interface scale").fixed_decimals(2)).changed();
-                if ui.button("Reset scale").clicked() { self.preferences.zoom=1.0; changed=true; }
+                if ui.button("Reset scale").clicked() { self.preferences.zoom=1.0_f32; changed=true; }
             });
             ui.label("Enlarges text, controls, and panels together. This setting is saved for this workspace.");
             if changed{self.preferences.appearance=if dark{Appearance::Dark}else{Appearance::Light};self.apply_style(ctx);let _=self.tx.send(Input::Action(Action::Preferences(self.preferences.clone())));}
@@ -1642,7 +1649,7 @@ impl eframe::App for App {
                 self.persona_roster(ctx);
             } else if self.tab != 1 || !self.focus_files {
                 self.sidebar(ctx);
-                if self.tab != 5 && ctx.available_rect().width() > 800.0 {
+                if self.tab != 5 && ctx.available_rect().width() > 800.0_f32 {
                     self.people(ctx);
                 }
             }
@@ -1663,7 +1670,7 @@ impl eframe::App for App {
                     self.workspace(ui);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(900.0));
+                        ui.set_max_width(ui.available_width().min(900.0_f32));
                         if self.view.progress.is_none() {
                             self.startup(ui);
                         } else {
@@ -1679,7 +1686,7 @@ impl eframe::App for App {
             egui::Window::new("Finishing current operation")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0_f32, 0.0_f32])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1748,13 +1755,11 @@ fn models_at<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
+fn counted(n: u64, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
 fn short(text: &str, max: usize) -> String {
-    let s: String = text.chars().take(max).collect();
-    if text.chars().count() > max {
-        format!("{s}…")
-    } else {
-        s
-    }
+    super::document::truncate_words(text, max)
 }
 fn json_view(ui: &mut Ui, v: &Value) {
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
@@ -1778,7 +1783,7 @@ fn model_picker(
         ui.checkbox(manual,"Enter model manually");
         if *manual{field(ui,"Model name",model,false);field(ui,"Reasoning effort",effort,false);return}
         let before=model.clone();
-        egui::ComboBox::from_label("Model").selected_text(choices.iter().find(|m|m["slug"]==*model).map(|m|s(m,"display_name")).unwrap_or(model)).width(320.0).show_ui(ui,|ui|{
+        egui::ComboBox::from_label("Model").selected_text(choices.iter().find(|m|m["slug"]==*model).map(|m|s(m,"display_name")).unwrap_or(model)).width(320.0_f32).show_ui(ui,|ui|{
             for m in choices{ui.selectable_value(model,s(m,"slug").into(),s(m,"display_name")).on_hover_text(s(m,"description"));}
         });
         if let Some(m)=choices.iter().find(|m|m["slug"]==*model){

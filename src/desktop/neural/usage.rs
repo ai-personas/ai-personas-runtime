@@ -51,28 +51,48 @@ impl Panel {
     ) -> Option<String> {
         eyebrow(ui, "Telemetry & storage");
         ui.heading("Usage");
+        let row_w = ui.available_width();
         let refresh = ui
             .horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.storage, false, "Selected activity");
                 ui.selectable_value(&mut self.storage, true, "Workspace storage");
                 if !self.storage && activities.len() > 1 {
-                    ui.add_space(8.);
-                    let current = activities
+                    ui.add_space(8.0_f32);
+                    let max_w = if ui.available_width() >= 180.0_f32 {
+                        ui.available_width()
+                    } else {
+                        row_w.max(120.0_f32)
+                    };
+                    let wide = row_w >= 680.0_f32 && max_w >= 350.0_f32;
+                    let picker_w = (if wide { 350.0_f32 } else { 260.0_f32 }).min(max_w);
+                    let text_limit = if wide { 54 } else { 36 };
+                    let dropdown_limit = if wide { 64 } else { 48 };
+                    let full_title = activities
                         .iter()
                         .find(|(id, _)| id == work)
-                        .map(|(_, t)| home::short_text(t, 36))
+                        .map(|(_, t)| t.as_str());
+                    let current = full_title
+                        .map(|t| home::short_text(t, text_limit))
                         .unwrap_or_else(|| "Choose activity…".into());
-                    egui::ComboBox::from_id_salt("usage-activity-picker")
+                    let combo = egui::ComboBox::from_id_salt("usage-activity-picker")
                         .selected_text(current)
-                        .width(260.)
+                        .width(picker_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for (id, title) in activities {
-                                ui.selectable_value(work, id.clone(), home::short_text(title, 48))
-                                    .on_hover_text(title);
+                                ui.selectable_value(
+                                    work,
+                                    id.clone(),
+                                    home::short_text(title, dropdown_limit),
+                                )
+                                .on_hover_text(title);
                             }
                         });
+                    if let Some(title) = full_title {
+                        combo.response.on_hover_text(title);
+                    }
                 }
-                ui.add_space(8.);
+                ui.add_space(8.0_f32);
                 ui.small_button("Refresh").clicked()
             })
             .inner;
@@ -80,7 +100,63 @@ impl Panel {
             self.scope = None;
             self.pending = None;
             self.report = None;
-            ui.weak("Select an activity to inspect its calls.");
+            let p = theme::palette(ui);
+            ui.add_space(10.0_f32);
+            card(ui)
+                .corner_radius(8)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    let inner_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    if activities.is_empty() {
+                        ui.label(
+                            RichText::new("No activity usage yet")
+                                .size(15.0_f32)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "No activities yet — start a task or conversation to inspect token usage and prompt cache efficiency.",
+                                )
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Switch to Workspace storage above to inspect retained database and file bytes.",
+                                )
+                                .small()
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("No activity selected")
+                                .size(15.0_f32)
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Select an activity to inspect token usage, prompt cache efficiency, and call receipts.",
+                                )
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
             return None;
         }
         let scope = if self.storage {
@@ -123,20 +199,43 @@ impl Panel {
                 if self.storage {
                     storage_view(ui, report)
                 } else {
-                    open = activity_view(ui, report, status, &mut self.selected_call, &mut self.gaps_only);
+                    open = activity_view(
+                        ui,
+                        work.as_str(),
+                        report,
+                        status,
+                        &mut self.selected_call,
+                        &mut self.gaps_only,
+                    );
                 }
             });
         open
     }
 }
 
-fn value(v: &Value) -> String {
+fn value_or(v: &Value, fallback: &str) -> String {
     v.as_u64()
         .map(number)
-        .unwrap_or_else(|| "Unreported".to_owned())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32) {
+fn value(v: &Value) -> String {
+    value_or(v, "Unreported")
+}
+
+fn counted_value(v: &Value, singular: &str, plural: &str) -> String {
+    v.as_u64()
+        .map(|n| counted(n, singular, plural))
+        .unwrap_or_else(|| format!("Unreported {plural}"))
+}
+
+fn reasoning_note(v: &Value) -> Option<String> {
+    v.as_u64()
+        .filter(|&n| n > 0)
+        .map(|n| format!("incl. {} reasoning", number(n)))
+}
+
+fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&str>) {
     let p = theme::palette(ui);
     let ink = p.ink(color);
     let resp = card(ui)
@@ -144,16 +243,43 @@ fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32) {
         .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-            ui.label(
-                RichText::new(label.to_uppercase())
-                    .monospace()
-                    .size(10.0_f32)
-                    .color(p.muted)
-                    .extra_letter_spacing(0.9),
+            let inner_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label.to_uppercase())
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted)
+                        .extra_letter_spacing(0.9_f32),
+                )
+                .truncate(),
             );
             ui.add_space(2.0_f32);
-            ui.label(RichText::new(detail).size(23.0_f32).strong().color(ink));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(detail.as_str())
+                        .size(23.0_f32)
+                        .strong()
+                        .color(ink),
+                )
+                .truncate(),
+            )
+            .on_hover_text(if detail == "—" {
+                "No calls yet"
+            } else {
+                detail.as_str()
+            });
+            if let Some(sub) = sub {
+                let text = if sub.is_empty() { " " } else { sub };
+                let sub_resp = ui.add(
+                    egui::Label::new(RichText::new(text).size(11.5_f32).color(p.muted)).truncate(),
+                );
+                if !sub.trim().is_empty() {
+                    sub_resp.on_hover_text(sub);
+                }
+            }
         })
         .response;
     let r = resp.rect;
@@ -186,14 +312,14 @@ fn reasoning_receipts(ui: &mut Ui, report: &Value, status: &Value) -> Option<Str
                 let actor = s(row, "actor");
                 let name = persona_label(status, actor);
                 ui.horizontal_top(|ui| {
-                    let (mark, hover) = ui.allocate_exact_size(egui::vec2(32., 36.), egui::Sense::hover());
+                    let (mark, hover) = ui.allocate_exact_size(egui::vec2(32.0_f32, 36.0_f32), egui::Sense::hover());
                     design::persona_mark(ui, mark, name, persona_color(actor));
                     hover.on_hover_text(actor);
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(name).on_hover_text(actor);
                             let count = row["calls"].as_u64().unwrap_or_default();
-                            ui.weak(format!("{count} {}", if count == 1 { "call" } else { "calls" }));
+                            ui.weak(counted(count, "call", "calls"));
                             if ui.link("Receipt ↗").on_hover_text(format!("Open the most recently prepared call in this group\n{}", s(row, "last_invocation"))).clicked() {
                                 open = row["last_receipt"].as_str().map(str::to_owned);
                             }
@@ -225,6 +351,238 @@ struct KindStats {
     reported_tokens: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct CacheStats {
+    input_tokens: u64,
+    cached_tokens: u64,
+    reported_calls: u64,
+    total_calls: u64,
+}
+
+impl CacheStats {
+    fn observe(&mut self, usage: &Value) {
+        self.total_calls += 1;
+        if let (Some(input), Some(cached)) = (
+            usage["input_tokens"].as_u64(),
+            usage["cached_input_tokens"].as_u64(),
+        ) {
+            self.reported_calls += 1;
+            self.input_tokens = self.input_tokens.saturating_add(input);
+            self.cached_tokens = self.cached_tokens.saturating_add(cached.min(input));
+        }
+    }
+
+    fn from_totals(totals: &Value, call_count: u64) -> Self {
+        let input_sum = totals["input_tokens"]["sum"].as_u64();
+        let cached_sum = totals["cached_input_tokens"]["sum"].as_u64();
+        let reported = totals["cached_input_tokens"]["reported"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(totals["input_tokens"]["reported"].as_u64().unwrap_or(0));
+        match (input_sum, cached_sum) {
+            (Some(input), Some(cached)) => {
+                let reported_calls = reported.max(1);
+                Self {
+                    input_tokens: input,
+                    cached_tokens: cached.min(input),
+                    reported_calls,
+                    total_calls: call_count.max(reported_calls),
+                }
+            }
+            _ => Self {
+                total_calls: call_count,
+                ..Self::default()
+            },
+        }
+    }
+
+    fn ratio(self) -> Option<f64> {
+        if self.reported_calls == 0 || self.input_tokens == 0 {
+            None
+        } else {
+            Some((self.cached_tokens as f64 / self.input_tokens as f64).clamp(0.0_f64, 1.0_f64))
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ActorStats {
+    calls: u64,
+    total_tokens: u64,
+    output_tokens: u64,
+    reported_tokens: u64,
+    cache: CacheStats,
+}
+
+fn cache_tone(ratio: f64, muted: Color32) -> Color32 {
+    if ratio >= 0.60_f64 {
+        theme::GREEN
+    } else if ratio >= 0.25_f64 {
+        CACHED
+    } else if ratio > 0.0_f64 {
+        theme::ACCENT
+    } else {
+        muted
+    }
+}
+
+fn cache_percent_label(ratio: f64) -> String {
+    let pct = (ratio * 100.0_f64).clamp(0.0_f64, 100.0_f64);
+    if pct <= 0.0_f64 {
+        "0%".to_owned()
+    } else if pct >= 99.95_f64 {
+        "100%".to_owned()
+    } else if pct < 10.0_f64 {
+        format!("{pct:.1}%")
+    } else {
+        format!("{pct:.0}%")
+    }
+}
+
+fn cache_hover_text(subject: &str, stats: CacheStats) -> String {
+    match stats.ratio() {
+        Some(ratio) => {
+            let pct = ratio * 100.0_f64;
+            let scope = if stats.reported_calls < stats.total_calls {
+                format!(
+                    " across {}/{}",
+                    number(stats.reported_calls),
+                    counted(stats.total_calls, "call", "calls"),
+                )
+            } else {
+                format!(" across {}", counted(stats.reported_calls, "call", "calls"))
+            };
+            format!(
+                "{subject}: {pct:.1}% cached ({} of {}{scope}).\nCached input tokens are included in reported input tokens.",
+                number(stats.cached_tokens),
+                counted(stats.input_tokens, "input token", "input tokens"),
+            )
+        }
+        None if stats.total_calls == 0 => format!(
+            "{subject}: no model calls have been recorded for this activity yet."
+        ),
+        None => format!(
+            "{subject}: unavailable — provider receipts have not reported both cached and total input tokens."
+        ),
+    }
+}
+
+fn pill(ui: &mut Ui, text: &str, color: Color32, min_width: f32) -> egui::Response {
+    let ink = theme::palette(ui).ink(color);
+    let galley = egui::WidgetText::from(
+        RichText::new(text)
+            .monospace()
+            .size(11.5_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad_x = 7.0_f32;
+    let pad_y = 2.0_f32;
+    let width = (galley.size().x + pad_x * 2.0_f32).max(min_width);
+    let height = (galley.size().y + pad_y * 2.0_f32).max(18.0_f32);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let radius = height * 0.5_f32;
+    ui.painter()
+        .rect_filled(rect, radius, ink.gamma_multiply(0.11_f32));
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+    response
+}
+
+fn persona_epoch(status: &Value, id: &str) -> Option<u64> {
+    status["personas"]
+        .as_array()?
+        .iter()
+        .find(|p| p["body"]["id"] == id)
+        .and_then(|p| p["body"]["epoch"].as_u64())
+        .filter(|&e| e > 0)
+}
+
+fn epoch_pill(ui: &mut Ui, epoch: u64, color: Color32) {
+    let ink = theme::palette(ui).ink(color);
+    let galley = egui::WidgetText::from(
+        RichText::new(format!("E{epoch}"))
+            .monospace()
+            .size(10.5_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad_x = 5.0_f32;
+    let pad_y = 1.5_f32;
+    let width = galley.size().x + pad_x * 2.0_f32;
+    let height = (galley.size().y + pad_y * 2.0_f32).max(16.0_f32);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let radius = 5.0_f32;
+    ui.painter()
+        .rect_filled(rect, radius, ink.gamma_multiply(0.11_f32));
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
+        egui::StrokeKind::Inside,
+    );
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5_f32,
+        rect.center().y - galley.size().y * 0.5_f32,
+    );
+    ui.painter().galley(pos, galley, ink);
+    response.on_hover_text(format!("Active character epoch {epoch}"));
+}
+
+fn cache_bar(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    ratio: Option<f64>,
+    tone: Color32,
+    hover: &str,
+) {
+    let p = theme::palette(ui);
+    let radius = height * 0.5_f32;
+    let (track, response) =
+        ui.allocate_exact_size(egui::vec2(width.max(0.0_f32), height), egui::Sense::hover());
+    ui.painter().rect_filled(track, radius, p.field);
+    ui.painter().rect_stroke(
+        track,
+        radius,
+        Stroke::new(0.5_f32, p.border.gamma_multiply(0.7_f32)),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(r) = ratio {
+        let clamped = r.clamp(0.0_f64, 1.0_f64) as f32;
+        if clamped > 0.0_f32 && track.width() > 0.0_f32 {
+            let fill_w = (track.width() * clamped)
+                .max(height.min(track.width()))
+                .min(track.width());
+            let fill = egui::Rect::from_min_size(track.min, egui::vec2(fill_w, track.height()));
+            ui.painter()
+                .rect_filled(fill, radius, p.ink(tone).gamma_multiply(0.86_f32));
+        }
+    }
+    response.on_hover_text(hover);
+}
+
 fn call_kind(call: &Value) -> CallKind {
     let mode = s(call, "mode");
     let id = s(call, "id");
@@ -254,6 +612,7 @@ fn call_mode_label(call: &Value) -> String {
 
 fn activity_view(
     ui: &mut Ui,
+    work: &str,
     report: &Value,
     status: &Value,
     selected_call: &mut Option<String>,
@@ -261,256 +620,638 @@ fn activity_view(
 ) -> Option<String> {
     let totals = &report["totals"];
     let p = theme::palette(ui);
+    let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let call_count = report["call_count"].as_u64().unwrap_or(calls.len() as u64);
+    let no_calls = call_count == 0;
+    let mut by_actor: BTreeMap<&str, ActorStats> = BTreeMap::new();
+    let mut overall_cache = CacheStats::default();
+    let mut decisions = KindStats::default();
+    let mut appraisals = KindStats::default();
+    let mut comparisons = KindStats::default();
+    let mut init_calls = 0_u64;
+    for c in calls {
+        let actor = s(c, "actor");
+        let entry = by_actor.entry(actor).or_default();
+        entry.calls += 1;
+        if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
+            entry.total_tokens += tok;
+            entry.reported_tokens += 1;
+        }
+        entry.output_tokens += c["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        entry.cache.observe(&c["usage"]);
+        overall_cache.observe(&c["usage"]);
+
+        if s(c, "mode") == "initialization" {
+            init_calls += 1;
+        }
+        let bucket = match call_kind(c) {
+            CallKind::Decision => &mut decisions,
+            CallKind::Appraisal => &mut appraisals,
+            CallKind::Comparison => &mut comparisons,
+        };
+        bucket.count += 1;
+        if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
+            bucket.tokens += tok;
+            bucket.reported_tokens += 1;
+        }
+    }
+    if overall_cache.reported_calls == 0 {
+        overall_cache = CacheStats::from_totals(totals, call_count);
+    }
+
+    let missing_label = if no_calls { "—" } else { "Unreported" };
+    let output_sub = reasoning_note(&totals["reasoning_tokens"]["sum"]);
     let cards = [
-        ("Reported tokens", &totals["total_tokens"]["sum"], p.text),
-        ("Reported input", &totals["input_tokens"]["sum"], TEAL),
-        ("Reported output", &totals["output_tokens"]["sum"], PURPLE),
-        ("Recorded calls", &report["call_count"], theme::ACCENT),
+        ("Reported tokens", &totals["total_tokens"]["sum"], p.text, None),
+        ("Reported input", &totals["input_tokens"]["sum"], TEAL, None),
+        (
+            "Reported output",
+            &totals["output_tokens"]["sum"],
+            PURPLE,
+            output_sub.as_deref(),
+        ),
+        ("Recorded calls", &report["call_count"], theme::ACCENT, None),
     ];
-    let columns = if ui.available_width() < 560.0_f32 { 2 } else { 4 };
+    let columns = if ui.available_width() < 760.0_f32 { 2 } else { 4 };
     for (row_idx, group) in cards.chunks(columns).enumerate() {
         if row_idx > 0 {
             ui.add_space(6.0_f32);
         }
+        let row_has_sub = group.iter().any(|(_, _, _, sub)| sub.is_some());
         ui.columns(group.len(), |cols| {
-            for (column, (label, quantity, color)) in cols.iter_mut().zip(group) {
-                fact(column, label, value(quantity), *color);
+            for (column, &(label, quantity, color, sub)) in cols.iter_mut().zip(group) {
+                let tone = if no_calls && !quantity.is_u64() {
+                    p.muted
+                } else {
+                    color
+                };
+                fact(
+                    column,
+                    label,
+                    value_or(quantity, missing_label),
+                    tone,
+                    sub.or(if row_has_sub { Some("") } else { None }),
+                );
             }
         });
     }
     let cached = &totals["cached_input_tokens"];
     let cost = &totals["actual_cost_microusd"];
-    ui.add_space(5.0_f32);
-    ui.label(format!("Token total available for {} of {} calls. {} inputs verified against completed receipts.",
-        totals["total_tokens"]["reported"], report["call_count"], report["verified_completed_inputs"]));
-    if let Some(n) = cached["sum"].as_u64() {
-        ui.small(format!("{} cached input tokens reported (included in input).", number(n)));
-    }
-    if let Some(amount) = cost["sum"].as_u64() {
-        ui.small(format!(
-            "Reported charge of {:.6} USD across {} calls. {} calls have no reported charge.",
-            amount as f64 / 1_000_000.,
-            cost["reported"],
-            cost["missing"]
-        ));
-    } else {
-        ui.small("No charge amount is available. This does not mean the calls were free.");
-    }
-    let coverage: Vec<_> = [("input_tokens", "Input"), ("cached_input_tokens", "Cached input"), ("output_tokens", "Output")]
-        .into_iter().filter(|(key, _)| totals[*key]["reported"] != totals["total_tokens"]["reported"])
-        .map(|(key, label)| format!("{label}: {}/{} calls", totals[key]["reported"], report["call_count"]))
-        .collect();
-    if !coverage.is_empty() { ui.small(coverage.join(" · ")); }
-    let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if !calls.is_empty() {
-        let mut by_actor: BTreeMap<&str, (u64, u64, u64, u64)> = BTreeMap::new();
-        let mut decisions = KindStats::default();
-        let mut appraisals = KindStats::default();
-        let mut comparisons = KindStats::default();
-        let mut init_calls = 0_u64;
-        for c in calls {
-            let actor = s(c, "actor");
-            let e = by_actor.entry(actor).or_default();
-            e.0 += 1;
-            if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
-                e.1 += tok;
-                e.3 += 1;
-            }
-            e.2 += c["usage"]["output_tokens"].as_u64().unwrap_or(0);
+    ui.add_space(7.0_f32);
+    card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            let overall_ratio = overall_cache.ratio();
+            let tone = overall_ratio.map_or(p.muted, |r| cache_tone(r, p.muted));
+            let pill_text = overall_ratio.map(cache_percent_label).unwrap_or_else(|| {
+                if no_calls {
+                    "No calls yet".to_owned()
+                } else {
+                    "Unreported".to_owned()
+                }
+            });
+            let hover = cache_hover_text("Prompt cache efficiency", overall_cache);
+            let detail_text = if overall_ratio.is_some() {
+                if overall_cache.reported_calls < overall_cache.total_calls {
+                    format!(
+                        "{} / {} ({}/{})",
+                        number(overall_cache.cached_tokens),
+                        counted(overall_cache.input_tokens, "input token", "input tokens"),
+                        number(overall_cache.reported_calls),
+                        counted(overall_cache.total_calls, "call", "calls"),
+                    )
+                } else {
+                    format!(
+                        "{} / {}",
+                        number(overall_cache.cached_tokens),
+                        counted(overall_cache.input_tokens, "input token", "input tokens"),
+                    )
+                }
+            } else if let Some(n) = cached["sum"].as_u64() {
+                format!(
+                    "{} reported (included in input)",
+                    counted(n, "cached input token", "cached input tokens"),
+                )
+            } else if no_calls {
+                "No model calls recorded yet".to_owned()
+            } else {
+                "Cached input tokens not reported yet".to_owned()
+            };
 
-            if s(c, "mode") == "initialization" {
-                init_calls += 1;
-            }
-            let bucket = match call_kind(c) {
-                CallKind::Decision => &mut decisions,
-                CallKind::Appraisal => &mut appraisals,
-                CallKind::Comparison => &mut comparisons,
-            };
-            bucket.count += 1;
-            if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
-                bucket.tokens += tok;
-                bucket.reported_tokens += 1;
-            }
-        }
-        if !by_actor.is_empty() {
-            ui.add_space(8.0_f32);
-            let draw_personas = |ui: &mut Ui| {
-                card(ui)
-                    .corner_radius(8)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-                        section(
-                            ui,
-                            "Per-persona breakdown",
-                            &format!("{} participants", by_actor.len()),
-                        );
-                        let max_tok = by_actor
-                            .values()
-                            .map(|v| v.1)
-                            .max()
-                            .unwrap_or(0);
-                        let max_calls = by_actor
-                            .values()
-                            .map(|v| v.0)
-                            .max()
-                            .unwrap_or(1)
-                            .max(1) as f32;
-                        for (&actor, &(n_calls, total_tok, out_tok, reported_tok)) in &by_actor {
-                            let hue = p.ink(persona_color(actor));
-                            let name = persona_label(status, actor);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(name).strong().color(hue));
-                                let detail = if reported_tok > 0 {
-                                    format!(
-                                        "{} · {} tok ({} out)",
-                                        counted(n_calls, "call", "calls"),
-                                        number(total_tok),
-                                        number(out_tok),
-                                    )
-                                } else {
-                                    format!(
-                                        "{} · tokens unreported",
-                                        counted(n_calls, "call", "calls"),
-                                    )
-                                };
-                                ui.small(RichText::new(detail).color(p.muted));
-                            });
-                            let frac = if max_tok > 0 {
-                                (total_tok as f32 / max_tok as f32).clamp(0.02, 1.0)
-                            } else {
-                                (n_calls as f32 / max_calls).clamp(0.02, 1.0)
-                            };
-                            let (bar, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 6.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(bar, 3.0_f32, p.field);
-                            let fill = egui::Rect::from_min_size(
-                                bar.min,
-                                egui::vec2(bar.width() * frac, bar.height()),
-                            );
-                            ui.painter()
-                                .rect_filled(fill, 3.0_f32, hue.gamma_multiply(0.82));
-                            ui.add_space(4.0_f32);
-                        }
+            let narrow = ui.available_width() < 620.0_f32;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("PROMPT CACHE EFFICIENCY")
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted)
+                        .extra_letter_spacing(0.9_f32),
+                );
+                pill(ui, &pill_text, tone, 44.0_f32).on_hover_text(hover.as_str());
+                if !narrow {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail_text.as_str()).small().color(p.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(hover.as_str());
                     });
-            };
-            let draw_kinds = |ui: &mut Ui| {
-                card(ui)
-                    .corner_radius(8)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-                        section(
-                            ui,
-                            "Call-kind breakdown",
-                            &counted(calls.len() as u64, "call", "calls"),
-                        );
-                        let kind_rows = [
-                            ("Ordinary decisions", decisions, TEAL, init_calls),
-                            ("Pre-decision appraisals", appraisals, theme::ACCENT, 0),
-                            ("Behavioral comparisons", comparisons, PURPLE, 0),
-                        ];
-                        let total_calls = calls.len().max(1) as f64;
-                        let (strip_rect, strip_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 8.0_f32),
+                }
+            });
+            if narrow {
+                ui.small(RichText::new(detail_text.as_str()).color(p.muted))
+                    .on_hover_text(hover.as_str());
+            }
+            ui.add_space(5.0_f32);
+            cache_bar(
+                ui,
+                ui.available_width(),
+                7.0_f32,
+                overall_ratio,
+                tone,
+                hover.as_str(),
+            );
+            ui.add_space(6.0_f32);
+            ui.separator();
+            ui.add_space(4.0_f32);
+            if no_calls {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "No model calls have run for this activity yet. Token usage, cache efficiency, and receipts will appear once calls are recorded.",
+                        )
+                        .small()
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.small(format!(
+                    "Token total available for {} of {} · {} verified against completed receipts.",
+                    number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
+                    counted(call_count, "call", "calls"),
+                    counted(
+                        report["verified_completed_inputs"].as_u64().unwrap_or(0),
+                        "input",
+                        "inputs",
+                    ),
+                ));
+                if let Some(amount) = cost["sum"].as_u64() {
+                    let cost_reported = cost["reported"].as_u64().unwrap_or(0);
+                    let cost_missing = cost["missing"].as_u64().unwrap_or(0);
+                    ui.small(format!(
+                        "Reported charge of {:.6} USD across {} · {} no reported charge.",
+                        amount as f64 / 1_000_000.0_f64,
+                        counted(cost_reported, "call", "calls"),
+                        counted(cost_missing, "call has", "calls have"),
+                    ));
+                } else {
+                    ui.small(if call_count == 1 {
+                        "No charge amount is available. This does not mean the call was free."
+                    } else {
+                        "No charge amount is available. This does not mean the calls were free."
+                    });
+                }
+            }
+            let coverage: Vec<_> = [
+                ("input_tokens", "Input"),
+                ("cached_input_tokens", "Cached input"),
+                ("output_tokens", "Output"),
+            ]
+            .into_iter()
+            .filter(|(key, _)| totals[*key]["reported"] != totals["total_tokens"]["reported"])
+            .map(|(key, label)| {
+                format!(
+                    "{label}: {}/{}",
+                    number(totals[key]["reported"].as_u64().unwrap_or(0)),
+                    counted(call_count, "call", "calls"),
+                )
+            })
+            .collect();
+            if !coverage.is_empty() {
+                ui.small(RichText::new(coverage.join(" · ")).color(p.muted));
+            }
+        });
+    if !calls.is_empty() && !by_actor.is_empty() {
+        ui.add_space(8.0_f32);
+        let draw_personas = |ui: &mut Ui, min_h: Option<f32>| -> f32 {
+            card(ui)
+                .corner_radius(8)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                    section(
+                        ui,
+                        "Per-persona breakdown",
+                        &counted(by_actor.len() as u64, "participant", "participants"),
+                    );
+                    let max_tok = by_actor
+                        .values()
+                        .map(|v| v.total_tokens)
+                        .max()
+                        .unwrap_or(0);
+                    let max_calls = by_actor
+                        .values()
+                        .map(|v| v.calls)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1) as f32;
+                    let any_cache_reported = by_actor.values().any(|v| v.cache.ratio().is_some());
+                    for (idx, (&actor, stats)) in by_actor.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(7.0_f32);
+                        }
+                        let raw_color = persona_color(actor);
+                        let hue = p.ink(raw_color);
+                        let name = persona_label(status, actor);
+                        let epoch = persona_epoch(status, actor);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(name).strong().color(hue))
+                                .on_hover_text(actor);
+                            if let Some(ep) = epoch {
+                                epoch_pill(ui, ep, raw_color);
+                            }
+                            let detail = if stats.reported_tokens > 0 {
+                                format!(
+                                    "{} · {} tok ({} out)",
+                                    counted(stats.calls, "call", "calls"),
+                                    number(stats.total_tokens),
+                                    number(stats.output_tokens),
+                                )
+                            } else {
+                                format!(
+                                    "{} · tokens unreported",
+                                    counted(stats.calls, "call", "calls"),
+                                )
+                            };
+                            ui.small(RichText::new(detail).color(p.muted));
+                        });
+                        let frac = if max_tok > 0 {
+                            (stats.total_tokens as f32 / max_tok as f32).clamp(0.02_f32, 1.0_f32)
+                        } else {
+                            (stats.calls as f32 / max_calls).clamp(0.02_f32, 1.0_f32)
+                        };
+                        let (bar, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 6.0_f32),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(strip_rect, 4.0_f32, p.field);
-                        let mut x = strip_rect.left();
-                        for &(_, stats, tone, _) in &kind_rows {
-                            if stats.count == 0 {
-                                continue;
-                            }
-                            let seg_w = (strip_rect.width()
-                                * (stats.count as f64 / total_calls) as f32)
-                                .max(3.0_f32);
-                            let right = (x + seg_w).min(strip_rect.right());
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(x, strip_rect.top()),
-                                    egui::pos2(right, strip_rect.bottom()),
-                                ),
-                                2.0_f32,
-                                p.ink(tone).gamma_multiply(0.85),
+                        ui.painter().rect_filled(bar, 3.0_f32, p.field);
+                        let fill = egui::Rect::from_min_size(
+                            bar.min,
+                            egui::vec2(bar.width() * frac, bar.height()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill, 3.0_f32, hue.gamma_multiply(0.82_f32));
+                        ui.painter().rect_stroke(
+                            bar,
+                            3.0_f32,
+                            Stroke::new(0.5_f32, p.border.gamma_multiply(0.6_f32)),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        if any_cache_reported {
+                            ui.add_space(3.0_f32);
+                            let p_ratio = stats.cache.ratio();
+                            let p_tone = p_ratio.map_or(p.muted, |r| cache_tone(r, p.muted));
+                            let p_pill = p_ratio
+                                .map(cache_percent_label)
+                                .unwrap_or_else(|| "Unreported".to_owned());
+                            let p_hover = cache_hover_text(
+                                &format!("{name} prompt cache efficiency"),
+                                stats.cache,
                             );
-                            x = (right + 1.0_f32).min(strip_rect.right());
-                        }
-                        strip_resp.on_hover_text(format!(
-                            "Ordinary decisions: {}  ·  Pre-decision appraisals: {}  ·  Behavioral comparisons: {}",
-                            decisions.count, appraisals.count, comparisons.count
-                        ));
-                        ui.add_space(7.0_f32);
-                        for (label, stats, tone, sub_init) in kind_rows {
-                            let ink = p.ink(tone);
-                            let share = 100.0 * stats.count as f64 / total_calls;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(ink, "●");
-                                ui.label(
-                                    RichText::new(label)
-                                        .strong()
-                                        .color(if stats.count > 0 { p.text } else { p.muted }),
-                                );
-                                theme::badge(ui, &number(stats.count), if stats.count > 0 { tone } else { p.muted });
-                                let detail = if stats.count == 0 {
-                                    "0%".to_owned()
-                                } else {
-                                    let tok_note = if stats.reported_tokens > 0 {
-                                        format!("{} tok", number(stats.tokens))
-                                    } else {
-                                        "tokens unreported".to_owned()
-                                    };
-                                    if sub_init > 0 {
-                                        format!("{share:.0}% · {tok_note} · incl. {sub_init} init")
-                                    } else {
-                                        format!("{share:.0}% · {tok_note}")
-                                    }
-                                };
-                                ui.small(RichText::new(detail).color(p.muted));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Cache").size(11.5_f32).color(p.muted));
+                                let bar_w =
+                                    (ui.available_width() * 0.24_f32).clamp(44.0_f32, 76.0_f32);
+                                cache_bar(ui, bar_w, 5.0_f32, p_ratio, p_tone, p_hover.as_str());
+                                pill(ui, &p_pill, p_tone, 42.0_f32)
+                                    .on_hover_text(p_hover.as_str());
+                                if p_ratio.is_some() && ui.available_width() >= 96.0_f32 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} / {} in",
+                                                        number(stats.cache.cached_tokens),
+                                                        number(stats.cache.input_tokens),
+                                                    ))
+                                                    .size(11.5_f32)
+                                                    .color(p.muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(p_hover.as_str());
+                                        },
+                                    );
+                                }
                             });
-                            let (bar, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 5.0_f32),
+                        }
+                    }
+                    let natural_h = ui.min_rect().height();
+                    if let Some(target) = min_h {
+                        if target.is_finite() && target > natural_h {
+                            ui.expand_to_include_y(ui.min_rect().top() + target);
+                        }
+                    }
+                    natural_h
+                })
+                .inner
+        };
+        let draw_kinds = |ui: &mut Ui, min_h: Option<f32>| -> f32 {
+            card(ui)
+                .corner_radius(8)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                    section(
+                        ui,
+                        "Call-kind breakdown",
+                        &counted(calls.len() as u64, "call", "calls"),
+                    );
+                    let kind_rows = [
+                        ("Ordinary decisions", decisions, TEAL, init_calls),
+                        ("Pre-decision appraisals", appraisals, theme::ACCENT, 0_u64),
+                        ("Behavioral comparisons", comparisons, PURPLE, 0_u64),
+                    ];
+                    let total_calls = calls.len().max(1) as f64;
+                    let strip_h = 9.0_f32;
+                    let strip_r = 4_u8;
+                    let (strip_rect, strip_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), strip_h),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(strip_rect, strip_r, p.field);
+                    let active: Vec<(u64, Color32)> = kind_rows
+                        .iter()
+                        .filter(|&&(_, stats, _, _)| stats.count > 0)
+                        .map(|&(_, stats, tone, _)| (stats.count, tone))
+                        .collect();
+                    if !active.is_empty() && strip_rect.width() > 0.0_f32 {
+                        let gap = 2.0_f32;
+                        let total_gap = gap * active.len().saturating_sub(1) as f32;
+                        let usable = (strip_rect.width() - total_gap).max(0.0_f32);
+                        if usable > 0.0_f32 {
+                            let min_seg = 4.0_f32.min(usable / active.len() as f32);
+                            let raw: Vec<f32> = active
+                                .iter()
+                                .map(|&(count, _)| {
+                                    (usable * (count as f64 / total_calls) as f32).max(min_seg)
+                                })
+                                .collect();
+                            let raw_sum: f32 = raw.iter().sum();
+                            let scale = if raw_sum > 0.0_f32 {
+                                usable / raw_sum
+                            } else {
+                                0.0_f32
+                            };
+                            let mut x = strip_rect.left();
+                            let last_idx = active.len() - 1;
+                            for (idx, (&(_, tone), &w)) in active.iter().zip(&raw).enumerate() {
+                                let right = if idx == last_idx {
+                                    strip_rect.right()
+                                } else {
+                                    (x + (w * scale).max(1.0_f32)).min(strip_rect.right())
+                                };
+                                if right > x {
+                                    let left_r = if idx == 0 { strip_r } else { 1_u8 };
+                                    let right_r = if idx == last_idx { strip_r } else { 1_u8 };
+                                    let corners = egui::CornerRadius {
+                                        nw: left_r,
+                                        sw: left_r,
+                                        ne: right_r,
+                                        se: right_r,
+                                    };
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(x, strip_rect.top()),
+                                            egui::pos2(right, strip_rect.bottom()),
+                                        ),
+                                        corners,
+                                        p.ink(tone).gamma_multiply(0.86_f32),
+                                    );
+                                }
+                                x = (right + gap).min(strip_rect.right());
+                            }
+                        }
+                    }
+                    ui.painter().rect_stroke(
+                        strip_rect,
+                        strip_r,
+                        Stroke::new(0.5_f32, p.border.gamma_multiply(0.6_f32)),
+                        egui::StrokeKind::Inside,
+                    );
+                    strip_resp.on_hover_text(format!(
+                        "Ordinary decisions: {} ({:.0}%)  ·  Pre-decision appraisals: {} ({:.0}%)  ·  Behavioral comparisons: {} ({:.0}%)",
+                        decisions.count,
+                        100.0_f64 * decisions.count as f64 / total_calls,
+                        appraisals.count,
+                        100.0_f64 * appraisals.count as f64 / total_calls,
+                        comparisons.count,
+                        100.0_f64 * comparisons.count as f64 / total_calls,
+                    ));
+                    ui.add_space(9.0_f32);
+                    for (idx, (label, stats, tone, sub_init)) in kind_rows.into_iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(6.0_f32);
+                        }
+                        let ink = p.ink(tone);
+                        let active_row = stats.count > 0;
+                        let share = 100.0_f64 * stats.count as f64 / total_calls;
+                        let share_label = if !active_row {
+                            "0%".to_owned()
+                        } else if share < 1.0_f64 {
+                            "<1%".to_owned()
+                        } else {
+                            format!("{share:.0}%")
+                        };
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0_f32, 18.0_f32),
                                 egui::Sense::hover(),
                             );
-                            ui.painter().rect_filled(bar, 2.5_f32, p.field);
-                            if stats.count > 0 {
-                                let frac = (stats.count as f64 / total_calls) as f32;
-                                let fill = egui::Rect::from_min_size(
-                                    bar.min,
-                                    egui::vec2(
-                                        (bar.width() * frac).max(3.0_f32).min(bar.width()),
-                                        bar.height(),
-                                    ),
-                                );
-                                ui.painter()
-                                    .rect_filled(fill, 2.5_f32, ink.gamma_multiply(0.82));
-                            }
-                            ui.add_space(4.0_f32);
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                3.5_f32,
+                                if active_row {
+                                    ink
+                                } else {
+                                    p.muted.gamma_multiply(0.5_f32)
+                                },
+                            );
+                            let label_max_w = (ui.available_width() - 96.0_f32).max(64.0_f32);
+                            ui.scope(|ui| {
+                                ui.set_max_width(label_max_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .strong()
+                                            .color(if active_row { p.text } else { p.muted }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(label);
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    pill(
+                                        ui,
+                                        &number(stats.count),
+                                        if active_row { tone } else { p.muted },
+                                        34.0_f32,
+                                    );
+                                    ui.add_space(2.0_f32);
+                                    ui.label(
+                                        RichText::new(share_label.as_str())
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .color(if active_row {
+                                                p.muted
+                                            } else {
+                                                p.muted.gamma_multiply(0.7_f32)
+                                            }),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(2.0_f32);
+                        let (bar, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 5.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar, 2.5_f32, p.field);
+                        if active_row {
+                            let frac = (stats.count as f64 / total_calls) as f32;
+                            let fill = egui::Rect::from_min_size(
+                                bar.min,
+                                egui::vec2(
+                                    (bar.width() * frac).max(3.0_f32).min(bar.width()),
+                                    bar.height(),
+                                ),
+                            );
+                            ui.painter()
+                                .rect_filled(fill, 2.5_f32, ink.gamma_multiply(0.84_f32));
                         }
-                    });
-            };
-            if ui.available_width() >= 680.0_f32 {
-                ui.columns(2, |cols| {
-                    draw_personas(&mut cols[0]);
-                    draw_kinds(&mut cols[1]);
-                });
-            } else {
-                draw_personas(ui);
-                ui.add_space(8.0_f32);
-                draw_kinds(ui);
+                        ui.painter().rect_stroke(
+                            bar,
+                            2.5_f32,
+                            Stroke::new(0.5_f32, p.border.gamma_multiply(0.6_f32)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let detail = if !active_row {
+                            "No calls recorded".to_owned()
+                        } else {
+                            let tok_note = if stats.reported_tokens > 0 {
+                                format!("{} tok", number(stats.tokens))
+                            } else {
+                                "tokens unreported".to_owned()
+                            };
+                            if sub_init > 0 {
+                                format!("{tok_note} · incl. {sub_init} init")
+                            } else {
+                                tok_note
+                            }
+                        };
+                        ui.add_space(1.0_f32);
+                        ui.label(
+                            RichText::new(detail)
+                                .size(11.5_f32)
+                                .color(if active_row {
+                                    p.muted
+                                } else {
+                                    p.muted.gamma_multiply(0.75_f32)
+                                }),
+                        );
+                    }
+                    let natural_h = ui.min_rect().height();
+                    if let Some(target) = min_h {
+                        if target.is_finite() && target > natural_h {
+                            ui.expand_to_include_y(ui.min_rect().top() + target);
+                        }
+                    }
+                    natural_h
+                })
+                .inner
+        };
+        if ui.available_width() >= 680.0_f32 {
+            let split_h_id = ui.id().with(("usage-split-h", work));
+            let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(split_h_id));
+            let (mut left_h, mut right_h) = (0.0_f32, 0.0_f32);
+            ui.columns(2, |cols| {
+                left_h = draw_personas(&mut cols[0], prev_h);
+                right_h = draw_kinds(&mut cols[1], prev_h.or(Some(left_h)));
+            });
+            let max_h = left_h.max(right_h);
+            if max_h.is_finite()
+                && max_h > 0.0_f32
+                && prev_h.is_none_or(|prev| (prev - max_h).abs() > 0.5_f32)
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(split_h_id, max_h));
+                ui.ctx().request_repaint();
             }
-            ui.add_space(4.0_f32);
+        } else {
+            draw_personas(ui, None);
+            ui.add_space(8.0_f32);
+            draw_kinds(ui, None);
         }
+        ui.add_space(4.0_f32);
     }
     let gaps = calls.iter().filter(|c| reporting_gap(c)).count();
-    if gaps == 0 { *gaps_only = false; }
-    if gaps > 0 && ui.selectable_label(*gaps_only, if *gaps_only { "← Full usage report".into() }
-        else { format!("Inspect reporting gaps · {gaps}") }).clicked() {
-        *gaps_only = !*gaps_only;
-        *selected_call = if *gaps_only && gaps == 1 {
-            calls.iter().find(|c| reporting_gap(c)).and_then(|c| c["id"].as_str()).map(str::to_owned)
-        } else { None };
+    if gaps == 0 {
+        *gaps_only = false;
+    }
+    if gaps > 0 {
+        ui.add_space(2.0_f32);
+        let accent = p.ink(theme::ACCENT);
+        let label = if *gaps_only {
+            "← Full usage report".to_owned()
+        } else {
+            format!("Inspect reporting gaps · {gaps}")
+        };
+        let button = egui::Button::new(
+            RichText::new(label)
+                .size(theme::SMALL_TEXT)
+                .strong()
+                .color(if *gaps_only { p.text } else { accent }),
+        )
+        .fill(if *gaps_only { p.selection } else { p.header })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if *gaps_only {
+                p.accent
+            } else {
+                p.border.lerp_to_gamma(accent, 0.40_f32)
+            },
+        ))
+        .corner_radius(6.0_f32);
+        if ui
+            .add(button)
+            .on_hover_text(if *gaps_only {
+                "Return to the full activity usage report"
+            } else {
+                "Filter the call list to calls missing token counts or verified inputs"
+            })
+            .clicked()
+        {
+            *gaps_only = !*gaps_only;
+            *selected_call = if *gaps_only && gaps == 1 {
+                calls
+                    .iter()
+                    .find(|c| reporting_gap(c))
+                    .and_then(|c| c["id"].as_str())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+        }
     }
     ui.separator();
     if *gaps_only {
@@ -519,7 +1260,7 @@ fn activity_view(
         return call_list(ui, calls, status, selected_call, true);
     }
     let mut open = reasoning_receipts(ui, report, status);
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     let sources = report["text_sources"]
         .as_array()
         .map(Vec::as_slice)
@@ -527,31 +1268,42 @@ fn activity_view(
     section(
         ui,
         "Text supplied to verified calls",
-        &format!("{} exact sources", sources.len()),
+        &counted(sources.len() as u64, "exact source", "exact sources"),
     );
     for source in sources {
         let reference = s(source, "reference");
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             if ui.small_button("Open ↗").on_hover_text(reference).clicked() {
                 open = Some(reference.into());
             }
             if let Some(path) = source["path"].as_str() {
-                ui.strong(path).on_hover_text(reference);
+                let hover = if reference.is_empty() || reference == path {
+                    path.to_owned()
+                } else {
+                    format!("{path}\n{reference}")
+                };
+                ui.add(egui::Label::new(RichText::new(path).strong()).truncate())
+                    .on_hover_text(hover);
             } else {
-                ui.monospace(excerpt(reference, 44))
-                    .on_hover_text(reference);
+                ui.add(
+                    egui::Label::new(RichText::new(excerpt(reference, 44)).monospace()).truncate(),
+                )
+                .on_hover_text(reference);
             }
         });
         ui.small(format!(
-            "{} {}  ·  {} bytes supplied  ·  {} distinct bytes covered",
-            value(&source["appearances"]),
-            if source["appearances"] == 1 {
-                "appearance"
-            } else {
-                "appearances"
-            },
-            value(&source["text_bytes_with_repeats"]),
-            value(&source["unique_covered_bytes"])
+            "{}  ·  {}  ·  {}",
+            counted_value(&source["appearances"], "appearance", "appearances"),
+            counted_value(
+                &source["text_bytes_with_repeats"],
+                "byte supplied",
+                "bytes supplied",
+            ),
+            counted_value(
+                &source["unique_covered_bytes"],
+                "distinct byte covered",
+                "distinct bytes covered",
+            ),
         ));
     }
     if sources.is_empty() {
@@ -561,22 +1313,32 @@ fn activity_view(
         .as_u64()
         .unwrap_or_default();
     if images > 0 {
-        ui.label(format!("{} image bytes supplied", number(images)));
+        ui.label(counted(images, "image byte supplied", "image bytes supplied"));
     }
     if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
         ui.collapsing("Local tool results and scans", |ui| {
             for (tool, result) in tools {
                 ui.horizontal_wrapped(|ui| {
                     ui.monospace(tool);
-                    ui.label(format!("{} results", result["results"]));
-                    for (key, unit) in [
-                        ("scanned_text_bytes", "text bytes scanned"),
-                        ("scanned_revisions", "revisions examined"),
+                    ui.label(counted_value(&result["results"], "result", "results"));
+                    for (key, singular, plural) in [
+                        (
+                            "scanned_text_bytes",
+                            "text byte scanned",
+                            "text bytes scanned",
+                        ),
+                        (
+                            "scanned_revisions",
+                            "revision examined",
+                            "revisions examined",
+                        ),
                     ] {
                         if let Some(measure) = result.get(key) {
-                            ui.weak(format!("{} {unit}", value(&measure["sum"])));
-                            if measure["missing"] != 0 {
-                                ui.weak(format!("{} missing counts", measure["missing"]));
+                            ui.weak(counted_value(&measure["sum"], singular, plural));
+                            if let Some(missing) =
+                                measure["missing"].as_u64().filter(|&n| n > 0)
+                            {
+                                ui.weak(counted(missing, "missing count", "missing counts"));
                             }
                         }
                     }
@@ -588,9 +1350,29 @@ fn activity_view(
     section(
         ui,
         "Call receipts",
-        &format!("{} recorded", report["call_count"]),
+        &format!("{} recorded", number(call_count)),
     );
-    call_list(ui, calls, status, selected_call, false).or(open)
+    if calls.is_empty() {
+        card(ui)
+            .corner_radius(8)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "No call receipts recorded yet. Model calls and their verified inputs will appear here once personas run on this activity.",
+                        )
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            });
+        open
+    } else {
+        call_list(ui, calls, status, selected_call, false).or(open)
+    }
 }
 
 fn reporting_gap(c: &Value) -> bool {
@@ -638,7 +1420,11 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
                 if choose || bar {
                     *selected_call = if expanded { None } else { Some(id.to_owned()) };
                 }
-                ui.label(call["usage"]["total_tokens"].as_u64().map_or_else(|| "No token total".into(), |n| format!("{} tokens", number(n))));
+                ui.label(
+                    call["usage"]["total_tokens"]
+                        .as_u64()
+                        .map_or_else(|| "No token total".into(), |n| counted(n, "token", "tokens")),
+                );
                 theme::badge(ui, &title(s(call, "state")), p.muted);
                 if call["mode"].is_string() && ui.small_button("Local input ↗").clicked() {
                     open = Some(s(call, "snapshot").into());
@@ -664,11 +1450,18 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
                     ui.small(format!("Provider report: {} · {}",
                         call["reported_model"].as_str().unwrap_or("model unreported"),
                         call["reported_effort"].as_str().unwrap_or("effort unreported")));
+                    let reasoning = reasoning_note(&call["usage"]["reasoning_tokens"])
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
                     ui.label(format!(
-                        "{} input  ·  {} cached  ·  {} output tokens",
+                        "{} input  ·  {} cached  ·  {}{reasoning}",
                         value(&call["usage"]["input_tokens"]),
                         value(&call["usage"]["cached_input_tokens"]),
-                        value(&call["usage"]["output_tokens"])
+                        counted_value(
+                            &call["usage"]["output_tokens"],
+                            "output token",
+                            "output tokens",
+                        ),
                     ));
                     for source in call["sources"].as_array().into_iter().flatten() {
                         let reference = s(source, "reference");
@@ -733,12 +1526,15 @@ fn token_bar(ui: &mut Ui, usage: &Value, max: u64) -> bool {
             x = right;
         }
     }
+    let reasoning = reasoning_note(&usage["reasoning_tokens"])
+        .map(|n| format!(" ({n})"))
+        .unwrap_or_default();
     response
         .on_hover_text(format!(
-            "{} input tokens, including {} cached. {} output tokens. Select to inspect this call.",
-            value(&usage["input_tokens"]),
+            "{}, including {} cached. {}{reasoning}. Select to inspect this call.",
+            counted_value(&usage["input_tokens"], "input token", "input tokens"),
             value(&usage["cached_input_tokens"]),
-            value(&usage["output_tokens"])
+            counted_value(&usage["output_tokens"], "output token", "output tokens"),
         ))
         .clicked()
 }
@@ -751,24 +1547,44 @@ fn storage_view(ui: &mut Ui, report: &Value) {
             "Workspace file bytes",
             value(&report["known_workspace_file_bytes"]),
             TEAL,
+            None,
         );
         fact(
             &mut cols[1],
             "Retained object bytes",
             value(&all["payload_bytes"]),
             PURPLE,
+            None,
         );
     });
-    ui.small(format!("{} distinct objects. File sizes include SQLite indexes, journals and observed staging files.",value(&all["distinct_objects"])));
-    let outputs=&report["private_provider_output"];
-    if outputs["receipts"].as_u64().is_some_and(|n|n>0) {
-        ui.small(format!("{} further bytes of private provider output across {} receipts.",value(&outputs["payload_bytes"]),value(&outputs["receipts"])));
+    ui.small(format!(
+        "{}. File sizes include SQLite indexes, journals and observed staging files.",
+        counted_value(
+            &all["distinct_objects"],
+            "distinct object",
+            "distinct objects",
+        ),
+    ));
+    let outputs = &report["private_provider_output"];
+    if outputs["receipts"].as_u64().is_some_and(|n| n > 0) {
+        ui.small(format!(
+            "{} of private provider output across {}.",
+            counted_value(&outputs["payload_bytes"], "further byte", "further bytes"),
+            counted_value(&outputs["receipts"], "receipt", "receipts"),
+        ));
     }
     let unknown = report["workspace_files_with_unknown_size"]
         .as_u64()
         .unwrap_or(0);
     if unknown > 0 {
-        ui.weak(format!("{unknown} workspace file sizes are unavailable."));
+        ui.weak(format!(
+            "{} unavailable.",
+            counted(
+                unknown,
+                "workspace file size is",
+                "workspace file sizes are",
+            ),
+        ));
     }
     ui.separator();
     section(ui, "Retained by use", "Roles can share the same bytes");
@@ -787,8 +1603,8 @@ fn storage_view(ui: &mut Ui, report: &Value) {
         let role = &report["overlapping_payload_roles"][key];
         ui.horizontal_wrapped(|ui| {
             ui.strong(label);
-            ui.label(format!("{} bytes", value(&role["payload_bytes"])));
-            ui.weak(format!("{} objects", value(&role["distinct_objects"])));
+            ui.label(counted_value(&role["payload_bytes"], "byte", "bytes"));
+            ui.weak(counted_value(&role["distinct_objects"], "object", "objects"));
         });
     }
     ui.collapsing("Database files", |ui| {
@@ -802,12 +1618,12 @@ fn storage_view(ui: &mut Ui, report: &Value) {
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
             ui.label(format!(
-                "{name}  ·  {}  ·  {} bytes",
+                "{name}  ·  {}  ·  {}",
                 s(file, "state"),
-                value(&file["bytes"])
+                counted_value(&file["bytes"], "byte", "bytes"),
             ));
         }
     });
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     ui.small("External working files, unlisted backups, provider-side storage and earlier peak temporary space are unmeasured.");
 }

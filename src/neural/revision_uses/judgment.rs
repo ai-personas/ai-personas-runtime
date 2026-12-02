@@ -7,17 +7,18 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 fn supplied_record(snapshot: &Snapshot, reference: &str, record: &Value) -> bool {
-    supplied_resources(&snapshot.data).iter().any(|source| {
-        matches!(
-            source.via,
-            "selection"
-                | "asset.read"
-                | "persona.read"
-                | "development.update"
-                | "development.close"
-        ) && source.value["reference"] == reference
-            && source.value.get("record") == Some(record)
-    })
+    development::observed_record(snapshot, reference) == Some(record)
+        || supplied_resources(&snapshot.data).iter().any(|source| {
+            matches!(
+                source.via,
+                "selection"
+                    | "asset.read"
+                    | "persona.read"
+                    | "development.update"
+                    | "development.close"
+            ) && source.value["reference"] == reference
+                && source.value.get("record") == Some(record)
+        })
 }
 
 fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Value> {
@@ -46,9 +47,12 @@ fn outcome(db: &Connection, snapshot: &Snapshot, reference: &str) -> Result<Valu
                     .as_str()
                     .is_some_and(|d| event["source"] == format!("object:{d}"))
         });
+    let reconsidered =
+        crate::neural::context::reconsideration::operator_observation(snapshot, reference)
+            == Some(event);
     if event["reference"] != reference
         || snapshot.observation_through.is_some_and(|last| seq > last)
-        || !(incoming || supplied_record(snapshot, reference, event))
+        || !(incoming || supplied_record(snapshot, reference, event) || reconsidered)
     {
         return Err(failure(
             "The exact outcome and its attribution differ from the interpreting input",

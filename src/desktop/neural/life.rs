@@ -43,6 +43,25 @@ impl App {
                 }
             }
         }
+        let stances: BTreeMap<(&str, &str), &str> = self
+            .character_decisions
+            .iter()
+            .filter_map(|d| {
+                let inv = d["invocation"].as_str().filter(|v| !v.is_empty())?;
+                let actor = d["actor"].as_str().filter(|v| !v.is_empty())?;
+                let effect = d
+                    .get("character_stance")
+                    .and_then(|st| st.get("discretionary_effect"))
+                    .and_then(Value::as_str)
+                    .map(|raw| {
+                        raw.trim()
+                            .trim_matches(|c| matches!(c, '"' | '“' | '”'))
+                            .trim()
+                    })
+                    .filter(|v| !v.is_empty())?;
+                Some(((inv, actor), effect))
+            })
+            .collect();
         let events: Vec<_> = self
             .events
             .iter()
@@ -63,6 +82,8 @@ impl App {
                         | "invitation_response"
                         | "commitment_changed"
                         | "contribution_proposal"
+                        | "agreement_proposed"
+                        | "agreement_response"
                         | "participation_left"
                         | "handoff_offered"
                         | "handoff_resolved"
@@ -81,16 +102,23 @@ impl App {
                                 | "user_acceptance"
                                 | "requirements_amended"
                                 | "delivery"
+                                | "package_review"
+                                | "asset_feedback"
                                 | "model_changed"
+                                | "personal_trial_proposed"
                         ))
                     && !(kind == "delivery" && e["target"] == "user")
                     && match self.life_filter {
                         1 => !social,
                         2 => social,
-                        3 => kind == "model_changed",
+                        3 => matches!(kind, "model_changed" | "personal_trial_proposed"),
                         4 => matches!(
                             kind,
-                            "user_message" | "user_acceptance" | "requirements_amended"
+                            "user_message"
+                                | "user_acceptance"
+                                | "requirements_amended"
+                                | "package_review"
+                                | "asset_feedback"
                         ),
                         5 => membership,
                         _ => true,
@@ -104,7 +132,7 @@ impl App {
         let mut selected = None;
         egui::ScrollArea::vertical()
             .id_salt(("persona-life", &self.persona, self.life_filter))
-            .show_rows(ui, 83., events.len(), |ui, visible| {
+            .show_rows(ui, 96.0_f32, events.len(), |ui, visible| {
                 for index in visible {
                     let e = events[index];
                     let b = &e["body"];
@@ -114,35 +142,67 @@ impl App {
                         .get(work)
                         .map(|(label, s)| (label.as_str(), *s))
                         .unwrap_or((work, false));
-                    let color = if kind == "model_changed" {
-                        TEAL
-                    } else if social {
-                        PURPLE
-                    } else {
-                        theme::ACCENT
+                    let color = match kind {
+                        "model_changed" | "personal_trial_proposed" => TEAL,
+                        "package_review" => match s(b, "verdict") {
+                            "concern" => theme::ACCENT,
+                            "supported" => TEAL,
+                            _ => PURPLE,
+                        },
+                        "agreement_proposed" => theme::BLUE,
+                        "agreement_response" => match s(b, "position") {
+                            "endorse" => theme::GREEN,
+                            "dissent" => PURPLE,
+                            _ => theme::BLUE,
+                        },
+                        "asset_feedback" => PURPLE,
+                        _ if social => PURPLE,
+                        _ => theme::ACCENT,
                     };
+                    let heading = match kind {
+                        "personal_trial_proposed" => "Personal trial proposed".to_owned(),
+                        "package_review" => "Package review".to_owned(),
+                        "asset_feedback" => "File feedback".to_owned(),
+                        "agreement_proposed" => "Agreement proposed".to_owned(),
+                        "agreement_response" => match s(b, "position") {
+                            "endorse" => "Agreement endorsed",
+                            "dissent" => "Agreement dissented",
+                            "withdraw" => "Agreement position withdrawn",
+                            _ => "Agreement response",
+                        }
+                        .to_owned(),
+                        _ => title(kind),
+                    };
+                    let stance_quote = e["invocation"]
+                        .as_str()
+                        .and_then(|inv| stances.get(&(inv, s(e, "actor"))).copied());
                     let sequence = e["event"].as_i64().unwrap_or_default();
                     ui.push_id(sequence, |ui| {
                         ui.horizontal(|ui| {
-                            let (rail, _) =
-                                ui.allocate_exact_size(egui::vec2(15., 72.), egui::Sense::hover());
+                            let (rail, _) = ui.allocate_exact_size(
+                                egui::vec2(15.0_f32, 84.0_f32),
+                                egui::Sense::hover(),
+                            );
                             let x = rail.center().x;
                             ui.painter().line_segment(
                                 [egui::pos2(x, rail.top()), egui::pos2(x, rail.bottom())],
-                                Stroke::new(1., color.gamma_multiply(0.45)),
+                                Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
                             );
-                            ui.painter()
-                                .circle_filled(egui::pos2(x, rail.top() + 11.), 4., color);
+                            ui.painter().circle_filled(
+                                egui::pos2(x, rail.top() + 11.0_f32),
+                                4.0_f32,
+                                color,
+                            );
                             ui.vertical(|ui| {
                                 ui.set_max_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.strong(title(kind));
+                                    ui.strong(&heading);
                                     ui.small(s(e, "created_utc"));
                                     if ui.small_button("Inspect").clicked() {
                                         selected = Some(format!("experience:event-{sequence}@1"));
                                     }
                                 });
-                                let text = match kind {
+                                let text: String = match kind {
                                     "invitation" | "contribution_proposal" => {
                                         s(b, "contribution").into()
                                     }
@@ -158,6 +218,74 @@ impl App {
                                         b["epoch"],
                                         s(&b["choice"], "reason")
                                     ),
+                                    "personal_trial_proposed" => {
+                                        let cand_ref = s(b, "candidate");
+                                        let intent = self
+                                            .snapshot
+                                            .candidates
+                                            .iter()
+                                            .find(|c| c["reference"] == cand_ref)
+                                            .map(|c| s(&c["body"], "intent"))
+                                            .filter(|v| !v.trim().is_empty());
+                                        let assess = if b["auto_assess"] == true {
+                                            " · auto-assessed"
+                                        } else {
+                                            ""
+                                        };
+                                        match intent {
+                                            Some(intent) => format!("{intent}{assess}"),
+                                            None if !cand_ref.is_empty() => {
+                                                format!("Proposed character trial ({cand_ref}){assess}")
+                                            }
+                                            None => format!("Proposed character trial{assess}"),
+                                        }
+                                    }
+                                    "package_review" => {
+                                        let verdict = s(b, "verdict");
+                                        let criterion = s(b, "criterion");
+                                        match (verdict.is_empty(), criterion.is_empty()) {
+                                            (false, false) => {
+                                                format!("{} · {criterion}", title(verdict))
+                                            }
+                                            (false, true) => title(verdict),
+                                            (true, false) => criterion.into(),
+                                            (true, true) => "Published a package finding".into(),
+                                        }
+                                    }
+                                    "asset_feedback" => {
+                                        let path = s(b, "path");
+                                        let note = s(b, "text").trim();
+                                        match (path.is_empty(), note.is_empty()) {
+                                            (false, false) => format!("{path} · {note}"),
+                                            (false, true) => format!("Feedback on {path}"),
+                                            (true, false) => note.into(),
+                                            (true, true) => "Shared feedback on a file".into(),
+                                        }
+                                    }
+                                    "agreement_proposed" => {
+                                        let terms_title = s(b, "title");
+                                        let scope = s(b, "scope");
+                                        match (terms_title.is_empty(), scope.is_empty()) {
+                                            (false, false) => format!("{terms_title} · {scope}"),
+                                            (false, true) => terms_title.into(),
+                                            (true, false) => scope.into(),
+                                            (true, true) => "Proposed agreement terms".into(),
+                                        }
+                                    }
+                                    "agreement_response" => {
+                                        let verb = match s(b, "position") {
+                                            "endorse" => "Endorsed",
+                                            "dissent" => "Dissented from",
+                                            "withdraw" => "Withdrew position on",
+                                            _ => "Responded to",
+                                        };
+                                        let terms_title = s(b, "title");
+                                        if terms_title.is_empty() {
+                                            format!("{verb} agreement terms")
+                                        } else {
+                                            format!("{verb} “{terms_title}”")
+                                        }
+                                    }
                                     "user_acceptance" => format!(
                                         "{} · {}",
                                         if b["decision"]["accepted"] == true {
@@ -175,16 +303,41 @@ impl App {
                                         .into(),
                                 };
                                 ui.add(egui::Label::new(text).truncate());
+                                if let Some(effect) = stance_quote {
+                                    let p = theme::palette(ui);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("↳ “{effect}”"))
+                                                .italics()
+                                                .small()
+                                                .color(p.ink(TEAL)),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "Behavioral stance on this decision:\n“{effect}”"
+                                    ));
+                                }
                                 if let Some(parent) = b["reply_to"].as_str() {
                                     if ui.small_button("In reply to ↗").clicked() {
                                         selected = Some(parent.to_owned());
                                     }
                                 }
-                                let author = self.label(s(e, "actor"));
+                                let actor_raw = s(e, "actor");
+                                let author = actor_raw
+                                    .strip_prefix("operator:")
+                                    .map(|name| format!("Operator {name}"))
+                                    .unwrap_or_else(|| self.label(actor_raw).to_owned());
                                 let route = match s(e, "target") {
-                                    "*" => author.to_owned(),
+                                    "*" => author,
                                     "user" => format!("{author} → You"),
-                                    to => format!("{author} → {}", self.label(to)),
+                                    to => {
+                                        let to_label = to
+                                            .strip_prefix("operator:")
+                                            .map(|name| format!("Operator {name}"))
+                                            .unwrap_or_else(|| self.label(to).to_owned());
+                                        format!("{author} → {to_label}")
+                                    }
                                 };
                                 ui.add(
                                     egui::Label::new(

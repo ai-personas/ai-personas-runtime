@@ -7,17 +7,50 @@ use serde_json::{json, Value};
 
 fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
     d.stage == "event"
-        && d.event_type == Some("error")
+        && matches!(d.event_type, Some("error" | "response.error"))
         && matches!(d.rule, "provider_error" | "remote_or_unsupported_output")
         && d.remote_error_code != Some("insufficient_quota")
         && d.remote_error_type != Some("insufficient_quota")
         && (matches!(
             d.remote_error_code,
-            Some("server_is_overloaded" | "server_error" | "rate_limit_exceeded")
+            Some("server_is_overloaded" | "server_error" | "rate_limit_exceeded" | "slow_down")
         ) || matches!(
             d.remote_error_type,
-            Some("service_unavailable_error" | "server_error" | "rate_limit_error")
+            Some(
+                "service_unavailable_error"
+                    | "server_error"
+                    | "rate_limit_error"
+                    | "overloaded_error"
+                    | "api_error"
+            )
         ))
+}
+
+fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
+    matches!(
+        d.error_type,
+        Some(
+            "insufficient_quota"
+                | "authentication_error"
+                | "permission_error"
+                | "invalid_request_error"
+                | "billing_error"
+                | "request_too_large"
+                | "not_found_error"
+        )
+    ) || matches!(
+        d.error_code,
+        Some(
+            "insufficient_quota"
+                | "invalid_api_key"
+                | "model_not_found"
+                | "context_length_exceeded"
+                | "unsupported_parameter"
+                | "unknown_parameter"
+                | "invalid_value"
+                | "invalid_encrypted_content"
+        )
+    )
 }
 
 
@@ -33,7 +66,7 @@ pub fn scheduled(db: &Connection, invocation: &str) -> Result<Option<Value>> {
 /// the failed attempt, its usage, or the original recovery event.
 pub fn pending(db: &Connection, actor: &str) -> Result<Option<Value>> {
     let latest: Option<(String, String)> = db.query_row(
-        "SELECT id,state FROM invocations WHERE actor=?1 ORDER BY rowid DESC LIMIT 1",
+        "SELECT id,state FROM invocations WHERE actor=?1 AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%' AND state NOT GLOB 'probe_*' ORDER BY rowid DESC LIMIT 1",
         [actor], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     match latest {
@@ -62,7 +95,7 @@ pub fn schedule(
         return Ok(false);
     }
     let cause = match (kind, receipt.http_status) {
-        (Failure::Network, None | Some(200)) => "network",
+        (Failure::Network, None | Some(200 | 429 | 500 | 502..=504 | 520..=524 | 529)) => "network",
         // An established SSE stream can explicitly reject a request because
         // the service is overloaded, rate-limited, or encountering a transient
         // server error. Quota, authentication, and request errors keep their disposition.
@@ -78,30 +111,23 @@ pub fn schedule(
         // quota exhaustion, authentication, permission, and invalid-request errors.
         (Failure::HttpStatus, Some(429))
             if receipt.event_count == 0
-                && receipt.http_diagnostic.as_ref().is_none_or(|d| {
-                    d.body_complete
-                        && d.error_type != Some("insufficient_quota")
-                        && d.error_code != Some("insufficient_quota")
-                        && !matches!(
-                            d.error_type,
-                            Some("authentication_error" | "permission_error" | "invalid_request_error")
-                        )
-                }) =>
+                && receipt
+                    .http_diagnostic
+                    .as_ref()
+                    .is_none_or(|d| d.body_complete && !non_retryable_http_error(d)) =>
         {
             "rate_limit"
         }
         // A proxy or upstream can return a non-JSON error page or a structured
-        // temporary server/unavailable JSON error before any SSE event arrives.
-        (Failure::HttpStatus, Some(500 | 502..=504 | 520..=524))
+        // temporary server/unavailable/overloaded JSON error (including HTTP 529
+        // and OpenRouter/ChatGPT/Anthropic 5xx JSON payloads) before any SSE
+        // event arrives. Exclude explicit quota, auth, permission, and request errors.
+        (Failure::HttpStatus, Some(500 | 502..=504 | 520..=524 | 529))
             if receipt.event_count == 0
-                && receipt.http_diagnostic.as_ref().is_some_and(|d| {
-                    d.body_complete
-                        && (!d.json_observed
-                            || matches!(
-                                d.error_type,
-                                Some("server_error" | "service_unavailable_error")
-                            ))
-                }) =>
+                && receipt
+                    .http_diagnostic
+                    .as_ref()
+                    .is_none_or(|d| d.body_complete && !non_retryable_http_error(d)) =>
         {
             "gateway_http"
         }
@@ -118,7 +144,7 @@ pub fn schedule(
         return Err(failure("inference recovery requires a failed attempt with no adopted state or effects"));
     }
     let previous: Option<String> = db.query_row(
-        "SELECT id FROM invocations WHERE actor=?1 AND rowid<(SELECT rowid FROM invocations WHERE id=?2) ORDER BY rowid DESC LIMIT 1",
+        "SELECT id FROM invocations WHERE actor=?1 AND id NOT LIKE 'appr-%' AND id NOT LIKE 'probe-%' AND state NOT GLOB 'probe_*' AND rowid<(SELECT rowid FROM invocations WHERE id=?2) ORDER BY rowid DESC LIMIT 1",
         params![actor, invocation], |row| row.get(0),
     ).optional()?;
     let previous = previous.map(|id| scheduled(db, &id)).transpose()?.flatten();

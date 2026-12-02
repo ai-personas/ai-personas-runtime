@@ -126,7 +126,7 @@ fn report(
         .unwrap_or_else(|| s(r, "author"));
     ui.horizontal_wrapped(|ui| {
         if r["author_kind"] == "persona" {
-            avatar(ui, label, persona_color(s(r, "author")), 22.);
+            avatar(ui, label, persona_color(s(r, "author")), 22.0_f32);
         }
         ui.strong(label);
         ui.weak(if r["author_kind"] == "operator" {
@@ -146,7 +146,7 @@ fn report(
         };
         ui.small(source);
     });
-    ui.add_space(4.);
+    ui.add_space(4.0_f32);
     ui.label(design::caption(
         if delivery.is_some() {
             "Reviewed edition"
@@ -158,7 +158,7 @@ fn report(
     ui.add(
         egui::Label::new(design::display(
             subject["title"].as_str().unwrap_or("File set at review"),
-            20.,
+            20.0_f32,
         ))
         .wrap(),
     );
@@ -191,7 +191,7 @@ fn report(
             ui.weak("Not a finding on an issued delivery");
         }
     });
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(basis, false, "Finding");
         ui.selectable_value(basis, true, "Review basis");
@@ -287,7 +287,7 @@ fn report(
                 .wrap()
                 .selectable(true),
         );
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         ui.add(egui::Label::new(s(r, "finding")).wrap().selectable(true));
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -413,18 +413,18 @@ impl App {
                 return;
             }
         }
-        let viewport = ctx.content_rect().shrink(6.);
+        let viewport = ctx.content_rect().shrink(6.0_f32);
         let chrome = theme::titled_window_chrome(ctx);
-        let bounds = (viewport.size() - chrome).max(egui::vec2(1., 1.));
-        let size = egui::vec2(640., 530.).min(bounds);
+        let bounds = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
+        let size = egui::vec2(640.0_f32, 530.0_f32).min(bounds);
         let mut visible = true;
         let mut again = false;
         let mut open = None;
         egui::Window::new("Published finding")
             .id(egui::Id::new(("finding-notice", &self.root, reader.event)))
             .default_size(size)
-            .default_pos(viewport.center() - (size + chrome) / 2.)
-            .min_size(egui::vec2(200., 100.).min(bounds))
+            .default_pos(viewport.center() - (size + chrome) / 2.0_f32)
+            .min_size(egui::vec2(200.0_f32, 100.0_f32).min(bounds))
             .max_size(bounds)
             .constrain_to(viewport)
             .open(&mut visible)

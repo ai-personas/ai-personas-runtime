@@ -1,8 +1,11 @@
 //! Bind an operation or published event to the exact ordinary decision that produced it.
 use super::Result;
-use crate::neural::{failure, operations, protocol::Operation, provider_evidence, store, tools};
+use crate::neural::{
+    agreements, failure, operations, protocol::Operation, provider_evidence, relationships, store,
+    tools,
+};
 use rusqlite::{params, Connection};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// Compare a queued document effect with its exact position in the accepted
@@ -48,18 +51,28 @@ pub(super) fn matches_document_effect(
         if aliases.contains_key(alias) {
             continue;
         }
-        let Some(reference) = actual.as_str().filter(|r| r.starts_with("asset:")) else {
-            return Ok(false);
-        };
         let mut earlier = ops[..ordinal].iter().filter(|o| o["id"] == alias);
-        let Some(tool @ ("asset.save" | "asset.register" | "asset.organize")) =
-            earlier.next().and_then(|o| o["tool"].as_str())
-        else {
+        let Some(prior) = earlier.next() else {
             return Ok(false);
         };
         if earlier.next().is_some() {
             return Ok(false);
         }
+        if let Some((write_id, write_ref)) = operations::same_turn_write_alias(db, prior)? {
+            if write_id != alias || actual.as_str() != Some(write_ref.as_str()) {
+                return Ok(false);
+            }
+            aliases.insert(alias.to_owned(), write_ref);
+            continue;
+        }
+        let Some(reference) = actual.as_str().filter(|r| r.starts_with("asset:")) else {
+            return Ok(false);
+        };
+        let Some(tool @ ("asset.save" | "asset.register" | "asset.organize")) =
+            prior["tool"].as_str()
+        else {
+            return Ok(false);
+        };
         if issued.is_none() {
             let s = &accepted.snapshot;
             issued = Some(Choice::recorded(db, &s.actor, &s.invocation)?);
@@ -96,7 +109,7 @@ pub(super) fn matches_effect(
     if operations::resolve_operation(&mut op.clone(), &BTreeMap::new()).is_err() {
         let s = &accepted.snapshot;
         let choice = Choice::recorded(db, &s.actor, &s.invocation)?;
-        let (_, aliases) = choice.resolve_prefix(db, ordinal, None)?;
+        let aliases = choice.aliases_before(db, ordinal)?;
         operations::resolve_operation(&mut op, &aliases)?;
     }
     Ok(serde_json::to_value(op)? == *queued)
@@ -201,6 +214,15 @@ impl Choice {
         })
     }
 
+    pub(super) fn aliases_before(
+        &self,
+        db: &Connection,
+        count: usize,
+    ) -> Result<BTreeMap<String, String>> {
+        let (_, aliases) = self.resolve_prefix(db, count, None)?;
+        Ok(aliases)
+    }
+
     /// The accepting transaction replaced aliases with earlier synchronous
     /// results. Replay that substitution, not the operation in today's outbox.
     fn resolve_prefix(
@@ -244,6 +266,10 @@ impl Choice {
         let mut found = None;
         let mut preceding = self.first;
         for raw in ops.iter().take(count) {
+            if let Some((write_id, reference)) = operations::same_turn_write_alias(db, raw)? {
+                aliases.insert(write_id, reference);
+                continue;
+            }
             let Some((seq, receipt)) = raw["id"]
                 .as_str()
                 .and_then(|id| results.get(id))
@@ -298,16 +324,17 @@ impl Choice {
         record: &store::Record,
         result: &Value,
     ) -> Result<bool> {
-        Self::matches_edition(db, &self.accepted.snapshot, op, record, result)
+        Self::matches_edition(db, &self.accepted, op, record, result)
     }
 
     pub(super) fn matches_edition(
         db: &Connection,
-        snapshot: &super::context::Snapshot,
+        accepted: &provider_evidence::Accepted,
         op: &Operation,
         record: &store::Record,
         result: &Value,
     ) -> Result<bool> {
+        let snapshot = &accepted.snapshot;
         if result["reference"] != record.reference.handle()
             || !store::written_by(db, record, &snapshot.invocation)?
         {
@@ -316,27 +343,38 @@ impl Choice {
         let b = &record.body;
         Ok(match op.tool.as_str() {
             "asset.save" | "asset.register" => {
-                let blob = if op.tool == "asset.save" {
-                    op.input["text"]
-                        .as_str()
-                        .map(|t| crate::store::sha256_bytes(t.as_bytes()))
-                } else {
-                    let Some(r) = op.input["reference"].as_str() else {
+                let (blob, path, cues, qualifications) = if op.tool == "asset.save" {
+                    let Ok(parsed) = serde_json::from_value::<tools::Save>(op.input.clone()) else {
                         return Ok(false);
                     };
+                    (
+                        crate::store::sha256_bytes(parsed.text.as_bytes()),
+                        parsed.path,
+                        parsed.cues,
+                        parsed.qualifications,
+                    )
+                } else {
+                    let Ok(parsed) = serde_json::from_value::<tools::Register>(op.input.clone())
+                    else {
+                        return Ok(false);
+                    };
+                    let r = parsed.reference.as_str();
                     let matches = if let Some(witness) = result.get("previous_capture") {
                         !snapshot.supplied_references.iter().any(|s| s == r)
                             && operations::capture::previous(db, snapshot, r)?.as_ref()
                                 == Some(witness)
                     } else {
                         snapshot.supplied_references.iter().any(|s| s == r)
+                            || same_turn_write_matches(db, accepted, &op.id, r)?
                     };
                     if !matches || result["registered_from"] != r {
                         return Ok(false);
                     }
-                    r.strip_prefix("object:").map(str::to_owned)
+                    let Some(blob) = r.strip_prefix("object:").map(str::to_owned) else {
+                        return Ok(false);
+                    };
+                    (blob, parsed.path, parsed.cues, parsed.qualifications)
                 };
-                let Some(blob) = blob else { return Ok(false) };
                 record.reference.kind == "asset"
                     && b["owner"] == snapshot.actor
                     && b["work"] == snapshot.work
@@ -344,9 +382,9 @@ impl Choice {
                     && b["origin_operation"] == op.id
                     && b["last_content_author"] == snapshot.actor
                     && b["created_by"].is_string()
-                    && b["path"] == op.input["path"]
-                    && b["qualifications"] == op.input["qualifications"]
-                    && b["cues"] == op.input["cues"]
+                    && b["path"] == path
+                    && b["qualifications"] == json!(qualifications)
+                    && b["cues"] == json!(cues)
                     && b["blob"] == blob
                     && result["blob"] == blob
                     && result["bytes"].as_u64()
@@ -410,7 +448,90 @@ impl Choice {
             "relationship.record" | "relationship.retire" => {
                 record.reference.kind == "relationship"
             }
+            "work.propose_agreement" => {
+                let Ok(proposal) = serde_json::from_value::<agreements::Proposal>(op.input.clone())
+                else {
+                    return Ok(false);
+                };
+                let r = &record.reference;
+                let revision_ok = match r.revision {
+                    1 => proposal.base.is_none(),
+                    n if n > 1 => proposal
+                        .base
+                        .as_deref()
+                        .is_some_and(|base| base == format!("agreement:{}@{}", r.id, n - 1)),
+                    _ => false,
+                };
+                let contact = relationships::Contact::persona(&snapshot.actor);
+                let expected = json!({
+                    "work": snapshot.work,
+                    "brief": proposal.brief,
+                    "author": contact,
+                    "previous": proposal.base,
+                    "title": proposal.title,
+                    "scope": proposal.scope,
+                    "terms": proposal.terms,
+                });
+                r.kind == "agreement"
+                    && revision_ok
+                    && snapshot.data["work"]["reference"] == proposal.brief
+                    && *b == expected
+            }
+            "work.agreement_position" => {
+                let Ok(response) = serde_json::from_value::<agreements::Response>(op.input.clone())
+                else {
+                    return Ok(false);
+                };
+                let r = &record.reference;
+                let contact = relationships::Contact::persona(&snapshot.actor);
+                let key = crate::store::sha256_bytes(&serde_json::to_vec(&(
+                    response.agreement.as_str(),
+                    &contact,
+                ))?);
+                let revision_ok = match r.revision {
+                    1 => response.previous.is_none(),
+                    n if n > 1 => response.previous.as_deref().is_some_and(|prev| {
+                        prev == format!("agreement_position:{}@{}", r.id, n - 1)
+                    }),
+                    _ => false,
+                };
+                let expected = json!({
+                    "work": snapshot.work,
+                    "brief": snapshot.data["work"]["reference"],
+                    "agreement": response.agreement,
+                    "author": contact,
+                    "position": response.position,
+                    "reason": response.reason,
+                    "previous": response.previous,
+                });
+                r.kind == "agreement_position" && r.id == key && revision_ok && *b == expected
+            }
             _ => false,
         })
     }
+}
+
+fn same_turn_write_matches(
+    db: &Connection,
+    accepted: &provider_evidence::Accepted,
+    op_id: &str,
+    reference: &str,
+) -> Result<bool> {
+    let Some(ops) = accepted.response["operations"].as_array() else {
+        return Ok(false);
+    };
+    if ops.iter().filter(|o| o["id"] == op_id).count() != 1 {
+        return Ok(false);
+    }
+    let Some(ordinal) = ops.iter().position(|o| o["id"] == op_id) else {
+        return Ok(false);
+    };
+    for prior in &ops[..ordinal] {
+        if let Some((_, write_ref)) = operations::same_turn_write_alias(db, prior)? {
+            if write_ref == reference {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

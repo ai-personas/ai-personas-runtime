@@ -316,7 +316,7 @@ impl App {
                     .inner_margin(margin)
                     .corner_radius(10)
                     .stroke(Stroke::new(
-                        1.,
+                        1.0_f32,
                         theme::Palette::new(self.layout.dark).border,
                     )),
             )

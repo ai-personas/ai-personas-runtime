@@ -22,7 +22,7 @@ impl App {
                 _ => None,
             };
             let selected = self.layout.editor == Editor::People && self.persona == id;
-            let (r, button) = ui.allocate_exact_size(egui::vec2(width, 42.), egui::Sense::click());
+            let (r, button) = ui.allocate_exact_size(egui::vec2(width, 42.0_f32), egui::Sense::click());
             button.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
@@ -36,31 +36,31 @@ impl App {
                     r,
                     5,
                     palette.hover,
-                    Stroke::new(1., palette.ink(persona_color(id))),
+                    Stroke::new(1.0_f32, palette.ink(persona_color(id))),
                     egui::StrokeKind::Inside,
                 );
             }
             let mark = egui::Rect::from_center_size(
-                egui::pos2(r.center().x, r.top() + 13.),
-                egui::Vec2::splat(23.),
+                egui::pos2(r.center().x, r.top() + 13.0_f32),
+                egui::Vec2::splat(23.0_f32),
             );
-            design::persona_mark(ui, mark, name, persona_color(id));
+            self.paint_persona_sigil(ui, mark, id, None);
             if active.is_some() {
                 ui.painter().circle(
-                    mark.right_top() + egui::vec2(-1., 2.),
-                    3.5,
+                    mark.right_top() + egui::vec2(-1.0_f32, 2.0_f32),
+                    3.5_f32,
                     palette.ink(TEAL),
-                    Stroke::new(1., palette.field),
+                    Stroke::new(1.0_f32, palette.field),
                 );
             }
-            let label = egui::WidgetText::from(RichText::new(name).size(12.)).into_galley(
+            let label = egui::WidgetText::from(RichText::new(name).size(12.0_f32)).into_galley(
                 ui,
                 Some(egui::TextWrapMode::Truncate),
-                (width - 2.).max(1.),
+                (width - 2.0_f32).max(1.0_f32),
                 egui::TextStyle::Small,
             );
             ui.painter().galley(
-                egui::pos2(r.center().x - label.size().x * 0.5, r.bottom() - 16.),
+                egui::pos2(r.center().x - label.size().x * 0.5_f32, r.bottom() - 16.0_f32),
                 label,
                 palette.text,
             );
@@ -82,19 +82,19 @@ impl App {
                 open = Some(id.to_owned());
             }
         };
-        ui.add_space(if in_menu { 4. } else { 12. });
+        ui.add_space(if in_menu { 4.0_f32 } else { 12.0_f32 });
         ui.label(design::caption("Ensemble", palette.muted));
         // A small roster stays directly accessible. Larger rosters expand inside the navigation scroll area.
-        let cols = if ui.available_width() < 116. {
+        let cols = if ui.available_width() < 116.0_f32 {
             2
         } else if matches!(people.len(), 3 | 5 | 6) {
             3
         } else {
             4
         };
-        let gap = 2.;
+        let gap = 2.0_f32;
         let width = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32)
-            .max(16.)
+            .max(16.0_f32)
             .floor();
         let draw = |ui: &mut Ui, rows: &[Value], portrait: &mut dyn FnMut(&mut Ui, &Value, f32)| {
             for row in rows.chunks(cols) {
@@ -109,9 +109,16 @@ impl App {
         let shown = people.len().min(cols * 2);
         draw(ui, &people[..shown], &mut portrait);
         if shown < people.len() {
-            egui::CollapsingHeader::new(format!("{} more personas", people.len() - shown))
-                .id_salt("ensemble-overflow")
-                .show(ui, |ui| draw(ui, &people[shown..], &mut portrait));
+            egui::CollapsingHeader::new(
+                RichText::new(counted(
+                    (people.len() - shown) as u64,
+                    "more persona",
+                    "more personas",
+                ))
+                .color(palette.text),
+            )
+            .id_salt("ensemble-overflow")
+            .show(ui, |ui| draw(ui, &people[shown..], &mut portrait));
         }
         if let Some(id) = open {
             self.open_roster_profile(&id);

@@ -26,7 +26,9 @@ impl Hold {
 
 impl Board {
     pub(super) fn follow_control(&mut self, ui: &mut Ui, events: &[Value], cursor: i64) -> usize {
-        self.index(events);
+        if self.indexed != events.len() {
+            self.index(events);
+        }
         let latest = self.matches.len();
         let (end, seen) = self
             .hold
@@ -47,7 +49,7 @@ impl Board {
             "Pause feed"
         };
         let toggle = ui.add_sized(
-            [116., ui.spacing().interact_size.y],
+            [116.0_f32, ui.spacing().interact_size.y],
             egui::Button::new(RichText::new(label).small())
                 .truncate()
                 .selected(paused),

@@ -93,21 +93,22 @@ impl History {
         let mut inspect = None;
         let mut action = None;
         let mut refresh = false;
-        let bounds = (ctx.content_rect().size() - egui::vec2(46., 92.)).max(egui::vec2(1., 1.));
+        let bounds = (ctx.content_rect().size() - egui::vec2(46.0_f32, 92.0_f32))
+            .max(egui::vec2(1.0_f32, 1.0_f32));
         // In a short or highly zoomed window the labels and navigation must
         // scroll too. Use a single scroll surface in that layout.
-        let compact = bounds.x < 360. || bounds.y < 400.;
+        let compact = bounds.x < 360.0_f32 || bounds.y < 400.0_f32;
         egui::Window::new("Question history")
             .id(egui::Id::new("question-history"))
             .open(&mut visible)
-            .min_size(egui::vec2(1., 1.))
+            .min_size(egui::vec2(1.0_f32, 1.0_f32))
             .max_size(bounds)
-            .default_size(egui::vec2(680., 510.).min(bounds))
+            .default_size(egui::vec2(680.0_f32, 510.0_f32).min(bounds))
             .vscroll(compact)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add(egui::Label::new(RichText::new(title).strong().size(17.)).wrap());
-                ui.add_space(5.);
+                ui.add(egui::Label::new(RichText::new(title).strong().size(17.0_f32)).wrap());
+                ui.add_space(5.0_f32);
                 match &self.result {
                     None => {
                         ui.horizontal(|ui| {
@@ -116,7 +117,7 @@ impl History {
                         });
                     }
                     Some(Err(error)) => {
-                        ui.colored_label(theme::ACCENT, error);
+                        ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
                         refresh = ui.small_button("Try again").clicked();
                     }
                     Some(Ok(report)) => {
@@ -173,10 +174,10 @@ impl History {
                             }
                             let start = self.page * PAGE;
                             ui.small(format!(
-                                "{}–{} of {} decisions",
-                                start + 1,
-                                (start + PAGE).min(rows.len()),
-                                rows.len()
+                                "{}–{} of {}",
+                                number((start + 1) as u64),
+                                number((start + PAGE).min(rows.len()) as u64),
+                                counted(rows.len() as u64, "decision", "decisions")
                             ));
                             if ui
                                 .add_enabled(
@@ -324,7 +325,7 @@ impl History {
                                             }
                                         });
                                     }));
-                                    ui.add_space(6.);
+                                    ui.add_space(6.0_f32);
                                 }
                         };
                         if compact { cards(ui); } else {

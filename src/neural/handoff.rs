@@ -27,6 +27,7 @@ pub(super) enum Handoff {
 fn pending(db: &Connection, reference: &str, work: &str) -> Result<store::Record> {
     let record = store::exact(db, reference)?;
     if record.reference.kind != "handoff"
+        || record.reference.handle() != reference
         || record.body["work"] != work
         || record.body["state"] != "offered"
         || store::required(db, "handoff", &record.reference.id)?.reference != record.reference
@@ -66,6 +67,7 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
     {
         let record = store::exact(db, outcome)?;
         if record.reference.kind != "outcome"
+            || record.reference.handle() != *outcome
             || record.body["owner"] != *actor
             || record.body["work"] != *work
             || !unfinished(&record.body)
@@ -76,7 +78,12 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
             ));
         }
         let member = store::required(db, "participation", &format!("{work}/{to}"))?;
-        if to == actor || member.body["declined"] == true || member.body["departure"].is_string() {
+        if to == actor
+            || member.body["work"] != *work
+            || member.body["persona"] != *to
+            || member.body["declined"] == true
+            || member.body["departure"].is_string()
+        {
             return Err(failure(
                 "Choose another invited participant who has not declined or departed",
             ));
@@ -102,7 +109,25 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
             "description":record.body["description"],"remaining":record.body["remaining"],"reason":reason}),
             Some(call),
         )?;
-        return Ok(json!({"reference":offer.handle(),"state":"offered","responsible":actor}));
+        let mut receipt =
+            json!({"reference":offer.handle(),"state":"offered","responsible":actor});
+        let continuation = &member.body["continuation"];
+        if continuation["kind"] == "wait"
+            && member.body["pending_resume"].is_null()
+            && !super::peer_wait::wait_matches_inbox_event(
+                continuation,
+                to,
+                "handoff_offered",
+                to,
+                true,
+            )
+        {
+            receipt["recipient_will_wake"] = json!(false);
+            receipt["wake_note"] = json!(format!(
+                "{to} is currently waiting on filters that do not wake on handoff_offered; this offer is recorded in {to}'s inbox, but will not wake {to} until one of their wait conditions, timer, or an explicit resume fires."
+            ));
+        }
+        return Ok(receipt);
     }
     let (reference, accept, withdraw) = match &action {
         Handoff::Answer { offer, accept, .. } => (offer, *accept, false),
@@ -131,6 +156,7 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
         if offer.body["brief"] != *brief
             || current.reference.handle() != offer.body["outcome"]
             || current.body["owner"] != offer.body["from"]
+            || !unfinished(&current.body)
         {
             return Err(failure("The brief or outcome changed. The current owner can make a fresh offer for the exact remaining work"));
         }
@@ -142,11 +168,18 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
             .clone();
         transferred["owner"] = json!(actor);
         transferred["prior_outcome"] = json!(current.reference.handle());
-        transferred.as_object_mut().expect("outcome record").remove("accepted_responsibility");
+        transferred
+            .as_object_mut()
+            .ok_or_else(|| failure("Invalid outcome body"))?
+            .remove("accepted_responsibility");
+        let next_revision = offer
+            .reference
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| failure("revision overflow"))?;
         transferred["accepted_handoff"] = json!(format!(
             "handoff:{}@{}",
-            offer.reference.id,
-            offer.reference.revision + 1
+            offer.reference.id, next_revision
         ));
         let changed = store::write(
             db,
@@ -175,12 +208,13 @@ pub(super) fn execute(db: &Connection, snapshot: &Snapshot, action: Handoff) -> 
 }
 
 pub(super) fn offers(db: &Connection, work: Option<&str>) -> Result<Vec<Value>> {
+    let records = match work {
+        Some(w) => store::in_work(db, "handoff", w)?,
+        None => store::list(db, "handoff")?,
+    };
     let mut result = Vec::new();
-    for record in store::list(db, "handoff")? {
+    for record in records {
         let mut body = record.body;
-        if work.is_some_and(|w| body["work"] != w) {
-            continue;
-        }
         if body["state"] == "offered" {
             let head = store::required(
                 db,
@@ -198,6 +232,7 @@ pub(super) fn offers(db: &Connection, work: Option<&str>) -> Result<Vec<Value>> 
             )?;
             body["basis_current"] = json!(
                 head.reference.handle() == body["outcome"]
+                    && head.body["owner"] == body["from"]
                     && brief.reference.handle() == body["brief"]
             );
         }
@@ -216,9 +251,22 @@ pub(super) fn ownership(
     let mut rows = BTreeMap::new();
     for o in outcomes {
         let b = &o.body;
-        if b["owner"].is_null() && (b["released_by_departure"].is_string() || b["released_by_dissolution"].is_string()) {
-            rows.insert(o.reference.handle(),json!({"state":"unowned","responsible":null,"original_author":b["original_author"],
-                "departure":b["released_by_departure"],"dissolution":b["released_by_dissolution"],"accepted_handoff":null,"accepted_responsibility":null}));
+        if b["owner"].is_null()
+            && (b["released_by_departure"].is_string() || b["released_by_dissolution"].is_string())
+        {
+            rows.insert(
+                o.reference.handle(),
+                json!({
+                    "state": "unowned",
+                    "follow_through_gap": false,
+                    "responsible": null,
+                    "original_author": b["original_author"],
+                    "departure": b["released_by_departure"],
+                    "dissolution": b["released_by_dissolution"],
+                    "accepted_handoff": null,
+                    "accepted_responsibility": null
+                }),
+            );
             continue;
         }
         let (Some(work), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
@@ -230,10 +278,12 @@ pub(super) fn ownership(
             .and_then(|r| r.body["continuation"]["kind"].as_str());
         let state = if !unfinished(b) {
             "claimed_complete"
-        } else if member
-            .as_ref()
-            .is_none_or(|r| r.body["accepted"] != true || r.body["declined"] == true)
-            || continuation == Some("stop")
+        } else if member.as_ref().is_none_or(|r| {
+            r.body["accepted"] != true
+                || r.body["declined"] == true
+                || r.body["departure"].is_string()
+                || r.body["closed_by_activity"].is_string()
+        }) || continuation == Some("stop")
         {
             "follow_through_gap"
         } else if continuation == Some("wait") {
@@ -243,8 +293,21 @@ pub(super) fn ownership(
         } else {
             "follow_through_gap"
         };
-        rows.insert(o.reference.handle(),json!({"state":state,"responsible":owner,"continuation":continuation,
-            "original_author":b.get("original_author").unwrap_or(&b["owner"]),"accepted_handoff":b["accepted_handoff"],"accepted_responsibility":b["accepted_responsibility"],"departure":b["released_by_departure"],"dissolution":b["released_by_dissolution"]}));
+        let follow_through_gap = state == "follow_through_gap";
+        rows.insert(
+            o.reference.handle(),
+            json!({
+                "state": state,
+                "follow_through_gap": follow_through_gap,
+                "responsible": owner,
+                "continuation": continuation,
+                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
+                "accepted_handoff": b["accepted_handoff"],
+                "accepted_responsibility": b["accepted_responsibility"],
+                "departure": b["released_by_departure"],
+                "dissolution": b["released_by_dissolution"]
+            }),
+        );
     }
     Ok(rows)
 }

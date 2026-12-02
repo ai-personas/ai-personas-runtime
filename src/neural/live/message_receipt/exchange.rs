@@ -46,10 +46,15 @@ fn published(db: &Connection, event: &Event) -> Result<(Choice, Value)> {
     }
     let (op, result, seq) = choice.operation(db, "peer.message", "event", &json!(event.seq))?;
     let message: tools::Message = serde_json::from_value(op.input)?;
+    let delivered = if message.to == "*" {
+        result["broadcast"] == true && result["delivered_to_room"] == true
+    } else {
+        result["delivered_to_inbox"] == true
+    };
     if seq <= event.seq
         || message.to != event.target
-        || serde_json::to_value(message)? != event.body
-        || result["delivered_to_inbox"] != true
+        || serde_json::to_value(&message)? != event.body
+        || !delivered
         || result["read_or_accepted"] != false
     {
         return Err(failure(
@@ -88,7 +93,9 @@ fn full_input(
     event: &Event,
     handle: &str,
 ) -> Result<Option<&'static str>> {
-    if s.actor != event.target
+    let recipient_matches = event.target == s.actor
+        || (event.target == "*" && (event.invocation.is_none() || event.actor != s.actor));
+    if !recipient_matches
         || s.work != event.work
         || s.model.is_none()
         || !s.data["context_recovery"].is_null()
@@ -201,8 +208,11 @@ pub(super) fn direct(db: &Connection, event: &Event, parent: &Event) -> Result<V
         "message" if parent.invocation.is_some() => parent.actor.as_str(),
         _ => return Err(failure("Not an addressed parent message")),
     };
+    let actor_matches = event.actor == parent.target
+        || (parent.target == "*"
+            && (parent.invocation.is_none() || event.actor != parent.actor));
     if event.work != parent.work
-        || event.actor != parent.target
+        || !actor_matches
         || event.target != to
         || event.seq <= parent.seq
         || event.body["reply_to"] != handle

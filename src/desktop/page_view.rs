@@ -1,5 +1,6 @@
 //! Controls for reading a rendered page. The source and renderer never see the view transform.
-use eframe::egui::{self, Color32, Painter, Rect, TextureId, Ui, Vec2};
+use super::theme;
+use eframe::egui::{self, Color32, Painter, Rect, RichText, TextureId, Ui, Vec2};
 
 // Keep fine printed lines visible when a large raster shrinks to fit the desk.
 pub(super) const SAMPLING: egui::TextureOptions = egui::TextureOptions {
@@ -9,32 +10,76 @@ pub(super) const SAMPLING: egui::TextureOptions = egui::TextureOptions {
 
 /// One-based PDF page index (not the page label printed on the sheet).
 pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, jump: &mut String) {
+    let p = theme::palette(ui);
     let Some(count) = count else {
-        ui.weak(format!("Page {page}"));
+        ui.label(
+            RichText::new(format!("Page {}", format_count(*page)))
+                .monospace()
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+        );
         return;
     };
+    if count == 0 {
+        ui.label(
+            RichText::new("No pages")
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+        );
+        return;
+    }
     if count == 1 && *page == 1 {
-        ui.weak("Page 1 of 1");
+        ui.label(
+            RichText::new("Page 1 of 1")
+                .monospace()
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+        )
+        .on_hover_text("Single-page document");
         return;
     }
     if ui
-        .add_enabled(*page > 1, egui::Button::new("Previous").small())
+        .add_enabled(
+            *page > 1,
+            egui::Button::new(RichText::new("Previous").size(theme::SMALL_TEXT)).small(),
+        )
+        .on_hover_text("Previous page")
         .clicked()
     {
         *page -= 1;
     }
     let choose = ui
-        .small_button(format!("Page {page} of {count}…"))
+        .add(
+            egui::Button::new(
+                RichText::new(format!(
+                    "Page {} of {}…",
+                    format_count(*page),
+                    format_count(count)
+                ))
+                .monospace()
+                .size(theme::SMALL_TEXT),
+            )
+            .small(),
+        )
         .on_hover_text("Go to a PDF page. Count the first sheet as page 1.");
     if choose.clicked() {
         jump.clear();
     }
+    let popup_width =
+        188.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(120.0_f32));
     egui::Popup::from_toggle_button_response(&choose)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(155.)
+        .width(popup_width)
         .show(|ui| {
             ui.vertical(|ui| {
-                let label = ui.strong("Go to PDF page");
+                let label =
+                    ui.label(RichText::new("Go to PDF page").size(theme::SMALL_TEXT).strong());
+                ui.label(
+                    RichText::new(format!("Pages 1–{}", format_count(count)))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                );
                 let entry = ui
                     .add(
                         egui::TextEdit::singleline(jump)
@@ -46,31 +91,82 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
                 if choose.clicked() {
                     entry.request_focus();
                 }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.close();
+                    return;
+                }
                 let number = jump
                     .trim()
                     .parse::<usize>()
                     .ok()
                     .filter(|n| (1..=count).contains(n));
                 if number.is_none() && !jump.is_empty() {
-                    ui.label(format!("Enter a whole page number from 1 to {count}."));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Enter a whole page number from 1 to {}.",
+                                format_count(count)
+                            ))
+                            .size(theme::SMALL_TEXT)
+                            .color(p.ink(theme::ACCENT)),
+                        )
+                        .wrap(),
+                    );
                 }
                 let enter = entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui
-                    .add_enabled(number.is_some(), egui::Button::new("Open page"))
-                    .clicked()
-                    || enter
-                {
-                    if let Some(target) = number {
-                        *page = target;
-                        ui.close();
-                    } else {
-                        entry.request_focus();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            number.is_some(),
+                            egui::Button::new(RichText::new("Open page").size(theme::SMALL_TEXT))
+                                .small(),
+                        )
+                        .clicked()
+                        || enter
+                    {
+                        if let Some(target) = number {
+                            *page = target;
+                            jump.clear();
+                            ui.close();
+                        } else {
+                            entry.request_focus();
+                        }
                     }
-                }
+                    if ui
+                        .add_enabled(
+                            *page > 1,
+                            egui::Button::new(RichText::new("First").size(theme::SMALL_TEXT))
+                                .small(),
+                        )
+                        .on_hover_text("Jump to page 1")
+                        .clicked()
+                    {
+                        *page = 1;
+                        jump.clear();
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            *page < count,
+                            egui::Button::new(RichText::new("Last").size(theme::SMALL_TEXT))
+                                .small(),
+                        )
+                        .on_hover_text(format!("Jump to page {}", format_count(count)))
+                        .clicked()
+                    {
+                        *page = count;
+                        jump.clear();
+                        ui.close();
+                    }
+                });
             })
         });
     if ui
-        .add_enabled(*page < count, egui::Button::new("Next").small())
+        .add_enabled(
+            *page < count,
+            egui::Button::new(RichText::new("Next").size(theme::SMALL_TEXT)).small(),
+        )
+        .on_hover_text("Next page")
         .clicked()
     {
         *page += 1;
@@ -98,11 +194,26 @@ impl Orientation {
 
     pub fn control(&mut self, ui: &mut Ui) -> bool {
         let before = *self;
+        let p = theme::palette(ui);
+        let combo_width = 132.0_f32.min(ui.max_rect().width().max(84.0_f32));
+        let selected = RichText::new(format!("View: {}", self.label()))
+            .size(theme::SMALL_TEXT)
+            .color(if *self == Self::Original {
+                p.text
+            } else {
+                p.accent
+            });
         egui::ComboBox::from_id_salt("page-orientation")
-            .selected_text(format!("View: {}", self.label()))
+            .width(combo_width)
+            .truncate()
+            .selected_text(selected)
             .show_ui(ui, |ui| {
                 for turn in [Self::Original, Self::Right, Self::Half, Self::Left] {
-                    ui.selectable_value(self, turn, turn.label());
+                    ui.selectable_value(
+                        self,
+                        turn,
+                        RichText::new(turn.label()).size(theme::SMALL_TEXT),
+                    );
                 }
             })
             .response
@@ -120,18 +231,37 @@ impl Orientation {
     /// `bounds` is already fitted to the turned size. Map its four corners back
     /// to the source texture without resampling, copying pixels, or mirroring.
     pub fn paint(self, painter: &Painter, texture: TextureId, bounds: Rect) {
-        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+        if !bounds.width().is_finite()
+            || !bounds.height().is_finite()
+            || bounds.width() <= 0.0_f32
+            || bounds.height() <= 0.0_f32
+        {
+            return;
+        }
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0_f32, 1.0_f32));
         let mut mesh = egui::Mesh::with_texture(texture);
         mesh.add_rect_with_uv(bounds, uv, Color32::WHITE);
         for v in &mut mesh.vertices {
             let (x, y) = (v.uv.x, v.uv.y);
             v.uv = match self {
                 Self::Original => v.uv,
-                Self::Right => egui::pos2(y, 1. - x),
-                Self::Half => egui::pos2(1. - x, 1. - y),
-                Self::Left => egui::pos2(1. - y, x),
+                Self::Right => egui::pos2(y, 1.0_f32 - x),
+                Self::Half => egui::pos2(1.0_f32 - x, 1.0_f32 - y),
+                Self::Left => egui::pos2(1.0_f32 - y, x),
             };
         }
         painter.add(mesh);
     }
+}
+
+fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }

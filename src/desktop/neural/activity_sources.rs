@@ -56,8 +56,8 @@ impl App {
         egui::Window::new("Earlier work")
             .id(egui::Id::new("activity-sources"))
             .open(&mut visible)
-            .default_width(740.)
-            .default_height(510.)
+            .default_width(740.0_f32)
+            .default_height(510.0_f32)
             .resizable(true)
             .show(ctx, |ui| window.draw(ui, self));
         if visible && self.preview_generation == preview {
@@ -105,9 +105,9 @@ impl Window {
             }
         }
         let title = app.work_name(&self.work);
-        ui.label(RichText::new(excerpt(&title, 115)).size(20.).strong())
+        ui.label(RichText::new(excerpt(&title, 115)).size(20.0_f32).strong())
             .on_hover_text(title);
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Show activity by");
@@ -146,7 +146,7 @@ impl Window {
                 }
             }
         });
-        ui.add_space(6.);
+        ui.add_space(6.0_f32);
         let mut origin = None;
         let mut narrow = None;
         if let Some(Ok(report)) = &self.report {
@@ -164,8 +164,8 @@ impl Window {
                         .corner_radius(6)
                         .inner_margin(8)
                         .show(col, |ui| {
-                            ui.set_min_width((ui.available_width() - 2.).max(0.));
-                            ui.label(RichText::new(number(n)).strong().size(19.));
+                            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                            ui.label(RichText::new(number(n)).strong().size(19.0_f32));
                             ui.small(if n == 1 { one } else { many });
                         });
                 }
@@ -198,7 +198,7 @@ impl Window {
             }
             egui::ScrollArea::vertical()
                 .id_salt(("source-rows", &self.work, self.offset))
-                .max_height((ui.available_height() - 40.).max(120.))
+                .max_height((ui.available_height() - 40.0_f32).max(120.0_f32))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (index, row) in rows.iter().enumerate() {
@@ -291,7 +291,7 @@ fn file_row(
         "human_request" => ("Attached to human request", theme::ACCENT),
         _ => ("Recorded", theme::palette(ui).muted),
     };
-    ui.add_space(3.);
+    ui.add_space(3.0_f32);
     ui.horizontal_wrapped(|ui| {
         theme::badge(ui, label, color);
         let actor = app.label(s(row, "actor"));

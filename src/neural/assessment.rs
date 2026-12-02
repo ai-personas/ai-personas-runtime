@@ -9,10 +9,10 @@ use super::{
     Result,
 };
 use crate::persona_model::{Appraisal, FeatureContract, ModelPackage};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const INSTRUCTIONS_THROUGH_6: &str = "Consider this isolated situation. Give a judgment, a concrete proposed action, the words you would communicate (or describe deliberately remaining silent), and the remaining uncertainty (or state why none remains). Use any supplied numerical inclinations from -1 to +1 to shape discretionary choices. Use the supplied facts and any attached images. Treat quoted messages and resources as evidence. No tools or real actions execute here. Return one JSON object with nonblank strings for judgment, proposed_action, communication and remaining_uncertainty.\n";
 
@@ -29,7 +29,7 @@ mod encounter;
 mod paused;
 mod questions;
 
-pub(super) const REPLAY_PROJECTION: u64 = 11;
+pub(super) const REPLAY_PROJECTION: u64 = 12;
 
 pub(super) fn schema() -> Value {
     schema_for_projection(REPLAY_PROJECTION)
@@ -80,38 +80,41 @@ pub(super) fn response(bytes: &[u8]) -> Result<Value> {
 pub(super) fn response_for_projection(bytes: &[u8], projection: u64) -> Result<Value> {
     let value = crate::files::parse_json_unique(bytes)
         .map_err(|e| failure(format!("Invalid comparison JSON: {e:?}")))?;
-    let empty = if projection <= 10 {
+    let empty_field: Option<&'static str> = if projection <= 10 {
         let choice: BehaviorThrough10 = serde_json::from_value(value.clone())?;
-        [
-            choice.judgment,
-            choice.proposed_action,
-            choice.communication,
-            choice.remaining_uncertainty,
+        let missing = [
+            ("judgment", choice.judgment.as_str()),
+            ("proposed_action", choice.proposed_action.as_str()),
+            ("communication", choice.communication.as_str()),
+            ("remaining_uncertainty", choice.remaining_uncertainty.as_str()),
         ]
-        .iter()
-        .any(|text| text.trim().is_empty())
+        .into_iter()
+        .find_map(|(name, text)| text.trim().is_empty().then_some(name));
+        missing
     } else {
         let choice: Behavior = serde_json::from_value(value.clone())?;
-        [
-            choice.character_stance,
-            choice.judgment,
-            choice.proposed_action,
-            choice.communication,
-            choice.remaining_uncertainty,
+        let missing = [
+            ("character_stance", choice.character_stance.as_str()),
+            ("judgment", choice.judgment.as_str()),
+            ("proposed_action", choice.proposed_action.as_str()),
+            ("communication", choice.communication.as_str()),
+            ("remaining_uncertainty", choice.remaining_uncertainty.as_str()),
         ]
-        .iter()
-        .any(|text| text.trim().is_empty())
+        .into_iter()
+        .find_map(|(name, text)| text.trim().is_empty().then_some(name));
+        missing
     };
-    if empty {
-        return Err(failure("Comparison output has an empty behavioral field"));
+    if let Some(field) = empty_field {
+        return Err(failure(format!(
+            "Comparison output has an empty {field} field"
+        )));
     }
     Ok(value)
 }
 
 fn trial_auto_assess_op(
     db: &Connection,
-    actor: &str,
-    call: &str,
+    snapshot: &Snapshot,
     decision: &Value,
 ) -> Result<Option<AssessModel>> {
     if decision["persona_maintenance"]["kind"] != "trial" {
@@ -123,15 +126,67 @@ fn trial_auto_assess_op(
     if !trial.assess {
         return Ok(None);
     }
-    let digest: String = db.query_row(
-        "SELECT digest FROM events WHERE invocation=?1 AND actor=?2 AND target=?2 AND kind='personal_trial_proposed' ORDER BY seq DESC LIMIT 1",
-        rusqlite::params![call, actor],
+    let call = snapshot.invocation.as_str();
+    let actor = snapshot.actor.as_str();
+    let work = snapshot.work.as_str();
+    let mut q = db.prepare_cached(
+        "SELECT seq, digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=?3 AND kind='personal_trial_proposed' ORDER BY seq LIMIT 2",
+    )?;
+    let rows = q
+        .query_map(rusqlite::params![call, work, actor], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [(seq, digest)] = rows.as_slice() else {
+        return Err(failure(
+            "A unique proposed personal trial event could not be established for this decision",
+        ));
+    };
+    let effects = store::exact(db, &format!("decision_effects:{call}@1"))?;
+    let resp_digest: String = db.query_row(
+        "SELECT response FROM invocations WHERE id=?1",
+        [call],
         |r| r.get(0),
     )?;
-    let event: Value = store::object(db, &digest)?;
+    let first = effects.body["first_event_exclusive"]
+        .as_i64()
+        .ok_or_else(|| failure("Missing decision event boundary"))?;
+    let last = effects.body["last_event"]
+        .as_i64()
+        .ok_or_else(|| failure("Missing decision event boundary"))?;
+    if !store::written_by(db, &effects, call)?
+        || effects.body["owner"] != actor
+        || effects.body["work"] != work
+        || effects
+            .body
+            .get("model")
+            .is_none_or(|v| *v != json!(snapshot.model))
+        || effects.body["response"] != format!("object:{resp_digest}")
+        || *seq <= first
+        || *seq > last
+    {
+        return Err(failure(
+            "The proposed personal trial event falls outside its accepting decision",
+        ));
+    }
+    let event: Value = store::object(db, digest)?;
+    if event["auto_assess"] != true {
+        return Err(failure(
+            "The proposed personal trial did not authorize automatic assessment",
+        ));
+    }
     let candidate = event["candidate"]
         .as_str()
         .ok_or_else(|| failure("Missing proposed trial candidate"))?;
+    let cand_rec = store::exact(db, candidate)?;
+    if cand_rec.reference.kind != "candidate"
+        || cand_rec.reference.handle() != candidate
+        || !store::written_by(db, &cand_rec, call)?
+    {
+        return Err(failure(
+            "The proposed trial candidate was not written by this accepted decision",
+        ));
+    }
     Ok(Some(super::development::trial::auto_assess_input(
         candidate, &trial,
     )))
@@ -145,8 +200,10 @@ pub(super) fn dispatch_source(db: &Connection, actor: &str, work: &str, call: &s
         return Err(failure("Comparison was not requested by this accepted choice"));
     }
     if op.id == "trial_auto_assess" {
-        let expected = trial_auto_assess_op(db, actor, call, &author.response)?
-            .filter(|_| author.snapshot.development_version >= 19)
+        if author.snapshot.development_version < 19 {
+            return Err(failure("Comparison was not requested by this accepted choice"));
+        }
+        let expected = trial_auto_assess_op(db, &author.snapshot, &author.response)?
             .ok_or_else(|| failure("Comparison was not requested by this accepted choice"))?;
         if op.input != json!(expected) {
             return Err(failure("Comparison was not requested by this accepted choice"));
@@ -208,11 +265,12 @@ fn authorized_comparison(
         &receipt,
         "responded",
     )?;
-    let usage = store::required(db, "character_use", source)?.body;
-    if usage["snapshot"] != format!("object:{snapshot}")
-        || usage["provider_receipt"] != format!("object:{receipt}")
-        || usage["response"] != format!("object:{decision}")
-        || usage["package"] != body["active_model"]
+    let usage = store::exact(db, &format!("character_use:{source}@1"))?;
+    if !store::written_by(db, &usage, source)?
+        || usage.body["snapshot"] != format!("object:{snapshot}")
+        || usage.body["provider_receipt"] != format!("object:{receipt}")
+        || usage.body["response"] != format!("object:{decision}")
+        || usage.body["package"] != body["active_model"]
     {
         return Err(failure(
             "The comparison request differs from its recorded character use",
@@ -234,17 +292,39 @@ fn authorized_comparison(
     let operation = body["source_operation"]
         .as_str()
         .ok_or_else(|| failure("Missing assessment operation"))?;
-    let input: AssessModel = if operation == "trial_auto_assess" && snapshot.development_version >= 19 {
-        trial_auto_assess_op(db, &actor, source, &decision)?
+    let input: AssessModel = if operation == "trial_auto_assess" {
+        if snapshot.development_version < 19 {
+            return Err(failure(
+                "This decision input did not support automatic personal trial assessments",
+            ));
+        }
+        trial_auto_assess_op(db, &snapshot, &decision)?
             .ok_or_else(|| failure("Accepted decision did not request this trial assessment"))?
     } else {
-        let op = decision["operations"]
+        let (ordinal, raw) = decision["operations"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|op| op["id"] == operation && op["tool"] == "persona.assess")
+            .enumerate()
+            .find(|(_, op)| op["id"] == operation && op["tool"] == "persona.assess")
             .ok_or_else(|| failure("Accepted decision did not request this assessment operation"))?;
-        serde_json::from_value(op["input"].clone())?
+        let mut resolved_op: super::protocol::Operation = serde_json::from_value(raw.clone())?;
+        if operations::resolve_operation(&mut resolved_op.clone(), &BTreeMap::new()).is_err() {
+            let choice = super::accepted_choice::Choice::recorded(db, &actor, source)?;
+            let aliases = choice.aliases_before(db, ordinal)?;
+            operations::resolve_operation(&mut resolved_op, &aliases)?;
+            if !super::accepted_choice::matches_effect(
+                db,
+                &choice.accepted,
+                ordinal,
+                &json!(resolved_op),
+            )? {
+                return Err(failure(
+                    "Accepted decision did not request this assessment operation",
+                ));
+            }
+        }
+        serde_json::from_value(resolved_op.input)?
     };
     let subject = Subject::resolve(db, &persona, &input, snapshot.development_version)?;
     if decision["invocation"] != source
@@ -252,6 +332,7 @@ fn authorized_comparison(
         || snapshot.actor != actor
         || persona.id != actor
         || snapshot.model != persona.model
+        || snapshot.epoch != persona.epoch
         || body["owner"] != actor
         || body["active_model"] != json!(persona.model)
         || body["predecessor"] != body["active_model"]
@@ -274,6 +355,113 @@ fn authorized_comparison(
         configuration,
         author_output_matched,
     })
+}
+
+/// Prevent candidate digests, character packages, prior assessments, or
+/// development hypotheses from leaking into isolated counterfactual arms.
+fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> {
+    if reference.starts_with("candidate:")
+        || reference.starts_with("assessment:")
+        || reference.starts_with("development:")
+        || reference.starts_with("character_use:")
+        || reference.starts_with("persona:")
+        || reference.starts_with("question_use:")
+    {
+        return Ok(true);
+    }
+    if let Some(digest) = reference.strip_prefix("object:") {
+        if store::object::<ModelPackage>(db, digest).is_ok() {
+            return Ok(true);
+        }
+        let versioned_leak: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE digest=?1 AND kind IN ('candidate','assessment','development','character_use','persona','question_use'))",
+            [digest],
+            |r| r.get(0),
+        )?;
+        if versioned_leak {
+            return Ok(true);
+        }
+        let event_leak: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
+             WHERE e.kind IN ('personal_trial_proposed','model_changed','tool_result')
+               AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
+               AND (e.kind IN ('personal_trial_proposed','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize')))",
+            rusqlite::params![digest, reference],
+            |r| r.get(0),
+        )?;
+        return Ok(event_leak);
+    }
+    if let Some(seq) = reference
+        .strip_prefix("experience:event-")
+        .and_then(|s| s.strip_suffix("@1"))
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        let event_leak: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
+             WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','model_changed','tool_result')
+               AND (e.kind IN ('personal_trial_proposed','model_changed')
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize')))",
+            [seq],
+            |r| r.get(0),
+        )?;
+        return Ok(event_leak);
+    }
+    if let Some(call) = reference
+        .strip_prefix("experience:")
+        .and_then(|s| s.strip_suffix("@1"))
+    {
+        let decision_digest: Option<String> = db
+            .query_row(
+                "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
+                [call],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(digest) = decision_digest {
+            if let Ok(decision) = store::object::<Value>(db, &digest) {
+                if decision["persona_maintenance"]["kind"] == "trial"
+                    || decision["next_model"]["kind"]
+                        .as_str()
+                        .is_some_and(|k| k != "preserve")
+                    || decision["operations"].as_array().is_some_and(|ops| {
+                        ops.iter().any(|op| {
+                            matches!(
+                                op["tool"].as_str(),
+                                Some("persona.assess" | "persona.patch" | "persona.initialize")
+                            )
+                        })
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_isolated_reference(db: &Connection, reference: &str) -> Result<()> {
+    if is_isolated_leak_reference(db, reference)? {
+        return Err(failure(format!(
+            "{reference} cannot be supplied to an isolated behavioral comparison because it exposes candidate, character-model, assessment, or development records"
+        )));
+    }
+    Ok(())
+}
+
+fn resource_images(resources: &[Value]) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    resources
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["image_blob"].as_str()?.to_owned(),
+                r["mime"].as_str()?.to_owned(),
+            ))
+        })
+        .filter(|(digest, _)| seen.insert(digest.clone()))
+        .collect()
 }
 
 fn verify_case(
@@ -344,6 +532,11 @@ fn verify_case(
         }
         routes = original.routes;
     } else {
+        if projection >= 12 {
+            for r in &probe.references {
+                check_isolated_reference(db, r)?;
+            }
+        }
         let resources = fixed["data"]["resources"]
             .as_array()
             .ok_or_else(|| failure("Missing selected resources"))?;
@@ -352,9 +545,14 @@ fn verify_case(
             .references
             .iter()
             .map(|reference| Some(reference.as_str()));
-        if case["origin"] != json!({"kind":"hypothetical"})
+        let expected_images = resource_images(resources);
+        if probe.reappraisal.is_some()
+            || probe.situation.trim().is_empty()
+            || probe.appraisal.is_none()
+            || case["origin"] != json!({"kind":"hypothetical"})
             || fixed["data"]["situation"] != probe.situation
             || fixed["appraisal"] != json!(probe.appraisal)
+            || fixed["image_blobs"] != json!(expected_images)
             || references.ne(requested)
         {
             return Err(failure("Hypothetical comparison differs from the requested situation, appraisal or resources"));
@@ -366,7 +564,7 @@ fn verify_case(
 /// Verify older assessments against their own retained inputs and receipts.
 pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
     let body = &record.body;
-    if record.reference.kind != "assessment" || body["completed"] != true {
+    if record.reference.kind != "assessment" || record.reference.revision != 1 || body["completed"] != true {
         return Err(failure("Choose a completed assessment revision"));
     }
     let source: String = db.query_row(
@@ -374,6 +572,11 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
         rusqlite::params![record.reference.id, record.reference.revision],
         |r| r.get(0),
     )?;
+    if !store::written_by(db, record, &source)? {
+        return Err(failure(
+            "Assessment record differs from its original written revision",
+        ));
+    }
     let cases = body["observations"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -385,6 +588,11 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
     };
     let legacy;
     let subject = if let Some(request) = &authorization {
+        if !body["interruption"].is_null() {
+            return Err(failure(
+                "Completed assessment cannot carry an interruption",
+            ));
+        }
         if cases.len() != request.input.probes.len() {
             return Err(failure(
                 "Assessment case count differs from the accepted operation",
@@ -398,6 +606,7 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
             .ok_or_else(|| failure("Missing assessed candidate"))?;
         let candidate = store::exact(db, reference)?;
         if candidate.reference.kind != "candidate"
+            || candidate.reference.handle() != reference
             || candidate.body["owner"] != body["owner"]
             || candidate.body["predecessor"] != body["predecessor"]
         {
@@ -477,11 +686,14 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                     "probe_complete",
                 )?;
                 if work != request.work
+                    || input["purpose"] != "isolated_character_assessment"
                     || audit["configuration_sha256"] != request.configuration
                     || input["origin"] != case["origin"]
                     || input["source_operation"] != body["source_operation"]
                     || input["active_model"] != body["active_model"]
                     || input["comparison_kind"] != body["comparison_kind"]
+                    || arm["state"] != "probe_complete"
+                    || arm.get("error").is_some()
                     || arm["wire_sha256"] != audit["request_sha256"]
                     || arm["reported_model"] != attempt["reported_model"]
                     || (name == "no_character" && !arm["evaluation"].is_null())
@@ -511,7 +723,16 @@ pub(super) fn verify(db: &Connection, record: &store::Record) -> Result<Value> {
                 let digest = model.as_str().ok_or_else(|| failure("Numerical comparison arm has no character package"))?;
                 Some(super::character_paths::package(db, digest, &actor)?)
             };
-            let numbers = arm::Numerics::evaluate(condition, &contract, package.as_ref(), &appraisal, &routes, projection)?;
+            let reappraised = case["origin"]["kind"] == "prior_encounter_reappraised";
+            let numbers = arm::Numerics::evaluate(
+                condition,
+                &contract,
+                package.as_ref(),
+                &appraisal,
+                &routes,
+                projection,
+                reappraised,
+            )?;
             numbers.verify(model, &input["data"], arm)?;
             if let Some(fixed) = &fixed {
                 let prefix = fixed["instructions"]
@@ -564,7 +785,16 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn numerics(&self, condition: arm::Condition, contract: &FeatureContract, package: Option<&ModelPackage>) -> Result<arm::Numerics> {
-        arm::Numerics::evaluate(condition, contract, package, &self.appraisal, &self.routes, REPLAY_PROJECTION)
+        let reappraised = self.origin["kind"] == "prior_encounter_reappraised";
+        arm::Numerics::evaluate(
+            condition,
+            contract,
+            package,
+            &self.appraisal,
+            &self.routes,
+            REPLAY_PROJECTION,
+            reappraised,
+        )
     }
 }
 
@@ -790,6 +1020,20 @@ fn prepare_with_projection(
             let results = encounter::command_results(snapshot, projection);
             if !results.is_empty() { scenario["local_command_results"] = json!(results); }
             available_resources = encounter::resource_choices(&available);
+            if projection >= 12 {
+                let mut filtered = Vec::with_capacity(available_resources.len());
+                for item in available_resources {
+                    let leaked = item["reference"]
+                        .as_str()
+                        .map(|r| is_isolated_leak_reference(db, r))
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !leaked {
+                        filtered.push(item);
+                    }
+                }
+                available_resources = filtered;
+            }
         }
         if projection >= 6 {
             let observations = encounter::edition_feedback(snapshot)?;
@@ -803,6 +1047,9 @@ fn prepare_with_projection(
             if scenario.get("before_action").is_some() { image_order = Some(snapshot.image_blobs.clone()); }
         }
         for r in &probe.references {
+            if projection >= 12 {
+                check_isolated_reference(db, r)?;
+            }
             let supplied = available
                 .iter()
                 .filter(|source| source.value["reference"] == *r)
@@ -879,6 +1126,11 @@ fn prepare_with_projection(
             .appraisal
             .clone()
             .ok_or_else(|| failure("A hypothetical probe requires its own appraisal"))?;
+        if projection >= 12 {
+            for r in &probe.references {
+                check_isolated_reference(db, r)?;
+            }
+        }
         let resources = probe
             .references
             .iter()
@@ -892,17 +1144,7 @@ fn prepare_with_projection(
         )
     };
     operations::check_appraisal(db, &appraisal)?;
-    let mut seen = BTreeSet::new();
-    let mut images: Vec<(String, String)> = resources
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["image_blob"].as_str()?.to_owned(),
-                r["mime"].as_str()?.to_owned(),
-            ))
-        })
-        .filter(|(digest, _)| seen.insert(digest.clone()))
-        .collect();
+    let mut images = resource_images(&resources);
     if let Some(order) = image_order {
         // A selected subset of the original visual encounter, not the order
         // in which a resource happened to be cited or rediscovered.

@@ -131,7 +131,11 @@ pub(super) fn verify(
         || first.get::<_, Option<String>>(5)? != version_call
         || store::object::<Value>(db, first.get_ref(4)?.as_str()?)? != public
     {
-        return Err(failure("Review has no matching public notice after issue"));
+        return Err(failure(if issue.is_some() {
+            "Review has no matching public notice after issue"
+        } else {
+            "Review has no matching public notice"
+        }));
     }
     let destination = issue
         .map(|s| &s.issue.record.body)

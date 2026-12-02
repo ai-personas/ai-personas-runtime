@@ -36,8 +36,9 @@ impl Form {
         let plan = match &self.plan {
             Ok(plan) => plan,
             Err(e) => {
+                let accent = theme::palette(ui).ink(theme::ACCENT);
                 ui.colored_label(
-                    theme::ACCENT,
+                    accent,
                     "The participants could not be verified. Nothing was requested.",
                 );
                 ui.small(e);
@@ -66,7 +67,7 @@ impl Form {
             };
             ui.horizontal_wrapped(|ui| {
                 let label = app.label(&member.persona);
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0_f32, 20.0_f32), egui::Sense::hover());
                 design::persona_mark(ui, rect, label, persona_color(&member.persona));
                 ui.strong(label)
                     .on_hover_text(member.participation.handle());

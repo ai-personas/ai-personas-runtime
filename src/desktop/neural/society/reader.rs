@@ -1,4 +1,6 @@
 use super::*;
+use rusqlite::OptionalExtension;
+use std::{path::Path, sync::OnceLock};
 
 const ROWS: usize = 8;
 
@@ -56,18 +58,67 @@ impl View {
         }
     }
 
-    fn reader_heading(&mut self, ui: &mut Ui, app: &App, h: &History, action: &mut Option<Action>) {
-        let heading = match (self.scope.from, self.scope.to) {
-            (Some(a), Some(b)) if h.is_pair(self.scope) => {
-                format!("{} & {}", h.name(a), h.name(b))
+    fn reader_heading(
+        &mut self,
+        ui: &mut Ui,
+        app: &App,
+        h: &History,
+        end: usize,
+        action: &mut Option<Action>,
+    ) {
+        let shared_is_broadcast = self
+            .scope
+            .to
+            .is_some_and(|node| is_broadcast_node(&h.nodes[node]))
+            && self.selected_records(h, end).is_some_and(|indices| {
+                indices
+                    .iter()
+                    .any(|&idx| is_room_broadcast(&app.events[h.time.entries[idx].event]))
+            });
+        let recipient_name = |node: usize| -> &str {
+            if is_broadcast_node(&h.nodes[node]) {
+                if shared_is_broadcast {
+                    "Room broadcast (all peers)"
+                } else {
+                    "Shared activity"
+                }
+            } else {
+                h.name(node)
             }
-            (Some(a), Some(b)) => format!("{} → {}", h.name(a), h.name(b)),
-            (Some(a), None) => format!("From {}", h.name(a)),
-            (None, Some(b)) => format!("To {}", h.name(b)),
-            _ if self.activity.is_some() => "Activity record".into(),
-            _ => "Society record".into(),
         };
-        ui.label(design::display(heading, 28.));
+        match (self.scope.from, self.scope.to) {
+            (Some(a), Some(b)) if h.is_pair(self.scope) => {
+                ui.label(design::display(
+                    format!("{} & {}", h.name(a), h.name(b)),
+                    28.0_f32,
+                ));
+            }
+            (Some(a), Some(b)) => {
+                let p = theme::palette(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::display(h.name(a), 28.0_f32));
+                    ui.label(RichText::new("→").size(22.0_f32).color(p.muted));
+                    ui.label(design::display(recipient_name(b), 28.0_f32));
+                });
+            }
+            (Some(a), None) => {
+                ui.label(design::display(format!("From {}", h.name(a)), 28.0_f32));
+            }
+            (None, Some(b)) => {
+                ui.label(design::display(
+                    format!("To {}", recipient_name(b)),
+                    28.0_f32,
+                ));
+            }
+            _ => {
+                let heading = if self.activity.is_some() {
+                    "Activity record"
+                } else {
+                    "Society record"
+                };
+                ui.label(design::display(heading, 28.0_f32));
+            }
+        }
         if self.scope != Scope::default() || self.activity.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if self.scope != Scope::default() && ui.small_button("Clear selection").clicked() {
@@ -166,7 +217,7 @@ impl View {
                         start + 1,
                         (start + ROWS).min(count)
                     ))
-                    .size(12.)
+                    .size(12.0_f32)
                     .color(p.muted),
                 );
                 let page = self.record_page;
@@ -199,9 +250,9 @@ impl View {
         let p = theme::palette(ui);
         let both = h.time.between(a, b, end).len();
         let from_a = h.time.matches(self.scope, end).unwrap_or_default().len();
-        let gap = 4.;
-        let all_width = 58.;
-        let person_width = (ui.available_width() - all_width - 2. * gap) * 0.5;
+        let gap = 4.0_f32;
+        let all_width = 58.0_f32;
+        let person_width = (ui.available_width() - all_width - 2.0_f32 * gap) * 0.5_f32;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (direction, sender, count) in [
@@ -211,12 +262,18 @@ impl View {
             ] {
                 let name = sender.map_or("Both", |n| h.name(n));
                 let description = sender.map_or_else(
-                    || format!("{both} contributions in both directions"),
+                    || {
+                        format!(
+                            "{} in both directions",
+                            counted(both as u64, "contribution", "contributions")
+                        )
+                    },
                     |n| {
                         format!(
-                            "{} → {} · {count} contributions",
+                            "{} → {} · {}",
                             h.name(n),
-                            h.name(if n == a { b } else { a })
+                            h.name(if n == a { b } else { a }),
+                            counted(count as u64, "contribution", "contributions")
                         )
                     },
                 );
@@ -226,12 +283,14 @@ impl View {
                     format!("{count} total")
                 };
                 let width = if sender.is_some() {
-                    person_width.max(24.)
+                    person_width.max(24.0_f32)
                 } else {
                     all_width
                 };
-                let (r, response) =
-                    ui.allocate_exact_size(egui::vec2(width, 41.), egui::Sense::click());
+                let (r, response) = ui.allocate_exact_size(
+                    egui::vec2(width, 41.0_f32),
+                    egui::Sense::click(),
+                );
                 let selected = direction == self.direction;
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
@@ -243,7 +302,7 @@ impl View {
                 });
                 let ink = sender.map_or(p.accent, |n| h.nodes[n].color(ui));
                 let fill = if selected {
-                    p.field.lerp_to_gamma(ink, 0.15)
+                    p.field.lerp_to_gamma(ink, 0.15_f32)
                 } else if response.hovered() {
                     p.hover
                 } else {
@@ -261,31 +320,32 @@ impl View {
                     Stroke::new(1.0_f32, edge),
                     egui::StrokeKind::Inside,
                 );
-                let mut x = r.left() + 7.;
-                if let Some(n) = sender.filter(|_| width >= 96.) {
+                let mut x = r.left() + 7.0_f32;
+                if let Some(n) = sender.filter(|_| width >= 96.0_f32) {
                     map::mark(
                         ui,
                         egui::Rect::from_center_size(
-                            egui::pos2(x + 11., r.center().y),
-                            egui::Vec2::splat(23.),
+                            egui::pos2(x + 11.0_f32, r.center().y),
+                            egui::Vec2::splat(23.0_f32),
                         ),
-                        h, n,
+                        h,
+                        n,
                     );
-                    x += 29.;
+                    x += 29.0_f32;
                 }
-                let room = r.right() - x - 3.;
+                let room = r.right() - x - 3.0_f32;
                 map::text_line(
                     ui,
-                    egui::pos2(x, r.center().y - 16.),
+                    egui::pos2(x, r.center().y - 16.0_f32),
                     room,
-                    RichText::new(name).strong().size(14.),
+                    RichText::new(name).strong().size(14.0_f32),
                     p.text,
                 );
                 map::text_line(
                     ui,
-                    egui::pos2(x, r.center().y + 1.),
+                    egui::pos2(x, r.center().y + 1.0_f32),
                     room,
-                    RichText::new(detail).size(12.),
+                    RichText::new(detail).size(12.0_f32),
                     p.muted,
                 );
                 if response
@@ -312,7 +372,7 @@ impl View {
     ) {
         surface(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            self.reader_heading(ui, app, h, action);
+            self.reader_heading(ui, app, h, end, action);
             if let (Some(a), Some(b)) = (self.scope.from, self.scope.to) {
                 if h.is_pair(self.scope) {
                     self.direction_picker(ui, h, a, b, end);
@@ -320,14 +380,14 @@ impl View {
             }
             self.record_controls(ui, h, end);
             if split {
-                let height =
-                    (ui.clip_rect().bottom() - ui.next_widget_position().y - 14.).max(320.);
+                let height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 26.0_f32)
+                    .max(160.0_f32);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("society-reader-events")
                     .max_height(height)
                     .auto_shrink([false, true]);
                 if std::mem::take(&mut self.reset_record_scroll) {
-                    area = area.vertical_scroll_offset(0.);
+                    area = area.vertical_scroll_offset(0.0_f32);
                 }
                 area.show(ui, |ui| self.entries(ui, app, h, end, action));
             } else {
@@ -349,7 +409,7 @@ impl View {
         let indices = self.selected_records(h, end);
         let count = indices.map_or(end, <[usize]>::len);
         if count == 0 {
-            ui.add_space(8.);
+            ui.add_space(8.0_f32);
             ui.label(if self.held.is_some() {
                 "No contributions for this selection by this point in history."
             } else if self.scope != Scope::default() || self.kind != RecordKind::All {
@@ -372,104 +432,163 @@ impl View {
                 day = date;
             }
             ui.push_id(("society-contribution", mark.event), |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(26.), egui::Sense::hover());
-                    map::mark(ui, r, h, mark.from);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(h.name(mark.from))
-                                .strong()
-                                .color(h.nodes[mark.from].color(ui)),
-                        );
-                        if let Some(to) = mark.to {
-                            ui.weak("→");
-                            ui.strong(h.name(to));
+                let sender_ink = h.nodes[mark.from].color(ui);
+                let sender_name = h.name(mark.from);
+                let dark = ui.visuals().dark_mode;
+                let entry_frame = egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 2,
+                        top: 3,
+                        bottom: 4,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(26.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            map::mark(ui, r, h, mark.from);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    design::display(sender_name, 17.5_f32).color(sender_ink),
+                                );
+                                if is_room_broadcast(event) {
+                                    ui.weak("→");
+                                    room_broadcast_pill(ui);
+                                } else if let Some(to) = mark.to {
+                                    ui.weak("→");
+                                    let recipient_ink = match &h.nodes[to] {
+                                        Identity::Persona(_) => {
+                                            h.nodes[to].color(ui).lerp_to_gamma(p.text, 0.35_f32)
+                                        }
+                                        _ => p.text,
+                                    };
+                                    ui.label(
+                                        RichText::new(h.name(to)).strong().color(recipient_ink),
+                                    );
+                                }
+                            });
+                        });
+                        let time = time_label(event["created"].as_i64().unwrap_or(0));
+                        ui.small(format!(
+                            "{} · {}",
+                            record_label(app, event),
+                            time.trim_end_matches(" UTC")
+                        ));
+                        if matches!(h.nodes[mark.from], Identity::Persona(_)) {
+                            if let Some(stance) = load_sender_stance(ui, app, event) {
+                                ui.add_space(2.0_f32);
+                                render_sender_stance(ui, &stance, sender_ink, mark.event);
+                                ui.add_space(2.0_f32);
+                            }
                         }
+                        let text = event_detail(event);
+                        let limit = if ui.available_width() < 480.0_f32 {
+                            150
+                        } else {
+                            240
+                        };
+                        let long =
+                            text.chars().nth(limit).is_some() || text.lines().nth(1).is_some();
+                        let expanded = self.expanded == Some(mark.event);
+                        if !text.is_empty() {
+                            if expanded {
+                                document::message_markdown(ui, text);
+                            } else {
+                                ui.label(reading_preview(text, limit));
+                            }
+                            if let Some(r) = app.message_editions(ui, text) {
+                                *action = Some(if r.starts_with("delivery:") {
+                                    Action::Package(r)
+                                } else {
+                                    Action::File(r)
+                                });
+                            }
+                        }
+                        if self.activity.is_none() {
+                            let work = s(event, "work");
+                            let title = work_title(app, work);
+                            if ui
+                                .scope(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    ui.link(
+                                        RichText::new(format!(
+                                            "Activity · {}",
+                                            short_text(title, 100)
+                                        ))
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(format!("Show this activity\n{title}"))
+                                .clicked()
+                            {
+                                focus = Some(work.to_owned());
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(format!("Open #{}", event["event"]))
+                                .on_hover_text("Open the exact event in the activity timeline")
+                                .clicked()
+                            {
+                                *action = Some(Action::Event(mark.event));
+                            }
+                            if long
+                                && ui
+                                    .small_button(if expanded { "Collapse" } else { "Read full" })
+                                    .clicked()
+                            {
+                                self.expanded = (!expanded).then_some(mark.event);
+                            }
+                            let body = &event["body"];
+                            if let Some(parent) = body["reply_to"]
+                                .as_str()
+                                .and_then(|r| home_navigation::event_position(&app.events, r))
+                                .filter(|i| *i < mark.event)
+                            {
+                                if ui
+                                    .small_button(format!(
+                                        "In reply to #{}",
+                                        app.events[parent]["event"]
+                                    ))
+                                    .clicked()
+                                {
+                                    *action = Some(Action::Event(parent));
+                                }
+                            }
+                            if let Some(package) = body["delivery"]
+                                .as_str()
+                                .or(body["reference"].as_str())
+                                .filter(|r| r.starts_with("delivery:"))
+                            {
+                                if ui.small_button("Open package").clicked() {
+                                    *action = Some(Action::Package(package.into()));
+                                }
+                            }
+                        });
+                        referenced_files(ui, app, event, action);
                     });
-                });
-                let time = time_label(event["created"].as_i64().unwrap_or(0));
-                ui.small(format!(
-                    "{} · {}",
-                    record_label(app, event),
-                    time.trim_end_matches(" UTC")
-                ));
-                let text = event_detail(event);
-                let limit = if ui.available_width() < 480. {
-                    150
-                } else {
-                    240
-                };
-                let long = text.chars().nth(limit).is_some() || text.lines().nth(1).is_some();
-                let expanded = self.expanded == Some(mark.event);
-                if !text.is_empty() {
-                    if expanded {
-                        document::message_markdown(ui, text);
-                    } else {
-                        ui.label(reading_preview(text, limit));
-                    }
-                    if let Some(r) = app.message_editions(ui, text) {
-                        *action = Some(if r.starts_with("delivery:") { Action::Package(r) } else { Action::File(r) });
-                    }
-                }
-                if self.activity.is_none() {
-                    let work = s(event, "work");
-                    let title = work_title(app, work);
-                    if ui
-                        .scope(|ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            ui.link(
-                                RichText::new(format!("Activity · {}", short_text(title, 100)))
-                                    .size(12.)
-                                    .color(p.muted),
-                            )
-                        })
-                        .inner
-                        .on_hover_text(format!("Show this activity\n{title}"))
-                        .clicked()
-                    {
-                        focus = Some(work.to_owned());
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .small_button(format!("Open #{}", event["event"]))
-                        .on_hover_text("Open the exact event in the activity timeline")
-                        .clicked()
-                    {
-                        *action = Some(Action::Event(mark.event));
-                    }
-                    if long
-                        && ui
-                            .small_button(if expanded { "Collapse" } else { "Read full" })
-                            .clicked()
-                    {
-                        self.expanded = (!expanded).then_some(mark.event);
-                    }
-                    let body = &event["body"];
-                    if let Some(parent) = body["reply_to"]
-                        .as_str()
-                        .and_then(|r| home_navigation::event_position(&app.events, r))
-                        .filter(|i| *i < mark.event)
-                    {
-                        if ui
-                            .small_button(format!("In reply to #{}", app.events[parent]["event"]))
-                            .clicked()
-                        {
-                            *action = Some(Action::Event(parent));
-                        }
-                    }
-                    if let Some(package) = body["delivery"]
-                        .as_str()
-                        .or(body["reference"].as_str())
-                        .filter(|r| r.starts_with("delivery:"))
-                    {
-                        if ui.small_button("Open package").clicked() {
-                            *action = Some(Action::Package(package.into()));
-                        }
-                    }
-                });
-                referenced_files(ui, app, event, action);
+                let rect = entry_frame.response.rect;
+                let rail_top = rect.top() + 3.0_f32;
+                let rail_bottom = (rect.bottom() - 3.0_f32).max(rail_top + 6.0_f32);
+                let rail_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 1.5_f32, rail_top),
+                    egui::pos2(rect.left() + 4.0_f32, rail_bottom),
+                );
+                ui.painter().rect_filled(
+                    rail_rect.expand2(egui::vec2(1.5_f32, 1.0_f32)),
+                    3,
+                    sender_ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 }),
+                );
+                ui.painter().rect_filled(
+                    rail_rect,
+                    2,
+                    sender_ink.gamma_multiply(if dark { 0.88_f32 } else { 0.82_f32 }),
+                );
             });
         }
         if let Some(work) = focus {
@@ -522,7 +641,7 @@ fn referenced_files(ui: &mut Ui, app: &App, event: &Value, action: &mut Option<A
             theme::glyph(ui, Icon::Files, theme::palette(ui).accent);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             if ui
-                .link(RichText::new(label).size(13.))
+                .link(RichText::new(label).size(13.0_f32))
                 .on_hover_text(format!("Open {name}\n{reference}"))
                 .clicked()
             {
@@ -576,5 +695,435 @@ fn participation(ui: &mut Ui, app: &App, line: &WorkLine, action: &mut Option<Ac
     }
     if !line.note.is_empty() {
         ui.label(&line.note);
+    }
+}
+
+fn is_broadcast_node(identity: &Identity) -> bool {
+    matches!(identity, Identity::Shared)
+        || matches!(identity, Identity::Persona(id) if id == "*")
+}
+
+fn is_room_broadcast(event: &Value) -> bool {
+    matches!(
+        s(event, "kind"),
+        "message" | "user_message" | "requester_message"
+    ) && (s(event, "target") == "*"
+        || (s(event, "target").is_empty() && s(&event["body"], "to") == "*"))
+}
+
+fn room_broadcast_pill(ui: &mut Ui) {
+    let tint = theme::palette(ui).ink(PURPLE);
+    egui::Frame::new()
+        .fill(tint.gamma_multiply(0.12_f32))
+        .stroke(Stroke::new(0.8_f32, tint.gamma_multiply(0.36_f32)))
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Room broadcast (all peers)")
+                    .size(12.0_f32)
+                    .strong()
+                    .color(tint),
+            );
+        })
+        .response
+        .on_hover_text("Broadcast to all invited and active peers in this activity");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SenderStance {
+    leading_drives: Vec<String>,
+    restrained_axes: Vec<String>,
+    discretionary_effect: String,
+}
+
+impl SenderStance {
+    fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let collect_strings = |key: &str| -> Vec<String> {
+            obj.get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let leading_drives = collect_strings("leading_drives");
+        let restrained_axes = collect_strings("restrained_axes");
+        let discretionary_effect = obj
+            .get("discretionary_effect")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        if leading_drives.is_empty()
+            && restrained_axes.is_empty()
+            && discretionary_effect.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            leading_drives,
+            restrained_axes,
+            discretionary_effect,
+        })
+    }
+}
+
+type StanceSlot = Arc<OnceLock<Option<Arc<SenderStance>>>>;
+
+fn load_sender_stance(ui: &Ui, app: &App, event: &Value) -> Option<Arc<SenderStance>> {
+    if let Some(stance) = event
+        .get("character_stance")
+        .or_else(|| event["body"].get("character_stance"))
+        .and_then(SenderStance::from_value)
+    {
+        return Some(Arc::new(stance));
+    }
+    let invocation = event["invocation"].as_str().filter(|id| !id.is_empty())?;
+    let decision = app
+        .character_decisions
+        .iter()
+        .find(|d| d["invocation"] == invocation);
+    if let Some(stance) = decision
+        .and_then(|d| d.get("character_stance"))
+        .and_then(SenderStance::from_value)
+    {
+        return Some(Arc::new(stance));
+    }
+    let digest = decision
+        .and_then(|d| d["response"].as_str())
+        .and_then(|r| r.strip_prefix("object:"))
+        .map(str::to_owned);
+    let key = egui::Id::new((
+        "society-sender-stance",
+        &app.root,
+        invocation,
+        digest.as_deref().unwrap_or(""),
+    ));
+    let slot: StanceSlot = ui.ctx().data_mut(|cache| {
+        cache
+            .get_temp_mut_or_insert_with(key, || {
+                let slot = StanceSlot::default();
+                let writer = Arc::clone(&slot);
+                let root = app.root.clone();
+                let invocation = invocation.to_owned();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let stance =
+                        read_stance_from_store(&root, &invocation, digest.as_deref()).map(Arc::new);
+                    let _ = writer.set(stance);
+                    ctx.request_repaint();
+                });
+                slot
+            })
+            .clone()
+    });
+    slot.get().and_then(|opt| opt.as_ref().map(Arc::clone))
+}
+
+fn read_stance_from_store(
+    root: &Path,
+    invocation: &str,
+    digest: Option<&str>,
+) -> Option<SenderStance> {
+    let db = data::open(root).ok()?;
+    let resolved_digest = match digest {
+        Some(d) => d.to_owned(),
+        None => db
+            .query_row(
+                "SELECT response FROM invocations WHERE id=?1 AND response IS NOT NULL",
+                [invocation],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?,
+    };
+    let response: Value = ai_personas::neural::store::object(&db, &resolved_digest).ok()?;
+    response
+        .get("character_stance")
+        .and_then(SenderStance::from_value)
+}
+
+fn stance_axis_label(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['↑', '↓'])
+        .trim()
+        .replace('_', " ");
+    cleaned
+        .split_whitespace()
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::with_capacity(word.len());
+                    for c in first.to_uppercase() {
+                        out.push(c);
+                    }
+                    out.push_str(chars.as_str());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn render_sender_stance(
+    ui: &mut Ui,
+    stance: &SenderStance,
+    sender_ink: Color32,
+    event_idx: usize,
+) {
+    let p = theme::palette(ui);
+    let drive_color = p.ink(TEAL);
+    let restrain_color = p.ink(theme::ACCENT);
+
+    let leading: Vec<String> = stance
+        .leading_drives
+        .iter()
+        .map(|drive| stance_axis_label(drive))
+        .filter(|label| !label.is_empty())
+        .collect();
+    let restrained: Vec<String> = stance
+        .restrained_axes
+        .iter()
+        .map(|axis| stance_axis_label(axis))
+        .filter(|label| !label.is_empty())
+        .collect();
+
+    let mut job = egui::text::LayoutJob::default();
+    let font = FontId::proportional(12.0_f32);
+    let label_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color: if leading.is_empty() && restrained.is_empty() {
+            p.text
+        } else {
+            p.muted
+        },
+        ..Default::default()
+    };
+    let sep_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color: p.muted,
+        ..Default::default()
+    };
+    let drive_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color: drive_color,
+        ..Default::default()
+    };
+    let restrain_fmt = egui::TextFormat {
+        font_id: font.clone(),
+        color: restrain_color,
+        ..Default::default()
+    };
+
+    job.append("Sender stance", 0.0_f32, label_fmt);
+    let shown_leading = leading.len().min(2);
+    let restrain_limit = if leading.is_empty() { 2 } else { 1 };
+    let shown_restrained = restrained.len().min(restrain_limit);
+    if !leading.is_empty() || !restrained.is_empty() {
+        for drive in leading.iter().take(shown_leading) {
+            job.append(" · ", 0.0_f32, sep_fmt.clone());
+            job.append(
+                &format!("↑ {}", short_text(drive, 22)),
+                0.0_f32,
+                drive_fmt.clone(),
+            );
+        }
+        if leading.len() > shown_leading {
+            job.append(
+                &format!(" +{}", leading.len() - shown_leading),
+                0.0_f32,
+                sep_fmt.clone(),
+            );
+        }
+        for axis in restrained.iter().take(shown_restrained) {
+            job.append(" · ", 0.0_f32, sep_fmt.clone());
+            job.append(
+                &format!("↓ {}", short_text(axis, 22)),
+                0.0_f32,
+                restrain_fmt.clone(),
+            );
+        }
+        if restrained.len() > shown_restrained {
+            job.append(
+                &format!(" +{}", restrained.len() - shown_restrained),
+                0.0_f32,
+                sep_fmt.clone(),
+            );
+        }
+    } else if !stance.discretionary_effect.is_empty() {
+        job.append(" · ", 0.0_f32, sep_fmt);
+        job.append(
+            &short_text(&stance.discretionary_effect, 44),
+            0.0_f32,
+            egui::TextFormat {
+                font_id: font,
+                color: p.text,
+                italics: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let frame = egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(0.75_f32, p.border))
+        .corner_radius(5)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 8,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            let inner_width = ui.available_width().max(1.0_f32);
+            ui.set_width(inner_width);
+            ui.set_max_width(inner_width);
+            let wrap = (inner_width
+                - ui.spacing().indent
+                - ui.spacing().item_spacing.x
+                - 2.0_f32 * ui.spacing().button_padding.x)
+                .max(1.0_f32);
+            let header_text = egui::WidgetText::from(job).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                wrap,
+                egui::TextStyle::Button,
+            );
+            let collapsing = egui::CollapsingHeader::new(header_text)
+                .id_salt(("society-sender-stance-open", event_idx))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(2.0_f32);
+                    if !leading.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Leading drives")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            for drive in &leading {
+                                stance_chip(ui, "↑", drive, drive_color);
+                            }
+                        });
+                    }
+                    if !restrained.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Restrained axes")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            for axis in &restrained {
+                                stance_chip(ui, "↓", axis, restrain_color);
+                            }
+                        });
+                    }
+                    if !stance.discretionary_effect.is_empty() {
+                        ui.add_space(2.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&stance.discretionary_effect)
+                                    .size(12.5_f32)
+                                    .italics()
+                                    .color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+            if !stance.discretionary_effect.is_empty() {
+                collapsing
+                    .header_response
+                    .on_hover_text(&stance.discretionary_effect);
+            } else if leading.len() > shown_leading || restrained.len() > shown_restrained {
+                let mut summary = Vec::new();
+                if !leading.is_empty() {
+                    summary.push(format!(
+                        "Leading: {}",
+                        leading
+                            .iter()
+                            .map(|d| format!("↑ {d}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ));
+                }
+                if !restrained.is_empty() {
+                    summary.push(format!(
+                        "Restrained: {}",
+                        restrained
+                            .iter()
+                            .map(|a| format!("↓ {a}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ));
+                }
+                collapsing.header_response.on_hover_text(summary.join("\n"));
+            }
+        });
+
+    let rect = frame.response.rect.shrink(1.0_f32);
+    ui.painter().line_segment(
+        [
+            rect.left_top() + egui::vec2(1.5_f32, 4.0_f32),
+            rect.left_bottom() + egui::vec2(1.5_f32, -4.0_f32),
+        ],
+        Stroke::new(2.0_f32, sender_ink.gamma_multiply(0.70_f32)),
+    );
+}
+
+fn stance_chip(ui: &mut Ui, glyph: &str, text: &str, color: Color32) {
+    let cleaned = stance_axis_label(text);
+    if cleaned.is_empty() {
+        return;
+    }
+    let label = format!("{glyph} {cleaned}");
+    let pad = egui::vec2(6.0_f32, 1.5_f32);
+    let max_text_w = (ui.max_rect().width() - pad.x * 2.0_f32).max(40.0_f32);
+    let mut galley = egui::WidgetText::from(RichText::new(&label).size(11.5_f32).color(color))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+    let clipped = galley.size().x > max_text_w;
+    if clipped {
+        galley = egui::WidgetText::from(RichText::new(&label).size(11.5_f32).color(color))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                max_text_w,
+                egui::TextStyle::Small,
+            );
+    }
+    let size = galley.size() + pad * 2.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5,
+        color.gamma_multiply(0.10_f32),
+        Stroke::new(0.75_f32, color.gamma_multiply(0.30_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        color,
+    );
+    if clipped {
+        resp.on_hover_text(label);
     }
 }

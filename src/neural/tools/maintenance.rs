@@ -35,6 +35,7 @@ fn rule(tool: &str) -> Option<(Channel, OperationId)> {
         | "command.install" => (AssetMaintenance, Required),
         "result.review"
         | "asset.feedback"
+        | "web.fetch"
         | "image.read"
         | "image.render_svg"
         | "document.print_html"

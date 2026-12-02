@@ -77,7 +77,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.home_heading(ui);
-                ui.add_space(10.);
+                ui.add_space(10.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     overview_tab(
                         ui,
@@ -133,14 +133,14 @@ impl App {
                     View::MyWork => return self.my_work(ui),
                     View::WorkDesk => {}
                 }
-                ui.add_space(6.);
+                ui.add_space(6.0_f32);
                 let jump = self.home_sections(ui);
-                ui.add_space(16.);
+                ui.add_space(16.0_f32);
                 Section::People.jump_here(ui, jump);
                 let width = ui.available_width();
-                if width >= 920. {
-                    let gap = 20.;
-                    let left = (width - gap) * 0.49;
+                if width >= 920.0_f32 {
+                    let gap = 20.0_f32;
+                    let left = (width - gap) * 0.49_f32;
                     let spacing = ui.spacing().item_spacing.x;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -148,7 +148,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = spacing;
                             ui.set_width(left);
                             self.workspace_live_people(ui);
-                            ui.add_space(16.);
+                            ui.add_space(16.0_f32);
                             self.home_handoffs(ui, jump);
                         });
                         ui.vertical(|ui| {
@@ -160,16 +160,16 @@ impl App {
                     });
                 } else {
                     self.workspace_live_people(ui);
-                    ui.add_space(14.);
+                    ui.add_space(14.0_f32);
                     self.home_handoffs(ui, jump);
-                    ui.add_space(14.);
+                    ui.add_space(14.0_f32);
                     Section::Feed.jump_here(ui, jump);
                     self.home_feed(ui);
                 }
-                ui.add_space(16.);
+                ui.add_space(16.0_f32);
                 Section::Activities.jump_here(ui, jump);
                 self.home_activities(ui);
-                ui.add_space(8.);
+                ui.add_space(8.0_f32);
             });
     }
 
@@ -179,7 +179,7 @@ impl App {
         if requests {
             Section::Requests.jump_here(ui, jump);
             self.home_requests(ui);
-            ui.add_space(10.);
+            ui.add_space(10.0_f32);
         }
         if deliveries {
             Section::Deliveries.jump_here(ui, jump);
@@ -204,10 +204,10 @@ impl App {
         let mut open = None;
         if !self.home_index.activities.is_empty() {
             panel(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width(ui.available_width());
                 open = self.activity_loom(ui);
             });
-            ui.add_space(7.);
+            ui.add_space(7.0_f32);
         }
         match open {
             Some((work, Some(seq))) => self.open_home_event(&work, seq),
@@ -254,7 +254,7 @@ impl App {
             for (target, singular, plural, count, icon) in items {
                 let response = ui
                     .scope(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.;
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
                         ui.horizontal(|ui| {
                             theme::glyph(
                                 ui,
@@ -276,7 +276,7 @@ impl App {
                 if response.on_hover_text(format!("Go to {plural}")).clicked() {
                     jump = Some(target);
                 }
-                ui.add_space(7.);
+                ui.add_space(7.0_f32);
             }
             if ui
                 .add(egui::Button::new("Timeline ↓").frame(false))
@@ -377,8 +377,10 @@ impl App {
                     }
                     let action = s(body, "action");
                     if !action.is_empty() && action != s(body, "title") {
-                        ui.label(short_text(action, row_limit(ui, 1.5)))
-                            .on_hover_text(action);
+                        ui.add(
+                            egui::Label::new(short_text(action, row_limit(ui, 1.5_f32))).wrap(),
+                        )
+                        .on_hover_text(action);
                     }
                     provenance(
                         ui,
@@ -478,11 +480,13 @@ impl App {
                                     .unwrap_or(file);
                                 ui.horizontal_wrapped(|ui| {
                                     theme::glyph(ui, Icon::Files, theme::palette(ui).muted);
-                                    if ui
-                                        .link(excerpt(path, row_limit(ui, 1.4)))
-                                        .on_hover_text(format!("{path}\n{file}"))
-                                        .clicked()
-                                    {
+                                    let prev_wrap = ui.style().wrap_mode;
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    let link = ui
+                                        .link(excerpt(path, row_limit(ui, 1.4_f32)))
+                                        .on_hover_text(format!("{path}\n{file}"));
+                                    ui.style_mut().wrap_mode = prev_wrap;
+                                    if link.clicked() {
                                         selected = Some(SelectedDelivery::File {
                                             file: file.into(),
                                             delivery: reference.clone(),
@@ -568,7 +572,7 @@ impl App {
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.home.query)
                             .hint_text("Find an activity or participant…")
-                            .desired_width(ui.available_width().min(265.)),
+                            .desired_width(ui.available_width().min(265.0_f32)),
                     );
                     for (value, label) in [
                         (ActivityFilter::All, "All"),
@@ -582,7 +586,7 @@ impl App {
                         self.home.search_generation = None;
                     }
                 });
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
             }
             let filtered =
                 !self.home.query.trim().is_empty() || self.home.kind != ActivityFilter::All;
@@ -691,14 +695,14 @@ impl App {
                             .join(", ");
                         ui.horizontal_wrapped(|ui| {
                             theme::glyph(ui, Icon::People, theme::palette(ui).muted);
-                            ui.weak(short_text(&people, row_limit(ui, 1.)))
+                            ui.weak(short_text(&people, row_limit(ui, 1.0_f32)))
                                 .on_hover_text(people);
                         });
                     }
                     if !activity.roles.is_empty() {
                         let humans = activity.roles.iter().map(|r| format!("{} · {}", r.operator, r.label))
                             .collect::<Vec<_>>().join("   /   ");
-                        ui.small(short_text(&humans, row_limit(ui, 1.5))).on_hover_text(humans);
+                        ui.small(short_text(&humans, row_limit(ui, 1.5_f32))).on_hover_text(humans);
                     }
                 });
             }
@@ -728,7 +732,7 @@ fn recent_rows(
 ) {
     let start = page * RECENT_ROWS;
     let visible = &indices[start..(start + RECENT_ROWS).min(indices.len())];
-    if ui.available_width() >= 750. && visible.len() > 1 {
+    if ui.available_width() >= 750.0_f32 && visible.len() > 1 {
         ui.columns(visible.len(), |columns| {
             for (column, &index) in columns.iter_mut().zip(visible) {
                 if let Some(record) = records.get(index) {
@@ -749,7 +753,7 @@ fn recent_rows(
 }
 
 fn quiet_queue(ui: &mut Ui, icon: Icon, text: &str) {
-    ui.add_space(4.);
+    ui.add_space(4.0_f32);
     ui.horizontal_wrapped(|ui| {
         theme::glyph(ui, icon, theme::palette(ui).muted);
         ui.small(text);
@@ -794,12 +798,12 @@ fn overview_tab(
     });
     let hovered = resp.hovered() || resp.has_focus();
     if selected {
-        let fill = p.panel.lerp_to_gamma(p.selection, 0.65);
+        let fill = p.panel.lerp_to_gamma(p.selection, 0.65_f32);
         ui.painter().rect_filled(r, 7, fill);
         ui.painter().rect_stroke(
             r,
             7,
-            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55)),
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32)),
             egui::StrokeKind::Inside,
         );
         let bar = egui::Rect::from_min_max(
@@ -812,7 +816,7 @@ fn overview_tab(
         ui.painter().rect_stroke(
             r,
             7,
-            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.45)),
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.45_f32)),
             egui::StrokeKind::Inside,
         );
     }
@@ -856,20 +860,20 @@ fn panel(ui: &Ui) -> egui::Frame {
 fn panel_heading(ui: &mut Ui, icon: Icon, color: Color32, name: &str, count: usize) {
     ui.horizontal_wrapped(|ui| {
         theme::glyph(ui, icon, theme::palette(ui).ink(color));
-        ui.label(design::display(name, 26.));
+        ui.label(design::display(name, 26.0_f32));
         ui.weak(number(count as u64));
     });
-    ui.add_space(5.);
+    ui.add_space(5.0_f32);
 }
 
 fn divider(ui: &mut Ui) {
-    ui.add_space(3.);
+    ui.add_space(3.0_f32);
     ui.separator();
-    ui.add_space(3.);
+    ui.add_space(3.0_f32);
 }
 
 fn row_limit(ui: &Ui, lines: f32) -> usize {
-    (ui.available_width() / 8. * lines).clamp(20., 140.) as usize
+    (ui.available_width() / 8.0_f32 * lines).clamp(20.0_f32, 140.0_f32) as usize
 }
 
 pub(super) fn short_text(value: &str, limit: usize) -> String {
@@ -877,18 +881,15 @@ pub(super) fn short_text(value: &str, limit: usize) -> String {
         .split_whitespace()
         .flat_map(|word| std::iter::once(' ').chain(word.chars()))
         .skip(1);
-    let mut text: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
+    let head: String = chars.by_ref().take(limit).collect();
+    document::truncate_head(head, chars.next(), limit)
 }
 
 fn title_link(ui: &mut Ui, title: &str, reference: &str) -> egui::Response {
     ui.link(
-        RichText::new(short_text(title, row_limit(ui, 1.8)))
+        RichText::new(short_text(title, row_limit(ui, 1.8_f32)))
             .color(theme::palette(ui).accent)
-            .size(17.)
+            .size(17.0_f32)
             .strong(),
     )
     .on_hover_ui(|ui| {
@@ -898,7 +899,7 @@ fn title_link(ui: &mut Ui, title: &str, reference: &str) -> egui::Response {
 }
 
 fn provenance(ui: &mut Ui, role: &str, person: &str, work: &str) {
-    let limit = row_limit(ui, 1.4);
+    let limit = row_limit(ui, 1.4_f32);
     let line = format!(
         "{role} {} · {}",
         short_text(person, limit),
@@ -918,7 +919,7 @@ pub(super) fn pager(ui: &mut Ui, page: &mut usize, total: usize, size: usize, no
     if total <= size {
         return;
     }
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
         let start = *page * size;
         let first = start + 1;

@@ -313,7 +313,7 @@ impl Panel {
                     return;
                 }
                 Some(Err(error)) => {
-                    ui.colored_label(theme::ACCENT, error);
+                    ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
                     return;
                 }
                 Some(Ok(report)) => report,
@@ -580,10 +580,11 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
             ui.weak("All twelve inclination values agree on this input.");
         } else {
             ui.horizontal_wrapped(|ui| {
+                let p = theme::palette(ui);
                 ui.strong("Changed inclinations");
-                ui.colored_label(PURPLE, "● Before");
+                ui.colored_label(p.ink(PURPLE), "● Before");
                 ui.colored_label(
-                    TEAL,
+                    p.ink(TEAL),
                     if report["subject"]["kind"] == "candidate" {
                         "● Candidate"
                     } else {
@@ -608,17 +609,17 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
                         let p = ui.painter();
                         p.line_segment(
                             [egui::pos2(x(-1.), y), egui::pos2(x(1.), y)],
-                            Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+                            Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
                         );
                         p.line_segment(
                             [egui::pos2(x(0.), y - 4.), egui::pos2(x(0.), y + 4.)],
-                            Stroke::new(1., ui.visuals().weak_text_color()),
+                            Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
                         );
                         p.line_segment(
                             [egui::pos2(x(a), y), egui::pos2(x(b), y)],
-                            Stroke::new(2., TEAL),
+                            Stroke::new(2.0_f32, TEAL),
                         );
-                        p.circle_stroke(egui::pos2(x(a), y), 4., Stroke::new(1.5, PURPLE));
+                        p.circle_stroke(egui::pos2(x(a), y), 4.0_f32, Stroke::new(1.5_f32, PURPLE));
                         p.circle_filled(egui::pos2(x(b), y), 2.6, TEAL);
                         response.on_hover_text("Inclination scale from −1 through 0 to +1");
                         ui.monospace(format!("{a:+.4} → {b:+.4}"))

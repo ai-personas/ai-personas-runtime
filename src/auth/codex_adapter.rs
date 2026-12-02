@@ -207,48 +207,6 @@ pub fn configure_codex(
     Ok(settings)
 }
 
-
-/// Process-backed acquisition for an explicitly selected helper executable.
-#[cfg(unix)]
-pub(crate) struct ProcessAuthStatusSource {
-    executable: std::path::PathBuf,
-    args: Vec<std::ffi::OsString>,
-}
-
-#[cfg(unix)]
-impl ProcessAuthStatusSource {
-    pub(crate) fn new(executable: std::path::PathBuf, args: Vec<std::ffi::OsString>) -> Self {
-        Self { executable, args }
-    }
-}
-
-#[cfg(unix)]
-impl AuthorizedAuthStatusSource for ProcessAuthStatusSource {
-    fn acquire(&self) -> Result<AuthStatusSnapshot, p::Failure> {
-        use std::process::Command;
-        let mut command = Command::new(&self.executable);
-        command.args(&self.args);
-        let output = crate::auth::codex_process::run(&mut command)
-            .map_err(|_| p::Failure::CredentialMissing)?;
-
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct WireStatus {
-            auth_method: Option<String>,
-            auth_token: Option<String>,
-        }
-        // No child output or parser details enter error messages.
-        let wire: WireStatus = serde_json::from_value(parse_json(&output.stdout)?)
-            .map_err(|_| p::Failure::InvalidCredential)?;
-        let auth_method = match wire.auth_method.as_deref() {
-            Some("chatgpt") => Some(CodexAuthMethod::Chatgpt),
-            Some(_) => Some(CodexAuthMethod::Unsupported),
-            None => None,
-        };
-        Ok(AuthStatusSnapshot { auth_method, auth_token: wire.auth_token })
-    }
-}
-
 impl<S: AuthorizedAuthStatusSource> CodexCredentialSource<S> {
     fn acquire_bundle(&self) -> Result<p::CredentialBundle, p::Failure> {
         let status = self.source.acquire()?;

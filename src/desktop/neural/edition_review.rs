@@ -54,6 +54,7 @@ pub(super) struct Form {
     confirmed_head: String,
     reason: String,
     pub retry: Option<(String, String)>,
+    pending_issued: Option<mpsc::Receiver<Result<Value, String>>>,
 }
 
 impl Form {
@@ -68,10 +69,63 @@ impl Form {
             confirmed_head: current.into(),
             reason: String::new(),
             retry: None,
+            pending_issued: None,
         })
     }
 
+    fn poll_issued(&mut self, app: &mut App) {
+        let Some(received) = self.pending_issued.as_ref().map(|rx| rx.try_recv()) else {
+            return;
+        };
+        match received {
+            Ok(Ok(body)) => {
+                self.pending_issued = None;
+                if body["id"] == self.terms["id"] {
+                    self.reviewed.clone_from(&self.issued_under);
+                    self.terms = body;
+                    app.error = None;
+                } else {
+                    app.error = Some("The issue brief is unavailable for this activity.".into());
+                }
+            }
+            Ok(Err(error)) => {
+                self.pending_issued = None;
+                app.error = Some(error);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_issued = None;
+                app.error = Some("The issue brief could not be loaded.".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_issued_load(&mut self, root: PathBuf, ctx: egui::Context) {
+        let issued = self.issued_under.clone();
+        let work_id = self.terms["id"].clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_issued = Some(rx);
+        std::thread::spawn(move || {
+            let result = match data::open(&root)
+                .and_then(|db| ai_personas::neural::store::exact(&db, &issued))
+            {
+                Ok(record)
+                    if record.reference.handle() == issued
+                        && record.reference.kind == "work"
+                        && record.body["id"] == work_id =>
+                {
+                    Ok(record.body)
+                }
+                Ok(_) => Err("The issue brief is unavailable for this activity.".into()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
+        self.poll_issued(app);
         eyebrow(ui, "Delivery  /  Operator decision");
         ui.heading(&self.title).on_hover_text(&self.edition);
         ui.small(format!(
@@ -92,13 +146,14 @@ impl Form {
         let mut ready = false;
         let mut load_issued = false;
         let mut refreshed = false;
+        let accent = theme::palette(ui).ink(theme::ACCENT);
         if let Some((issued, current, now)) =
             basis(app, &self.edition).filter(|(i, _, _)| *i == self.issued_under)
         {
             let stale = current != self.confirmed_head;
             if stale {
                 ui.colored_label(
-                    theme::ACCENT,
+                    accent,
                     "The brief changed. Your draft has not moved.",
                 );
                 if let Some(amendment) = now["amendments"].as_array().and_then(|a| a.last()) {
@@ -135,43 +190,36 @@ impl Form {
                     }
                 });
             } else if !stale && self.reviewed != issued {
-                load_issued = ui
-                    .link(format!("Use brief {} as issued", revision(issued)))
-                    .clicked();
+                if self.pending_issued.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.small(format!("Loading brief {} as issued…", revision(issued)));
+                    });
+                } else {
+                    load_issued = ui
+                        .link(format!("Use brief {} as issued", revision(issued)))
+                        .clicked();
+                }
             }
             ready = !stale;
         } else {
             ui.colored_label(
-                theme::ACCENT,
+                accent,
                 "The issuing or current brief is unavailable. Your draft is kept.",
             );
         }
         if refreshed {
             app.error = None;
+            self.pending_issued = None;
         }
-        if load_issued {
-            match data::open(&app.root)
-                .and_then(|db| ai_personas::neural::store::exact(&db, &self.issued_under))
-            {
-                Ok(record)
-                    if record.reference.handle() == self.issued_under
-                        && record.reference.kind == "work"
-                        && record.body["id"] == self.terms["id"] =>
-                {
-                    self.reviewed.clone_from(&self.issued_under);
-                    self.terms = record.body;
-                    app.error = None;
-                }
-                Ok(_) => {
-                    app.error = Some("The issue brief is unavailable for this activity.".into())
-                }
-                Err(e) => app.error = Some(e.to_string()),
-            }
+        if load_issued && self.pending_issued.is_none() {
+            app.error = None;
+            self.start_issued_load(app.root.clone(), ui.ctx().clone());
         }
         if let Some(link) = inspect {
             link.open(app, ui.ctx());
         }
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         ui.label("Decision note");
         ui.add(
             egui::TextEdit::multiline(&mut self.reason)
@@ -185,7 +233,7 @@ impl Form {
             for (reject, label) in [(false, "Accept edition"), (true, "Request changes")] {
                 if ui
                     .add_enabled(
-                        ready && !self.reason.trim().is_empty(),
+                        ready && self.pending_issued.is_none() && !self.reason.trim().is_empty(),
                         egui::Button::new(label),
                     )
                     .clicked()

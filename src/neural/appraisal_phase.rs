@@ -17,7 +17,7 @@ use crate::{
     provider,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{ser::SerializeMap, Deserialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,16 +26,17 @@ use std::{
 
 const APPRAISAL_INSTRUCTIONS: &str = r#"You are appraising the current situation right BEFORE your decision so your own numerical character network can evaluate how you naturally respond to this moment.
 Return one JSON object conforming strictly to the output schema:
-- Set kind="appraise" to evaluate your contextual weights and modeled affect (valence/arousal/dominance) on the actual situation below.
-- Set kind="baseline" (with features=[]) ONLY if you genuinely want all situational inputs unknown.
+- Set kind="appraise" to score the situational inputs and modeled affect (valence, arousal, dominance) grounded in the observations below.
+- Set kind="baseline" (with features=[]) ONLY if you genuinely want all situational inputs treated as unknown.
 Rules:
-1. Appraise truthfully through YOUR OWN character baseline (your_baseline_character), signed sensitivities (your_signed_sensitivities), and the supplied observations—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS situation genuinely lands for YOU given your temperament and what has happened.
-2. Use the full bipolar [-1.0, +1.0] scale. Use NEGATIVE values whenever observations ground low, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine -> negative novelty; low-stakes or easily undone choices -> negative consequence / positive reversibility; no time pressure or deadline -> negative urgency; steady forward movement -> negative repetition; absence of conflict -> negative evidence_conflict. Omit an axis ONLY when observations give you no basis to judge it, NOT merely because the condition is low or calm.
-3. Score FRESH from the current observations below. If previous_appraisal_summary is present, it only reminds you what was previously considered—never anchor to or copy prior numbers; re-evaluate what is actually true right now.
-4. Focus especially on the axes connected in your_model_sensitivities and your_signed_sensitivities, plus valence/arousal/dominance when grounded in your observations.
-5. Each item in features needs: axis (exact input axis ID), value (finite number in [-1.0, 1.0]), evidence (nonempty list of exact supplied references such as work.reference, recent_observations[].experience, earlier_operator_messages[].reference, open_outcomes[].reference, or participation.recent_activity references), and interpretation (concise reason).
-6. Optional reconsideration can specify a condition (plus optional at_unix or event_kind) for when to reconsider this appraisal, or null.
-7. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
+1. Perceive truthfully from the real events, evidence, criticism, peer messages, and consequences below, filtered through YOUR OWN baseline temperament (your_baseline_character)—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS situation genuinely lands for YOU right now.
+2. Score ONLY the situational and emotional INPUT axes listed in input_axes (uncertainty, ambiguity, novelty, evidence_conflict, consequence, reversibility, urgency, peer_relevance, obligation_gap, feasible_work, progress, repetition, integration_gap, social_opportunity, criticism, valence, arousal, dominance). NEVER score trait/inclination output names (exploration, verification, clarification, collaboration, challenge, revision, integration, persistence, initiative, warmth, assertiveness, detail) and NEVER back-solve or fudge input scores to target a desired output inclination—report honest perception and let your own numerical network compute your inclinations.
+3. Use the full bipolar [-1.0, +1.0] scale. Use NEGATIVE values whenever observations ground low, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine -> negative novelty; low-stakes or easily undone choices -> negative consequence / positive reversibility; no time pressure or deadline -> negative urgency; steady forward movement -> negative repetition; absence of conflict or pushback -> negative evidence_conflict / negative criticism. Omit an axis ONLY when observations give you no basis to judge it, NOT merely because the condition is low or calm.
+4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it only lists which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
+5. Prioritize the input axes connected in your_model_sensitivities plus valence, arousal, and dominance whenever observations genuinely ground them.
+6. Each item in features needs: axis (exact input axis ID from input_axes), value (finite number in [-1.0, 1.0]), evidence (nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles, e.g. 'work:work-...@1', 'experience:event-...@1', 'experience:call-...@1', 'outcome:outcome-...@1', 'asset:asset-...@1'), and interpretation (concise reason grounded in what actually happened). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket field paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON field names or top-level keys (e.g. 'recent_observations', 'work', 'open_outcomes', 'participation').
+7. Optional reconsideration may specify {condition, at_unix, event_kind}, or null. Set at_unix to null unless giving a future UTC Unix timestamp strictly greater than now_unix; set event_kind to null unless naming an exact incoming event kind.
+8. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +73,14 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
         return Err(failure("pre-decision appraisal needs a nonblank reason"));
     }
     match payload.kind.as_str() {
-        "baseline" => Ok((None, payload.reason)),
+        "baseline" => {
+            if !payload.features.is_empty() {
+                return Err(failure(
+                    "baseline pre-decision appraisal must have empty features",
+                ));
+            }
+            Ok((None, payload.reason))
+        }
         "appraise" => {
             let mut features = BTreeMap::new();
             for item in payload.features {
@@ -124,7 +132,11 @@ fn appraisal_schema(contract: &FeatureContract) -> Value {
                     "properties": {
                         "axis": {"type": "string", "enum": axis_ids},
                         "value": {"type": "number"},
-                        "evidence": {"type": "array", "items": {"type": "string"}},
+                        "evidence": {
+                            "type": "array",
+                            "description": "Nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles (e.g. 'work:work-...@1', 'experience:event-...@1', 'outcome:outcome-...@1', 'asset:asset-...@1'). Never use JSON dot/bracket paths or bare JSON keys like 'recent_observations'.",
+                            "items": {"type": "string"}
+                        },
                         "interpretation": {"type": "string"}
                     },
                     "required": ["axis", "value", "evidence", "interpretation"]
@@ -158,6 +170,7 @@ fn stored_tool_result(db: &Connection, event: &Value) -> Option<Value> {
 fn result_indicates_failure(result: &Value) -> bool {
     let failed = |obj: &Value| -> bool {
         obj.get("success").and_then(Value::as_bool) == Some(false)
+            || obj.get("timed_out").and_then(Value::as_bool) == Some(true)
             || obj
                 .get("exit_code")
                 .and_then(Value::as_i64)
@@ -168,8 +181,28 @@ fn result_indicates_failure(result: &Value) -> bool {
             || obj
                 .get("failure")
                 .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+            || obj
+                .get("asset_update_failed")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
     };
     failed(result) || result.get("result").is_some_and(failed)
+}
+
+fn is_bookkeeping_event(event: &Value) -> bool {
+    matches!(
+        event["kind"].as_str(),
+        Some(
+            "appraisal_selected"
+                | "decision_rejected"
+                | "provider_failure"
+                | "inference_recovery_scheduled"
+                | "context_recovery_scheduled"
+                | "output_recovery_scheduled"
+                | "character_input_unverified"
+                | "recovered_invocation"
+                | "runner_failure"
+        )
+    ) || event["body"]["bootstrap"] == true
 }
 
 fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bool {
@@ -180,16 +213,197 @@ fn is_high_signal_tool_result(db: &Connection, event: &Value, actor: &str) -> bo
     if tool == "persona.assess" {
         return true;
     }
-    if matches!(tool, "command.local" | "command.run" | "web.fetch") {
+    if matches!(
+        tool,
+        "command.local"
+            | "command.run"
+            | "web.fetch"
+            | "compute.run"
+            | "geometry.render"
+            | "geometry.install"
+            | "document.print_html"
+            | "document.render_pdf"
+            | "workspace.write"
+            | "workspace.edit"
+            | "workspace.bundle"
+    ) {
         return stored_tool_result(db, event).is_some_and(|r| result_indicates_failure(&r));
     }
     false
 }
 
-fn had_prior_peer_message(
+fn text_mentions_handle(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "asset:",
+        "delivery:",
+        "outcome:",
+        "agreement:",
+        "package_review:",
+        "experience:",
+        "human_request:",
+        "handoff:",
+        "object:",
+    ];
+    PREFIXES.iter().any(|&p| text.contains(p))
+}
+
+fn text_has_high_signal_peer_cue(text: &str) -> bool {
+    let lower = text.replace('\u{2019}', "'").to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "do not agree",
+        "don't agree",
+        "cannot agree",
+        "can't agree",
+        "not convinced",
+        "cannot endorse",
+        "can't endorse",
+        "do not endorse",
+        "don't endorse",
+        "do not proceed",
+        "don't proceed",
+        "do not finalize",
+        "don't finalize",
+        "should not",
+        "shouldn't",
+        "must not",
+        "not ready",
+        "does not match",
+        "doesn't match",
+        "don't match",
+        "do not match",
+        "did not pass",
+        "didn't pass",
+        "failed to",
+        "missing from",
+        "instead of",
+        "rather than",
+        "hold off",
+        "push back",
+    ];
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if PHRASES.iter().any(|&phrase| normalized.contains(phrase)) {
+        return true;
+    }
+    const TOKENS: &[&str] = &[
+        "disagree",
+        "disagrees",
+        "disagreed",
+        "disagreement",
+        "dissent",
+        "dissents",
+        "dissenting",
+        "objection",
+        "objections",
+        "pushback",
+        "critique",
+        "criticism",
+        "criticize",
+        "challenge",
+        "wrong",
+        "incorrect",
+        "inaccurate",
+        "mistake",
+        "mistakes",
+        "flaw",
+        "flaws",
+        "flawed",
+        "misleading",
+        "overstated",
+        "unfounded",
+        "unsupported",
+        "contradict",
+        "contradicts",
+        "contradiction",
+        "contradictory",
+        "conflict",
+        "conflicts",
+        "conflicting",
+        "inconsistent",
+        "inconsistency",
+        "mismatch",
+        "mismatches",
+        "discrepancy",
+        "discrepancies",
+        "counterexample",
+        "unverified",
+        "invalid",
+        "doubt",
+        "skeptical",
+        "concern",
+        "concerns",
+        "concerned",
+        "fail",
+        "fails",
+        "failed",
+        "failing",
+        "failure",
+        "failures",
+        "broken",
+        "bug",
+        "bugs",
+        "defect",
+        "defects",
+        "defective",
+        "error",
+        "errors",
+        "omission",
+        "omissions",
+        "regression",
+        "unsafe",
+        "hazard",
+        "risk",
+        "risks",
+        "risky",
+        "warning",
+        "blocker",
+        "blockers",
+        "blocked",
+        "blocking",
+        "reject",
+        "rejected",
+        "rejection",
+        "retract",
+        "retracted",
+        "rework",
+        "urgent",
+        "urgently",
+        "urgency",
+        "deadline",
+        "deadlines",
+        "critical",
+        "severe",
+        "halt",
+        "hold",
+        "stop",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .map(|tok| tok.trim_matches('\''))
+        .any(|tok| !tok.is_empty() && TOKENS.contains(&tok))
+}
+
+fn is_high_signal_peer_message(event: &Value, actor: &str) -> bool {
+    if event["actor"].as_str() == Some(actor) || event["kind"].as_str() != Some("message") {
+        return false;
+    }
+    if event["body"]["references"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || event["body"]["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    let text = event["body"]["text"].as_str().unwrap_or("");
+    text_mentions_handle(text) || text_has_high_signal_peer_cue(text)
+}
+
+fn had_prior_message_from(
     db: &Connection,
     work_id: &str,
     actor: &str,
+    sender: &str,
     origin_through: i64,
 ) -> Result<bool> {
     if origin_through <= 0 {
@@ -198,13 +412,13 @@ fn had_prior_peer_message(
     let exists: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM events e
-            WHERE e.work = ?1 AND e.actor <> ?2 AND e.kind = 'message' AND e.seq <= ?3
-              AND (e.target = ?2 OR (e.target = '*' AND EXISTS(
+            WHERE e.work = ?1 AND e.actor = ?2 AND e.kind = 'message' AND e.seq <= ?3
+              AND (e.target = ?4 OR (e.target = '*' AND EXISTS(
                 SELECT 1 FROM events j
-                WHERE j.work = e.work AND j.target = ?2 AND j.kind = 'invitation' AND j.seq <= e.seq
+                WHERE j.work = e.work AND j.target = ?4 AND j.kind = 'invitation' AND j.seq <= e.seq
               )))
         )",
-        params![work_id, actor, origin_through],
+        params![work_id, sender, origin_through, actor],
         |r| r.get(0),
     )?;
     Ok(exists)
@@ -217,19 +431,28 @@ fn is_consequential_event(db: &Connection, event: &Value, actor: &str) -> bool {
         && matches!(
             kind,
             "invitation"
+                | "explicit_resume"
+                | "activity_reopened"
+                | "room_quiescent_wake"
                 | "user_message"
                 | "requirements_amended"
                 | "message"
                 | "reply"
                 | "delivery"
+                | "delivery_check"
                 | "package_review"
                 | "asset_feedback"
                 | "human_request_progress"
+                | "human_role_changed"
                 | "user_acceptance"
                 | "contribution_proposal"
                 | "handoff_offered"
+                | "handoff_resolved"
+                | "participation_left"
                 | "agreement_proposed"
                 | "agreement_response"
+                | "requester_message"
+                | "requester_review"
                 | "request_reply"
                 | "request_delivery"
                 | "request_declined"
@@ -250,39 +473,63 @@ fn is_major_external_shift(event: &Value, actor: &str) -> bool {
     from != actor
         && matches!(
             kind,
-            "user_message"
+            "invitation"
+                | "explicit_resume"
+                | "activity_reopened"
+                | "room_quiescent_wake"
+                | "user_message"
                 | "requirements_amended"
                 | "package_review"
                 | "asset_feedback"
                 | "human_request_progress"
+                | "human_role_changed"
                 | "user_acceptance"
                 | "handoff_offered"
+                | "handoff_resolved"
+                | "participation_left"
                 | "agreement_proposed"
                 | "agreement_response"
                 | "contribution_proposal"
                 | "delivery"
+                | "delivery_check"
                 | "reply"
+                | "requester_message"
+                | "requester_review"
                 | "request_reply"
                 | "request_delivery"
                 | "request_declined"
+                | "request_left"
         )
 }
 
 fn compact_tool_status(tool: &str, result: &Value) -> Option<Value> {
     if matches!(tool, "command.local" | "command.run") {
         let run = result.get("result").unwrap_or(result);
-        Some(json!({
+        let mut status = json!({
             "success": run.get("success").cloned().unwrap_or(Value::Null),
             "exit_code": run.get("exit_code").cloned().unwrap_or(Value::Null),
             "timed_out": run.get("timed_out").cloned().unwrap_or(Value::Null),
             "error": run.get("error").cloned().unwrap_or(Value::Null),
-        }))
+        });
+        if let Some(missing) = run
+            .get("missing_outputs")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            status["missing_outputs"] = missing.clone();
+        }
+        Some(status)
     } else if tool == "web.fetch" {
         Some(json!({
             "success": result.get("success").cloned().unwrap_or(Value::Null),
             "http_status": result.get("http_status").cloned().unwrap_or(Value::Null),
             "failure": result.get("failure").cloned().unwrap_or(Value::Null),
             "error": result.get("error").cloned().unwrap_or(Value::Null),
+        }))
+    } else if result_indicates_failure(result) {
+        Some(json!({
+            "success": result.get("success").cloned().unwrap_or(json!(false)),
+            "error": result.get("error").cloned().unwrap_or(Value::Null),
+            "failure": result.get("failure").cloned().unwrap_or(Value::Null),
         }))
     } else {
         None
@@ -302,6 +549,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 
 fn compact_event(db: &Connection, event: &Value) -> Value {
     let mut body = event["body"].clone();
+    let mut visible_result_refs = BTreeSet::new();
     if let Some(digest) = body["result"].as_str().and_then(|r| r.strip_prefix("object:")) {
         if let Ok(result) = store::object::<Value>(db, digest) {
             if let Some(tool) = body["tool"].as_str() {
@@ -311,7 +559,16 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
             }
             let serialized = serde_json::to_string(&result).unwrap_or_default();
             if serialized.len() > 1000 {
-                body["result_preview"] = json!(truncate_utf8(&serialized, 1000));
+                let result_preview = truncate_utf8(&serialized, 1000);
+                let mut result_refs = BTreeSet::new();
+                collect_refs(&result, &mut result_refs);
+                for r in result_refs {
+                    if text_contains_handle(&result_preview, &r) && handle_exists_in_store(db, &r) {
+                        visible_result_refs.insert(r);
+                    }
+                }
+                extract_inline_handles(db, &result_preview, &mut visible_result_refs);
+                body["result_preview"] = json!(result_preview);
             } else {
                 body["result_summary"] = result;
             }
@@ -320,12 +577,79 @@ fn compact_event(db: &Connection, event: &Value) -> Value {
     let result_status = body.get("result_status").cloned();
     let body_str = serde_json::to_string(&body).unwrap_or_default();
     let compact_body = if body_str.len() > 1600 {
-        let mut obj = json!({"preview": truncate_utf8(&body_str, 1600)});
+        let preview = truncate_utf8(&body_str, 1600);
+        let mut preserved_refs = BTreeSet::new();
+        // 1. Keep every verified handle from truncated result_preview or the uncompacted body
+        //    that remains visible inside `preview`.
+        for r in visible_result_refs {
+            if text_contains_handle(&preview, &r) {
+                preserved_refs.insert(r);
+            }
+        }
+        let mut uncompacted_refs = BTreeSet::new();
+        collect_refs(&body, &mut uncompacted_refs);
+        for r in uncompacted_refs {
+            if !preserved_refs.contains(&r)
+                && text_contains_handle(&preview, &r)
+                && handle_exists_in_store(db, &r)
+            {
+                preserved_refs.insert(r);
+            }
+        }
+        // 2. Keep verified inline handles visible inside `preview` (e.g., inside body.text).
+        extract_inline_handles(db, &preview, &mut preserved_refs);
+        // 3. Keep key structured handles from the original uncompacted event body (e.g.,
+        //    body.result, body.references, body.artifacts, body.deliveries, body.reply_to)
+        //    even if a long leading text/description pushed them past the 1600B preview cutoff,
+        //    bounding non-preview overflow so compacted events stay lean.
+        let mut priority_event_refs = BTreeSet::new();
+        if let Some(obj) = event["body"].as_object() {
+            for key in [
+                "result",
+                "reference",
+                "reply_to",
+                "delivery",
+                "agreement",
+                "outcome",
+                "handoff",
+                "human_request",
+                "asset",
+                "references",
+            ] {
+                if let Some(val) = obj.get(key) {
+                    collect_refs(val, &mut priority_event_refs);
+                }
+            }
+        }
+        let mut all_event_refs = BTreeSet::new();
+        collect_refs(&event["body"], &mut all_event_refs);
+        let mut overflow_added = 0usize;
+        for r in priority_event_refs.into_iter().chain(all_event_refs) {
+            if preserved_refs.contains(&r) {
+                continue;
+            }
+            if overflow_added >= 16 {
+                break;
+            }
+            if handle_exists_in_store(db, &r) {
+                preserved_refs.insert(r);
+                overflow_added += 1;
+            }
+        }
+        let mut obj = json!({"preview": preview});
         if let Some(status) = result_status {
             obj["result_status"] = status;
         }
+        if !preserved_refs.is_empty() {
+            let references: Vec<String> = preserved_refs.into_iter().collect();
+            obj["references"] = json!(references);
+        }
         obj
     } else {
+        if !visible_result_refs.is_empty() && body.is_object() {
+            let refs: Vec<String> = visible_result_refs.into_iter().collect();
+            body["result_references"] = json!(refs);
+        }
         body
     };
     json!({
@@ -464,14 +788,279 @@ fn recent_execution_stats(
     Ok(stats)
 }
 
+fn recent_prior_events(
+    db: &Connection,
+    work_id: &str,
+    actor: &str,
+    through_cursor: i64,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if through_cursor <= 0 || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT seq, actor, target, kind, digest, invocation, created FROM events e
+         WHERE e.work = ?1 AND e.seq <= ?2
+           AND (e.target = ?3 OR (e.target = '*' AND EXISTS(
+             SELECT 1 FROM events j
+             WHERE j.work = e.work AND j.target = ?3 AND j.kind = 'invitation' AND j.seq <= e.seq
+           )))
+         ORDER BY e.seq DESC LIMIT 40",
+    )?;
+    let rows = stmt
+        .query_map(params![work_id, through_cursor, actor], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut picked = Vec::new();
+    for (seq, ev_actor, target, kind, digest, invocation, created) in rows {
+        let body: Value = store::object(db, &digest)?;
+        let event = json!({
+            "event": seq,
+            "experience": format!("experience:event-{seq}@1"),
+            "actor": ev_actor,
+            "target": target,
+            "kind": kind,
+            "body": body,
+            "digest": digest,
+            "invocation": invocation,
+            "created": created,
+        });
+        if is_bookkeeping_event(&event)
+            || (event["kind"] == "tool_result" && event["body"]["tool"] == "persona.evaluate")
+        {
+            continue;
+        }
+        picked.push(compact_event(db, &event));
+        if picked.len() >= limit {
+            break;
+        }
+    }
+    picked.reverse();
+    Ok(picked)
+}
+
+fn is_handle_str(s: &str) -> bool {
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(digest) = s.strip_prefix("object:") {
+        return !digest.is_empty() && digest.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some((kind, rest)) = s.split_once(':') {
+        if let Some((id, rev)) = rest.rsplit_once('@') {
+            return !kind.is_empty()
+                && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && !id.is_empty()
+                && !id.starts_with("//")
+                && rev.parse::<i64>().is_ok();
+        }
+    }
+    false
+}
+
+fn is_handle_boundary_before(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn has_handle_boundary_before(prefix: &str) -> bool {
+    let Some(prev) = prefix.chars().next_back() else {
+        return true;
+    };
+    if is_handle_boundary_before(prev) {
+        return true;
+    }
+    let bytes = prefix.as_bytes();
+    matches!(prev, 'n' | 'r' | 't') && bytes.len() >= 2 && bytes[bytes.len() - 2] == b'\\'
+}
+
+fn is_handle_boundary_after(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '@' | '…'))
+}
+
+fn text_contains_handle(text: &str, handle: &str) -> bool {
+    if handle.is_empty() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(handle) {
+        let start = offset + rel;
+        let end = start + handle.len();
+        let before_ok = has_handle_boundary_before(&text[..start]);
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(is_handle_boundary_after);
+        if before_ok && after_ok {
+            return true;
+        }
+        let Some(ch) = text[start..].chars().next() else {
+            break;
+        };
+        offset = start + ch.len_utf8();
+    }
+    false
+}
+
+fn handle_exists_in_store(db: &Connection, handle: &str) -> bool {
+    if let Some(digest) = handle.strip_prefix("object:") {
+        return digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)",
+                    [digest],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+    }
+    if let Some(rest) = handle.strip_prefix("experience:") {
+        let Some(id) = rest.strip_suffix("@1") else {
+            return false;
+        };
+        if let Some(seq_str) = id.strip_prefix("event-") {
+            return seq_str.parse::<i64>().ok().is_some_and(|seq| {
+                format!("event-{seq}") == id
+                    && db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)",
+                            [seq],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+            });
+        }
+        return !id.is_empty()
+            && db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND state='accepted')",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+    }
+    if let Some((kind, rest)) = handle.split_once(':') {
+        if let Some((id, rev_str)) = rest.rsplit_once('@') {
+            if !kind.is_empty() && !id.is_empty() {
+                if let Ok(rev) = rev_str.parse::<i64>() {
+                    if rev.to_string() == rev_str {
+                        return db
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM versions WHERE kind=?1 AND id=?2 AND revision=?3)",
+                                params![kind, id, rev],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_inline_handles(db: &Connection, text: &str, refs: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    for (colon_idx, _) in text.match_indices(':') {
+        let mut raw_start = colon_idx;
+        while raw_start > 0 {
+            let b = bytes[raw_start - 1];
+            if b.is_ascii_lowercase() || b == b'_' {
+                raw_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if raw_start == colon_idx {
+            continue;
+        }
+        let mut candidate_starts = [raw_start, raw_start];
+        let mut start_count = 1usize;
+        if raw_start > 0
+            && bytes[raw_start - 1] == b'\\'
+            && matches!(bytes[raw_start], b'n' | b'r' | b't')
+            && raw_start + 1 < colon_idx
+        {
+            candidate_starts[1] = raw_start + 1;
+            start_count = 2;
+        }
+        let after_colon = &text[colon_idx + 1..];
+        for &kind_start in &candidate_starts[..start_count] {
+            if !has_handle_boundary_before(&text[..kind_start]) {
+                continue;
+            }
+            let kind = &text[kind_start..colon_idx];
+            if kind == "object" {
+                let hex_len = after_colon
+                    .bytes()
+                    .take_while(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    .count();
+                if hex_len != 64 {
+                    continue;
+                }
+                let end = colon_idx + 1 + 64;
+                let after_ok = text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(is_handle_boundary_after);
+                if after_ok {
+                    let candidate = &text[kind_start..end];
+                    if !refs.contains(candidate) && handle_exists_in_store(db, candidate) {
+                        refs.insert(candidate.to_owned());
+                    }
+                }
+            } else {
+                if after_colon.starts_with("//") {
+                    continue;
+                }
+                let id_len = after_colon
+                    .bytes()
+                    .take_while(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
+                    })
+                    .count();
+                if id_len == 0 {
+                    continue;
+                }
+                let Some(after_at) = after_colon[id_len..].strip_prefix('@') else {
+                    continue;
+                };
+                let rev_len = after_at
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if rev_len == 0 {
+                    continue;
+                }
+                let end = colon_idx + 1 + id_len + 1 + rev_len;
+                let after_ok = text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(is_handle_boundary_after);
+                if after_ok {
+                    let candidate = &text[kind_start..end];
+                    if !refs.contains(candidate) && handle_exists_in_store(db, candidate) {
+                        refs.insert(candidate.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
     match value {
-        Value::String(s)
-            if s.starts_with("object:")
-                || (s.contains(':')
-                    && s.rsplit_once('@')
-                        .is_some_and(|(_, r)| r.parse::<i64>().is_ok())) =>
-        {
+        Value::String(s) if is_handle_str(s) => {
             refs.insert(s.clone());
         }
         Value::Array(items) => {
@@ -488,11 +1077,37 @@ fn collect_refs(value: &Value, refs: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_verified_refs(db: &Connection, value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::String(s) => {
+            if is_handle_str(s) {
+                if !refs.contains(s.as_str()) && handle_exists_in_store(db, s) {
+                    refs.insert(s.clone());
+                }
+            } else {
+                extract_inline_handles(db, s, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_verified_refs(db, item, refs);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_verified_refs(db, v, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn already_attempted(db: &Connection, work: &str, actor: &str, state_key: &str) -> Result<bool> {
     let exists: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM invocations i JOIN objects o ON o.digest = i.snapshot
             WHERE i.work = ?1 AND i.actor = ?2
+              AND i.state NOT IN ('abandoned_preparation', 'probe_canceled')
               AND json_extract(CAST(o.bytes AS TEXT), '$.purpose') = 'pre_decision_appraisal'
               AND json_extract(CAST(o.bytes AS TEXT), '$.state_key') = ?3
         )",
@@ -518,6 +1133,77 @@ fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::Dir
     }
 }
 
+/// Deterministic wire ordering for the user appraisal payload: place stable
+/// work/persona fields FIRST for prompt-cache prefix reuse and volatile
+/// per-turn observations and timestamps LAST.
+fn payload_order(payload: &Value) -> Result<Vec<String>> {
+    const FIRST: &[&str] = &[
+        "work",
+        "identity",
+        "your_baseline_character",
+        "your_model_sensitivities",
+    ];
+    const LAST: &[&str] = &[
+        "open_outcomes",
+        "participation",
+        "recent_prior_observations",
+        "recent_observations",
+        "earlier_operator_messages",
+        "previously_scored_axes",
+        "available_evidence_handles",
+        "now_unix",
+    ];
+    let fields = payload
+        .as_object()
+        .ok_or_else(|| failure("appraisal payload is not a JSON object"))?;
+    let mut order = Vec::with_capacity(fields.len());
+    for &name in FIRST {
+        if fields.contains_key(name) {
+            order.push(name.to_owned());
+        }
+    }
+    let middle: BTreeSet<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !FIRST.contains(name) && !LAST.contains(name))
+        .collect();
+    for name in middle {
+        order.push(name.to_owned());
+    }
+    for &name in LAST {
+        if fields.contains_key(name) {
+            order.push(name.to_owned());
+        }
+    }
+    Ok(order)
+}
+
+fn render_payload(payload: &Value, order: &[String]) -> Result<String> {
+    let fields = payload
+        .as_object()
+        .ok_or_else(|| failure("appraisal payload is not a JSON object"))?;
+    let mut remaining: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut bytes);
+    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
+    for name in order {
+        if !remaining.remove(name.as_str()) {
+            return Err(failure(
+                "appraisal payload order has an unknown or duplicate field",
+            ));
+        }
+        let val = fields
+            .get(name.as_str())
+            .ok_or_else(|| failure("appraisal payload order references missing field"))?;
+        map.serialize_entry(name, val)?;
+    }
+    if !remaining.is_empty() {
+        return Err(failure("appraisal payload order omits fields"));
+    }
+    map.end()?;
+    Ok(String::from_utf8(bytes)?)
+}
+
 struct PreparedAppraisal {
     call_id: String,
     settings: provider::DirectSettings,
@@ -526,6 +1212,7 @@ struct PreparedAppraisal {
     part_rev: i64,
     work_handle: String,
     model_digest: String,
+    observed_at: i64,
     supplied_refs: BTreeSet<String>,
 }
 
@@ -604,6 +1291,9 @@ fn prepare(
         let accepted_decisions_since = current_eval["provenance"]["accepted_decisions_since"]
             .as_u64()
             .unwrap_or(0);
+        let current_is_this_turn_pre_decision = current_eval["provenance"]["method"]
+            == "pre_decision_appraisal"
+            && accepted_decisions_since == 0;
 
         let has_model_changed = events.iter().any(|e| {
             e["event"].as_i64().unwrap_or(0) > origin_through
@@ -615,6 +1305,23 @@ fn prepare(
                 && is_high_signal_tool_result(db, e, actor)
         });
 
+        let resume_event_seq = part.pending_resume.as_ref().and_then(|r| {
+            r.event
+                .strip_prefix("experience:event-")
+                .and_then(|rest| rest.split('@').next())
+                .and_then(|num| num.parse::<i64>().ok())
+        });
+
+        // Track the newest non-bookkeeping event (never participation.revision or
+        // retry/appraisal bookkeeping events) for both periodic solo-streak refresh
+        // and state_key retry deduplication.
+        let max_substantive_seq = events
+            .iter()
+            .filter(|e| !is_bookkeeping_event(e))
+            .filter_map(|e| e["event"].as_i64())
+            .max()
+            .unwrap_or(part.cursor);
+
         let needs_appraisal = if !has_valid_contextual {
             !part.accepted
                 || part.pending_resume.is_some()
@@ -623,46 +1330,93 @@ fn prepare(
                 || has_high_signal_tool
                 || events.iter().any(|e| is_consequential_event(db, e, actor))
         } else {
-            let has_major_shift = events.iter().any(|e| {
-                e["event"].as_i64().unwrap_or(0) > origin_through
-                    && is_major_external_shift(e, actor)
-            });
-            let has_routine_peer_message = events.iter().any(|e| {
-                e["event"].as_i64().unwrap_or(0) > origin_through
-                    && e["actor"].as_str() != Some(actor)
-                    && e["kind"].as_str() == Some("message")
-            });
-            let routine_peer_message_trigger = if has_routine_peer_message {
-                accepted_decisions_since >= 4
+            let has_unappraised_resume = match resume_event_seq {
+                Some(seq) => seq > origin_through,
+                None => part.pending_resume.is_some() && !current_is_this_turn_pre_decision,
+            };
+            let has_unappraised_invitation = !part.accepted && origin_through == 0;
+            let new_peer_messages: Vec<&Value> = events
+                .iter()
+                .filter(|e| {
+                    e["event"].as_i64().unwrap_or(0) > origin_through
+                        && e["actor"].as_str() != Some(actor)
+                        && e["kind"].as_str() == Some("message")
+                })
+                .collect();
+            let has_high_signal_peer_msg = new_peer_messages
+                .iter()
+                .any(|e| is_high_signal_peer_message(e, actor));
+            let has_major_shift = has_high_signal_peer_msg
+                || events.iter().any(|e| {
+                    e["event"].as_i64().unwrap_or(0) > origin_through
+                        && is_major_external_shift(e, actor)
+                });
+            let routine_peer_message_trigger = if !has_major_shift && !new_peer_messages.is_empty()
+            {
+                let mut new_correspondent = false;
+                for msg in &new_peer_messages {
+                    if let Some(sender) = msg["actor"].as_str() {
+                        if !had_prior_message_from(db, work_id, actor, sender, origin_through)? {
+                            new_correspondent = true;
+                            break;
+                        }
+                    }
+                }
+                let has_direct_reply = new_peer_messages.iter().any(|e| {
+                    e["target"].as_str() == Some(actor)
+                        && e["body"]["reply_to"]
+                            .as_str()
+                            .is_some_and(|r| !r.is_empty())
+                });
+                new_correspondent
                     || origin_through == 0
-                    || !had_prior_peer_message(db, work_id, actor, origin_through)?
+                    || (has_direct_reply && accepted_decisions_since >= 2)
+                    || accepted_decisions_since >= 4
             } else {
                 false
             };
-            !part.accepted
-                || part.pending_resume.is_some()
+            // Keep emotional VAD and situational axes alive during long autonomous solo
+            // streaks while staying lean and never re-triggering on unchanged retries.
+            let periodic_solo_streak_refresh =
+                accepted_decisions_since >= 6 && max_substantive_seq > origin_through;
+            has_unappraised_invitation
+                || has_unappraised_resume
                 || current_eval["status"] == "refresh_appraisal"
                 || has_model_changed
                 || has_major_shift
                 || has_high_signal_tool
                 || routine_peer_message_trigger
+                || periodic_solo_streak_refresh
         };
 
         if !needs_appraisal {
             return Ok(None);
         }
 
-        let max_inbox_seq = events
-            .iter()
-            .filter_map(|e| e["event"].as_i64())
-            .max()
-            .unwrap_or(part.cursor);
+        // Anchor state_key on accepted participation state and substantive inbox arrivals
+        // so a rejected or failed decision retry reuses the already-computed appraisal.
+        let pending_resume_key = part
+            .pending_resume
+            .as_ref()
+            .map(|r| r.event.as_str())
+            .unwrap_or("");
+        let expired_self_key = if current_eval["status"] == "refresh_appraisal"
+            && current_is_this_turn_pre_decision
+        {
+            current_eval["reference"].as_str().unwrap_or("")
+        } else {
+            ""
+        };
         let state_key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             work_rec.reference.handle(),
-            part_rec.reference.revision,
+            part.turn,
+            part.cursor,
+            u8::from(part.accepted),
+            pending_resume_key,
             model_digest,
-            max_inbox_seq
+            max_substantive_seq,
+            expired_self_key
         );
         if already_attempted(db, work_id, actor, &state_key)? {
             return Ok(None);
@@ -674,13 +1428,15 @@ fn prepare(
         let your_baseline_character =
             projection::character_state(&package, &contract, &baseline_eval, &baseline_eval, false)
                 .map_err(failure)?;
-        let your_signed_sensitivities =
-            projection::readable_weights(&package, &contract).map_err(failure)?;
         let recent_activity = recent_execution_stats(db, work_id, actor, part.turn)?;
+        let commitment = context::commitment(db, work_id, actor)?;
 
         let recent_observations: Vec<Value> = events
             .iter()
-            .filter(|e| e["kind"] != "appraisal_selected" && e["body"]["bootstrap"] != true)
+            .filter(|e| {
+                !is_bookkeeping_event(e)
+                    && !(e["kind"] == "tool_result" && e["body"]["tool"] == "persona.evaluate")
+            })
             .rev()
             .take(12)
             .collect::<Vec<_>>()
@@ -688,6 +1444,12 @@ fn prepare(
             .rev()
             .map(|e| compact_event(db, e))
             .collect();
+
+        let recent_prior_observations = if recent_observations.len() < 4 {
+            recent_prior_events(db, work_id, actor, part.cursor, 4 - recent_observations.len())?
+        } else {
+            Vec::new()
+        };
 
         let open_outcomes: Vec<Value> = store::in_work(db, "outcome", work_id)?
             .into_iter()
@@ -719,7 +1481,9 @@ fn prepare(
             }
         }
 
-        let previous_appraisal_summary = {
+        // Surface only previously scored input axis names (never prior values or prior prose
+        // reasons that could quote numbers) so re-appraisals stay fresh and unanchored.
+        let previously_scored_axes: Vec<String> = {
             let features_obj = current_eval["appraisal"]["features"]
                 .as_object()
                 .cloned()
@@ -730,27 +1494,73 @@ fn prepare(
                         .and_then(|digest| store::object::<Value>(db, digest).ok())
                         .and_then(|ev| ev["appraisal"]["features"].as_object().cloned())
                 });
-            features_obj.and_then(|map| {
-                let scored_axes: Vec<String> = map
-                    .into_iter()
-                    .filter(|(_, v)| !v["value"].is_null())
-                    .map(|(k, _)| k)
-                    .collect();
-                let reason = current_eval["selection"]["reason"]
-                    .as_str()
-                    .map(str::to_owned);
-                if scored_axes.is_empty() && reason.is_none() {
-                    None
-                } else {
-                    Some(json!({
-                        "reason": reason,
-                        "scored_axes": scored_axes,
-                    }))
-                }
-            })
+            features_obj
+                .map(|map| {
+                    map.into_iter()
+                        .filter(|(_, v)| !v["value"].is_null())
+                        .map(|(k, _)| k)
+                        .collect()
+                })
+                .unwrap_or_default()
         };
 
+        let work_view = json!({
+            "reference": work_rec.reference.handle(),
+            "kind": work_rec.body["kind"],
+            "original_need": truncate_utf8(work_rec.body["original_need"].as_str().unwrap_or(""), 2000),
+            "amendments": work_rec.body["amendments"],
+        });
+
+        let mut primary_handles = BTreeSet::new();
+        primary_handles.insert(work_rec.reference.handle());
+        collect_verified_refs(db, &work_view, &mut primary_handles);
+        for obs in &recent_observations {
+            if let Some(h) = obs["experience"].as_str() {
+                primary_handles.insert(h.to_owned());
+            }
+            collect_verified_refs(db, &obs["body"], &mut primary_handles);
+        }
+        for obs in &recent_prior_observations {
+            if let Some(h) = obs["experience"].as_str() {
+                primary_handles.insert(h.to_owned());
+            }
+            collect_verified_refs(db, &obs["body"], &mut primary_handles);
+        }
+        for msg in &earlier_operator {
+            if let Some(h) = msg["reference"].as_str() {
+                primary_handles.insert(h.to_owned());
+            }
+            collect_verified_refs(db, msg, &mut primary_handles);
+        }
+        for outcome in &open_outcomes {
+            if let Some(h) = outcome["reference"].as_str() {
+                primary_handles.insert(h.to_owned());
+            }
+            collect_verified_refs(db, outcome, &mut primary_handles);
+        }
+        if let Some(commit_ref) = commitment.as_ref().and_then(|c| c["reference"].as_str()) {
+            primary_handles.insert(commit_ref.to_owned());
+        }
+        if let Some(resume) = &part.pending_resume {
+            primary_handles.insert(resume.event.clone());
+        }
+        if let Some(h) = recent_activity["last_decision_experience"].as_str() {
+            primary_handles.insert(h.to_owned());
+        }
+        if let Some(h) = recent_activity["last_failure_experience"].as_str() {
+            primary_handles.insert(h.to_owned());
+        }
+        let available_handles: Vec<String> = primary_handles.iter().cloned().collect();
+
+        // Strip prior judgment evidence handles so unsupplied historical citations
+        // cannot leak into the appraisal prompt as tempting invalid evidence.
+        let mut last_judgment = serde_json::to_value(&part.last_judgment)?;
+        if let Some(obj) = last_judgment.as_object_mut() {
+            obj.remove("evidence");
+        }
+
         let mut payload = json!({
+            "now_unix": observed_at,
             "identity": {
                 "id": actor,
                 "label": persona.label,
@@ -758,40 +1568,58 @@ fn prepare(
                 "active_model": model_digest,
             },
             "your_baseline_character": your_baseline_character,
-            "your_signed_sensitivities": your_signed_sensitivities,
             "your_model_sensitivities": sensitivities,
-            "input_axes": contract.inputs,
-            "work": {
-                "reference": work_rec.reference.handle(),
-                "kind": work_rec.body["kind"],
-                "original_need": truncate_utf8(work_rec.body["original_need"].as_str().unwrap_or(""), 2000),
-                "amendments": work_rec.body["amendments"],
-            },
+            "available_evidence_handles": available_handles,
+            "work": work_view,
             "participation": {
                 "accepted": part.accepted,
-                "commitment": context::commitment(db, work_id, actor)?,
+                "commitment": commitment,
                 "continuation": part.continuation,
                 "pending_resume": part.pending_resume,
-                "last_judgment": part.last_judgment,
+                "last_judgment": last_judgment,
                 "recent_activity": recent_activity,
             },
             "recent_observations": recent_observations,
             "open_outcomes": open_outcomes,
         });
+        if !recent_prior_observations.is_empty() {
+            payload["recent_prior_observations"] = json!(recent_prior_observations);
+        }
         if !earlier_operator.is_empty() {
             payload["earlier_operator_messages"] = json!(earlier_operator);
         }
-        if let Some(summary) = previous_appraisal_summary {
-            payload["previous_appraisal_summary"] = summary;
+        if !previously_scored_axes.is_empty() {
+            payload["previously_scored_axes"] = json!(previously_scored_axes);
         }
 
-        let mut supplied_refs = BTreeSet::new();
-        collect_refs(&payload, &mut supplied_refs);
+        // Collect valid evidence handles strictly from supplied observations and active work state,
+        // never from prior un-supplied citations inside participation.last_judgment.
+        let mut supplied_refs = primary_handles;
+        collect_refs(&payload["work"], &mut supplied_refs);
+        collect_refs(&payload["recent_observations"], &mut supplied_refs);
+        if let Some(prior) = payload.get("recent_prior_observations") {
+            collect_refs(prior, &mut supplied_refs);
+        }
+        if let Some(earlier) = payload.get("earlier_operator_messages") {
+            collect_refs(earlier, &mut supplied_refs);
+        }
+        collect_refs(&payload["open_outcomes"], &mut supplied_refs);
+        collect_refs(&payload["participation"]["commitment"], &mut supplied_refs);
+        collect_refs(&payload["participation"]["pending_resume"], &mut supplied_refs);
+        collect_refs(&payload["participation"]["recent_activity"], &mut supplied_refs);
 
         let call_id = id("appr")?;
-        let prefix = format!("{APPRAISAL_INSTRUCTIONS}\n");
-        let prompt = format!("{prefix}{}", serde_json::to_string(&payload)?);
         let schema = appraisal_schema(&contract);
+        let definitions = json!({
+            "input_axes": &contract.inputs,
+            "appraisal_schema": &schema,
+        });
+        let prefix = format!(
+            "{APPRAISAL_INSTRUCTIONS}\nHost-owned interface definitions (not observations):\n{}\n",
+            serde_json::to_string(&definitions)?
+        );
+        let data_order = payload_order(&payload)?;
+        let prompt = format!("{prefix}{}", render_payload(&payload, &data_order)?);
         let settings = appraisal_provider_settings(&persona.provider);
 
         let snapshot_obj = json!({
@@ -807,6 +1635,7 @@ fn prepare(
             "cursor": part.cursor,
             "observation_through": latest_seq,
             "data": payload,
+            "data_order": data_order,
             "prompt": prompt,
         });
         let snap_digest = store::put(db, &snapshot_obj)?;
@@ -830,6 +1659,7 @@ fn prepare(
             part_rev: part_rec.reference.revision,
             work_handle: work_rec.reference.handle(),
             model_digest,
+            observed_at,
             supplied_refs,
         }))
     })
@@ -932,31 +1762,54 @@ pub(super) async fn maybe_appraise(
         }
         match maybe_appraisal {
             None => {
-                part.appraisal_use = None;
-                store::write(
-                    db,
-                    "participation",
-                    &part_rec.reference.id,
-                    part_rec.reference.revision,
-                    &part,
-                    Some(&prepared.call_id),
-                )?;
+                if part.appraisal_use.is_some() {
+                    part.appraisal_use = None;
+                    store::write(
+                        db,
+                        "participation",
+                        &part_rec.reference.id,
+                        part_rec.reference.revision,
+                        &part,
+                        Some(&prepared.call_id),
+                    )?;
+                }
                 Ok(())
             }
             Some(appraisal) => {
                 if appraisal.features.is_empty() {
                     return Err(failure("pre-decision appraisal had no known features"));
                 }
+                for axis in appraisal.features.keys() {
+                    if contract.outputs.iter().any(|out| out.id == *axis) {
+                        return Err(failure(format!(
+                            "pre-decision appraisal axis '{axis}' is a trait output axis; appraise only situational/affect input axes"
+                        )));
+                    }
+                }
                 appraisal.validate(&contract).map_err(failure)?;
+                if appraisal
+                    .reconsideration
+                    .as_ref()
+                    .and_then(|r| r.at_unix)
+                    .is_some_and(|deadline| deadline <= prepared.observed_at)
+                {
+                    return Err(failure(
+                        "pre-decision appraisal reconsideration.at_unix must be strictly after now_unix",
+                    ));
+                }
                 for (axis, feature) in &appraisal.features {
-                    if feature.evidence.is_empty()
-                        || feature
-                            .evidence
-                            .iter()
-                            .any(|r| !prepared.supplied_refs.contains(r))
+                    if feature.evidence.is_empty() {
+                        return Err(failure(format!(
+                            "pre-decision appraisal axis '{axis}' needs at least one supplied evidence handle"
+                        )));
+                    }
+                    if let Some(bad) = feature
+                        .evidence
+                        .iter()
+                        .find(|r| !prepared.supplied_refs.contains(r.as_str()))
                     {
                         return Err(failure(format!(
-                            "pre-decision appraisal axis '{axis}' cited an unsupplied reference"
+                            "pre-decision appraisal axis '{axis}' cited unsupplied reference '{bad}'"
                         )));
                     }
                     super::operations::check_references(db, &feature.evidence)?;

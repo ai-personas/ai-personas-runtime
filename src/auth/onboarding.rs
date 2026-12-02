@@ -393,23 +393,6 @@ fn verified(a: &Attempt) -> Result<bool> {
     }
     Ok(inner == wire::specimen(&a.plan.request.id).map_err(|_| Code::InvalidState)?)
 }
-fn unresolved(a: &Attempt) -> bool {
-    if a.claimed_at_unix.is_none() {
-        return false;
-    }
-    match &a.terminal {
-        None => true,
-        Some(t) => t.observation.as_ref().is_some_and(|o| {
-            o.dispatch_may_have_begun
-                && (o.failure.is_some()
-                    || !o.eof
-                    || !o.completed
-                    || o.usage.input_tokens.is_none()
-                    || o.usage.output_tokens.is_none()
-                    || o.usage.total_tokens.is_none())
-        }),
-    }
-}
 fn status(a: &Attempt) -> Result<ProbeStatus> {
     let proof = verified(a)?;
     let observation = a.terminal.as_ref().and_then(|t| t.observation.as_ref());

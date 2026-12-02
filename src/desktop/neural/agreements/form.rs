@@ -138,7 +138,7 @@ impl Form {
                     && [&p.title, &p.scope, &p.terms]
                         .iter()
                         .all(|s| !s.trim().is_empty());
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
                 if ui
                     .add_enabled(ready, theme::primary("Publish terms"))
                     .clicked()
@@ -176,7 +176,7 @@ impl Form {
                 });
                 ui.label("Reason");
                 multiline(ui, reason, 3);
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
                 if ui
                     .add_enabled(
                         open && choice.is_some() && !reason.trim().is_empty(),

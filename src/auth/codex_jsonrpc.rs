@@ -156,6 +156,7 @@ impl ProcessJsonRpcPeer {
         }
         if n == 0 { return Ok(true); }
         match std::io::Error::last_os_error().raw_os_error() {
+            #[allow(unreachable_patterns)]
             Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => Ok(false),
             _ => Err(RpcError::Transport),
         }
@@ -205,6 +206,7 @@ impl ProcessJsonRpcPeer {
             if n == 0 { return Err(RpcError::Transport); }
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
+                #[allow(unreachable_patterns)]
                 Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK) => self.poll_io(true)?,
                 _ => return Err(RpcError::Transport),
             }

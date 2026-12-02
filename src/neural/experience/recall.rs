@@ -149,6 +149,7 @@ pub(in crate::neural) fn cues(
     let is_routine_own_tool_card = |c: &Value| {
         c["maintenance"] == "no_change"
             && c["process_observed_then"]["exit_code"].as_i64() == Some(0)
+            && c["process_observed_then"]["success"] != false
             && c["process_observed_then"]["timed_out"] != true
             && c["process_observed_then"]["cancelled"] != true
     };
@@ -217,7 +218,8 @@ fn card(db: &Connection, owner: &str, work: &str, pair: &Pair) -> Result<Value> 
         let run = &e["supplied_result"]["result"];
         if run["format"] == "local-project-run-v1" {
             card["process_observed_then"] = json!({"started":run["process_started"].as_bool(),"exit_code":run["exit_code"].as_i64(),
-                "signal":run["signal"].as_i64(),"timed_out":run["timed_out"].as_bool(),"cancelled":run["cancelled"].as_bool()});
+                "signal":run["signal"].as_i64(),"timed_out":run["timed_out"].as_bool(),"cancelled":run["cancelled"].as_bool(),
+                "success":run["success"].as_bool()});
         }
     }
     Ok(card)

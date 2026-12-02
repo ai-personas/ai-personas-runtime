@@ -196,7 +196,7 @@ impl Form {
                     }
                 });
         } else {
-            ui.label(RichText::new(&self.targets[0].label).strong().size(19.));
+            ui.label(RichText::new(&self.targets[0].label).strong().size(19.0_f32));
         }
         let target = &mut self.targets[self.selected];
         let choice = &target.choice;
@@ -221,7 +221,8 @@ impl Form {
         let current = choice.current(app).is_some();
         let deciding = choice.deciding(app);
         if !current {
-            ui.colored_label(theme::ACCENT, "This choice is no longer current or available. Close and inspect the current participation.");
+            let accent = theme::palette(ui).ink(theme::ACCENT);
+            ui.colored_label(accent, "This choice is no longer current or available. Close and inspect the current participation.");
         } else if deciding {
             ui.weak("A decision is already in flight. Wait for its result.");
         }

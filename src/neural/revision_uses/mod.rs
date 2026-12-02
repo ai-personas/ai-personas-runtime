@@ -119,13 +119,19 @@ fn projection(db: &Connection, subject: &Subject, call: &str) -> Result<Value> {
         let body: Value = store::object(db, &digest)?;
         effects.push(json!({"experience":format!("experience:event-{seq}@1"),"kind":kind,"tool":body["tool"],"operation":body["operation"]}));
     }
-    Ok(
-        json!({"decision":decision,"work":work,"epoch":report["epoch"],"character_use":report["character_use"],
+    let mut entry = json!({"decision":decision,"work":work,"epoch":report["epoch"],"character_use":report["character_use"],
         "basis":report["basis"],"evaluation":report["evaluation"],"known_features":report["appraisal"]["features"].as_object().into_iter()
             .flat_map(|v|v.iter()).filter(|(_,v)|v["value"].as_f64().is_some()).map(|(k,_)|k).collect::<Vec<_>>(),
         "input":report["snapshot"],"receipt":report["provider_receipt"],"response":report["choice"]["response"],"response_binding":current.binding,
-        "judgment":current.response["work"]["status"],"changed_outputs":changed,"decision_events":effects,"linked_responses":linked}),
-    )
+        "judgment":current.response["work"]["status"],"changed_outputs":changed,"decision_events":effects,"linked_responses":linked});
+    if let Some(stance) = current
+        .response
+        .get("character_stance")
+        .filter(|v| v.is_object())
+    {
+        entry["character_stance"] = stance.clone();
+    }
+    Ok(entry)
 }
 
 pub fn inspect(db: &Connection, actor: Option<&str>, query: &Query) -> Result<Value> {

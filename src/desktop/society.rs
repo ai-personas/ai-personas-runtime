@@ -13,8 +13,16 @@ impl App {
             "TASKS × PERSONAS",
         );
         ui.horizontal_wrapped(|ui| {
-            theme::badge(ui, &format!("{} tasks", works.len()), theme::BLUE);
-            theme::badge(ui, &format!("{} personas", people.len()), theme::ACCENT);
+            theme::badge(
+                ui,
+                &counted(works.len() as u64, "task", "tasks"),
+                theme::BLUE,
+            );
+            theme::badge(
+                ui,
+                &counted(people.len() as u64, "persona", "personas"),
+                theme::ACCENT,
+            );
             theme::badge(
                 ui,
                 &format!(
@@ -49,9 +57,9 @@ impl App {
             .show(ui, |ui| {
                 egui::Grid::new("society-matrix-grid")
                     .striped(true)
-                    .spacing([12.0, 10.0])
+                    .spacing([12.0_f32, 10.0_f32])
                     .show(ui, |ui| {
-                        ui.add_sized([task_width, 28.0], egui::Label::new(RichText::new("Task / current phase").strong()));
+                        ui.add_sized([task_width, 28.0_f32], egui::Label::new(RichText::new("Task / current phase").strong()));
                         for (id, label) in &people {
                             if ui
                                 .add_enabled(!self.busy, egui::Button::new(label).min_size(egui::vec2(person_width, 24.0)))
@@ -154,8 +162,9 @@ impl App {
                 .filter(|p| call_in_progress(p))
                 .count();
             ui.weak(format!(
-                "{} participants · {working} calls in progress",
-                participants.len()
+                "{} · {} in progress",
+                counted(participants.len() as u64, "participant", "participants"),
+                counted(working as u64, "call", "calls")
             ));
         });
         ui.horizontal_wrapped(|ui| {
@@ -205,11 +214,28 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label(s(&self.view.result, "status").replace('-', " "));
             let deliveries = models_at(&self.view.result, "local_deliveries").len();
-            if ui.button(format!("{deliveries} recorded deliveries · inspect files")).clicked() {
+            if ui
+                .button(format!(
+                    "{} · inspect files",
+                    counted(
+                        deliveries as u64,
+                        "recorded delivery",
+                        "recorded deliveries"
+                    )
+                ))
+                .clicked()
+            {
                 self.tab = 1;
             }
             let questions = models_at(&self.view.questions["shared_questions"], "items").len();
-            if ui.button(format!("{questions} shared questions")).clicked() {
+            if ui
+                .button(counted(
+                    questions as u64,
+                    "shared question",
+                    "shared questions",
+                ))
+                .clicked()
+            {
                 self.tab = 2;
             }
         });
@@ -373,7 +399,7 @@ impl App {
         );
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(format!("{} messages", all.len()))
+                RichText::new(counted(all.len() as u64, "message", "messages"))
                     .small()
                     .weak(),
             );
@@ -737,7 +763,7 @@ impl App {
             let stroke = egui::Stroke::new(
                 if hovered { 2.0_f32 } else { 1.0_f32 },
                 if hovered {
-                    theme::ACCENT
+                    colors.ink(theme::ACCENT)
                 } else {
                     colors.muted.gamma_multiply(0.55)
                 },
@@ -765,9 +791,10 @@ impl App {
                     route = Some((from.clone(), to.clone()));
                 }
                 hit.on_hover_text(format!(
-                    "{} → {} · {count} recorded messages. Click to read.",
+                    "{} → {} · {}. Click to read.",
                     self.persona_label(from),
-                    self.persona_label(to)
+                    self.persona_label(to),
+                    counted(*count as u64, "recorded message", "recorded messages")
                 ));
             }
         }
@@ -790,7 +817,7 @@ impl App {
             painter.rect_stroke(
                 *node,
                 4,
-                egui::Stroke::new(1.0_f32, theme::BLUE),
+                egui::Stroke::new(1.0_f32, colors.ink(theme::BLUE)),
                 egui::StrokeKind::Inside,
             );
             let label = self.persona_label(id);

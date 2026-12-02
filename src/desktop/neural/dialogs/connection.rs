@@ -9,6 +9,9 @@ pub(in crate::desktop::neural) struct Form {
     choice: Choice,
     codex: CodexPaths,
     key_file: String,
+    key_file_edited: bool,
+    key_file_root: Option<std::path::PathBuf>,
+    key_file_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
 }
 
 impl Form {
@@ -23,18 +26,59 @@ impl Form {
                 host_home: home,
             }
         });
-        // Only recall the path explicitly selected in this workspace; do not
-        // open the key, inspect the environment or discover other accounts.
-        let key_file = ai_personas::neural::store::open_inspection(&app.root).ok().and_then(|db|
-            db.query_row("SELECT json_extract(CAST(o.bytes AS TEXT),'$.platform_key_file')
-                FROM versions v JOIN objects o ON o.digest=v.digest WHERE v.kind='config' AND v.id='runtime'
-                AND json_type(CAST(o.bytes AS TEXT),'$.platform_key_file')='text' ORDER BY v.revision DESC LIMIT 1",
-                [], |r| r.get::<_,String>(0)).ok()
-        ).unwrap_or_default();
-        Self { choice: if platform { Choice::Platform } else { Choice::Codex }, codex, key_file }
+        Self {
+            choice: if platform { Choice::Platform } else { Choice::Codex },
+            codex,
+            key_file: String::new(),
+            key_file_edited: false,
+            key_file_root: Some(app.root.clone()),
+            key_file_rx: None,
+        }
+    }
+
+    fn poll_key_file(&mut self, ctx: &egui::Context) {
+        if let Some(root) = self.key_file_root.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            self.key_file_rx = Some(rx);
+            std::thread::spawn(move || {
+                // Only recall the path explicitly selected in this workspace; do not
+                // open the key, inspect the environment or discover other accounts.
+                let key_file = ai_personas::neural::store::open_inspection(&root)
+                    .ok()
+                    .and_then(|db| {
+                        db.query_row(
+                            "SELECT json_extract(CAST(o.bytes AS TEXT),'$.platform_key_file')
+                                FROM versions v JOIN objects o ON o.digest=v.digest WHERE v.kind='config' AND v.id='runtime'
+                                AND json_type(CAST(o.bytes AS TEXT),'$.platform_key_file')='text' ORDER BY v.revision DESC LIMIT 1",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    });
+                let _ = tx.send(key_file);
+                ctx.request_repaint();
+            });
+        }
+        let loaded = self.key_file_rx.as_ref().map(|rx| rx.try_recv());
+        match loaded {
+            Some(Ok(path)) => {
+                if !self.key_file_edited {
+                    if let Some(path) = path {
+                        self.key_file = path;
+                    }
+                }
+                self.key_file_rx = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.key_file_rx = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
+        self.poll_key_file(ui.ctx());
         let palette = theme::palette(ui);
         ui.strong("Model connection");
         egui::Frame::new().fill(palette.field).corner_radius(6).inner_margin(9).show(ui, |ui| {
@@ -61,7 +105,7 @@ impl Form {
             });
             return None;
         }
-        ui.add_space(4.);
+        ui.add_space(4.0_f32);
         ui.label(design::caption("Connection for future calls", palette.muted));
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.choice, Choice::Codex, "Codex login");
@@ -72,12 +116,27 @@ impl Form {
             Choice::Platform => {
                 ui.small("Choose a private key file or a saved Studio credential file.");
                 let label = ui.label("Private key file");
-                ui.add(egui::TextEdit::singleline(&mut self.key_file).hint_text("Path to key file").desired_width(f32::INFINITY))
-                    .labelled_by(label.id);
+                let hint = if self.key_file_rx.is_some() {
+                    "Loading saved key file path…"
+                } else {
+                    "Path to key file"
+                };
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.key_file)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id)
+                    .changed()
+                {
+                    self.key_file_edited = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Choose file…").clicked() {
                         if let Some(path) = rfd::FileDialog::new().set_title("Choose OpenAI key file").pick_file() {
                             self.key_file = path.display().to_string();
+                            self.key_file_edited = true;
                         }
                     }
                     ui.add_enabled(ready && !self.key_file.trim().is_empty(), theme::primary("Use key file"))

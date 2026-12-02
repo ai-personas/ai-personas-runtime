@@ -51,7 +51,10 @@ pub(super) fn before_send(
         let mut q = db.prepare(
             "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor<>?2
             AND seq>?3 AND seq<?4
-            AND kind IN ('message','agreement_proposed','agreement_response','handoff_offered')
+            AND (
+                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','participation_left')
+                OR (target='*' AND kind IN ('delivery','package_review'))
+            )
             AND invocation IS NOT NULL ORDER BY seq",
         )?;
         let rows = q
@@ -62,7 +65,10 @@ pub(super) fn before_send(
         let mut q = db.prepare(
             "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor=?3
             AND seq>?4 AND seq<?5
-            AND kind IN ('message','agreement_proposed','agreement_response','handoff_offered')
+            AND (
+                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','participation_left','requester_message','requester_review')
+                OR (target='*' AND kind IN ('delivery','package_review'))
+            )
             AND invocation IS NOT NULL ORDER BY seq",
         )?;
         let rows = q
@@ -76,6 +82,37 @@ pub(super) fn before_send(
         input_through,
         arrivals,
     }))
+}
+
+/// Room-wide broadcasts from third-party peers visible to both `sender` and `reader`
+/// that committed between `sender`'s input boundary and `sent`. Never leaks direct
+/// messages addressed privately to `sender`.
+fn other_room_broadcasts_before_send(
+    db: &Connection,
+    work: &str,
+    sender: &str,
+    reader: &str,
+    input_through: i64,
+    sent: i64,
+) -> Result<Window> {
+    let mut q = db.prepare(
+        "SELECT e.seq FROM events e WHERE e.work=?1 AND e.target='*'
+        AND e.actor<>?2 AND e.actor<>?3
+        AND e.seq>?4 AND e.seq<?5
+        AND e.kind IN ('message','agreement_proposed','agreement_response','handoff_resolved','responsibility_accepted','commitment_changed','participation_left','delivery','package_review')
+        AND e.invocation IS NOT NULL
+        AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
+        ORDER BY e.seq",
+    )?;
+    let arrivals = q
+        .query_map(params![work, sender, reader, input_through, sent], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(Window {
+        input_through,
+        arrivals,
+    })
 }
 
 #[derive(Deserialize)]
@@ -97,12 +134,20 @@ pub(super) fn annotate_incoming(
 ) -> Result<()> {
     let kind = event["kind"].as_str().unwrap_or("");
     let target = event["target"].as_str().unwrap_or("");
-    if !matches!(
-        kind,
-        "message" | "agreement_proposed" | "agreement_response" | "handoff_offered"
-    ) || (target != reader && target != "*")
-        || event["actor"] == reader
-    {
+    let same_work_event = match kind {
+        "message" => target == reader || target == "*",
+        "handoff_offered" => target == reader,
+        "agreement_proposed"
+        | "agreement_response"
+        | "handoff_resolved"
+        | "responsibility_accepted"
+        | "commitment_changed"
+        | "participation_left"
+        | "delivery"
+        | "package_review" => target == "*",
+        _ => false,
+    };
+    if !same_work_event || event["actor"] == reader {
         return Ok(());
     }
     let (Some(call), Some(sender), Some(sent)) = (
@@ -112,16 +157,22 @@ pub(super) fn annotate_incoming(
     ) else {
         return Ok(());
     };
-    let (source, response, receipt): (String,String,String) = db.query_row(
+    // Own the sender identity so `event` can be annotated below while it is still used.
+    let (call, sender) = (call.to_owned(), sender.to_owned());
+    let (call, sender) = (call.as_str(), sender.as_str());
+    let (source, response, receipt): (String, Option<String>, Option<String>) = db.query_row(
         "SELECT snapshot,response,receipt FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='accepted'",
         params![call,sender,work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let boundary: InputBoundary = store::object(db, &source)?;
     if boundary.actor != sender || boundary.work != work || boundary.invocation != call {
         return Err(failure("Peer message does not identify its sender’s input"));
     }
-    if boundary.observation_through.is_none() {
+    let Some(input_through) = boundary.observation_through else {
         return Ok(());
-    }
+    };
+    let (Some(response), Some(receipt)) = (response, receipt) else {
+        return Ok(());
+    };
     store::verify_completion(
         db,
         call,
@@ -137,13 +188,18 @@ pub(super) fn annotate_incoming(
         work,
         sender,
         reader,
-        boundary.observation_through,
+        Some(input_through),
         boundary.cursor,
         sent,
     )?
     .and_then(|w| w.cue())
     {
         event["your_messages_after_sender_input"] = cue;
+    }
+    if let Some(cue) =
+        other_room_broadcasts_before_send(db, work, sender, reader, input_through, sent)?.cue()
+    {
+        event["other_peers_after_sender_input"] = cue;
     }
     Ok(())
 }

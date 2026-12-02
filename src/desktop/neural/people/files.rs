@@ -3,6 +3,158 @@ use ai_personas::neural::asset_history::{author_catalog, AuthoredCatalog};
 use std::path::Path;
 
 const PAGE_SIZE: usize = 8;
+const CAM_COLOR: Color32 = Color32::from_rgb(82, 206, 152);
+const GERBER_COLOR: Color32 = Color32::from_rgb(94, 214, 178);
+const EDA_COLOR: Color32 = Color32::from_rgb(238, 178, 88);
+
+fn is_numbered_gerber_ext(ext: &str) -> bool {
+    let rest = ext
+        .strip_prefix("gp")
+        .or_else(|| ext.strip_prefix("gl"))
+        .or_else(|| ext.strip_prefix('g'));
+    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn authored_format_pill(path: &str) -> (&'static str, Color32, &'static str) {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "gtl" => ("GERBER", GERBER_COLOR, "Top copper Gerber layer (CAM)"),
+        "gbl" => ("GERBER", GERBER_COLOR, "Bottom copper Gerber layer (CAM)"),
+        "gts" => ("GERBER", GERBER_COLOR, "Top solder mask Gerber layer (CAM)"),
+        "gbs" => ("GERBER", GERBER_COLOR, "Bottom solder mask Gerber layer (CAM)"),
+        "gto" => ("GERBER", GERBER_COLOR, "Top silkscreen Gerber layer (CAM)"),
+        "gbo" => ("GERBER", GERBER_COLOR, "Bottom silkscreen Gerber layer (CAM)"),
+        "gtp" => ("GERBER", GERBER_COLOR, "Top solder paste Gerber layer (CAM)"),
+        "gbp" => ("GERBER", GERBER_COLOR, "Bottom solder paste Gerber layer (CAM)"),
+        "gko" | "gml" | "gm1" => (
+            "GERBER",
+            GERBER_COLOR,
+            "Board outline / mechanical Gerber layer (CAM)",
+        ),
+        "gbrjob" => ("GERBER", GERBER_COLOR, "Gerber fabrication job file (CAM)"),
+        "gbr" | "ger" | "gerber" => ("GERBER", GERBER_COLOR, "Gerber PCB artwork layer (CAM)"),
+        _ if is_numbered_gerber_ext(&ext) => (
+            "GERBER",
+            GERBER_COLOR,
+            "Inner copper / plane Gerber layer (CAM)",
+        ),
+        "drl" | "xln" | "exc" => ("CAM", CAM_COLOR, "Excellon NC drill file (CAM)"),
+        "pos" | "cpl" => (
+            "CAM",
+            CAM_COLOR,
+            "Component placement / pick-and-place file (CAM)",
+        ),
+        "ipc" => ("CAM", CAM_COLOR, "IPC-D-356 fabrication netlist (CAM)"),
+        "gcode" | "nc" | "tap" => ("CAM", CAM_COLOR, "CNC / toolpath fabrication file (CAM)"),
+        "kicad_pcb" => ("EDA", EDA_COLOR, "KiCad PCB board layout (EDA)"),
+        "kicad_sch" => ("EDA", EDA_COLOR, "KiCad schematic sheet (EDA)"),
+        "kicad_pro" | "kicad_prl" => ("EDA", EDA_COLOR, "KiCad project configuration (EDA)"),
+        "kicad_mod" => ("EDA", EDA_COLOR, "KiCad PCB footprint (EDA)"),
+        "kicad_sym" => ("EDA", EDA_COLOR, "KiCad schematic symbol library (EDA)"),
+        "kicad_wks" => ("EDA", EDA_COLOR, "KiCad drawing sheet template (EDA)"),
+        "cir" | "spice" | "sp" => ("EDA", EDA_COLOR, "SPICE circuit simulation netlist (EDA)"),
+        "net" => ("EDA", EDA_COLOR, "EDA circuit netlist"),
+        "sch" => ("EDA", EDA_COLOR, "Schematic capture file (EDA)"),
+        "pcb" | "brd" => ("EDA", EDA_COLOR, "PCB board layout file (EDA)"),
+        "dsn" | "ses" => ("EDA", EDA_COLOR, "Specctra PCB autorouter file (EDA)"),
+        "iges" | "igs" | "3mf" => ("CAD", theme::GREEN, "3D CAD geometry file"),
+        _ => {
+            let (tag, color) = ecosystem::format_pill(path);
+            let desc = match tag {
+                "MD" => "Markdown / plain text document",
+                "CODE" => "Source code / script",
+                "DATA" => "Structured data file",
+                "DOC" => "Rendered document",
+                "CAD" => "CAD / 3D geometry file",
+                "CAM" => "CAM manufacturing file",
+                "EDA" => "EDA electronics design file",
+                "IMG" => "Image / vector graphic",
+                "ZIP" => "Compressed archive",
+                _ => "Workspace file",
+            };
+            (tag, color, desc)
+        }
+    }
+}
+
+fn format_pill_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
+    let ink = theme::palette(ui).ink(color);
+    let galley = egui::WidgetText::from(
+        RichText::new(tag)
+            .monospace()
+            .strong()
+            .size(10.5_f32),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(6.0_f32, 2.5_f32);
+    let size = egui::vec2(
+        galley.size().x + pad.x * 2.0_f32,
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5,
+        ink.gamma_multiply(0.13_f32),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.38_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
+    }
+}
+
+fn status_pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
+    let ink = theme::palette(ui).ink(color);
+    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
+    let galley = egui::WidgetText::from(RichText::new(text).size(12.0_f32)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(7.0_f32, 2.5_f32);
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        6,
+        ink.gamma_multiply(0.10_f32),
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
+    }
+}
 
 #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 enum Filter {
@@ -166,10 +318,10 @@ impl AuthoredFiles {
         if self.total().unwrap_or(0) == 0 {
             return;
         }
-        ui.add_space(4.);
+        ui.add_space(4.0_f32);
         let mut changed = false;
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 80.).clamp(48., 580.);
+            let width = (ui.available_width() - 80.0_f32).clamp(48.0_f32, 580.0_f32);
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .id_salt(("profile-file-search", &self.person))
@@ -267,7 +419,7 @@ impl App {
         );
         let mut action = None;
         scroll_section(ui, key, page_scrolls, |ui| {
-            ui.add_space(4.);
+            ui.add_space(4.0_f32);
             if let Some(unverified) = page["unverified_editions"].as_u64().filter(|n| *n > 0) {
                 ui.weak(format!(
                     "{} in {}’s catalogue could not be verified.",
@@ -288,13 +440,38 @@ impl App {
                     "No files match this filter.".into()
                 });
             }
+            let p = theme::palette(ui);
             for row in rows {
                 ui.push_id(s(row, "id"), |ui| {
-                    card(ui).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.profile_file_row(ui, person, row, &mut action);
-                    });
-                    ui.add_space(6.);
+                    let path = s(&row["authored"], "path");
+                    let (_, fmt_color, _) = authored_format_pill(path);
+                    let stripe_ink = p.ink(fmt_color);
+                    let resp = egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 12,
+                            top: 11,
+                            bottom: 11,
+                        })
+                        .show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_width(w);
+                            ui.set_max_width(w);
+                            self.profile_file_row(ui, person, row, &mut action);
+                        })
+                        .response;
+                    let r = resp.rect;
+                    if r.height() > 16.0_f32 {
+                        let bar = egui::Rect::from_min_max(
+                            egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
+                            egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
+                        );
+                        ui.painter().rect_filled(bar, 2, stripe_ink);
+                    }
+                    ui.add_space(6.0_f32);
                 });
             }
         });
@@ -323,57 +500,79 @@ impl App {
         let head = current["reference"].as_str();
         let revision = authored["revision"].as_u64().unwrap_or_default();
         let p = theme::palette(ui);
-        let (fmt_tag, fmt_color) = ecosystem::format_pill(path);
+        let (fmt_tag, fmt_color, fmt_desc) = authored_format_pill(path);
         let fmt_ink = p.ink(fmt_color);
-        let (state, tint) = match s(row, "state") {
-            "current" => ("Current content", TEAL),
-            "superseded" => ("Superseded", theme::ACCENT),
-            "retired" => ("Retired", p.muted),
-            _ => ("Current status unknown", p.muted),
+        let (state, tint, state_hover) = match s(row, "state") {
+            "current" => (
+                "Current content",
+                TEAL,
+                "The current library file still uses this persona’s authored content",
+            ),
+            "superseded" => (
+                "Superseded",
+                theme::ACCENT,
+                "A later write supplies the current library file",
+            ),
+            "retired" => ("Retired", p.muted, "The current library record is retired"),
+            _ => (
+                "Current status unknown",
+                p.muted,
+                "The current file or its content origin could not be verified",
+            ),
         };
-        ui.horizontal(|ui| {
-            theme::glyph(ui, Icon::Files, fmt_ink);
-            let ext = Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("");
-            let pill_resp = egui::Frame::new()
-                .fill(fmt_ink.gamma_multiply(0.12))
-                .stroke(Stroke::new(0.8_f32, fmt_ink.gamma_multiply(0.38)))
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .corner_radius(5)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(fmt_tag)
-                            .monospace()
-                            .strong()
-                            .size(11.0)
-                            .color(fmt_ink),
-                    );
-                })
-                .response;
-            if !ext.is_empty() {
-                pill_resp.on_hover_text(format!(".{ext} · {fmt_tag}"));
-            }
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width().max(1.), 24.),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    theme::badge(ui, state, tint);
-                    let width = ui.available_width().max(1.);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 24.),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(path).size(16.).strong()).truncate(),
-                            )
-                            .on_hover_text(path);
-                        },
-                    );
-                },
-            );
-        });
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let pill_hover = if ext.is_empty() {
+            fmt_desc.to_owned()
+        } else {
+            format!(".{ext} · {fmt_desc}")
+        };
+        let row_h = ui.spacing().interact_size.y.max(24.0_f32);
+        if ui.available_width() >= 380.0_f32 {
+            ui.horizontal(|ui| {
+                ui.set_min_height(row_h);
+                theme::glyph(ui, Icon::Files, fmt_ink);
+                format_pill_badge(ui, fmt_tag, fmt_color, &pill_hover);
+                let remaining = ui.available_width().max(1.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(remaining, row_h),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        status_pill_badge(ui, state, tint, state_hover);
+                        let path_w = ui.available_width().max(1.0_f32);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(path_w, row_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(path_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(path).size(15.5_f32).strong().color(p.text),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(path);
+                            },
+                        );
+                    },
+                );
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                theme::glyph(ui, Icon::Files, fmt_ink);
+                format_pill_badge(ui, fmt_tag, fmt_color, &pill_hover);
+                status_pill_badge(ui, state, tint, state_hover);
+            });
+            ui.add_space(2.0_f32);
+            ui.add(
+                egui::Label::new(RichText::new(path).size(15.5_f32).strong().color(p.text))
+                    .truncate(),
+            )
+            .on_hover_text(path);
+        }
+        ui.add_space(2.0_f32);
         let writes = row["contribution_count"].as_u64().unwrap_or(1);
         let bytes = authored["bytes"].as_u64();
         let mut details = format!(
@@ -442,7 +641,7 @@ impl App {
                 *action = Some(Action::Open(earlier.into()));
             }
         }
-        ui.add_space(3.);
+        ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("Open revision {revision}"))

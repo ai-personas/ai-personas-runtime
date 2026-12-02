@@ -249,9 +249,9 @@ impl Updates {
                 && old.viewport == anchor.viewport
         }) {
             let delta = old.top_in_content - anchor.top_in_content;
-            if delta.abs() > 0.5 {
+            if delta.abs() > 0.5_f32 {
                 ui.scroll_with_delta_animation(
-                    egui::vec2(0., delta),
+                    egui::vec2(0.0_f32, delta),
                     egui::style::ScrollAnimation::none(),
                 );
             }
@@ -315,6 +315,11 @@ impl Updates {
 
 /// Preserve brief authored line breaks while bounding the text sent to layout.
 fn preview(text: &str, mut remaining: usize, mut line_breaks: usize) -> String {
+    if line_breaks == 0 {
+        let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        return document::truncate_words(&single_line, remaining);
+    }
+    let limit = remaining;
     let mut out = String::new();
     let mut separator = None;
     for c in text.chars() {
@@ -330,8 +335,7 @@ fn preview(text: &str, mut remaining: usize, mut line_breaks: usize) -> String {
         }
         let needed = 1 + usize::from(separator.is_some());
         if remaining < needed {
-            out.push('…');
-            break;
+            return document::truncate_head(out, separator.or(Some(c)), limit);
         }
         if let Some(c) = separator.take() {
             out.push(c);
@@ -359,7 +363,7 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 theme::glyph(ui, Icon::Activity, theme::palette(ui).accent);
-                ui.label(RichText::new("Workspace activity").size(19.).strong());
+                ui.label(RichText::new("Workspace activity").size(19.0_f32).strong());
                 if self.home_updates.authors.len() > 1 {
                     self.feed_authors(ui);
                 }
@@ -412,8 +416,8 @@ impl App {
                     .as_ref()
                     .map_or_else(|| "All authors".into(), |a| a.label(self)),
             )
-            .width(132.)
-            .height(340.)
+            .width(132.0_f32)
+            .height(340.0_f32)
             .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut selected, None, "All authors");
@@ -563,7 +567,7 @@ impl App {
                     _ => s(body, "text"),
                 };
                 if !text.is_empty() && event["kind"] != "human_request_progress" {
-                    let (limit, line_breaks) = if ui.available_width() < 415. {
+                    let (limit, line_breaks) = if ui.available_width() < 415.0_f32 {
                         (150, 1)
                     } else {
                         (215, 2)

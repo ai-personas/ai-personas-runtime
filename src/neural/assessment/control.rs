@@ -43,7 +43,7 @@ impl Subject {
                 let candidate = revision_uses::issued_candidate(db, &persona.id, reference)?;
                 if candidate.body["predecessor"] != active {
                     return Err(failure(
-                        "Assessment candidate has stale predecessor or wrong owner",
+                        "Assessment candidate predecessor differs from your active character model",
                     ));
                 }
                 Ok(Self::Candidate(candidate))
@@ -152,20 +152,47 @@ fn appraisal_source(
             .and_then(|r| r.strip_prefix("object:"))
             .ok_or_else(|| failure("Missing original appraisal result"))?,
     )?;
-    if kind == "appraisal_selected" && origin["method"] == "pre_decision_appraisal" && event["method"] == "pre_decision_appraisal" {
-        let (snap_dig, resp_dig): (String, String) = db.query_row(
-            "SELECT snapshot, response FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='probe_complete'",
+    if kind == "appraisal_selected"
+        && origin["method"] == "pre_decision_appraisal"
+        && event["method"] == "pre_decision_appraisal"
+    {
+        let (snap_dig, resp_dig, receipt_dig): (String, String, String) = db.query_row(
+            "SELECT snapshot, response, receipt FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='probe_complete'",
             rusqlite::params![call, s.actor, s.work],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        store::verify_completion(
+            db,
+            call,
+            &s.actor,
+            &s.work,
+            &snap_dig,
+            &resp_dig,
+            &receipt_dig,
+            "probe_complete",
         )?;
         let snap: Value = store::object(db, &snap_dig)?;
+        let attempt: Value = store::object(db, &receipt_dig)?;
+        let prompt = snap["prompt"]
+            .as_str()
+            .ok_or_else(|| failure("Missing original pre-decision appraisal prompt"))?;
         let resp_bytes = store::bytes(db, &resp_dig)?;
-        let (parsed, _) = crate::neural::appraisal_phase::parse_response(&resp_bytes)?;
+        crate::neural::provider_evidence::check_final(db, &receipt_dig, &attempt, &resp_bytes)?;
+        let (parsed, parsed_reason) = crate::neural::appraisal_phase::parse_response(&resp_bytes)?;
+        let through = snap["observation_through"].as_i64().unwrap_or(0);
         if snap["purpose"] != "pre_decision_appraisal"
+            || snap["actor"] != s.actor
+            || snap["work"] != s.work
             || snap["model"] != json!(s.model)
             || snap["epoch"] != s.epoch
+            || seq <= through
+            || attempt["response_completed"] != true
+            || attempt["audit"]["invocation_id"] != call
+            || attempt["audit"]["prompt_sha256"] != crate::store::sha256_bytes(prompt.as_bytes())
             || origin["record"] != format!("object:{id}")
             || origin["request"] != format!("object:{snap_dig}")
+            || origin["response"] != format!("object:{resp_dig}")
+            || event["reason"] != parsed_reason
             || result["evaluation"] != view["reference"]
             || parsed != Some(serde_json::from_value(view["appraisal"].clone())?)
         {

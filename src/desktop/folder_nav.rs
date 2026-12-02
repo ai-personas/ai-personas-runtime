@@ -11,11 +11,12 @@ impl Folders {
     /// Returns true when the user changes the location (reset paging).
     pub fn location(&mut self, ui: &mut Ui, root: &str, searching: bool) -> bool {
         if searching {
-            ui.small("Search results · all folders");
+            ui.add(egui::Label::new(RichText::new("Search results · all folders").small()).wrap());
             return false;
         }
         let mut go = None;
         ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if self.directory.is_empty() {
                 ui.strong(root);
             } else {
@@ -56,9 +57,10 @@ impl Folders {
         let mut enter = false;
         ui.horizontal(|ui| {
             theme::glyph(ui, theme::Icon::Folder, theme::ACCENT);
-            let label = RichText::new(format!("{name}  ›")).strong();
+            let label = RichText::new(name).strong();
+            let chevron = RichText::new("›").strong().color(theme::palette(ui).muted);
             enter = ui
-                .add(egui::Button::new(label).truncate())
+                .add(egui::Button::new(label).right_text(chevron).truncate())
                 .on_hover_text(&hint)
                 .clicked();
         });

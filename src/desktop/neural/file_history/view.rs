@@ -275,8 +275,8 @@ impl App {
                 if button.has_focus() || button.hovered() {
                     ui.painter().rect_stroke(
                         response.rect,
-                        6.,
-                        Stroke::new(1., p.accent),
+                        6.0_f32,
+                        Stroke::new(1.0_f32, p.accent),
                         egui::StrokeKind::Inside,
                     );
                 }

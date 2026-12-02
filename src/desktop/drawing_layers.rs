@@ -168,7 +168,7 @@ impl View {
         let [nx, ny, nz] = c.normal;
         egui::Grid::new("drawing-circle-facts")
             .num_columns(2)
-            .spacing([10., 4.])
+            .spacing([10.0_f32, 4.0_f32])
             .show(ui, |ui| {
                 for (name, value) in [
                     ("Centre X", x),
@@ -221,7 +221,7 @@ fn plan(ui: &mut Ui, layers: &[Layer], active: usize, selected: &mut usize) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let p = theme::palette(ui);
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 5., p.canvas);
+    painter.rect_filled(rect, 5.0_f32, p.canvas);
     let field = rect.shrink(10.);
     let scale = (f64::from(field.width()) / (hi[0] - lo[0]))
         .min(f64::from(field.height()) / (hi[1] - lo[1]));
@@ -259,7 +259,7 @@ fn plan(ui: &mut Ui, layers: &[Layer], active: usize, selected: &mut usize) {
             .filter(|(_, c)| c.parallel())
         {
             let (center, r) = project(c);
-            painter.circle_stroke(center, r, Stroke::new(1.5, color));
+            painter.circle_stroke(center, r, Stroke::new(1.5_f32, color));
             if let Some(pos) = pointer.filter(|_| l == active) {
                 let distance = (pos.distance(center) - r).abs().min(pos.distance(center));
                 if distance <= 7. && nearest.is_none_or(|(d, _)| distance < d) {
@@ -277,15 +277,15 @@ fn plan(ui: &mut Ui, layers: &[Layer], active: usize, selected: &mut usize) {
         .filter(|c| c.parallel())
     {
         let (center, r) = project(c);
-        painter.circle_stroke(center, r, Stroke::new(2., p.accent));
+        painter.circle_stroke(center, r, Stroke::new(2.0_f32, p.accent));
         let mark = Rect::from_center_size(center, egui::vec2(9., 9.));
         painter.line_segment(
             [mark.center_top(), mark.center_bottom()],
-            Stroke::new(1., p.accent),
+            Stroke::new(1.0_f32, p.accent),
         );
         painter.line_segment(
             [mark.left_center(), mark.right_center()],
-            Stroke::new(1., p.accent),
+            Stroke::new(1.0_f32, p.accent),
         );
     }
     response

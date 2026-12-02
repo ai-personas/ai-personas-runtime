@@ -77,10 +77,10 @@ impl Encounter {
         let mut inspect = None;
         let mut refresh = false;
         let preview = matches!(basis, Basis::Preview { .. });
-        let viewport = ctx.content_rect().shrink(6.);
-        let room = (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1., 1.));
+        let viewport = ctx.content_rect().shrink(6.0_f32);
+        let room = (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1.0_f32, 1.0_f32));
         egui::Window::new(if preview { "Comparison preview" } else { "Encounter record" }).open(&mut open)
-            .default_size(egui::vec2(650., 450.).min(room)).min_size(egui::vec2(160., 64.).min(room))
+            .default_size(egui::vec2(650.0_f32, 450.0_f32).min(room)).min_size(egui::vec2(160.0_f32, 64.0_f32).min(room))
             .max_size(room).constrain_to(viewport).collapsible(false)
             .show(ctx, |ui| {
                 let Some(result) = &self.result else { ui.spinner(); return; };
@@ -94,21 +94,33 @@ impl Encounter {
                         eyebrow(ui, "Decision journal  /  Comparison preview");
                         ui.horizontal_wrapped(|ui| {
                             let who = persona_label(status, owner);
-                            avatar(ui, who, persona_color(owner), 24.);
+                            avatar(ui, who, persona_color(owner), 24.0_f32);
                             ui.heading(format!("{who}’s encounter"));
                             ui.small(accepted);
+                            if let Some(proj) = replay_projection_of(report) {
+                                projection_badge(ui, proj, theme::palette(ui));
+                            }
                         });
                         ui.label("Default input for a new comparison of this decision. No model is called and no command is run.");
                         let count = report["available_resources"].as_array().map_or(0, Vec::len);
                         let carried = report["resources"].as_array().map_or(0, Vec::len);
-                        ui.weak(format!("Recorded appraisal · {carried} resource views carried from the pause · {count} views in the selection index"));
+                        ui.weak(format!(
+                            "Recorded appraisal · {} carried from the pause · {} in the selection index",
+                            counted(carried as u64, "resource view", "resource views"),
+                            counted(count as u64, "view", "views"),
+                        ));
                         ui.separator();
                         feedback::show(ui, status, &report["situation"]);
                         egui::CollapsingHeader::new("Brief, exchanges and other inputs").id_salt(decision)
                             .default_open(report["situation"].get("edition_feedback").is_none())
                             .show(ui, |ui| before_choice(ui, status, report, None, &mut inspect));
                         ui.collapsing("Input provenance", |ui| {
-                            ui.small(format!("Replay projection {} · {decision}", report["replay_projection"]));
+                            let provenance = if let Some(v) = replay_projection_of(report) {
+                                format!("Replay projection v{v} · {decision}")
+                            } else {
+                                decision.clone()
+                            };
+                            ui.small(provenance);
                             if count > 0 { ui.strong("Recorded views available for explicit selection"); }
                             for r in report["available_resources"].as_array().into_iter().flatten() {
                                 let range = r.get("range").map(|v| format!(" · bytes {v}")).unwrap_or_default();
@@ -128,6 +140,9 @@ impl Encounter {
                     ui.selectable_value(&mut self.tab, 1, "Actual response");
                     let count = report["feedback"].as_array().map_or(0, Vec::len);
                     ui.selectable_value(&mut self.tab, 2, format!("Linked feedback · {count}"));
+                    if let Some(proj) = replay_projection_of(report) {
+                        projection_badge(ui, proj, theme::palette(ui));
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt(("encounter",decision,self.tab)).show(ui, |ui| {
@@ -171,26 +186,1260 @@ fn record_link(ui: &mut Ui, label: &str, reference: Option<&str>, inspect: &mut 
 
 fn participant_label<'a>(status: &'a Value, id: &'a str) -> &'a str {
     if id == "*" {
-        "activity"
+        "Room broadcast"
     } else {
         persona_label(status, id)
     }
 }
 
-fn arm_meta(arm: &Value, p: theme::Palette) -> (&'static str, &'static str, Color32) {
+const REVERSAL: Color32 = Color32::from_rgb(228, 114, 157);
+const COMPASS_MIN_RATIO: f32 = 0.14_f32;
+const COMPASS_SPAN_RATIO: f32 = 0.86_f32;
+const COMPASS_ZERO_RATIO: f32 = 0.57_f32;
+
+fn palette_is_dark(p: theme::Palette) -> bool {
+    p.panel.r() < 128
+}
+
+fn compass_dial_bg(p: theme::Palette) -> Color32 {
+    p.field
+        .lerp_to_gamma(p.plinth, if palette_is_dark(p) { 0.70_f32 } else { 0.35_f32 })
+}
+
+fn compass_bench_fill(p: theme::Palette) -> Color32 {
+    p.panel
+        .lerp_to_gamma(p.header, if palette_is_dark(p) { 0.30_f32 } else { 0.24_f32 })
+}
+
+fn compass_axis_abbr(id: &str) -> &str {
+    match id {
+        "exploration" => "Expl",
+        "initiative" => "Init",
+        "persistence" => "Pers",
+        "verification" => "Verif",
+        "clarification" => "Clar",
+        "challenge" => "Chal",
+        "collaboration" => "Coll",
+        "warmth" => "Warm",
+        "assertiveness" => "Asst",
+        "detail" => "Det",
+        "revision" => "Rev",
+        "integration" => "Intg",
+        other => other,
+    }
+}
+
+fn replay_projection_of(value: &Value) -> Option<u64> {
+    value["replay_projection"]
+        .as_u64()
+        .or_else(|| value["origin"]["replay_projection"].as_u64())
+}
+
+fn projection_badge(ui: &mut Ui, version: u64, p: theme::Palette) {
+    let color = if version >= 11 { theme::BLUE } else { p.muted };
+    theme::badge(ui, &format!("Projection v{version}"), color);
+}
+
+#[derive(Clone, Copy)]
+struct AxisShift<'a> {
+    axis: &'a str,
+    from: f64,
+    to: f64,
+    delta: f64,
+}
+
+impl AxisShift<'_> {
+    fn reversed(&self) -> bool {
+        self.from * self.to < 0.0_f64
+    }
+}
+
+/// Paint a crisp `16.0 × 8.0_f32` inline zero-crossing trajectory icon
+/// (faint track + center vertical `0` tick + hollow start + solid end + crossing stroke).
+fn paint_reversal_trajectory(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    shift: &AxisShift<'_>,
+    ink: Color32,
+    pill_fill: Color32,
+    p: theme::Palette,
+) {
+    let dark = palette_is_dark(p);
+    let start_x = origin.x;
+    let cy = origin.y;
+    let x0 = start_x + 1.0_f32;
+    let x1 = start_x + 15.0_f32;
+    let mid_x = start_x + 8.0_f32;
+    painter.line_segment(
+        [egui::pos2(x0, cy), egui::pos2(x1, cy)],
+        Stroke::new(1.0_f32, ink.gamma_multiply(0.28_f32)),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(mid_x, cy - 4.0_f32),
+            egui::pos2(mid_x, cy + 4.0_f32),
+        ],
+        Stroke::new(
+            1.0_f32,
+            p.muted.gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 }),
+        ),
+    );
+    let map_x = |v: f64| -> f32 {
+        let norm = ((v as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+        (start_x + 2.0_f32) + norm * 12.0_f32
+    };
+    let raw_from = map_x(shift.from);
+    let raw_to = map_x(shift.to);
+    let from_x = if shift.from < 0.0_f64 {
+        raw_from.min(mid_x - 2.4_f32)
+    } else {
+        raw_from.max(mid_x + 2.4_f32)
+    };
+    let to_x = if shift.to < 0.0_f64 {
+        raw_to.min(mid_x - 2.4_f32)
+    } else {
+        raw_to.max(mid_x + 2.4_f32)
+    };
+    painter.line_segment(
+        [egui::pos2(from_x, cy), egui::pos2(to_x, cy)],
+        Stroke::new(1.5_f32, ink),
+    );
+    painter.circle_filled(egui::pos2(from_x, cy), 2.1_f32, pill_fill);
+    painter.circle_stroke(
+        egui::pos2(from_x, cy),
+        2.1_f32,
+        Stroke::new(1.1_f32, ink),
+    );
+    painter.circle_filled(egui::pos2(to_x, cy), 2.3_f32, ink);
+}
+
+/// Atomic self-measured delta / polarity-reversal pill so `horizontal_wrapped`
+/// wraps intact single-line pills instead of collapsing them vertically on narrow panes.
+fn axis_shift_pill(ui: &mut Ui, shift: &AxisShift<'_>, meaning: Option<&str>, p: theme::Palette) {
+    let dark = palette_is_dark(p);
+    let reversed = shift.reversed();
+    let base = if reversed {
+        REVERSAL
+    } else if shift.delta >= 0.0_f64 {
+        TEAL
+    } else {
+        theme::ACCENT
+    };
+    let ink = p.ink(base);
+    let fill = if reversed {
+        // Opaque recessed rose fill avoids double-alpha muddying inside the spotlight strip
+        // and keeps WCAG AA contrast (>= 5.4:1) in both Dark and Light modes.
+        p.field
+            .lerp_to_gamma(ink, if dark { 0.14_f32 } else { 0.08_f32 })
+    } else {
+        ink.gamma_multiply(0.10_f32)
+    };
+    let stroke_color = ink.gamma_multiply(if reversed { 0.55_f32 } else { 0.30_f32 });
+    let stroke_width = if reversed { 1.0_f32 } else { 0.75_f32 };
+    let name = title(shift.axis);
+    let text = if reversed {
+        format!("{name} {:+.2} → {:+.2} ↔", shift.from, shift.to)
+    } else {
+        format!(
+            "{name} {:+.2} → {:+.2} ({:+.2})",
+            shift.from, shift.to, shift.delta
+        )
+    };
+    let label = if reversed {
+        RichText::new(text).size(theme::SMALL_TEXT).strong().color(ink)
+    } else {
+        RichText::new(text).size(theme::SMALL_TEXT).color(ink)
+    };
+    let mut tip = if reversed {
+        format!(
+            "Polarity reversal · {name}\n{:+.3} → {:+.3} (Δ {:+.3})",
+            shift.from, shift.to, shift.delta
+        )
+    } else {
+        format!(
+            "{name}\n{:+.3} → {:+.3} (Δ {:+.3})",
+            shift.from, shift.to, shift.delta
+        )
+    };
+    if let Some(meaning) = meaning {
+        tip.push_str("\n\n");
+        tip.push_str(meaning);
+    }
+    let icon_reserve = if reversed { 20.0_f32 } else { 0.0_f32 };
+    let pad = egui::vec2(7.0_f32, 2.5_f32);
+    let max_pill_w = ui.max_rect().width().max(40.0_f32);
+    let max_text_w = (max_pill_w - pad.x * 2.0_f32 - icon_reserve).max(24.0_f32);
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let size = egui::vec2(
+        (galley.size().x.ceil() + pad.x * 2.0_f32 + icon_reserve).min(max_pill_w),
+        galley.size().y.ceil().max(12.0_f32) + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            6,
+            fill,
+            Stroke::new(stroke_width, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+        if reversed {
+            paint_reversal_trajectory(
+                painter,
+                egui::pos2(rect.left() + pad.x, rect.center().y),
+                shift,
+                ink,
+                fill,
+                p,
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.left() + pad.x + icon_reserve,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        painter.galley(text_pos, galley, ink);
+    }
+    resp.on_hover_text(tip);
+}
+
+struct ComparisonCompass<'a> {
+    contract: &'a FeatureContract,
+    left_label: &'a str,
+    left_color: Color32,
+    left_values: &'a BTreeMap<String, f64>,
+    right_label: &'a str,
+    right_color: Color32,
+    right_values: &'a BTreeMap<String, f64>,
+}
+
+struct CompassFrame {
+    well: egui::Rect,
+    center: egui::Pos2,
+    radius: f32,
+    hovered: Option<usize>,
+    p: theme::Palette,
+}
+
+#[derive(Clone, Copy)]
+struct SpokeGeometry {
+    left_val: f64,
+    right_val: f64,
+    pt_left: egui::Pos2,
+    pt_right: egui::Pos2,
+    cos_a: f32,
+    sin_a: f32,
+}
+
+impl SpokeGeometry {
+    fn reversed(self) -> bool {
+        self.left_val * self.right_val < 0.0_f64 && (self.right_val - self.left_val).abs() > 1e-9_f64
+    }
+}
+
+fn paint_dashed_circle(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    stroke: Stroke,
+    dashes: usize,
+) {
+    let dashes = dashes.max(8);
+    let step = std::f32::consts::TAU / dashes as f32;
+    let dash_span = step * 0.54_f32;
+    for i in 0..dashes {
+        let mid = std::f32::consts::TAU * i as f32 / dashes as f32 - std::f32::consts::FRAC_PI_2;
+        let a0 = mid - dash_span * 0.5_f32;
+        let a1 = mid + dash_span * 0.5_f32;
+        let p0 = center + egui::vec2(a0.cos() * radius, a0.sin() * radius);
+        let pm = center + egui::vec2(mid.cos() * radius, mid.sin() * radius);
+        let p1 = center + egui::vec2(a1.cos() * radius, a1.sin() * radius);
+        painter.add(egui::Shape::line(vec![p0, pm, p1], stroke));
+    }
+}
+
+fn anchored_label_pos(
+    anchor: egui::Pos2,
+    size: egui::Vec2,
+    cos_a: f32,
+    sin_a: f32,
+    bounds: egui::Rect,
+) -> egui::Pos2 {
+    let x = if cos_a.abs() < 0.2_f32 {
+        anchor.x - size.x * 0.5_f32
+    } else if cos_a > 0.0_f32 {
+        anchor.x
+    } else {
+        anchor.x - size.x
+    };
+    let y = if cos_a.abs() < 0.2_f32 {
+        if sin_a < 0.0_f32 {
+            anchor.y - size.y
+        } else {
+            anchor.y
+        }
+    } else if sin_a < -0.75_f32 {
+        anchor.y - size.y
+    } else if sin_a > 0.75_f32 {
+        anchor.y
+    } else {
+        anchor.y - size.y * 0.5_f32
+    };
+    egui::pos2(
+        x.clamp(bounds.left(), (bounds.right() - size.x).max(bounds.left())),
+        y.clamp(bounds.top(), (bounds.bottom() - size.y).max(bounds.top())),
+    )
+}
+
+fn paint_compass_well_and_grid(painter: &egui::Painter, frame: &CompassFrame, spokes: usize) {
+    let p = frame.p;
+    let dark = palette_is_dark(p);
+    let center = frame.center;
+    let radius = frame.radius;
+
+    // Recessed Observatory Well
+    painter.rect(
+        frame.well,
+        9,
+        p.field,
+        Stroke::new(0.85_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let dial_bg = compass_dial_bg(p);
+    painter.circle_filled(center, radius, dial_bg);
+    painter.circle_filled(
+        center,
+        radius * COMPASS_ZERO_RATIO,
+        p.muted.gamma_multiply(if dark { 0.03_f32 } else { 0.035_f32 }),
+    );
+
+    // 5 calibrated concentric rings: -1.0, -0.5, dashed 0.0 equilibrium meridian, +0.5, +1.0 rim
+    let inner_floor = Stroke::new(
+        0.65_f32,
+        p.border.gamma_multiply(if dark { 0.58_f32 } else { 0.68_f32 }),
+    );
+    let mid_ring = Stroke::new(
+        0.55_f32,
+        p.border.gamma_multiply(if dark { 0.42_f32 } else { 0.52_f32 }),
+    );
+    painter.circle_stroke(center, radius * COMPASS_MIN_RATIO, inner_floor);
+    painter.circle_stroke(center, radius * 0.355_f32, mid_ring);
+    let zero_stroke = Stroke::new(
+        if dark { 1.0_f32 } else { 1.1_f32 },
+        p.muted.gamma_multiply(if dark { 0.58_f32 } else { 0.72_f32 }),
+    );
+    paint_dashed_circle(painter, center, radius * COMPASS_ZERO_RATIO, zero_stroke, 24);
+    painter.circle_stroke(center, radius * 0.785_f32, mid_ring);
+    let rim_color = if dark {
+        p.border.lerp_to_gamma(p.muted, 0.22_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.42_f32)
+    };
+    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, rim_color));
+
+    // 36 vernier graduation ticks around the calibrated +1.0 rim (12 major + 24 minor)
+    let major_tick = Stroke::new(
+        0.9_f32,
+        p.muted.gamma_multiply(if dark { 0.62_f32 } else { 0.68_f32 }),
+    );
+    let minor_tick = Stroke::new(
+        0.65_f32,
+        p.border
+            .lerp_to_gamma(p.muted, 0.28_f32)
+            .gamma_multiply(if dark { 0.78_f32 } else { 0.82_f32 }),
+    );
+    for tick in 0..36usize {
+        let angle =
+            std::f32::consts::TAU * tick as f32 / 36.0_f32 - std::f32::consts::FRAC_PI_2;
+        let dir = egui::vec2(angle.cos(), angle.sin());
+        if tick % 3 == 0 {
+            painter.line_segment(
+                [
+                    center + dir * (radius - 2.5_f32),
+                    center + dir * (radius + 1.4_f32),
+                ],
+                major_tick,
+            );
+        } else {
+            painter.line_segment(
+                [center + dir * (radius - 2.1_f32), center + dir * radius],
+                minor_tick,
+            );
+        }
+    }
+
+    // 12 radial spokes from inner -1.0 floor to +1.0 calibrated rim
+    let spoke_stroke = if dark {
+        Stroke::new(0.6_f32, p.border.gamma_multiply(0.58_f32))
+    } else {
+        Stroke::new(0.7_f32, p.muted.gamma_multiply(0.30_f32))
+    };
+    for i in 0..spokes {
+        let angle =
+            std::f32::consts::TAU * i as f32 / spokes as f32 - std::f32::consts::FRAC_PI_2;
+        let dir = egui::vec2(angle.cos(), angle.sin());
+        painter.line_segment(
+            [
+                center + dir * (radius * COMPASS_MIN_RATIO),
+                center + dir * radius,
+            ],
+            spoke_stroke,
+        );
+    }
+    painter.circle_filled(
+        center,
+        1.2_f32,
+        p.muted.gamma_multiply(if dark { 0.48_f32 } else { 0.55_f32 }),
+    );
+}
+
+fn paint_compass_polygons(
+    painter: &egui::Painter,
+    frame: &CompassFrame,
+    spokes: &[SpokeGeometry],
+    left_ink: Color32,
+    right_ink: Color32,
+) {
+    let n = spokes.len();
+    if n < 3 {
+        return;
+    }
+    let dark = palette_is_dark(frame.p);
+    let center = frame.center;
+
+    // Subtle hovered-spoke highlight ray behind polygons
+    if let Some(hi) = frame.hovered {
+        if let Some(sp) = spokes.get(hi) {
+            let dir = egui::vec2(sp.cos_a, sp.sin_a);
+            let hi_col = if sp.reversed() {
+                frame.p.ink(REVERSAL)
+            } else {
+                right_ink
+            };
+            painter.line_segment(
+                [
+                    center + dir * (frame.radius * COMPASS_MIN_RATIO),
+                    center + dir * frame.radius,
+                ],
+                Stroke::new(
+                    2.0_f32,
+                    hi_col.gamma_multiply(if dark { 0.45_f32 } else { 0.35_f32 }),
+                ),
+            );
+        }
+    }
+
+    // Before polygon: translucent fill (0.07) + dashed contour (1.5, dash 5.0, gap 3.0)
+    let mut left_mesh = egui::Mesh::default();
+    let left_fill = left_ink.gamma_multiply(0.07_f32);
+    left_mesh.colored_vertex(center, left_fill);
+    let mut closed_left = Vec::with_capacity(n + 1);
+    for sp in spokes {
+        left_mesh.colored_vertex(sp.pt_left, left_fill);
+        closed_left.push(sp.pt_left);
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        left_mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
+    }
+    painter.add(left_mesh);
+    closed_left.push(spokes[0].pt_left);
+    painter.extend(egui::Shape::dashed_line(
+        &closed_left,
+        Stroke::new(1.5_f32, left_ink),
+        5.0_f32,
+        3.0_f32,
+    ));
+
+    // After polygon: 13-vertex GPU radial-gradient star mesh + outer aura + crisp solid contour
+    let mut right_mesh = egui::Mesh::default();
+    right_mesh.colored_vertex(center, right_ink.gamma_multiply(0.04_f32));
+    let rim_fill = right_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.18_f32 });
+    let mut right_pts = Vec::with_capacity(n);
+    for sp in spokes {
+        right_mesh.colored_vertex(sp.pt_right, rim_fill);
+        right_pts.push(sp.pt_right);
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        right_mesh.add_triangle(0, (i + 1) as u32, (next + 1) as u32);
+    }
+    painter.add(right_mesh);
+    painter.add(egui::Shape::closed_line(
+        right_pts.clone(),
+        Stroke::new(
+            3.6_f32,
+            right_ink.gamma_multiply(if dark { 0.15_f32 } else { 0.08_f32 }),
+        ),
+    ));
+    painter.add(egui::Shape::closed_line(
+        right_pts,
+        Stroke::new(2.0_f32, right_ink),
+    ));
+
+    // Vertices: hollow knock-out rings for Before, luminous solid vertices for After
+    let dial_bg = compass_dial_bg(frame.p);
+    for sp in spokes {
+        painter.circle_filled(sp.pt_left, 2.8_f32, dial_bg);
+        painter.circle_stroke(sp.pt_left, 2.8_f32, Stroke::new(1.4_f32, left_ink));
+    }
+    let bloom = right_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.11_f32 });
+    for sp in spokes {
+        painter.circle_filled(sp.pt_right, 4.5_f32, bloom);
+        painter.circle_filled(sp.pt_right, 3.2_f32, right_ink);
+    }
+}
+
+fn paint_compass_shift_vectors(
+    painter: &egui::Painter,
+    frame: &CompassFrame,
+    spokes: &[SpokeGeometry],
+    left_ink: Color32,
+    right_ink: Color32,
+) {
+    let p = frame.p;
+    let dark = palette_is_dark(p);
+    let dial_bg = compass_dial_bg(p);
+    let rev_ink = p.ink(REVERSAL);
+    let rev_halo = rev_ink.gamma_multiply(if dark { 0.20_f32 } else { 0.12_f32 });
+    let major_bridge = right_ink.gamma_multiply(0.45_f32);
+
+    // Subtle directional vector bridges for non-reversal major shifts (|delta| >= 0.15)
+    for sp in spokes {
+        if !sp.reversed() && (sp.right_val - sp.left_val).abs() >= 0.15_f64 {
+            painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(1.1_f32, major_bridge));
+        }
+    }
+
+    // Luminous Polarity Reversal Beams crossing the dashed 0.0 equilibrium meridian
+    for sp in spokes {
+        if !sp.reversed() {
+            continue;
+        }
+        let dir = egui::vec2(sp.cos_a, sp.sin_a);
+        painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(5.6_f32, rev_halo));
+        painter.line_segment([sp.pt_left, sp.pt_right], Stroke::new(2.2_f32, rev_ink));
+
+        // Crisp zero-crossing ring right where the spoke intersects the 0.0 dashed circle
+        let zero_pt = frame.center + dir * (frame.radius * COMPASS_ZERO_RATIO);
+        painter.circle_filled(zero_pt, 3.5_f32, dial_bg);
+        painter.circle_stroke(zero_pt, 3.5_f32, Stroke::new(1.4_f32, rev_ink));
+
+        // Re-stamp Before hollow origin so the reversal beam launches cleanly from the ring
+        painter.circle_filled(sp.pt_left, 2.8_f32, dial_bg);
+        painter.circle_stroke(sp.pt_left, 2.8_f32, Stroke::new(1.4_f32, left_ink));
+
+        // Tiny directional arrowhead at pt_right pointing in the shift direction
+        let shift_dir = dir * if sp.right_val >= sp.left_val { 1.0_f32 } else { -1.0_f32 };
+        let perp = egui::vec2(-shift_dir.y, shift_dir.x);
+        let tip = sp.pt_right + shift_dir * 2.0_f32;
+        let base = sp.pt_right - shift_dir * 4.2_f32;
+        let wing = perp * 2.8_f32;
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, base + wing, base - wing],
+            rev_ink,
+            Stroke::NONE,
+        ));
+    }
+
+    // Focused hover rings on hovered spoke endpoints
+    if let Some(hi) = frame.hovered {
+        if let Some(sp) = spokes.get(hi) {
+            let hi_col = if sp.reversed() { rev_ink } else { right_ink };
+            painter.circle_stroke(
+                sp.pt_left,
+                4.6_f32,
+                Stroke::new(1.0_f32, left_ink.gamma_multiply(0.80_f32)),
+            );
+            painter.circle_stroke(
+                sp.pt_right,
+                5.4_f32,
+                Stroke::new(1.25_f32, hi_col.gamma_multiply(0.90_f32)),
+            );
+        }
+    }
+}
+
+fn paint_compass_labels(
+    ui: &Ui,
+    painter: &egui::Painter,
+    frame: &CompassFrame,
+    contract: &FeatureContract,
+    spokes: &[SpokeGeometry],
+) {
+    let p = frame.p;
+    let dark = palette_is_dark(p);
+    let rev_ink = p.ink(REVERSAL);
+    let compact = frame.radius <= 52.0_f32;
+    let label_pad = if compact { 4.8_f32 } else { 6.5_f32 };
+    let label_size = if compact { 8.0_f32 } else { 8.6_f32 };
+    let bounds = frame.well.shrink(2.5_f32);
+
+    for (i, sp) in spokes.iter().enumerate() {
+        let Some(axis) = contract.outputs.get(i) else {
+            continue;
+        };
+        let abbr = compass_axis_abbr(axis.id.as_str());
+        let is_rev = sp.reversed();
+        let is_hovered = frame.hovered == Some(i);
+        let color = if is_rev {
+            rev_ink
+        } else if is_hovered {
+            p.text
+        } else {
+            p.muted
+        };
+        let font_size = if is_rev || is_hovered {
+            label_size + 0.4_f32
+        } else {
+            label_size
+        };
+        let rich = RichText::new(abbr).monospace().size(font_size).color(color);
+        let galley = egui::WidgetText::from(rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        let anchor = frame.center
+            + egui::vec2(
+                sp.cos_a * (frame.radius + label_pad),
+                sp.sin_a * (frame.radius + label_pad),
+            );
+        let pos = anchored_label_pos(anchor, galley.size(), sp.cos_a, sp.sin_a, bounds);
+        if is_rev || is_hovered {
+            let pill_rect = egui::Rect::from_min_size(pos, galley.size())
+                .expand2(egui::vec2(2.0_f32, 0.5_f32))
+                .intersect(frame.well.shrink(1.0_f32));
+            let pill_fill = if is_rev {
+                rev_ink.gamma_multiply(if is_hovered {
+                    if dark { 0.18_f32 } else { 0.14_f32 }
+                } else if dark {
+                    0.14_f32
+                } else {
+                    0.10_f32
+                })
+            } else {
+                p.hover
+            };
+            painter.rect_filled(pill_rect, 3, pill_fill);
+            painter.galley(pos, Arc::clone(&galley), color);
+            painter.galley(pos + egui::vec2(0.35_f32, 0.0_f32), galley, color);
+        } else {
+            painter.galley(pos, galley, color);
+        }
+    }
+}
+
+fn compass_tooltip(
+    compass: &ComparisonCompass<'_>,
+    changes: &[AxisShift<'_>],
+    hovered_spoke: Option<usize>,
+) -> String {
+    if let Some(i) = hovered_spoke {
+        if let Some(axis) = compass.contract.outputs.get(i) {
+            let from = compass
+                .left_values
+                .get(&axis.id)
+                .copied()
+                .unwrap_or(0.0_f64);
+            let to = compass
+                .right_values
+                .get(&axis.id)
+                .copied()
+                .unwrap_or(0.0_f64);
+            let delta = to - from;
+            let rev_tag = if from * to < 0.0_f64 && delta.abs() > 1e-9_f64 {
+                " · ↔ Polarity reversal"
+            } else {
+                ""
+            };
+            let mut tip = format!(
+                "{} · {} {:+.2} → {} {:+.2} · Δ {:+.2}{rev_tag}",
+                title(&axis.id),
+                compass.left_label,
+                from,
+                compass.right_label,
+                to,
+                delta
+            );
+            if !axis.meaning.is_empty() {
+                tip.push('\n');
+                tip.push_str(&axis.meaning);
+            }
+            return tip;
+        }
+    }
+    let reversals = changes.iter().filter(|s| s.reversed()).count();
+    let mut tip = format!(
+        "12-axis character compass (−1 center to +1 rim)\n{} vs {}",
+        compass.left_label, compass.right_label
+    );
+    if reversals > 0 {
+        tip.push_str(&format!(
+            "\n↔ {}",
+            counted(reversals as u64, "polarity reversal", "polarity reversals")
+        ));
+    }
+    for shift in changes.iter().take(6) {
+        let flip = if shift.reversed() { " ↔" } else { "" };
+        tip.push_str(&format!(
+            "\n{}: {:+.2} → {:+.2} ({:+.2}){flip}",
+            title(shift.axis),
+            shift.from,
+            shift.to,
+            shift.delta
+        ));
+    }
+    tip
+}
+
+/// Bespoke Dual-Polygon Metamorphosis Compass with recessed observatory well,
+/// 5 calibrated rings, 36 vernier ticks, hollow-ring Before polygon, GPU radial-gradient
+/// After star, luminous polarity reversal beams, and interactive spoke hover.
+fn paint_comparison_compass(
+    ui: &mut Ui,
+    compass: &ComparisonCompass<'_>,
+    changes: &[AxisShift<'_>],
+    wide: bool,
+    p: theme::Palette,
+) {
+    let (well_size, radius) = if wide {
+        (176.0_f32, 58.0_f32)
+    } else {
+        (152.0_f32, 50.0_f32)
+    };
+    let (well_rect, resp) =
+        ui.allocate_exact_size(egui::vec2(well_size, well_size), egui::Sense::hover());
+    let center = well_rect.center();
+    let n = compass.contract.outputs.len().max(1);
+
+    let hovered_spoke = resp.hover_pos().and_then(|pointer| {
+        let v = pointer - center;
+        let dist = v.length();
+        if (6.0_f32..=(radius + 26.0_f32)).contains(&dist) {
+            let raw = (v.y.atan2(v.x) + std::f32::consts::FRAC_PI_2)
+                .rem_euclid(std::f32::consts::TAU);
+            Some(((raw / std::f32::consts::TAU) * n as f32).round() as usize % n)
+        } else {
+            None
+        }
+    });
+
+    if ui.is_rect_visible(well_rect) {
+        let spokes: Vec<SpokeGeometry> = compass
+            .contract
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, axis)| {
+                let angle =
+                    std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
+                let (cos_a, sin_a) = (angle.cos(), angle.sin());
+                let left_val = compass
+                    .left_values
+                    .get(&axis.id)
+                    .copied()
+                    .unwrap_or(0.0_f64);
+                let right_val = compass
+                    .right_values
+                    .get(&axis.id)
+                    .copied()
+                    .unwrap_or(0.0_f64);
+                let map_pt = |val: f64| -> egui::Pos2 {
+                    let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+                    let r = radius * (COMPASS_MIN_RATIO + COMPASS_SPAN_RATIO * norm);
+                    center + egui::vec2(cos_a * r, sin_a * r)
+                };
+                SpokeGeometry {
+                    left_val,
+                    right_val,
+                    pt_left: map_pt(left_val),
+                    pt_right: map_pt(right_val),
+                    cos_a,
+                    sin_a,
+                }
+            })
+            .collect();
+
+        let frame = CompassFrame {
+            well: well_rect,
+            center,
+            radius,
+            hovered: hovered_spoke,
+            p,
+        };
+        let left_ink = p.ink(compass.left_color);
+        let right_ink = p.ink(compass.right_color);
+        let painter = ui.painter();
+        paint_compass_well_and_grid(painter, &frame, n);
+        paint_compass_polygons(painter, &frame, &spokes, left_ink, right_ink);
+        paint_compass_shift_vectors(painter, &frame, &spokes, left_ink, right_ink);
+        paint_compass_labels(ui, painter, &frame, compass.contract, &spokes);
+    }
+
+    let tip = compass_tooltip(compass, changes, hovered_spoke);
+    resp.on_hover_text(tip);
+}
+
+/// Atomic inline legend entry mirroring the compass polygon encoding
+/// (dashed + hollow ring for Before, solid + luminous dot for After).
+fn compass_legend_chip(
+    ui: &mut Ui,
+    text: &str,
+    color: Color32,
+    dashed_hollow: bool,
+    p: theme::Palette,
+) {
+    let ink = p.ink(color);
+    let dark = palette_is_dark(p);
+    let label = RichText::new(text).size(theme::SMALL_TEXT).color(ink);
+    let swatch_w = 20.0_f32;
+    let max_w = ui.max_rect().width().max(48.0_f32);
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (max_w - swatch_w - 4.0_f32).max(20.0_f32),
+        egui::TextStyle::Small,
+    );
+    let size = egui::vec2(
+        (swatch_w + 4.0_f32 + galley.size().x.ceil()).min(max_w),
+        galley.size().y.ceil().max(14.0_f32),
+    );
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let x0 = rect.left() + 1.0_f32;
+        let x1 = rect.left() + swatch_w - 1.0_f32;
+        let mid_x = (x0 + x1) * 0.5_f32;
+        if dashed_hollow {
+            painter.line_segment(
+                [egui::pos2(x0, cy), egui::pos2(mid_x - 3.2_f32, cy)],
+                Stroke::new(1.4_f32, ink),
+            );
+            painter.line_segment(
+                [egui::pos2(mid_x + 3.2_f32, cy), egui::pos2(x1, cy)],
+                Stroke::new(1.4_f32, ink),
+            );
+            painter.circle_filled(egui::pos2(mid_x, cy), 2.7_f32, compass_bench_fill(p));
+            painter.circle_stroke(egui::pos2(mid_x, cy), 2.7_f32, Stroke::new(1.3_f32, ink));
+        } else {
+            painter.line_segment(
+                [egui::pos2(x0, cy), egui::pos2(x1, cy)],
+                Stroke::new(1.8_f32, ink),
+            );
+            painter.circle_filled(
+                egui::pos2(mid_x, cy),
+                4.2_f32,
+                ink.gamma_multiply(if dark { 0.22_f32 } else { 0.12_f32 }),
+            );
+            painter.circle_filled(egui::pos2(mid_x, cy), 2.9_f32, ink);
+        }
+        painter.galley(
+            egui::pos2(
+                rect.left() + swatch_w + 4.0_f32,
+                cy - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
+}
+
+fn top_arm_inclinations<'a>(arm: &'a Value, limit: usize) -> Vec<(&'a str, f64)> {
+    let Some(outputs) = arm["outputs"].as_object() else {
+        return Vec::new();
+    };
+    let mut axes: Vec<(&'a str, f64)> = outputs
+        .iter()
+        .filter_map(|(axis, v)| {
+            let val = v.as_f64()?;
+            val.is_finite().then_some((axis.as_str(), val))
+        })
+        .collect();
+    axes.sort_by(|a, b| {
+        b.1.abs()
+            .total_cmp(&a.1.abs())
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let notable: Vec<(&'a str, f64)> = axes
+        .iter()
+        .copied()
+        .filter(|(_, v)| v.abs() >= 0.08_f64)
+        .take(limit)
+        .collect();
+    if notable.len() >= 2 {
+        notable
+    } else {
+        axes.into_iter().take(limit.min(2)).collect()
+    }
+}
+
+fn arm_inclination_chip(
+    ui: &mut Ui,
+    axis: &str,
+    value: f64,
+    reversed: bool,
+    tint: Color32,
+    meaning: Option<&str>,
+) {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let (ink, fill, stroke_col, text) = if reversed {
+        let rev_ink = p.ink(REVERSAL);
+        (
+            rev_ink,
+            p.field
+                .lerp_to_gamma(rev_ink, if dark { 0.14_f32 } else { 0.08_f32 }),
+            rev_ink.gamma_multiply(0.50_f32),
+            format!("{} {:+.2} ↔", compass_axis_abbr(axis), value),
+        )
+    } else if value >= 0.0_f64 {
+        (
+            tint,
+            p.field
+                .lerp_to_gamma(tint, if dark { 0.12_f32 } else { 0.07_f32 }),
+            tint.gamma_multiply(0.32_f32),
+            format!("{} {:+.2}", compass_axis_abbr(axis), value),
+        )
+    } else {
+        (
+            p.muted,
+            p.panel.lerp_to_gamma(p.field, 0.55_f32),
+            p.border,
+            format!("{} {:+.2}", compass_axis_abbr(axis), value),
+        )
+    };
+    let label = RichText::new(text).monospace().size(11.0_f32).color(ink);
+    let pad = egui::vec2(5.5_f32, 2.0_f32);
+    let max_w = ui.max_rect().width().max(40.0_f32);
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (max_w - pad.x * 2.0_f32).max(20.0_f32),
+        egui::TextStyle::Small,
+    );
+    let size = egui::vec2(
+        (galley.size().x.ceil() + pad.x * 2.0_f32).min(max_w),
+        galley.size().y.ceil() + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            5,
+            fill,
+            Stroke::new(if reversed { 0.85_f32 } else { 0.75_f32 }, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                rect.left() + pad.x,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
+    let mut tip = format!(
+        "{}: {:+.3}{}",
+        title(axis),
+        value,
+        if reversed {
+            " · ↔ Polarity reversal"
+        } else {
+            ""
+        }
+    );
+    if let Some(meaning) = meaning {
+        tip.push_str("\n\n");
+        tip.push_str(meaning);
+    }
+    resp.on_hover_text(tip);
+}
+
+fn paint_causal_connector(ui: &mut Ui, tint: Color32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(24.0_f32), 10.0_f32),
+        egui::Sense::hover(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let dark = palette_is_dark(theme::palette(ui));
+    let color = tint.gamma_multiply(if dark { 0.55_f32 } else { 0.45_f32 });
+    let x = rect.left() + 10.0_f32;
+    let top = rect.top();
+    let bot = rect.bottom() - 1.0_f32;
+    let painter = ui.painter();
+    painter.line_segment(
+        [egui::pos2(x, top), egui::pos2(x, bot)],
+        Stroke::new(1.1_f32, color),
+    );
+    painter.line_segment(
+        [egui::pos2(x - 2.5_f32, bot - 2.5_f32), egui::pos2(x, bot)],
+        Stroke::new(1.1_f32, color),
+    );
+    painter.line_segment(
+        [egui::pos2(x + 2.5_f32, bot - 2.5_f32), egui::pos2(x, bot)],
+        Stroke::new(1.1_f32, color),
+    );
+}
+
+fn paint_hairline(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0_f32), 1.0_f32),
+        egui::Sense::hover(),
+    );
+    if ui.is_rect_visible(rect) {
+        let y = rect.center().y;
+        ui.painter().line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(0.75_f32, color),
+        );
+    }
+}
+
+struct AdoptionRecord {
+    epoch: u64,
+    model: Option<String>,
+    candidate: Option<String>,
+    reason: Option<String>,
+}
+
+enum ProposalAdoption {
+    Adopted { epoch: u64, reason: Option<String> },
+    NotAdopted,
+    Unknown,
+}
+
+impl ProposalAdoption {
+    fn epoch(&self) -> Option<u64> {
+        match self {
+            Self::Adopted { epoch, .. } => Some(*epoch),
+            Self::NotAdopted | Self::Unknown => None,
+        }
+    }
+}
+
+fn normalized_digest(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let digest = trimmed.strip_prefix("object:").unwrap_or(trimmed).trim();
+    (!digest.is_empty()).then_some(digest)
+}
+
+fn collect_adoptions(events: &[Value], persona: &str) -> Vec<AdoptionRecord> {
+    events
+        .iter()
+        .filter(|e| e["kind"] == "model_changed" && e["actor"] == persona)
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let body = &e["body"];
+            if body["choice"]["kind"].as_str() == Some("rollback") {
+                return None;
+            }
+            let epoch = body["epoch"].as_u64().unwrap_or((idx + 1) as u64);
+            let model = body["model"]
+                .as_str()
+                .and_then(normalized_digest)
+                .map(str::to_owned);
+            let candidate = body["choice"]["candidate"]
+                .as_str()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            let reason = body["choice"]["reason"]
+                .as_str()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_owned);
+            Some(AdoptionRecord {
+                epoch,
+                model,
+                candidate,
+                reason,
+            })
+        })
+        .collect()
+}
+
+fn proposal_adoption(
+    adoptions: &[AdoptionRecord],
+    candidate_ref: Option<&str>,
+    candidate_model: Option<&str>,
+) -> ProposalAdoption {
+    let cand_ref = candidate_ref.map(str::trim).filter(|c| !c.is_empty());
+    let cand_model = candidate_model.and_then(normalized_digest);
+    let matched = cand_ref
+        .and_then(|cand| {
+            adoptions
+                .iter()
+                .find(|a| a.candidate.as_deref() == Some(cand))
+        })
+        .or_else(|| {
+            cand_model.and_then(|digest| {
+                adoptions
+                    .iter()
+                    .find(|a| a.model.as_deref() == Some(digest))
+            })
+        });
+    if let Some(hit) = matched {
+        ProposalAdoption::Adopted {
+            epoch: hit.epoch,
+            reason: hit.reason.clone(),
+        }
+    } else if cand_model.is_some() {
+        ProposalAdoption::NotAdopted
+    } else {
+        ProposalAdoption::Unknown
+    }
+}
+
+/// Atomic self-measured adoption outcome pill for proposal comparison cards.
+fn adoption_badge(ui: &mut Ui, outcome: &ProposalAdoption, p: theme::Palette) {
+    let (text, base, strong, tip) = match outcome {
+        ProposalAdoption::Adopted { epoch, reason } => {
+            let mut tip = format!("This proposed candidate was adopted as Epoch {epoch}.");
+            if let Some(reason) = reason {
+                tip.push_str("\n\nAdoption reason: ");
+                tip.push_str(reason);
+            }
+            (format!("Adopted · Epoch {epoch}"), TEAL, true, tip)
+        }
+        ProposalAdoption::NotAdopted => (
+            "Not adopted".to_owned(),
+            p.muted,
+            false,
+            "This proposed candidate has not been adopted into an active epoch.".to_owned(),
+        ),
+        ProposalAdoption::Unknown => return,
+    };
+    let ink = p.ink(base);
+    let fill = ink.gamma_multiply(if strong { 0.14_f32 } else { 0.10_f32 });
+    let stroke_color = ink.gamma_multiply(if strong { 0.45_f32 } else { 0.28_f32 });
+    let stroke_width = if strong { 0.9_f32 } else { 0.75_f32 };
+    let label = if strong {
+        RichText::new(text).size(theme::SMALL_TEXT).strong().color(ink)
+    } else {
+        RichText::new(text).size(theme::SMALL_TEXT).color(ink)
+    };
+    let pad = egui::vec2(6.0_f32, 2.0_f32);
+    let max_pill_w = ui.max_rect().width().max(40.0_f32);
+    let max_text_w = (max_pill_w - pad.x * 2.0_f32).max(24.0_f32);
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let size = egui::vec2(
+        (galley.size().x.ceil() + pad.x * 2.0_f32).min(max_pill_w),
+        galley.size().y.ceil() + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            6,
+            fill,
+            Stroke::new(stroke_width, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        );
+        ui.painter().galley(text_pos, galley, ink);
+    }
+    resp.on_hover_text(tip);
+}
+
+fn word_excerpt(text: &str, max: usize) -> (String, bool) {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max {
+        return (trimmed.to_owned(), false);
+    }
+    let end = trimmed
+        .char_indices()
+        .nth(max)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let prefix = &trimmed[..end];
+    let boundary = prefix
+        .rfind(char::is_whitespace)
+        .filter(|&pos| prefix[..pos].chars().count() >= max / 2)
+        .unwrap_or(end);
+    let mut out = prefix[..boundary].trim_end().to_owned();
+    out.push('…');
+    (out, true)
+}
+
+fn arm_meta(
+    arm: &Value,
+    adopted_epoch: Option<u64>,
+    p: theme::Palette,
+) -> (String, String, Color32) {
     match arm["arm"].as_str() {
-        Some("active") => ("Active inclinations", "Active", theme::ACCENT),
-        Some("candidate") => ("Proposed character", "Candidate", PURPLE),
-        Some("no_character") => ("Numerical inclinations omitted", "No inclinations", p.muted),
-        Some("contextual") => ("Recorded contextual response", "Contextual", theme::ACCENT),
-        Some("own_baseline") => ("Own baseline response", "Own baseline", PURPLE),
-        _ => ("Unrecognized condition", "Condition", p.muted),
+        Some("active") => {
+            if adopted_epoch.is_some() {
+                (
+                    "Prior active".to_owned(),
+                    "Prior active".to_owned(),
+                    theme::ACCENT,
+                )
+            } else {
+                (
+                    "Active inclinations".to_owned(),
+                    "Active".to_owned(),
+                    theme::ACCENT,
+                )
+            }
+        }
+        Some("candidate") => {
+            if let Some(epoch) = adopted_epoch {
+                let tag = format!("Candidate · Adopted E{epoch}");
+                (tag.clone(), tag, PURPLE)
+            } else {
+                (
+                    "Proposed character".to_owned(),
+                    "Candidate".to_owned(),
+                    PURPLE,
+                )
+            }
+        }
+        Some("no_character") => (
+            "Numerical inclinations omitted".to_owned(),
+            "No inclinations".to_owned(),
+            p.muted,
+        ),
+        Some("contextual") => (
+            "Recorded contextual response".to_owned(),
+            "Contextual".to_owned(),
+            theme::ACCENT,
+        ),
+        Some("own_baseline") => (
+            "Own baseline response".to_owned(),
+            "Own baseline".to_owned(),
+            PURPLE,
+        ),
+        _ => (
+            "Unrecognized condition".to_owned(),
+            "Condition".to_owned(),
+            p.muted,
+        ),
     }
 }
 
 fn attributed_text(ui: &mut Ui, heading: String, text: Option<&str>, time: Option<i64>) {
     if let Some(text) = text {
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.strong(heading);
             if let Some(time) = time {
@@ -429,7 +1678,7 @@ fn exchange(ui: &mut Ui, status: &Value, event: &Value, inspect: &mut Option<Str
     let actor_id = s(event, "actor");
     let actor = participant_label(status, actor_id);
     let target = participant_label(status, s(event, "target"));
-    ui.add_space(6.);
+    ui.add_space(6.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(actor)
@@ -469,9 +1718,9 @@ impl App {
             card(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 eyebrow(ui, "Matched comparisons");
-                ui.add_space(4.);
+                ui.add_space(4.0_f32);
                 ui.strong("This persona has no recorded behavioral comparison yet.");
-                ui.add_space(4.);
+                ui.add_space(4.0_f32);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
@@ -501,8 +1750,9 @@ impl App {
                 format!("Proposals · {}", records.len() - current),
             );
         });
-        ui.add_space(8.);
+        ui.add_space(8.0_f32);
         let contract = FeatureContract::standard();
+        let adoptions = collect_adoptions(&self.events, &self.persona);
         let mut index = 0;
         egui::ScrollArea::vertical()
             .id_salt(("comparisons", &self.persona))
@@ -522,44 +1772,70 @@ impl App {
                     } else {
                         ("Proposal", PURPLE)
                     };
-                    let name = if contextual {
-                        "Contextual response and the same character’s baseline"
+                    let (name, adoption) = if contextual {
+                        (
+                            "Contextual response and the same character’s baseline".to_owned(),
+                            ProposalAdoption::Unknown,
+                        )
                     } else if current {
-                        "Current character and reasoning without numerical inclinations"
+                        (
+                            "Current character and reasoning without numerical inclinations"
+                                .to_owned(),
+                            ProposalAdoption::Unknown,
+                        )
                     } else {
-                        self.snapshot
-                            .candidates
-                            .iter()
-                            .find(|c| c["reference"] == record["candidate"])
+                        let cand_ref = record["candidate"].as_str();
+                        let candidate_rec = cand_ref.and_then(|reference| {
+                            self.snapshot
+                                .candidates
+                                .iter()
+                                .find(|c| c["reference"].as_str() == Some(reference))
+                        });
+                        let intent = candidate_rec
                             .and_then(|c| c["body"]["intent"].as_str())
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
                             .unwrap_or("Character proposal")
+                            .to_owned();
+                        let cand_model = candidate_rec.and_then(|c| c["body"]["model"].as_str());
+                        let adoption = proposal_adoption(&adoptions, cand_ref, cand_model);
+                        (intent, adoption)
                     };
+                    let adopted_epoch = adoption.epoch();
                     let cases = record["cases"]
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or_default();
+                    let record_projection = replay_projection_of(&record)
+                        .or_else(|| cases.iter().filter_map(replay_projection_of).max());
                     let interrupted = record["interruption"].is_string();
-                    let heading = excerpt(name, 94);
+                    let (heading, truncated) = word_excerpt(&name, 220);
                     let p = theme::palette(ui);
                     ui.push_id(s(&record, "reference"), |ui| {
                         card(ui).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 theme::badge(ui, kind_label, kind_color);
+                                if !current {
+                                    adoption_badge(ui, &adoption, p);
+                                }
                                 theme::badge(
                                     ui,
                                     &counted(cases.len() as u64, "case", "cases"),
                                     p.muted,
                                 );
+                                if let Some(proj) = record_projection {
+                                    projection_badge(ui, proj, p);
+                                }
                                 if interrupted {
                                     theme::badge(ui, "Incomplete", theme::ACCENT);
                                 }
                             });
-                            ui.add_space(4.);
+                            ui.add_space(4.0_f32);
                             let wrap = (ui.available_width()
                                 - ui.spacing().indent
-                                - 2. * ui.spacing().button_padding.x)
-                                .max(1.);
+                                - 2.0_f32 * ui.spacing().button_padding.x)
+                                .max(1.0_f32);
                             let header_text = egui::WidgetText::from(RichText::new(heading).strong())
                                 .into_galley(
                                     ui,
@@ -571,6 +1847,24 @@ impl App {
                                 .id_salt("assessment")
                                 .default_open(index == 0)
                                 .show(ui, |ui| {
+                                    if truncated {
+                                        ui.add_space(3.0_f32);
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.75_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(9, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width().max(1.0_f32));
+                                                eyebrow(ui, "Full evolution intent");
+                                                ui.add_space(2.0_f32);
+                                                ui.add(
+                                                    egui::Label::new(&name)
+                                                        .wrap()
+                                                        .selectable(true),
+                                                );
+                                            });
+                                    }
                                     if let Some(reason) = record["interruption"].as_str() {
                                         ui.add(
                                             egui::Label::new(
@@ -584,11 +1878,12 @@ impl App {
                                     }
                                     if let Some((i, case)) = choose_case(ui, cases) {
                                         ui.push_id(i, |ui| {
-                                            ui.add_space(6.);
-                                            if let Some(decision) =
-                                                case["origin"]["decision"].as_str()
-                                            {
-                                                ui.horizontal_wrapped(|ui| {
+                                            ui.add_space(4.0_f32);
+                                            let case_projection = replay_projection_of(case)
+                                                .filter(|proj| Some(*proj) != record_projection);
+                                            let decision = case["origin"]["decision"].as_str();
+                                            ui.horizontal_wrapped(|ui| {
+                                                if let Some(decision) = decision {
                                                     let label = if case["origin"]["kind"]
                                                         == "prior_encounter_reappraised"
                                                     {
@@ -597,6 +1892,9 @@ impl App {
                                                         "Prior encounter"
                                                     };
                                                     theme::badge(ui, label, theme::ACCENT);
+                                                    if let Some(proj) = case_projection {
+                                                        projection_badge(ui, proj, p);
+                                                    }
                                                     if ui
                                                         .small_button("View encounter & feedback")
                                                         .clicked()
@@ -612,25 +1910,22 @@ impl App {
                                                             ),
                                                         );
                                                     }
-                                                });
-                                            } else {
-                                                ui.horizontal_wrapped(|ui| {
+                                                } else {
                                                     theme::badge(
                                                         ui,
                                                         "Hypothetical situation",
                                                         PURPLE,
                                                     );
-                                                });
-                                                if let Some(text) = case["situation"].as_str() {
-                                                    ui.add(egui::Label::new(text).wrap());
+                                                    if let Some(proj) = case_projection {
+                                                        projection_badge(ui, proj, p);
+                                                    }
                                                 }
-                                            }
-                                            ui.horizontal_wrapped(|ui| {
                                                 if let Some(n) =
                                                     case["image_count"].as_u64().filter(|n| *n > 0)
                                                 {
                                                     ui.small(format!(
-                                                        "{n} attached image(s) per arm"
+                                                        "{} attached per arm",
+                                                        counted(n, "image", "images")
                                                     ));
                                                 }
                                                 if let Some(r) = case["matched_input"].as_str() {
@@ -642,10 +1937,17 @@ impl App {
                                                     }
                                                 }
                                             });
+                                            if let Some(text) = case["situation"]
+                                                .as_str()
+                                                .filter(|_| decision.is_none())
+                                            {
+                                                ui.add(egui::Label::new(text).wrap());
+                                            }
                                             let arms = case["arms"]
                                                 .as_array()
                                                 .map(Vec::as_slice)
                                                 .unwrap_or(&[]);
+                                            let mut reversed_axes: BTreeSet<&str> = BTreeSet::new();
                                             if let (Some(left_arm), Some(right_arm)) =
                                                 (arms.first(), arms.get(1))
                                             {
@@ -654,9 +1956,9 @@ impl App {
                                                     right_arm["outputs"].as_object(),
                                                 ) {
                                                     let (_, left_short, left_color) =
-                                                        arm_meta(left_arm, p);
+                                                        arm_meta(left_arm, adopted_epoch, p);
                                                     let (_, right_short, right_color) =
-                                                        arm_meta(right_arm, p);
+                                                        arm_meta(right_arm, adopted_epoch, p);
                                                     let left_map: BTreeMap<String, f64> = left
                                                         .iter()
                                                         .filter_map(|(k, v)| {
@@ -669,141 +1971,246 @@ impl App {
                                                             Some((k.clone(), v.as_f64()?))
                                                         })
                                                         .collect();
-                                                    let mut changes: Vec<(&str, f64, f64, f64)> =
+                                                    let mut changes: Vec<AxisShift<'_>> =
                                                         left.iter()
                                                             .filter_map(|(axis, a)| {
-                                                                let a = a.as_f64()?;
-                                                                let b = right.get(axis)?.as_f64()?;
-                                                                let d = b - a;
-                                                                (d.abs() > 1e-9).then_some((
-                                                                    axis.as_str(),
-                                                                    a,
-                                                                    b,
-                                                                    d,
-                                                                ))
+                                                                let from = a.as_f64()?;
+                                                                let to =
+                                                                    right.get(axis)?.as_f64()?;
+                                                                let delta = to - from;
+                                                                (delta.abs() > 1e-9_f64).then_some(
+                                                                    AxisShift {
+                                                                        axis: axis.as_str(),
+                                                                        from,
+                                                                        to,
+                                                                        delta,
+                                                                    },
+                                                                )
                                                             })
                                                             .collect();
                                                     changes.sort_by(|x, y| {
-                                                        y.3.abs().total_cmp(&x.3.abs())
+                                                        y.delta.abs().total_cmp(&x.delta.abs())
                                                     });
-                                                    let label = if contextual {
-                                                        "Contextual → own baseline"
-                                                    } else {
-                                                        "Active → candidate shifts"
+                                                    let (reversals, other_shifts): (
+                                                        Vec<AxisShift<'_>>,
+                                                        Vec<AxisShift<'_>>,
+                                                    ) = changes
+                                                        .iter()
+                                                        .copied()
+                                                        .partition(AxisShift::reversed);
+                                                    reversed_axes.extend(
+                                                        reversals.iter().map(|shift| shift.axis),
+                                                    );
+                                                    let axis_meaning = |axis: &str| {
+                                                        contract
+                                                            .outputs
+                                                            .iter()
+                                                            .find(|o| o.id == axis)
+                                                            .map(|o| o.meaning.as_str())
                                                     };
+                                                    let label = if contextual {
+                                                        "Contextual → own baseline".to_owned()
+                                                    } else if let Some(epoch) = adopted_epoch {
+                                                        format!(
+                                                            "Prior active → Adopted E{epoch} shifts"
+                                                        )
+                                                    } else {
+                                                        "Active → candidate shifts".to_owned()
+                                                    };
+                                                    let compass = ComparisonCompass {
+                                                        contract: &contract,
+                                                        left_label: left_short.as_str(),
+                                                        left_color,
+                                                        left_values: &left_map,
+                                                        right_label: right_short.as_str(),
+                                                        right_color,
+                                                        right_values: &right_map,
+                                                    };
+                                                    let dark = palette_is_dark(p);
+                                                    let bench_fill = compass_bench_fill(p);
                                                     let mut open_eval: Option<String> = None;
-                                                    ui.add_space(6.);
+                                                    ui.add_space(4.0_f32);
                                                     egui::Frame::new()
-                                                        .fill(p.field)
+                                                        .fill(bench_fill)
                                                         .stroke(Stroke::new(1.0_f32, p.border))
-                                                        .corner_radius(8)
+                                                        .corner_radius(9)
                                                         .inner_margin(10)
                                                         .show(ui, |ui| {
                                                             ui.set_min_width(ui.available_width());
-                                                            let paint_compass = |ui: &mut Ui| {
-                                                                egui::Frame::NONE
-                                                                    .inner_margin(
-                                                                        egui::Margin::symmetric(
-                                                                            14, 2,
-                                                                        ),
-                                                                    )
-                                                                    .show(ui, |ui| {
-                                                                        let (radar_rect, resp) = ui
-                                                                            .allocate_exact_size(
-                                                                                egui::vec2(
-                                                                                    172., 172.,
-                                                                                ),
-                                                                                egui::Sense::hover(
-                                                                                ),
-                                                                            );
-                                                                        let series = [
-                                                                            (
-                                                                                left_short,
-                                                                                left_color,
-                                                                                &left_map,
-                                                                            ),
-                                                                            (
-                                                                                right_short,
-                                                                                right_color,
-                                                                                &right_map,
-                                                                            ),
-                                                                        ];
-                                                                        ecosystem::paint_overlay_radar(
-                                                                            ui.painter(),
-                                                                            radar_rect.center(),
-                                                                            58.0_f32,
-                                                                            &contract,
-                                                                            &series,
-                                                                            p,
-                                                                        );
-                                                                        let mut tip = format!(
-                                                                            "12-axis character compass (−1 center to +1 rim)\n{left_short} vs {right_short}"
-                                                                        );
-                                                                        for (axis, a, b, d) in
-                                                                            changes.iter().take(6)
-                                                                        {
-                                                                            tip.push_str(&format!(
-                                                                                "\n{}: {a:+.2} → {b:+.2} ({d:+.2})",
-                                                                                title(axis)
-                                                                            ));
-                                                                        }
-                                                                        resp.on_hover_text(tip);
-                                                                    });
-                                                            };
                                                             let mut show_deltas = |ui: &mut Ui| {
                                                                 ui.horizontal_wrapped(|ui| {
-                                                                    eyebrow(ui, label);
-                                                                    ui.label(
-                                                                        RichText::new(format!(
-                                                                            "● {left_short}"
-                                                                        ))
-                                                                        .small()
-                                                                        .color(p.ink(left_color)),
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        egui::vec2(8.0_f32, 4.0_f32);
+                                                                    eyebrow(ui, &label);
+                                                                    compass_legend_chip(
+                                                                        ui,
+                                                                        &left_short,
+                                                                        left_color,
+                                                                        true,
+                                                                        p,
                                                                     );
-                                                                    ui.label(
-                                                                        RichText::new(format!(
-                                                                            "● {right_short}"
-                                                                        ))
-                                                                        .small()
-                                                                        .color(p.ink(right_color)),
+                                                                    compass_legend_chip(
+                                                                        ui,
+                                                                        &right_short,
+                                                                        right_color,
+                                                                        false,
+                                                                        p,
                                                                     );
                                                                 });
-                                                                ui.add_space(4.);
+                                                                ui.add_space(5.0_f32);
                                                                 if changes.is_empty() {
                                                                     ui.small(
                                                                         "Equal common outputs across all twelve inclination axes.",
                                                                     );
                                                                 } else {
-                                                                    ui.horizontal_wrapped(|ui| {
-                                                                        for (axis, a, b, d) in
-                                                                            changes.iter().take(6)
-                                                                        {
-                                                                            theme::badge(
-                                                                                ui,
-                                                                                &format!(
-                                                                                    "{} {:+.2}→{:+.2} ({:+.2})",
-                                                                                    title(axis),
-                                                                                    a,
-                                                                                    b,
-                                                                                    d
+                                                                    if !reversals.is_empty() {
+                                                                        let rev_ink =
+                                                                            p.ink(REVERSAL);
+                                                                        egui::Frame::new()
+                                                                            .fill(
+                                                                                p.panel
+                                                                                    .lerp_to_gamma(
+                                                                                        rev_ink,
+                                                                                        if dark {
+                                                                                            0.07_f32
+                                                                                        } else {
+                                                                                            0.06_f32
+                                                                                        },
+                                                                                    ),
+                                                                            )
+                                                                            .stroke(Stroke::new(
+                                                                                1.0_f32,
+                                                                                rev_ink
+                                                                                    .gamma_multiply(
+                                                                                        0.32_f32,
+                                                                                    ),
+                                                                            ))
+                                                                            .corner_radius(7)
+                                                                            .inner_margin(
+                                                                                egui::Margin::symmetric(
+                                                                                    8, 6,
                                                                                 ),
-                                                                                if *d >= 0. {
-                                                                                    TEAL
-                                                                                } else {
-                                                                                    theme::ACCENT
-                                                                                },
-                                                                            );
+                                                                            )
+                                                                            .show(ui, |ui| {
+                                                                                ui.set_min_width(
+                                                                                    ui.available_width(
+                                                                                    ),
+                                                                                );
+                                                                                ui.horizontal_wrapped(
+                                                                                    |ui| {
+                                                                                        ui.spacing_mut()
+                                                                                            .item_spacing =
+                                                                                            egui::vec2(
+                                                                                                6.0_f32,
+                                                                                                4.0_f32,
+                                                                                            );
+                                                                                        theme::badge(
+                                                                                            ui,
+                                                                                            &format!(
+                                                                                                "↔ {}",
+                                                                                                counted(
+                                                                                                    reversals.len()
+                                                                                                        as u64,
+                                                                                                    "polarity reversal",
+                                                                                                    "polarity reversals",
+                                                                                                )
+                                                                                            ),
+                                                                                            REVERSAL,
+                                                                                        );
+                                                                                        ui.label(
+                                                                                            RichText::new(
+                                                                                                "Crossed neutral zero",
+                                                                                            )
+                                                                                            .size(
+                                                                                                theme::SMALL_TEXT
+                                                                                                    - 1.0_f32,
+                                                                                            )
+                                                                                            .color(
+                                                                                                p.muted,
+                                                                                            ),
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                                ui.add_space(5.0_f32);
+                                                                                ui.horizontal_wrapped(
+                                                                                    |ui| {
+                                                                                        ui.spacing_mut()
+                                                                                            .item_spacing =
+                                                                                            egui::vec2(
+                                                                                                6.0_f32,
+                                                                                                5.0_f32,
+                                                                                            );
+                                                                                        for shift in
+                                                                                            &reversals
+                                                                                        {
+                                                                                            axis_shift_pill(
+                                                                                                ui,
+                                                                                                shift,
+                                                                                                axis_meaning(
+                                                                                                    shift.axis,
+                                                                                                ),
+                                                                                                p,
+                                                                                            );
+                                                                                        }
+                                                                                    },
+                                                                                );
+                                                                            });
+                                                                    }
+                                                                    if !other_shifts.is_empty() {
+                                                                        if !reversals.is_empty() {
+                                                                            ui.add_space(6.0_f32);
                                                                         }
-                                                                    });
-                                                                    if changes.len() > 6 {
-                                                                        ui.small(format!(
-                                                                            "+{} smaller axis shifts",
-                                                                            changes.len() - 6
-                                                                        ));
+                                                                        let other_limit =
+                                                                            if reversals.is_empty()
+                                                                            {
+                                                                                6
+                                                                            } else {
+                                                                                4
+                                                                            };
+                                                                        ui.horizontal_wrapped(|ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing =
+                                                                                egui::vec2(
+                                                                                    6.0_f32,
+                                                                                    5.0_f32,
+                                                                                );
+                                                                            for shift in
+                                                                                other_shifts
+                                                                                    .iter()
+                                                                                    .take(
+                                                                                        other_limit,
+                                                                                    )
+                                                                            {
+                                                                                axis_shift_pill(
+                                                                                    ui,
+                                                                                    shift,
+                                                                                    axis_meaning(
+                                                                                        shift.axis,
+                                                                                    ),
+                                                                                    p,
+                                                                                );
+                                                                            }
+                                                                        });
+                                                                        if other_shifts.len()
+                                                                            > other_limit
+                                                                        {
+                                                                            ui.add_space(2.0_f32);
+                                                                            ui.small(format!(
+                                                                                "+{}",
+                                                                                counted(
+                                                                                    (other_shifts
+                                                                                        .len()
+                                                                                        - other_limit)
+                                                                                        as u64,
+                                                                                    "smaller axis shift",
+                                                                                    "smaller axis shifts",
+                                                                                )
+                                                                            ));
+                                                                        }
                                                                     }
                                                                 }
                                                                 if contextual {
-                                                                    ui.add_space(4.);
+                                                                    ui.add_space(4.0_f32);
                                                                     ui.weak("Only the common numerical response is varied. Both see the recorded appraisal and any per-option inclinations.");
                                                                     let source = &case["origin"]
                                                                         ["common_response_control"];
@@ -831,22 +2238,51 @@ impl App {
                                                                     });
                                                                 }
                                                             };
-                                                            if ui.available_width() >= 470. {
+                                                            let wide =
+                                                                ui.available_width() >= 450.0_f32;
+                                                            if wide {
+                                                                let prev_x =
+                                                                    ui.spacing().item_spacing.x;
                                                                 ui.horizontal_top(|ui| {
                                                                     ui.spacing_mut()
                                                                         .item_spacing
-                                                                        .x = 12.;
-                                                                    paint_compass(ui);
+                                                                        .x = 12.0_f32;
+                                                                    paint_comparison_compass(
+                                                                        ui,
+                                                                        &compass,
+                                                                        &changes,
+                                                                        true,
+                                                                        p,
+                                                                    );
                                                                     ui.vertical(|ui| {
-                                                                        ui.set_max_width(
-                                                                            ui.available_width(),
-                                                                        );
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing
+                                                                            .x = prev_x;
+                                                                        let right_w = ui
+                                                                            .available_width()
+                                                                            .max(1.0_f32);
+                                                                        ui.set_width(right_w);
                                                                         show_deltas(ui);
                                                                     });
                                                                 });
                                                             } else {
-                                                                paint_compass(ui);
-                                                                ui.add_space(6.);
+                                                                let avail = ui.available_width();
+                                                                ui.horizontal(|ui| {
+                                                                    let pad = ((avail - 152.0_f32)
+                                                                        * 0.5_f32)
+                                                                        .max(0.0_f32);
+                                                                    if pad > 0.0_f32 {
+                                                                        ui.add_space(pad);
+                                                                    }
+                                                                    paint_comparison_compass(
+                                                                        ui,
+                                                                        &compass,
+                                                                        &changes,
+                                                                        false,
+                                                                        p,
+                                                                    );
+                                                                });
+                                                                ui.add_space(6.0_f32);
                                                                 show_deltas(ui);
                                                             }
                                                         });
@@ -855,9 +2291,10 @@ impl App {
                                                     }
                                                 }
                                             }
-                                            ui.add_space(6.);
+                                            ui.add_space(6.0_f32);
                                             if !arms.is_empty()
-                                                && ui.available_width() >= 310. * arms.len() as f32
+                                                && ui.available_width()
+                                                    >= 310.0_f32 * arms.len() as f32
                                             {
                                                 ui.columns(arms.len(), |columns| {
                                                     for (column, arm) in
@@ -868,26 +2305,41 @@ impl App {
                                                                 egui::Align::Min,
                                                             ),
                                                             |ui| {
-                                                                self.comparison_arm(ui, arm);
+                                                                self.comparison_arm(
+                                                                    ui,
+                                                                    arm,
+                                                                    adopted_epoch,
+                                                                    &reversed_axes,
+                                                                    &contract,
+                                                                );
                                                             },
                                                         );
                                                     }
                                                 });
                                             } else {
-                                                for arm in arms {
-                                                    self.comparison_arm(ui, arm);
+                                                for (arm_idx, arm) in arms.iter().enumerate() {
+                                                    if arm_idx > 0 {
+                                                        ui.add_space(6.0_f32);
+                                                    }
+                                                    self.comparison_arm(
+                                                        ui,
+                                                        arm,
+                                                        adopted_epoch,
+                                                        &reversed_axes,
+                                                        &contract,
+                                                    );
                                                 }
                                             }
                                         });
                                     }
-                                    ui.add_space(6.);
+                                    ui.add_space(6.0_f32);
                                     if ui.small_button("Open complete assessment ↗").clicked() {
                                         self.open_resource(ui.ctx(), s(&record, "reference").into());
                                     }
                                 });
                         });
                     });
-                    ui.add_space(10.);
+                    ui.add_space(10.0_f32);
                     index += 1;
                 }
                 if index == 0 {
@@ -899,47 +2351,303 @@ impl App {
             });
     }
 
-    fn comparison_arm(&mut self, ui: &mut Ui, arm: &Value) {
+    fn comparison_arm(
+        &mut self,
+        ui: &mut Ui,
+        arm: &Value,
+        adopted_epoch: Option<u64>,
+        reversed_axes: &BTreeSet<&str>,
+        contract: &FeatureContract,
+    ) {
         let p = theme::palette(ui);
-        let (label, _, color) = arm_meta(arm, p);
-        let frame = card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            theme::badge(ui, label, color);
-            if let Some(error) = arm["error"].as_str() {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            for (field, label) in [
-                ("judgment", "Judgment"),
-                ("proposed_action", "Proposed action"),
-                ("communication", "Communication"),
-                ("remaining_uncertainty", "Remaining uncertainty"),
-            ] {
-                if let Some(text) = arm["response"][field].as_str() {
-                    ui.add_space(6.);
-                    eyebrow(ui, label);
-                    ui.add(egui::Label::new(text).wrap().selectable(true));
-                }
-            }
-            if let Some(options) = arm["option_inclinations"].as_array() {
-                egui::CollapsingHeader::new("Conditional inclinations by option").id_salt(("options", s(arm, "arm"))).show(ui, |ui| {
-                    for option in options {
-                        ui.strong(format!("Option {}", option["option"]));
-                        for (name, value) in option["inclinations"].as_object().into_iter().flatten() {
-                            if let Some(n) = value.as_f64() { ui.label(format!("{} {n:+.3}", title(name))); }
+        let dark = palette_is_dark(p);
+        let (label, _, color) = arm_meta(arm, adopted_epoch, p);
+        let tint = p.ink(color);
+        let signature_chips = top_arm_inclinations(arm, 3);
+        let axis_meaning = |axis: &str| {
+            contract
+                .outputs
+                .iter()
+                .find(|o| o.id == axis)
+                .map(|o| o.meaning.as_str())
+        };
+        let stance = arm["response"]["character_stance"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let judgment = arm["response"]["judgment"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let proposed_action = arm["response"]["proposed_action"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let communication = arm["response"]["communication"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let uncertainty = arm["response"]["remaining_uncertainty"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let options = arm["option_inclinations"]
+            .as_array()
+            .filter(|opts| !opts.is_empty());
+        let receipt = arm["receipt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+
+        let has_primary = stance.is_some() || judgment.is_some() || proposed_action.is_some();
+        let has_secondary = communication.is_some()
+            || uncertainty.is_some()
+            || options.is_some()
+            || receipt.is_some();
+
+        let frame = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(1)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                let prev_y = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+
+                // Arm header strip: subtle top tint wash + top 2-3 dominant inclination micro-chips
+                let header_fill = p.panel.lerp_to_gamma(tint, 0.07_f32);
+                egui::Frame::new()
+                    .fill(header_fill)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 6,
+                        ne: 6,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = prev_y;
+                        ui.set_width(ui.available_width().max(1.0_f32));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                            theme::badge(ui, &label, color);
+                            for &(axis, val) in &signature_chips {
+                                arm_inclination_chip(
+                                    ui,
+                                    axis,
+                                    val,
+                                    reversed_axes.contains(axis),
+                                    tint,
+                                    axis_meaning(axis),
+                                );
+                            }
+                        });
+                    });
+                paint_hairline(
+                    ui,
+                    tint.gamma_multiply(if dark { 0.24_f32 } else { 0.18_f32 }),
+                );
+
+                // Editorial 3-stage causal spine body
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = prev_y;
+                        ui.set_width(ui.available_width().max(1.0_f32));
+                        if let Some(error) = arm["error"].as_str() {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            ui.add_space(4.0_f32);
                         }
-                    }
-                });
-            }
-            if let Some(r) = arm["receipt"].as_str() {
-                if ui.small_button("Provider receipt ↗").clicked() {
-                    self.open_resource(ui.ctx(), r.into());
-                }
-            }
-        });
-        let r = frame.response.rect.shrink(1.);
-        ui.painter().line_segment(
-            [r.left_top() + egui::vec2(1., 7.), r.left_bottom() + egui::vec2(1., -7.)],
-            Stroke::new(2.5_f32, p.ink(color)),
-        );
+
+                        // Stage 1: Character stance Quote Sanctuary
+                        if let Some(stance_text) = stance {
+                            let clean = stance_text
+                                .strip_prefix('"')
+                                .and_then(|s| s.strip_suffix('"'))
+                                .or_else(|| {
+                                    stance_text
+                                        .strip_prefix('“')
+                                        .and_then(|s| s.strip_suffix('”'))
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(stance_text);
+                            let quoted = format!("“{clean}”");
+                            let quote_fill = p
+                                .panel
+                                .lerp_to_gamma(tint, if dark { 0.11_f32 } else { 0.06_f32 });
+                            let quote_frame = egui::Frame::new()
+                                .fill(quote_fill)
+                                .stroke(Stroke::new(
+                                    0.75_f32,
+                                    tint.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 }),
+                                ))
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin {
+                                    left: 13,
+                                    right: 10,
+                                    top: 8,
+                                    bottom: 9,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(1.0_f32));
+                                    ui.label(
+                                        RichText::new("CHARACTER STANCE")
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .strong()
+                                            .color(tint)
+                                            .extra_letter_spacing(1.0_f32),
+                                    );
+                                    ui.add_space(4.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(quoted)
+                                                .italics()
+                                                .size(theme::BODY_TEXT - 0.5_f32)
+                                                .color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            let qr = quote_frame.response.rect;
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(qr.left(), qr.top()),
+                                egui::pos2(qr.left() + 3.0_f32, qr.bottom()),
+                            );
+                            ui.painter().rect_filled(
+                                bar,
+                                egui::CornerRadius {
+                                    nw: 7,
+                                    ne: 0,
+                                    sw: 7,
+                                    se: 0,
+                                },
+                                tint,
+                            );
+                            if judgment.is_some() || proposed_action.is_some() {
+                                paint_causal_connector(ui, tint);
+                            }
+                        }
+
+                        // Stage 2: Judgment
+                        if let Some(text) = judgment {
+                            eyebrow(ui, "Judgment");
+                            ui.add_space(2.0_f32);
+                            ui.add(
+                                egui::Label::new(RichText::new(text).color(p.text))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                            if proposed_action.is_some() {
+                                paint_causal_connector(ui, tint);
+                            }
+                        }
+
+                        // Stage 3: Proposed action elevated card
+                        if let Some(text) = proposed_action {
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(1.0_f32, tint.gamma_multiply(0.32_f32)))
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(1.0_f32));
+                                    ui.label(
+                                        RichText::new("→ PROPOSED ACTION")
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .strong()
+                                            .color(tint)
+                                            .extra_letter_spacing(1.0_f32),
+                                    );
+                                    ui.add_space(3.0_f32);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(text).color(p.text))
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                });
+                        }
+
+                        // Supporting details below subtle hairline divider
+                        if has_primary && has_secondary {
+                            ui.add_space(8.0_f32);
+                            paint_hairline(
+                                ui,
+                                p.border.gamma_multiply(if dark { 0.72_f32 } else { 0.85_f32 }),
+                            );
+                            ui.add_space(6.0_f32);
+                        }
+                        if let Some(text) = communication {
+                            eyebrow(ui, "Communication");
+                            ui.add_space(2.0_f32);
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                            if uncertainty.is_some() || options.is_some() || receipt.is_some() {
+                                ui.add_space(6.0_f32);
+                            }
+                        }
+                        if let Some(text) = uncertainty {
+                            eyebrow(ui, "Remaining uncertainty");
+                            ui.add_space(2.0_f32);
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                            if options.is_some() || receipt.is_some() {
+                                ui.add_space(6.0_f32);
+                            }
+                        }
+                        if let Some(options) = options {
+                            egui::CollapsingHeader::new("Conditional inclinations by option")
+                                .id_salt(("options", s(arm, "arm")))
+                                .show(ui, |ui| {
+                                    for (index, option) in options.iter().enumerate() {
+                                        let option_label = if let Some(text) = option["option"]
+                                            .as_str()
+                                            .map(str::trim)
+                                            .filter(|t| !t.is_empty())
+                                        {
+                                            format!("Option {text}")
+                                        } else if let Some(n) = option["option"].as_i64() {
+                                            format!("Option {n}")
+                                        } else if let Some(n) = option["option"].as_u64() {
+                                            format!("Option {n}")
+                                        } else {
+                                            format!("Option {}", index + 1)
+                                        };
+                                        ui.strong(option_label);
+                                        for (name, value) in option["inclinations"]
+                                            .as_object()
+                                            .into_iter()
+                                            .flatten()
+                                        {
+                                            if let Some(n) = value.as_f64() {
+                                                ui.label(format!("{} {n:+.3}", title(name)));
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                        if let Some(r) = receipt {
+                            ui.add_space(2.0_f32);
+                            if ui.small_button("Provider receipt ↗").clicked() {
+                                self.open_resource(ui.ctx(), r.into());
+                            }
+                        }
+                    });
+            });
+        let r = frame.response.rect.shrink(1.0_f32);
+        if r.height() > 14.0_f32 {
+            ui.painter().line_segment(
+                [
+                    r.left_top() + egui::vec2(1.0_f32, 7.0_f32),
+                    r.left_bottom() + egui::vec2(1.0_f32, -7.0_f32),
+                ],
+                Stroke::new(
+                    2.5_f32,
+                    tint.gamma_multiply(if dark { 0.85_f32 } else { 0.78_f32 }),
+                ),
+            );
+        }
     }
 }

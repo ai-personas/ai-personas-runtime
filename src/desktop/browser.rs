@@ -5,7 +5,7 @@ impl App {
     pub(super) fn library_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("library-locations")
             .default_width(195.0)
-            .width_range(160.0..=270.0)
+            .width_range(160.0_f32..=270.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| {
                 theme::header(ui, Icon::Folder, "Locations", "");
@@ -30,7 +30,7 @@ impl App {
                     let text = format!("{label}   {count}");
                     if ui
                         .add_sized(
-                            [ui.available_width(), 27.0],
+                            [ui.available_width(), 27.0_f32],
                             egui::Button::new(text).selected(self.library_scope == scope),
                         )
                         .clicked()
@@ -83,7 +83,7 @@ impl App {
     pub(super) fn workspace_details(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("workspace-details")
             .default_width(255.0)
-            .width_range(205.0..=350.0)
+            .width_range(205.0_f32..=350.0_f32)
             .frame(theme::panel(ctx))
             .show(ctx, |ui| {
                 theme::header(ui, Icon::Workspaces, "Workspace properties", "");
@@ -176,7 +176,7 @@ impl App {
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 34.0).max(80.0);
             ui.add_sized(
-                [width, 26.0],
+                [width, 26.0_f32],
                 egui::TextEdit::singleline(&mut self.workspace_filter)
                     .hint_text("Search workspaces or tasks…"),
             );
@@ -243,7 +243,7 @@ impl App {
         });
         let width = ui.available_width();
         let wide = width >= 460.0;
-        let counts = if wide { 115.0 } else { 0.0 };
+        let counts = if wide { 115.0_f32 } else { 0.0_f32 };
         let name_width = (width - counts - 91.0).max(110.0);
         let (head, _) = ui.allocate_exact_size(egui::vec2(width, 27.0), egui::Sense::hover());
         ui.painter().rect_filled(head, 0, p.header);
@@ -375,10 +375,10 @@ impl App {
                         )
                     });
                     let response = response.on_hover_text(format!(
-                        "{}\n{} tasks · {} sessions\n{}",
+                        "{}\n{} · {}\n{}",
                         w.title,
-                        w.tasks,
-                        w.sessions,
+                        counted(w.tasks as u64, "task", "tasks"),
+                        counted(w.sessions as u64, "session", "sessions"),
                         w.root.display()
                     ));
                     if response.clicked() {
@@ -405,6 +405,6 @@ fn updated(w: &journal::SavedWorkspace) -> String {
     } else if age < 86400 {
         format!("{} hr ago", age / 3600)
     } else {
-        format!("{} days ago", age / 86400)
+        format!("{} ago", counted(age / 86400, "day", "days"))
     }
 }

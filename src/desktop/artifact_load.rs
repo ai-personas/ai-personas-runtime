@@ -234,7 +234,11 @@ pub(super) fn recorded(source: super::super::helpers::ResultFiles) -> Result<Cat
         let size = entry["bytes"].as_u64().ok_or("The recorded file size is missing.")?;
         let label = if is_delivery { "Delivery" } else {
             source["citation_message"]["sender_label"].as_str().unwrap_or("Reply")
-        }.replace('/', "∕");
+        }
+        .split('/')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" · ");
         let name = path.file_name().ok_or("The recorded filename is missing.")?.to_string_lossy();
         let display = PathBuf::from(format!("{}. {label} — {name}", files.len() + 1));
         let details = serde_json::to_string_pretty(&serde_json::json!({

@@ -285,7 +285,6 @@ impl<'a> Permissions<'a> {
                         f::BindingDisposition::Qualify { required } => {
                             links.extend(required.iter().map(|r| (r, mode)))
                         }
-                        #[allow(unreachable_patterns)]
                         _ => (),
                     }
                 }

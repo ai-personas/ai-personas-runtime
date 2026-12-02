@@ -70,7 +70,9 @@ impl<'db> Edition<'db> {
 #[derive(Deserialize, Serialize)]
 pub struct RegistrationNotes {
     pub owner: String,
+    #[serde(default)]
     pub qualifications: Vec<String>,
+    #[serde(default)]
     pub retired: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub organized_by: Option<String>,
@@ -87,6 +89,7 @@ pub struct IssueTerms {
     pub issuer: String,
     pub scope: tools::DeliveryScope,
     pub supported_use: String,
+    #[serde(default)]
     pub remaining: Vec<String>,
 }
 

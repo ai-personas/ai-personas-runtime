@@ -28,12 +28,47 @@ pub fn excerpt(text: &str, limit: usize) -> String {
         }
     }
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = plain.chars();
-    let mut preview: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        preview.push('…');
-    }
-    preview
+    truncate_words(&plain, limit)
+}
+
+/// Truncate `text` to at most `limit` characters on a clean word boundary,
+/// snapping back to the last ASCII whitespace within 16 chars of the cutoff
+/// (when present in the second half of the window) and trimming dangling
+/// punctuation before appending `'…'`.
+pub(crate) fn truncate_words(text: &str, limit: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(limit).collect();
+    truncate_head(head, chars.next(), limit)
+}
+
+pub(crate) fn truncate_head(head: String, next: Option<char>, limit: usize) -> String {
+    let Some(next) = next else {
+        return head;
+    };
+    let at_boundary = next.is_ascii_whitespace()
+        || head.chars().next_back().is_some_and(|c| c.is_ascii_whitespace());
+    let slice = if at_boundary {
+        head.as_str()
+    } else {
+        let floor = (limit / 2).max(limit.saturating_sub(16));
+        let mut split = None;
+        for (char_pos, (byte_pos, c)) in head.char_indices().enumerate() {
+            if char_pos >= floor && c.is_ascii_whitespace() {
+                split = Some(byte_pos);
+            }
+        }
+        split.map_or(head.as_str(), |byte_pos| &head[..byte_pos])
+    };
+    let trimmed = slice.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '(')
+    });
+    let mut out = if trimmed.is_empty() {
+        head.trim_end().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    out.push('…');
+    out
 }
 
 pub fn code(ui: &mut Ui, text: &str, language: &str) {
@@ -131,12 +166,19 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             }
             if !links.is_empty() {
                 ui.horizontal_wrapped(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     for (label, url) in links.drain(..) {
                         if issued.is_none()
-                            && (url.starts_with("https://") || url.starts_with("http://")) {
+                            && (url.starts_with("https://") || url.starts_with("http://"))
+                        {
                             ui.hyperlink_to(label, url);
                         } else {
-                            ui.label(RichText::new(format!("{label} · {url}")).small().weak());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{label} · {url}")).small().weak(),
+                                )
+                                .wrap(),
+                            );
                         }
                     }
                 });
@@ -159,7 +201,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                         .inner_margin(9)
                         .corner_radius(3)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.weak(if language.is_empty() {
                                     "Code"
                                 } else {
@@ -201,16 +243,18 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 Event::End(TagEnd::Table) => {
                     let rows = std::mem::take(rows);
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                    let width = ((ui.available_width() - 16. * (columns-1) as f32) / columns as f32).clamp(82., 300.);
+                    let width = ((ui.available_width() - 16.0_f32 * (columns - 1) as f32)
+                        / columns as f32)
+                        .clamp(82.0_f32, 300.0_f32);
                     let id = ui.next_auto_id();
                     egui::ScrollArea::horizontal()
                         .id_salt(("markdown-table", id))
                         .show(ui, |ui| {
                             egui::Grid::new(("md-grid", id))
-                                .min_col_width(width.min(110.))
+                                .min_col_width(width.min(110.0_f32))
                                 .max_col_width(width)
                                 .striped(true)
-                                .spacing([16.0, 6.0])
+                                .spacing([16.0_f32, 6.0_f32])
                                 .show(ui, |ui| {
                                     for (n, row) in rows.into_iter().enumerate() {
                                         for cell in row {
@@ -233,7 +277,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             font_id: if mono {
                 FontId::monospace(theme::MONO_TEXT)
             } else {
-                FontId::proportional(size + if strong > 0 { 0.5 } else { 0.0 })
+                FontId::proportional(size + if strong > 0 { 0.5_f32 } else { 0.0_f32 })
             },
             color: if bound.is_some() || (issued.is_none() && link.is_some()) {
                 link_color
@@ -272,13 +316,13 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             }
             Event::Start(Tag::Heading { level, .. }) => {
                 flush(ui, &mut job, &mut links);
-                size = theme::BODY_TEXT + 9.0 - level as u8 as f32;
-                ui.add_space(5.0);
+                size = theme::BODY_TEXT + 9.0_f32 - level as u8 as f32;
+                ui.add_space(5.0_f32);
             }
             Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => {
                 flush(ui, &mut job, &mut links);
                 size = theme::BODY_TEXT;
-                ui.add_space(3.0);
+                ui.add_space(3.0_f32);
             }
             Event::Start(Tag::Strong) => strong += 1,
             Event::End(TagEnd::Strong) => strong -= 1,
@@ -314,7 +358,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 };
                 job.part(None).append(
                     &format!("{}{prefix}", "    ".repeat(depth)),
-                    0.0,
+                    0.0_f32,
                     format(false),
                 );
             }
@@ -331,7 +375,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                         flush(ui, &mut job, &mut links);
                         ui.add(
                             egui::Image::new(format!("file://{}", path.display()))
-                                .max_width(ui.available_width())
+                                .max_width(ui.available_width().max(1.0_f32))
                                 .alt_text(label),
                         );
                     } else {
@@ -349,18 +393,18 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 }
             }
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
-                job.part(bound).append(&t, 0.0, format(false));
+                job.part(bound).append(&t, 0.0_f32, format(false));
                 if let Some((label, _)) = &mut link {
                     label.push_str(&t);
                 }
             }
             Event::Code(t) => {
-                job.part(bound).append(&t, 0.0, format(true));
+                job.part(bound).append(&t, 0.0_f32, format(true));
             }
-            Event::SoftBreak => job.part(bound).append(if preserve_lines {"\n"} else {" "}, 0.0, format(false)),
-            Event::HardBreak => job.part(bound).append("\n", 0.0, format(false)),
+            Event::SoftBreak => job.part(bound).append(if preserve_lines { "\n" } else { " " }, 0.0_f32, format(false)),
+            Event::HardBreak => job.part(bound).append("\n", 0.0_f32, format(false)),
             Event::TaskListMarker(done) => {
-                job.part(None).append(if done { "[x] " } else { "[ ] " }, 0.0, format(true))
+                job.part(None).append(if done { "[x] " } else { "[ ] " }, 0.0_f32, format(true))
             }
             Event::Rule => {
                 flush(ui, &mut job, &mut links);
