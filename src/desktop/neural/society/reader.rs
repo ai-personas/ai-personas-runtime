@@ -1,6 +1,6 @@
 use super::*;
 
-const ROWS: usize = 4;
+const ROWS: usize = 8;
 
 impl RecordKind {
     fn label(self) -> &'static str {

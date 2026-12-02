@@ -69,7 +69,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route { label: "STEP / IGES / FreeCAD · Open CASCADE", extensions: &["step","stp","iges","igs","fcstd"], kind: Kind::Cad, tools: &["python3"] },
     Route { label: "HDF5 datasets · h5py", extensions: &["h5","hdf5","hdf"], kind: Kind::Hdf5, tools: &["python3"] },
     Route { label: "Blender scene · background GLB export", extensions: &["blend"], kind: Kind::Blender, tools: &["blender"] },
-    Route { label: "Gerber / Excellon layer · gerbv", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gko","gml","gm1","drl","xln"], kind: Kind::Gerber, tools: &["gerbv"] },
+    Route { label: "Gerber / Excellon layer · Gerbonara / gerbv", extensions: &["gbr","ger","gerber","gtl","gbl","gts","gbs","gto","gbo","gtp","gbp","gko","gml","gm1","drl","xln"], kind: Kind::Gerber, tools: &["python3"] },
     Route { label: "DWG drawing · LibreDWG + ezdxf", extensions: &["dwg"], kind: Kind::Dwg, tools: &["dwg2dxf","python3"] },
     Route {
         label: "Video frame inspection · FFmpeg",
@@ -454,7 +454,18 @@ pub(super) fn prepare(
         Kind::Cad => { let out=folder.join("geometry.stl"); diagnostics.push_str(&run_python("cad",&input,&out,folder,cancel)?); (Pages::Derived(out,DerivedKind::Mesh),vec!["Tessellated geometry".into()],"STEP/IGES or stored FreeCAD BREP decoded by Open CASCADE and tessellated for review; PMI, colors, constraints, parametric history and assembly semantics are not preserved.".into()) }
         Kind::Hdf5 => { let out=folder.join("datasets.json"); diagnostics.push_str(&run_python("hdf5",&input,&out,folder,cancel)?); (Pages::Derived(out,DerivedKind::Json),vec!["Dataset catalogue".into()],"HDF5 datasets and attributes retain all readable supported values. Links, unsupported values and read errors remain explicit.".into()) }
         Kind::Blender => { let script=folder.join("blender_export.py"); std::fs::write(&script,include_str!("blender_export.py")).map_err(|e|e.to_string())?; let out=folder.join("scene.glb"); let mut cmd=args(&["--background","--factory-startup","--disable-autoexec","--python-exit-code","1"]); cmd.push(input.as_os_str().into()); cmd.extend(args(&["--python"])); cmd.push(script.as_os_str().into()); cmd.extend(args(&["--","--output"])); cmd.push(out.as_os_str().into()); diagnostics.push_str(&run("blender",&cmd,folder,cancel)?); (Pages::Derived(out,DerivedKind::Mesh),vec!["Scene geometry · GLB".into()],"Blender scene exported with automatic execution disabled; preview is tessellated geometry, not a full render and may omit animation, materials, lighting and render settings.".into()) }
-        Kind::Gerber => { let out=folder.join("gerber.svg"); let mut cmd=args(&["-x","svg","-o"]); cmd.push(out.as_os_str().into()); cmd.push(input.as_os_str().into()); diagnostics.push_str(&run("gerbv",&cmd,folder,cancel)?); (Pages::Derived(out,DerivedKind::Svg),vec!["Selected layer · SVG".into()],"One selected Gerber or Excellon file rendered as a layer; not a complete stack composition or fabrication validation.".into()) }
+        Kind::Gerber => {
+            let out = folder.join("gerber.svg");
+            if executable("gerbv").is_some() {
+                let mut cmd = args(&["-x", "svg", "-o"]);
+                cmd.push(out.as_os_str().into());
+                cmd.push(input.as_os_str().into());
+                diagnostics.push_str(&run("gerbv", &cmd, folder, cancel)?);
+            } else {
+                diagnostics.push_str(&run_python("gerber", &input, &out, folder, cancel)?);
+            }
+            (Pages::Derived(out, DerivedKind::Svg), vec!["Selected layer · SVG".into()], "One selected Gerber or Excellon file rendered as a layer; not a complete stack composition or fabrication validation.".into())
+        }
         Kind::Dwg => { let dxf=folder.join("converted.dxf"); let mut cmd=args(&["-o"]); cmd.push(dxf.as_os_str().into()); cmd.push(input.as_os_str().into()); diagnostics.push_str(&run("dwg2dxf",&cmd,folder,cancel)?); let out=folder.join("drawing.svg"); diagnostics.push_str(&run_python("converted-dxf",&dxf,&out,folder,cancel)?); (Pages::Derived(out,DerivedKind::Svg),vec!["Converted modelspace · SVG".into()],"DWG converted by LibreDWG then rendered as DXF modelspace; version/entity coverage depends on LibreDWG and may omit proxy objects and paper layouts.".into()) }
         Kind::Audio => (Pages::Audio(input), vec!["Whole-file waveform".into()],
             "Audio waveform rendered by FFmpeg. Amplitude is a visual summary; this view does not play audio, transcribe speech, or assess audio quality.".into()),

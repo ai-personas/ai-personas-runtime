@@ -96,7 +96,20 @@ enum Editor {
     Usage,
 }
 impl Editor {
-    fn is_workspace_view(self) -> bool { matches!(self, Self::Home | Self::Deliveries | Self::Atlas) }
+    fn is_workspace_view(self) -> bool {
+        matches!(
+            self,
+            Self::Home
+                | Self::Deliveries
+                | Self::Delivery
+                | Self::People
+                | Self::Inbox
+                | Self::Artifacts
+                | Self::Character
+                | Self::Atlas
+                | Self::Usage
+        )
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -196,6 +209,7 @@ pub struct App {
     activity_filter: usize,
     asset_filter: String,
     asset_owner: String,
+    asset_work: String,
     retired_assets: bool,
     artifact_mode: ArtifactView,
     edition_list: edition_library::List,
@@ -323,6 +337,7 @@ impl App {
             activity_filter: 0,
             asset_filter: String::new(),
             asset_owner: String::new(),
+            asset_work: String::new(),
             retired_assets: false,
             artifact_mode: ArtifactView::Retained,
             edition_list: Default::default(),
@@ -849,8 +864,24 @@ impl eframe::App for App {
                 Editor::Character => self.character(ui),
                 Editor::Atlas => self.character_atlas(ui),
                 Editor::Usage => {
-                    if let Some(reference) = self.usage.show(ui, &self.root, &self.work, &self.snapshot.status) {
-                        self.open_resource(ctx,reference);
+                    let activities: Vec<(String, String)> = self
+                        .home_index
+                        .activities
+                        .iter()
+                        .map(|a| (a.id.clone(), a.title.clone()))
+                        .collect();
+                    let prev_work = self.work.clone();
+                    if let Some(reference) = self.usage.show(
+                        ui,
+                        &self.root,
+                        &mut self.work,
+                        &activities,
+                        &self.snapshot.status,
+                    ) {
+                        self.open_resource(ctx, reference);
+                    }
+                    if self.work != prev_work {
+                        self.conversation_page = 0;
                     }
                 },
                 }

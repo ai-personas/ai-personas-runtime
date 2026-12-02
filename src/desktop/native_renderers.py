@@ -292,12 +292,43 @@ def font_specimen(src, dst):
     return {"family": family, "style": style, "face_index": 0}
 
 
+def gerber(src, dst):
+    from gerbonara import ExcellonFile, GerberFile
+    from gerbonara.utils import MM
+    ext = src.suffix.lower().lstrip(".")
+    is_drill = ext in ("drl", "xln")
+    cls = ExcellonFile if is_drill else GerberFile
+    text = src.read_text(encoding="utf-8-sig")
+    plot = cls.from_string(text)
+    box = plot.bounding_box(MM)
+    if box is None:
+        raise ValueError("No plotted geometry in this CAM file.")
+    (x0, y0), (x1, y1) = box
+    w, h = x1 - x0, y1 - y0
+    if not (all(map(math.isfinite, (x0, y0, x1, y1))) and w > 0 and h > 0):
+        raise ValueError("Invalid CAM artwork bounds.")
+    pad = max(w, h) * 0.04
+    vw, vh = w + 2 * pad, h + 2 * pad
+    fg = "#1d6f5c" if not is_drill else "#b24a2f"
+    bg = "#ffffff"
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{vw:.4f}mm" height="{vh:.4f}mm" viewBox="0 0 {vw:.4f} {vh:.4f}">',
+        f'<rect width="{vw:.4f}" height="{vh:.4f}" fill="{bg}"/>',
+        f'<g transform="matrix(1 0 0 -1 {pad - x0:.4f} {y1 + pad:.4f})">',
+    ]
+    for obj in plot.svg_objects(svg_unit=MM, fg=fg, bg=bg):
+        parts.append(str(obj))
+    parts.append("</g></svg>")
+    dst.write_text("\n".join(parts), encoding="utf-8")
+    return {"kind": "svg", "format": "Excellon" if is_drill else "Gerber", "objects": len(plot.objects)}
+
+
 def main():
-    p=argparse.ArgumentParser(); p.add_argument("mode",choices=("dxf","converted-dxf","cad","hdf5","font")); p.add_argument("source",type=Path); p.add_argument("target",type=Path); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("mode",choices=("dxf","converted-dxf","cad","hdf5","font","gerber")); p.add_argument("source",type=Path); p.add_argument("target",type=Path); a=p.parse_args()
     if not a.source.is_file(): p.error("source is not a regular file")
     a.target.parent.mkdir(parents=True,exist_ok=True)
     try:
-        result={"dxf":dxf,"converted-dxf":lambda s,d: dxf(s,d,register=False),"cad":cad,"hdf5":hdf5,"font":font_specimen}[a.mode](a.source,a.target)
+        result={"dxf":dxf,"converted-dxf":lambda s,d: dxf(s,d,register=False),"cad":cad,"hdf5":hdf5,"font":font_specimen,"gerber":gerber}[a.mode](a.source,a.target)
         print(json.dumps(result,ensure_ascii=False)); return 0
     except Exception as e:
         print("{}: {}".format(type(e).__name__,e),file=sys.stderr); return 2

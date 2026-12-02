@@ -148,7 +148,7 @@ impl Encounter {
                     }
                 });
             });
-        if !open || inspect.is_some() {
+        if !open {
             self.selection = None;
             self.pending = None;
             self.result = None;
@@ -224,7 +224,13 @@ fn before_choice(ui: &mut Ui, report: &Value, matched: Option<&str>, inspect: &m
         record_link(ui, "Open resume request ↗", resume["experience"].as_str(), inspect);
     }
     let details = |ui: &mut Ui, label: &str, value: &Value| {
-        ui.collapsing(label, |ui| { ui.monospace(serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())); });
+        ui.collapsing(label, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("encounter-detail", label))
+                .show(ui, |ui| {
+                    ui.monospace(serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
+                });
+        });
     };
     for (name, label) in [("participants_at_decision", "Participants and recorded commitments"),
         ("open_human_requests", "Owner’s open outside steps"), ("outside_step_status", "Outside-step register observations"),
@@ -515,32 +521,46 @@ impl App {
                                             arms.first().and_then(|a| a["outputs"].as_object()),
                                             arms.get(1).and_then(|a| a["outputs"].as_object()),
                                         ) {
-                                            let changes = left
+                                            let mut changes: Vec<(&str, f64, f64, f64)> = left
                                                 .iter()
                                                 .filter_map(|(axis, a)| {
                                                     let a = a.as_f64()?;
                                                     let b = right.get(axis)?.as_f64()?;
-                                                    (a != b).then(|| {
-                                                        format!("{} {a:+.3} → {b:+.3}", title(axis))
-                                                    })
+                                                    let d = b - a;
+                                                    (d.abs() > 1e-9).then_some((axis.as_str(), a, b, d))
                                                 })
-                                                .collect::<Vec<_>>();
-                                            let label = if contextual { "Contextual → own baseline" } else { "Common appraisal" };
-                                            ui.small(if changes.is_empty() { format!("{label} · equal common outputs") }
-                                                else { format!("{label} · {}", changes.join("   ·   ")) });
+                                                .collect();
+                                            changes.sort_by(|x, y| y.3.abs().total_cmp(&x.3.abs()));
+                                            let label = if contextual { "Contextual → own baseline" } else { "Active → candidate shifts" };
+                                            if changes.is_empty() {
+                                                ui.small(format!("{label} · equal common outputs"));
+                                            } else {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.small(label);
+                                                    for (axis, a, b, d) in changes.iter().take(6) {
+                                                        theme::badge(
+                                                            ui,
+                                                            &format!("{} {:+.2}→{:+.2} ({:+.2})", title(axis), a, b, d),
+                                                            if *d >= 0. { TEAL } else { theme::ACCENT },
+                                                        );
+                                                    }
+                                                });
+                                            }
                                             if contextual {
                                                 ui.weak("Only the common numerical response is varied. Both see the recorded appraisal and any per-option inclinations.");
                                                 let source = &case["origin"]["common_response_control"];
-                                                for (key, label) in [("contextual", "Original contextual evaluation ↗"), ("own_baseline", "Original baseline evaluation ↗")] {
-                                                    if let Some(r) = source[key].as_str() {
-                                                        if ui.small_button(label).clicked() { self.open_resource(ui.ctx(), r.into()); }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (key, label) in [("contextual", "Original contextual evaluation ↗"), ("own_baseline", "Original baseline evaluation ↗")] {
+                                                        if let Some(r) = source[key].as_str() {
+                                                            if ui.small_button(label).clicked() { self.open_resource(ui.ctx(), r.into()); }
+                                                        }
                                                     }
-                                                }
+                                                });
                                             }
                                         }
                                         ui.add_space(5.);
                                         if !arms.is_empty()
-                                            && ui.available_width() >= 240. * arms.len() as f32
+                                            && ui.available_width() >= 310. * arms.len() as f32
                                         {
                                             ui.columns(arms.len(), |columns| {
                                                 for (column, arm) in columns.iter_mut().zip(arms) {
@@ -571,19 +591,20 @@ impl App {
     }
 
     fn comparison_arm(&mut self, ui: &mut Ui, arm: &Value) {
-        card(ui).show(ui, |ui| {
+        let p = theme::palette(ui);
+        let (label, color) = match arm["arm"].as_str() {
+            Some("active") => ("Active inclinations", theme::ACCENT),
+            Some("candidate") => ("Proposed character", PURPLE),
+            Some("no_character") => ("Numerical inclinations omitted", p.muted),
+            Some("contextual") => ("Recorded contextual response", theme::ACCENT),
+            Some("own_baseline") => ("Own baseline response", PURPLE),
+            _ => ("Unrecognized condition", p.muted),
+        };
+        let frame = card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (label, color) = match arm["arm"].as_str() {
-                Some("active") => ("Active inclinations", theme::ACCENT),
-                Some("candidate") => ("Proposed character", PURPLE),
-                Some("no_character") => ("Numerical inclinations omitted", theme::palette(ui).muted),
-                Some("contextual") => ("Recorded contextual response", theme::ACCENT),
-                Some("own_baseline") => ("Own baseline response", PURPLE),
-                _ => ("Unrecognized condition", theme::palette(ui).muted),
-            };
             theme::badge(ui, label, color);
             if let Some(error) = arm["error"].as_str() {
-                ui.label(error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             for (field, label) in [
                 ("judgment", "Judgment"),
@@ -593,8 +614,8 @@ impl App {
             ] {
                 if let Some(text) = arm["response"][field].as_str() {
                     ui.add_space(6.);
-                    ui.strong(label);
-                    ui.add(egui::Label::new(text).wrap());
+                    eyebrow(ui, label);
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
                 }
             }
             if let Some(options) = arm["option_inclinations"].as_array() {
@@ -613,5 +634,10 @@ impl App {
                 }
             }
         });
+        let r = frame.response.rect.shrink(1.);
+        ui.painter().line_segment(
+            [r.left_top() + egui::vec2(1., 7.), r.left_bottom() + egui::vec2(1., -7.)],
+            Stroke::new(2.5_f32, p.ink(color)),
+        );
     }
 }

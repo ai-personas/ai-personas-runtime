@@ -273,44 +273,176 @@ impl App {
         }
         let p = theme::palette(ui);
         let person = self.selected_person();
+        let pid = self.persona.clone();
+        let epoch = person["epoch"].as_u64().unwrap_or(0);
+        let state_text = self.persona_state(&pid);
+        let contract = FeatureContract::standard();
+        let (live_eval, base_eval, basis_code, basis_label) =
+            ecosystem::persona_live_eval(self, &pid, None);
+        let live_owned = live_eval.cloned();
+        let base_owned = base_eval.cloned();
+        let model_intent = self
+            .snapshot
+            .characters
+            .get(&pid)
+            .map(|c| c.model.intent.clone())
+            .unwrap_or_default();
         let mut show_origin = false;
-        egui::Frame::new().fill(p.panel.lerp_to_gamma(color, 0.10))
-            .stroke(egui::Stroke::new(1., p.border.lerp_to_gamma(color, 0.38)))
-            .inner_margin(16).corner_radius(10).show(ui, |ui| {
+        let mut open_lab = false;
+        let mut open_atlas = false;
+
+        // Horizontal ensemble switcher pills for 1-click browsing
+        let all_people: Vec<(String, String, u64)> = self
+            .records("personas")
+            .iter()
+            .map(|r| {
+                let b = &r["body"];
+                let id = s(b, "id").to_owned();
+                let lbl = b["label"].as_str().unwrap_or(&id).to_owned();
+                let ep = b["epoch"].as_u64().unwrap_or(0);
+                (id, lbl, ep)
+            })
+            .collect();
+        if all_people.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::caption("Ensemble", p.muted));
+                for (id, name, ep) in &all_people {
+                    let hue = p.ink(persona_color(id));
+                    let is_cur = *id == self.persona;
+                    let text = if *ep > 0 {
+                        format!("{name}  E{ep}")
+                    } else {
+                        name.clone()
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(text).color(if is_cur { hue } else { p.text }))
+                                .selected(is_cur),
+                        )
+                        .on_hover_text(id)
+                        .clicked()
+                    {
+                        selected = Some(id.clone());
+                    }
+                }
+            });
+            ui.add_space(6.);
+        }
+
+        let wide_hero = ui.available_width() >= 760. && live_owned.is_some();
+        egui::Frame::new()
+            .fill(p.panel.lerp_to_gamma(color, 0.08))
+            .stroke(egui::Stroke::new(1., p.border.lerp_to_gamma(color, 0.36)))
+            .inner_margin(16)
+            .corner_radius(10)
+            .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_top(|ui| {
-                    avatar(ui, current, color, 62.);
+                    let left_w = if wide_hero {
+                        (ui.available_width() - 285.).max(260.)
+                    } else {
+                        ui.available_width()
+                    };
                     ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(design::caption("Persona profile", p.ink(color)));
-                            if self.records("personas").len() > 1 {
-                                design::action_at_right(ui, |ui| {
-                                    ui.menu_button("Switch persona", |ui| {
-                                        ui.set_max_width(360.);
-                                        for record in self.records("personas") {
-                                            let body = &record["body"];
-                                            let id = s(body, "id");
-                                            let name = body["label"].as_str().unwrap_or(id);
-                                            if ui.selectable_label(id == self.persona, name).on_hover_text(id).clicked() {
-                                                selected = Some(id.to_owned());
-                                                ui.close();
-                                            }
-                                        }
-                                    });
+                        ui.set_width(left_w);
+                        ui.horizontal_top(|ui| {
+                            avatar(ui, current, color, 58.);
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(design::caption("Persona profile", p.ink(color)));
+                                    if epoch > 0 {
+                                        theme::badge(ui, &format!("Epoch {epoch}"), color);
+                                    }
+                                    theme::badge(
+                                        ui,
+                                        basis_label,
+                                        if basis_code == "contextual" { TEAL } else { p.muted },
+                                    );
+                                    ui.small(&state_text);
+                                });
+                                ui.add(
+                                    egui::Label::new(design::display(current, 36.)).truncate(),
+                                )
+                                .on_hover_text(&self.persona);
+                                if !model_intent.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(home::short_text(&model_intent, 260))
+                                                .size(13.5),
+                                        )
+                                        .wrap(),
+                                    )
+                                    .on_hover_text(&model_intent);
+                                } else if !s(&person, "seed").trim().is_empty() {
+                                    starting_description(ui, &person);
+                                }
+                                ui.add_space(6.);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.small_button("Character Lab →").clicked() {
+                                        open_lab = true;
+                                    }
+                                    if ui.small_button("Compare in Atlas →").clicked() {
+                                        open_atlas = true;
+                                    }
+                                    if !s(&person, "seed").trim().is_empty()
+                                        && ui
+                                            .link(RichText::new(starting_profile_credit(&person)).small())
+                                            .clicked()
+                                    {
+                                        show_origin = true;
+                                    }
+                                });
+                            });
+                        });
+                    });
+
+                    if wide_hero {
+                        ui.add_space(10.);
+                        ui.vertical(|ui| {
+                            ui.set_width(265.);
+                            let (radar_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(260., 138.),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(radar_rect);
+                            ecosystem::paint_radar(
+                                &painter,
+                                radar_rect.center(),
+                                50.,
+                                &contract,
+                                live_owned.as_ref(),
+                                base_owned.as_ref(),
+                                color,
+                                p,
+                                true,
+                            );
+                            if let Some(ev) = &live_owned {
+                                let drives = ecosystem::top_drives(ev, 3);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (ax, val) in drives {
+                                        theme::badge(
+                                            ui,
+                                            &format!("{} {:+.2}", title(&ax), val),
+                                            if val >= 0. { TEAL } else { theme::ACCENT },
+                                        );
+                                    }
                                 });
                             }
                         });
-                        ui.add(egui::Label::new(design::display(current, 42.)).truncate()).on_hover_text(&self.persona);
-                        if !s(&person, "seed").trim().is_empty() {
-                            show_origin = ui.link(RichText::new(starting_profile_credit(&person)).small()).clicked();
-                            starting_description(ui, &person);
-                        }
-                    });
+                    }
                 });
             });
         ui.add_space(6.);
-        if show_origin { self.profile_view = ProfileView::Origin; }
+        if show_origin {
+            self.profile_view = ProfileView::Origin;
+        }
+        if open_lab {
+            self.layout.editor = Editor::Character;
+        }
+        if open_atlas {
+            self.layout.editor = Editor::Atlas;
+        }
         if let Some(id) = selected {
             self.show_person(&id);
         }

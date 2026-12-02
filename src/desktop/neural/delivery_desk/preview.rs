@@ -20,8 +20,8 @@ use super::super::pdf_pages as pdf;
 // available in the full file viewer and in the package.
 pub(super) const SOURCE_LIMIT: u64 = 24 * 1024 * 1024;
 const RASTER_PIXELS: u64 = 24_000_000;
-const TEXT_CHARS: usize = 1050;
-const TEXT_LINES: usize = 9;
+const TEXT_CHARS: usize = 6400;
+const TEXT_LINES: usize = 65;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -69,14 +69,19 @@ impl Format {
             _ if print_preview::is_html(path, media) => Kind::Html,
             ("md" | "markdown", _) | (_, "text/markdown") => Kind::Markdown,
             (
-                "txt" | "json" | "yaml" | "yml" | "xml" | "net" | "gbr" | "drl" | "kicad_sch"
+                "txt" | "json" | "yaml" | "yml" | "xml" | "net" | "kicad_sch"
                 | "kicad_pcb" | "cir" | "spice" | "py" | "rs" | "sh" | "js" | "ts" | "toml"
-                | "sha256",
+                | "sha256" | "scad",
                 _,
             ) => Kind::Text,
-            // Text-encoded geometry and digital traces need the full file
-            // decoder, not a text/plain excerpt with the records cut off.
-            ("stl" | "obj" | "gltf" | "glb" | "vcd", _) => Kind::Other,
+            // Text-encoded geometry, CAM artwork, and digital traces need the full
+            // native decoder, not a truncated text/plain excerpt.
+            (
+                "stl" | "obj" | "gltf" | "glb" | "vcd" | "dxf" | "gbr" | "ger" | "gerber"
+                | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gko"
+                | "gml" | "gm1" | "drl" | "xln",
+                _,
+            ) => Kind::Other,
             (_, mime) if mime.starts_with("text/") || mime == "application/json" => Kind::Text,
             _ => Kind::Other,
         };
@@ -89,8 +94,10 @@ impl Format {
             (Kind::Table(false), _) => "CSV table".into(),
             (Kind::Table(true), _) => "TSV table".into(),
             (Kind::Markdown, _) => "Markdown".into(),
-            (Kind::Text, "gbr") => "Gerber source".into(),
-            (Kind::Text, "drl") => "Drill source".into(),
+            (Kind::Other, "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gko" | "gml" | "gm1") => "Gerber layer".into(),
+            (Kind::Other, "drl" | "xln") => "Excellon drill".into(),
+            (Kind::Text, "kicad_sch") => "KiCad schematic".into(),
+            (Kind::Text, "kicad_pcb") => "KiCad PCB".into(),
             (Kind::Other, "vcd") => "Digital logic trace".into(),
             (Kind::Text, "py") => "Python source".into(),
             (Kind::Text, "txt" | "") => "Text file".into(),
@@ -494,9 +501,14 @@ impl Inline {
                         if body.is_empty() {
                             ui.weak("Empty file");
                         } else {
-                            ui.add(
-                                egui::Label::new(RichText::new(body.as_str()).monospace().size(12.)).wrap(),
-                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt(("delivery-text-preview", reference))
+                                .max_height(360.)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(body.as_str()).monospace().size(12.)).wrap(),
+                                    );
+                                });
                         }
                     });
             }

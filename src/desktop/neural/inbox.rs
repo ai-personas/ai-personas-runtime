@@ -19,6 +19,7 @@ pub(super) struct Inbox {
 enum InboxTab {
     #[default]
     Active,
+    Deliveries,
     Open,
     InProgress,
     Closed,
@@ -32,7 +33,7 @@ impl InboxTab {
             Self::Open => state == "open",
             Self::InProgress => state == "in_progress",
             Self::Closed => matches!(state, "completed" | "unable" | "withdrawn"),
-            Self::Messages => false,
+            Self::Deliveries | Self::Messages => false,
         }
     }
 }
@@ -221,9 +222,18 @@ impl App {
             let open = requests.iter().filter(|r| r["body"]["state"] == "open").count();
             let in_progress = requests.iter().filter(|r| r["body"]["state"] == "in_progress").count();
             let closed = requests.iter().filter(|r| InboxTab::Closed.includes(s(&r["body"], "state"))).count();
+            let unreviewed_deliveries: Vec<Value> = self
+                .delivered_packages(|_| true)
+                .into_iter()
+                .filter(|d| {
+                    let h = handle(d);
+                    self.snapshot.status["delivery_reviews"][&h].is_null()
+                })
+                .collect();
             ui.horizontal_wrapped(|ui|{
                 for (tab, label, count) in [
-                    (InboxTab::Active, "Active", open + in_progress),
+                    (InboxTab::Active, "Active requests", open + in_progress),
+                    (InboxTab::Deliveries, "Deliveries to review", unreviewed_deliveries.len()),
                     (InboxTab::Open, "Open", open),
                     (InboxTab::InProgress, "In progress", in_progress),
                     (InboxTab::Closed, "Closed", closed),
@@ -233,6 +243,26 @@ impl App {
                 }
             });
             ui.add_space(14.);
+            if self.inbox.tab == InboxTab::Deliveries {
+                ui.weak("Issued delivery packages without a recorded operator review yet.");
+                ui.add_space(6.);
+                if unreviewed_deliveries.is_empty() {
+                    card(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.strong("All issued deliveries have been reviewed");
+                        ui.weak("Open the Deliveries hub to browse all packages across the workspace.");
+                        if ui.small_button("Open Deliveries showcase →").clicked() {
+                            self.layout.editor = Editor::Deliveries;
+                        }
+                    });
+                } else {
+                    for d in &unreviewed_deliveries {
+                        self.delivery_card(ui, d);
+                        ui.add_space(8.);
+                    }
+                }
+                return;
+            }
             if self.inbox.tab == InboxTab::Messages {
                 let messages=messages.into_iter().cloned().collect::<Vec<_>>();
                 ui.weak("Messages to the shared workspace inbox, not a private operator mailbox.");
@@ -278,13 +308,36 @@ impl App {
                     InboxTab::Open => ("No open requests", "When a persona asks for help, you can take the request and its files here."),
                     InboxTab::InProgress => ("No requests in progress", "Requests someone has taken will appear here."),
                     InboxTab::Closed => ("No closed requests", "Completed requests and reports of difficulties will appear here."),
-                    InboxTab::Messages => return,
+                    InboxTab::Deliveries | InboxTab::Messages => return,
                 };
                 card(ui).show(ui,|ui|{
                     ui.set_min_width(ui.available_width());
                     ui.strong(if unknown.is_empty() { label } else { "No verified requests in this view" });
                     ui.weak(detail);
                 });
+                if filter == InboxTab::Active && !unreviewed_deliveries.is_empty() {
+                    ui.add_space(14.);
+                    section(
+                        ui,
+                        "Deliveries awaiting your review",
+                        &format!("{} unreviewed", unreviewed_deliveries.len()),
+                    );
+                    ui.add_space(4.);
+                    for d in unreviewed_deliveries.iter().take(4) {
+                        self.delivery_card(ui, d);
+                        ui.add_space(8.);
+                    }
+                    if unreviewed_deliveries.len() > 4
+                        && ui
+                            .button(format!(
+                                "View all {} unreviewed deliveries →",
+                                unreviewed_deliveries.len()
+                            ))
+                            .clicked()
+                    {
+                        self.inbox.tab = InboxTab::Deliveries;
+                    }
+                }
             }
             for r in visible {
                 self.request_card(ui, &r);

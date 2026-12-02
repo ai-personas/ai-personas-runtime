@@ -211,6 +211,101 @@ impl Panel {
             }
             return action;
         }
+        // Ensemble 12-axis Compass Overlay + Divergence Spread
+        let overlay_series: Vec<(&str, Color32, &BTreeMap<String, f64>, u64)> = visible
+            .iter()
+            .filter_map(|entry| {
+                let model::Reading::Available { profile, epochs } = &entry.reading else {
+                    return None;
+                };
+                let chosen = self
+                    .epochs
+                    .get(&entry.owner)
+                    .copied()
+                    .and_then(|n| epochs.iter().find(|e| e.epoch == n))
+                    .or_else(|| epochs.last())?;
+                Some((
+                    profile.label.as_str(),
+                    persona_color(&entry.owner),
+                    &chosen.inclinations,
+                    chosen.epoch,
+                ))
+            })
+            .collect();
+        if overlay_series.len() >= 2 {
+            let p = theme::palette(ui);
+            card(ui).corner_radius(10).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    eyebrow(ui, "Ensemble character compass overlay");
+                    for &(name, hue, _, ep) in &overlay_series {
+                        theme::badge(ui, &format!("{name} · E{ep}"), p.ink(hue));
+                    }
+                });
+                ui.add_space(6.);
+                let radar_series: Vec<(&str, Color32, &BTreeMap<String, f64>)> = overlay_series
+                    .iter()
+                    .map(|&(name, hue, map, _)| (name, hue, map))
+                    .collect();
+                let mut spreads: Vec<(&str, f64, &str, f64, &str, f64)> = contract
+                    .outputs
+                    .iter()
+                    .filter_map(|axis| {
+                        let mut hi = ("", f64::NEG_INFINITY);
+                        let mut lo = ("", f64::INFINITY);
+                        for &(name, _, map, _) in &overlay_series {
+                            let v = map.get(&axis.id).copied().unwrap_or(0.0);
+                            if v > hi.1 { hi = (name, v); }
+                            if v < lo.1 { lo = (name, v); }
+                        }
+                        let spread = hi.1 - lo.1;
+                        spread.is_finite().then_some((axis.id.as_str(), spread, hi.0, hi.1, lo.0, lo.1))
+                    })
+                    .collect();
+                spreads.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                let draw_radar = |ui: &mut Ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().min(360.), 218.),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    ecosystem::paint_overlay_radar(
+                        &painter,
+                        rect.center(),
+                        82.,
+                        &contract,
+                        &radar_series,
+                        p,
+                    );
+                };
+                let draw_spread = |ui: &mut Ui| {
+                    section(ui, "Widest trait separation on this situation", "Max − Min");
+                    ui.add_space(4.);
+                    for (ax, spread, hi_name, hi_v, lo_name, lo_v) in spreads.iter().take(5) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(title(ax));
+                            theme::badge(ui, &format!("Δ {spread:.2}"), TEAL);
+                            ui.small(format!("{hi_name} {hi_v:+.2}  vs  {lo_name} {lo_v:+.2}"));
+                        });
+                        ui.add_space(2.);
+                    }
+                    ui.add_space(6.);
+                    ui.small("Each persona maintains its own distinct numerical network rather than converging to one uniform average.");
+                };
+                if ui.available_width() >= 700. {
+                    ui.columns(2, |cols| {
+                        draw_radar(&mut cols[0]);
+                        draw_spread(&mut cols[1]);
+                    });
+                } else {
+                    draw_radar(ui);
+                    ui.add_space(8.);
+                    draw_spread(ui);
+                }
+            });
+            ui.add_space(12.);
+        }
         ui.horizontal_wrapped(|ui| {
             eyebrow(ui, "Model signatures");
             ui.small(

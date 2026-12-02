@@ -67,16 +67,18 @@ impl Desk {
         self.model.as_ref()?.files.get(self.selected).map(|f| f.reference.as_str())
     }
 
-    pub(super) fn select_file_reference(&mut self, reference: &str) {
+    pub(super) fn select_file_reference(&mut self, delivery: &str, reference: &str) {
         self.pending_file = Some(reference.to_owned());
-        if let Some(idx) = self
-            .model
-            .as_ref()
-            .and_then(|p| p.by_reference.get(reference).copied())
-        {
-            self.selected = idx;
-            self.focus_preview = true;
-            self.pending_file = None;
+        if self.package == delivery {
+            if let Some(idx) = self
+                .model
+                .as_ref()
+                .and_then(|p| p.by_reference.get(reference).copied())
+            {
+                self.selected = idx;
+                self.focus_preview = true;
+                self.pending_file = None;
+            }
         }
     }
 
@@ -371,6 +373,12 @@ impl App {
             }
             return;
         };
+        self.delivery_desk.updates.load(
+            ui.ctx(),
+            &self.root,
+            &p.reference,
+            self.home_index.generation,
+        );
         egui::ScrollArea::vertical()
             .id_salt(("issued-delivery", &p.reference))
             .auto_shrink([false, false])
@@ -379,15 +387,18 @@ impl App {
                 if compact {
                     self.delivery_breadcrumb(ui, Some(&p), true);
                 }
-                if jump == Some(Jump::Updates) {
-                    self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews;
+                match jump {
+                    Some(Jump::Updates) => self.delivery_desk.detail_tab = DetailTab::ChecksAndReviews,
+                    Some(Jump::Files) => self.delivery_desk.detail_tab = DetailTab::Provenance,
+                    None => {}
                 }
                 ui.add_space(10.);
 
                 // Showcase Split-Pane: Left Package File Explorer + Right Spacious Live Preview Stage
+                let wide_split = !p.files.is_empty() && ui.available_width() >= 860.;
                 if !p.files.is_empty() {
-                    let avail = ui.available_width();
-                    if avail >= 860. {
+                    if wide_split {
+                        let avail = ui.available_width();
                         let gap = 12.;
                         let nav_w = (avail * 0.30).clamp(245., 340.);
                         let stage_w = (avail - gap - nav_w).max(400.);
@@ -399,11 +410,11 @@ impl App {
                             });
                             ui.vertical(|ui| {
                                 ui.set_width(stage_w);
-                                self.package_preview(ui, &p);
+                                self.package_preview(ui, &p, true);
                             });
                         });
                     } else {
-                        self.package_preview(ui, &p);
+                        self.package_preview(ui, &p, false);
                         ui.add_space(10.);
                         self.package_file_explorer(ui, &p);
                     }
@@ -412,8 +423,12 @@ impl App {
 
                 // Clean Tabbed Package Details Deck
                 let checks_n = self.home_index.receiving_checks(&p.reference).len();
-                let checks_label = if checks_n > 0 {
-                    format!("Checks & reviews · {checks_n}")
+                let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
+                    .as_u64()
+                    .unwrap_or(0) as usize;
+                let checks_total = checks_n + review_n;
+                let checks_label = if checks_total > 0 {
+                    format!("Checks & reviews · {checks_total}")
                 } else {
                     "Checks & reviews".into()
                 };
@@ -423,6 +438,9 @@ impl App {
                 } else {
                     "Provenance & manifest".into()
                 };
+                if jump.is_some() {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::UseAndLimits, "Use & limits");
                     ui.selectable_value(&mut self.delivery_desk.detail_tab, DetailTab::ChecksAndReviews, checks_label);
@@ -430,10 +448,6 @@ impl App {
                 });
                 ui.separator();
                 ui.add_space(8.);
-
-                if jump == Some(Jump::Files) {
-                    self.delivery_desk.detail_tab = DetailTab::Provenance;
-                }
 
                 match self.delivery_desk.detail_tab {
                     DetailTab::UseAndLimits => {
@@ -603,6 +617,7 @@ impl App {
     fn package_heading(&mut self, ui: &mut Ui, p: &Package) -> Option<Jump> {
         let b = &p.body;
         let mut jump = None;
+        let mut open_issuer = None;
         let later = self.delivery_desk.updates.link_text(self.home_index.generation);
         let updates_link = |ui: &mut Ui| later.is_some_and(|label| ui.link(label)
             .on_hover_text("Inspect published findings and later editions that cite this issue").clicked());
@@ -641,13 +656,22 @@ impl App {
                 );
                 if compact {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(tint, scope);
+                        ui.colored_label(colors.ink(tint), scope);
                         if updates_link(ui) { jump = Some(Jump::Updates); }
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Issuer · {}", self.label(s(b, "owner"))))
-                        .on_hover_text(s(b, "owner"));
+                    let owner = s(b, "owner");
+                    let hue = persona_color(owner);
+                    let (av, _) = ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::hover());
+                    design::persona_mark(ui, av, self.label(owner), hue);
+                    if ui
+                        .link(RichText::new(self.label(owner)).strong().color(colors.ink(hue)))
+                        .on_hover_text(format!("Open {}'s profile ({owner})", self.label(owner)))
+                        .clicked()
+                    {
+                        open_issuer = Some(owner.to_owned());
+                    }
                     if let Some(rev) = revision(&p.reference) {
                         ui.weak(format!("·  Revision {rev}"))
                             .on_hover_text(&p.reference);
@@ -655,7 +679,7 @@ impl App {
                     if let Some(utc) = &p.issued {
                         ui.weak(format!("·  {utc}"));
                     } else {
-                        ui.colored_label(theme::ACCENT, "No matching public notice indexed");
+                        ui.colored_label(colors.ink(theme::ACCENT), "No matching public notice indexed");
                     }
                     if ui
                         .link(counted(p.files.len() as u64, "file", "files"))
@@ -754,10 +778,13 @@ impl App {
                     }
                 });
             });
+        if let Some(owner) = open_issuer {
+            self.show_person(&owner);
+        }
         jump
     }
 
-    fn package_preview(&mut self, ui: &mut Ui, p: &Package) {
+    fn package_preview(&mut self, ui: &mut Ui, p: &Package, wide_split: bool) {
         enum Action {
             Open,
             History,
@@ -776,24 +803,56 @@ impl App {
         let response = panel(ui)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                heading(ui, "File preview");
                 desk.selected = desk.selected.min(p.files.len() - 1);
-                egui::ComboBox::from_id_salt(("issued-file-select", &p.reference))
-                    .selected_text(&p.files[desk.selected].path)
-                    .width(ui.available_width())
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        if Self::constrained_activity_layout(ui.ctx()) {
-                            ui.set_max_width((ui.ctx().content_rect().width() - 18.).max(1.));
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        }
-                        for (i, f) in p.files.iter().enumerate() {
-                            ui.selectable_value(&mut desk.selected, i, &f.path)
-                                .on_hover_text(&f.reference);
-                        }
-                    })
-                    .response
-                    .on_hover_text(&p.files[desk.selected].path);
+                if wide_split {
+                    let cur = &p.files[desk.selected];
+                    let (tag, col) = ecosystem::format_pill(&cur.path);
+                    ui.horizontal(|ui| {
+                        theme::badge(ui, tag, col);
+                        ui.add(egui::Label::new(RichText::new(&cur.path).strong()).truncate())
+                            .on_hover_text(&cur.path);
+                        design::action_at_right(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(desk.selected > 0, egui::Button::new("‹").small())
+                                    .on_hover_text("Previous file")
+                                    .clicked()
+                                {
+                                    desk.selected = desk.selected.saturating_sub(1);
+                                }
+                                ui.small(format!("{} / {}", desk.selected + 1, p.files.len()));
+                                if ui
+                                    .add_enabled(
+                                        desk.selected + 1 < p.files.len(),
+                                        egui::Button::new("›").small(),
+                                    )
+                                    .on_hover_text("Next file")
+                                    .clicked()
+                                {
+                                    desk.selected = (desk.selected + 1).min(p.files.len() - 1);
+                                }
+                            });
+                        });
+                    });
+                } else {
+                    heading(ui, "File preview");
+                    egui::ComboBox::from_id_salt(("issued-file-select", &p.reference))
+                        .selected_text(&p.files[desk.selected].path)
+                        .width(ui.available_width())
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            if Self::constrained_activity_layout(ui.ctx()) {
+                                ui.set_max_width((ui.ctx().content_rect().width() - 18.).max(1.));
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            }
+                            for (i, f) in p.files.iter().enumerate() {
+                                ui.selectable_value(&mut desk.selected, i, &f.path)
+                                    .on_hover_text(&f.reference);
+                            }
+                        })
+                        .response
+                        .on_hover_text(&p.files[desk.selected].path);
+                }
                 let file = &p.files[desk.selected];
                 match desk.document_trail.last() {
                     Some((from, to)) if *to == file.reference => {

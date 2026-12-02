@@ -22,6 +22,9 @@ pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
         "json" | "csv" | "tsv" | "yaml" | "yml" | "toml" => ("DATA", PURPLE),
         "pdf" | "html" | "htm" => ("DOC", theme::ACCENT),
         "stl" | "scad" | "obj" | "step" | "stp" | "dxf" => ("CAD", theme::GREEN),
+        "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
+        | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" => ("CAM", Color32::from_rgb(82, 206, 152)),
+        "kicad_sch" | "kicad_pcb" | "cir" | "spice" | "net" => ("EDA", Color32::from_rgb(238, 178, 88)),
         "png" | "jpg" | "jpeg" | "svg" | "webp" => ("IMG", Color32::from_rgb(219, 134, 158)),
         "zip" | "tar" | "gz" => ("ZIP", Color32::from_rgb(230, 180, 96)),
         _ => ("FILE", Color32::from_rgb(160, 166, 172)),
@@ -108,7 +111,7 @@ fn cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize) -> Vec<Pos
 }
 
 /// Paint a crisp 12-axis radial Character Compass / Radar Star.
-fn paint_radar(
+pub(super) fn paint_radar(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,
@@ -214,6 +217,72 @@ fn paint_radar(
                 for pt in &pts {
                     painter.circle_filled(*pt, 2.2, p.ink(hue));
                 }
+            }
+        }
+    }
+}
+
+/// Paint a multi-persona superimposed 12-axis Character Compass overlay.
+pub(super) fn paint_overlay_radar(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    contract: &FeatureContract,
+    series: &[(&str, Color32, &BTreeMap<String, f64>)],
+    p: theme::Palette,
+) {
+    let n = contract.outputs.len().max(1);
+    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, p.border));
+    painter.circle_stroke(
+        center,
+        radius * 0.5,
+        Stroke::new(0.7_f32, p.border.gamma_multiply(0.7)),
+    );
+    let point_for = |i: usize, val: f64| -> Pos2 {
+        let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
+        let norm = ((val as f32).clamp(-1.0, 1.0) + 1.0) * 0.5;
+        let r = radius * (0.14 + 0.86 * norm);
+        center + vec2(angle.cos() * r, angle.sin() * r)
+    };
+    for i in 0..n {
+        let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
+        let tip = center + vec2(angle.cos() * radius, angle.sin() * radius);
+        painter.line_segment(
+            [center, tip],
+            Stroke::new(0.6_f32, p.border.gamma_multiply(0.55)),
+        );
+        let label_pos = center + vec2(angle.cos() * (radius + 18.), angle.sin() * (radius + 18.));
+        let label = title(&contract.outputs[i].id);
+        let short = if label.len() > 7 { &label[..7] } else { &label };
+        painter.text(
+            label_pos,
+            egui::Align2::CENTER_CENTER,
+            short,
+            FontId::monospace(9.5),
+            p.muted,
+        );
+    }
+    for &(_name, hue, map) in series {
+        let pts: Vec<Pos2> = contract
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, axis)| point_for(i, map.get(&axis.id).copied().unwrap_or(0.0)))
+            .collect();
+        if pts.len() >= 3 {
+            let fill = hue.gamma_multiply(0.14);
+            for i in 0..pts.len() {
+                let next = (i + 1) % pts.len();
+                painter.add(egui::Shape::convex_polygon(
+                    vec![center, pts[i], pts[next]],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            let ink = p.ink(hue);
+            painter.add(egui::Shape::closed_line(pts.clone(), Stroke::new(1.8_f32, ink)));
+            for pt in &pts {
+                painter.circle_filled(*pt, 2.5, ink);
             }
         }
     }
@@ -725,7 +794,7 @@ impl App {
                     .collect();
 
                 // A) Paint Peer-to-Peer Collaboration Arcs on the left margin
-                for ((a, b), (count, _preview)) in &peer_links {
+                for ((a, b), (count, preview)) in &peer_links {
                     let ra = persona_rects[*a];
                     let rb = persona_rects[*b];
                     let p0 = pos2(ra.left(), ra.center().y - 6.);
@@ -735,10 +804,23 @@ impl App {
                     let c2 = pos2((p3.x - bow).max(rect.left() + 6.), p3.y);
                     let pts = cubic_bezier(p0, c1, c2, p3, 20);
                     let id_a = s(&personas[*a]["body"], "id");
+                    let id_b = s(&personas[*b]["body"], "id");
                     let hue = p.ink(persona_color(id_a));
                     let w = (1.2 + (*count as f32).log2() * 0.65).min(3.5);
-                    painter.add(egui::Shape::line(pts, Stroke::new(w, hue.gamma_multiply(0.7))));
+                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, hue.gamma_multiply(0.7))));
                     painter.circle_filled(p3, 3.0, hue);
+                    if let Some(&mid) = pts.get(pts.len() / 2) {
+                        let hit = Rect::from_center_size(mid, vec2(18., 18.));
+                        let tip = format!(
+                            "{} → {} · {}\n{}",
+                            self.label(id_a),
+                            self.label(id_b),
+                            counted(*count as u64, "peer exchange", "peer exchanges"),
+                            home::short_text(preview, 110)
+                        );
+                        ui.interact(hit, ui.id().with(("eco-arc", *a, *b)), Sense::hover())
+                            .on_hover_text(tip);
+                    }
                 }
 
                 // B) Paint Persona -> Activity Flow Curves
@@ -1136,12 +1218,12 @@ impl App {
                 // Full 12-axis Radar + Top Drives side-by-side
                 let wide = ui.available_width() >= 380.;
                 let draw_radar_widget = |ui: &mut Ui| {
-                    let size_px = 186.;
+                    let size_px = 164.;
                     let (r, _) = ui.allocate_exact_size(vec2(size_px, size_px), Sense::hover());
                     paint_radar(
                         ui.painter(),
                         r.center(),
-                        66.,
+                        56.,
                         contract,
                         live_eval,
                         base_eval,
@@ -1161,10 +1243,10 @@ impl App {
                             let delta = base_val.map(|b| val - b).unwrap_or(0.0);
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [86., 16.],
-                                    egui::Label::new(RichText::new(title(&axis)).size(12.)).truncate(),
+                                    [76., 16.],
+                                    egui::Label::new(RichText::new(title(&axis)).size(11.5)).truncate(),
                                 );
-                                let bar_w = (ui.available_width() - 56.).clamp(40., 160.);
+                                let bar_w = (ui.available_width() - 94.).clamp(28., 118.);
                                 let (br, _) = ui.allocate_exact_size(vec2(bar_w, 8.), Sense::hover());
                                 let bp = ui.painter();
                                 bp.rect_filled(br, 4, p.field);
@@ -1239,10 +1321,11 @@ impl App {
             .corner_radius(10)
             .inner_margin(14)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     eyebrow(ui, "LATEST DELIVERABLES");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(4.);
                         if ui.link("All deliveries →").clicked() {
                             *action = Some(EcoAction::OpenDeliveries);
                         }
@@ -1315,7 +1398,7 @@ impl App {
             .corner_radius(10)
             .inner_margin(14)
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width(ui.available_width());
                 eyebrow(ui, "RECENT ECOSYSTEM PULSE");
                 ui.add_space(6.);
                 let highlights: Vec<&Value> = self

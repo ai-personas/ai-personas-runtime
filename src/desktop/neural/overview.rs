@@ -87,7 +87,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    theme::glyph(ui, Icon::Task, TEAL);
+                    theme::glyph(ui, Icon::Task, p.ink(TEAL));
                     eyebrow(
                         ui,
                         if record["body"]["kind"] == "social" {
@@ -149,7 +149,7 @@ impl App {
                 rect.left_top() + egui::vec2(1., 9.),
                 rect.left_bottom() + egui::vec2(1., -9.),
             ],
-            Stroke::new(3., TEAL),
+            Stroke::new(3.0_f32, p.ink(TEAL)),
         );
         ui.add_space(14.);
         self.brief_amendments(ui, &record, focus_files, original_files);

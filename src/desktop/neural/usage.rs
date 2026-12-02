@@ -41,12 +41,37 @@ impl Panel {
         });
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, root: &Path, work: &str, status: &Value) -> Option<String> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        work: &mut String,
+        activities: &[(String, String)],
+        status: &Value,
+    ) -> Option<String> {
+        eyebrow(ui, "Telemetry & storage");
         ui.heading("Usage");
         let refresh = ui
             .horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.storage, false, "Selected activity");
                 ui.selectable_value(&mut self.storage, true, "Workspace storage");
+                if !self.storage && activities.len() > 1 {
+                    ui.add_space(8.);
+                    let current = activities
+                        .iter()
+                        .find(|(id, _)| id == work)
+                        .map(|(_, t)| home::short_text(t, 36))
+                        .unwrap_or_else(|| "Choose activity…".into());
+                    egui::ComboBox::from_id_salt("usage-activity-picker")
+                        .selected_text(current)
+                        .width(260.)
+                        .show_ui(ui, |ui| {
+                            for (id, title) in activities {
+                                ui.selectable_value(work, id.clone(), home::short_text(title, 48))
+                                    .on_hover_text(title);
+                            }
+                        });
+                }
                 ui.add_space(8.);
                 ui.small_button("Refresh").clicked()
             })
@@ -61,7 +86,7 @@ impl Panel {
         let scope = if self.storage {
             String::from("workspace storage")
         } else {
-            work.to_owned()
+            work.clone()
         };
         if self.scope.as_ref() != Some(&scope) || refresh {
             if self.scope.as_ref() != Some(&scope) {
@@ -211,6 +236,47 @@ fn activity_view(
         .collect();
     if !coverage.is_empty() { ui.small(coverage.join(" · ")); }
     let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !calls.is_empty() {
+        let mut by_actor: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        for c in calls {
+            let actor = s(c, "actor");
+            let e = by_actor.entry(actor).or_default();
+            e.0 += 1;
+            e.1 += c["usage"]["total_tokens"].as_u64().unwrap_or(0);
+            e.2 += c["usage"]["output_tokens"].as_u64().unwrap_or(0);
+        }
+        if !by_actor.is_empty() {
+            ui.add_space(8.);
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                section(ui, "Per-persona breakdown", &format!("{} participants", by_actor.len()));
+                ui.add_space(4.);
+                let max_tok = by_actor.values().map(|v| v.1).max().unwrap_or(1).max(1) as f32;
+                for (actor, (n_calls, total_tok, out_tok)) in by_actor {
+                    let hue = p.ink(persona_color(actor));
+                    let name = persona_label(status, actor);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).strong().color(hue));
+                        ui.small(format!(
+                            "{} · {} tok ({} out)",
+                            counted(n_calls, "call", "calls"),
+                            number(total_tok),
+                            number(out_tok),
+                        ));
+                    });
+                    let frac = (total_tok as f32 / max_tok).clamp(0.02, 1.0);
+                    let (bar, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 6.),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 3., p.field);
+                    let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height()));
+                    ui.painter().rect_filled(fill, 3., hue.gamma_multiply(0.8));
+                    ui.add_space(4.);
+                }
+            });
+        }
+    }
     let gaps = calls.iter().filter(|c| reporting_gap(c)).count();
     if gaps == 0 { *gaps_only = false; }
     if gaps > 0 && ui.selectable_label(*gaps_only, if *gaps_only { "← Full usage report".into() }

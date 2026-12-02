@@ -856,6 +856,7 @@ impl App {
         let p = theme::palette(ui);
         egui::Frame::new()
             .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
             .inner_margin(10)
             .show(ui, |ui| {
@@ -933,7 +934,7 @@ impl App {
             .find(|r| s(&r["body"], "id") == person)
             .and_then(|r| r["body"]["epoch"].as_u64())
             .unwrap_or(0);
-        let (live_eval, _base_eval, basis_code, basis_label) =
+        let (live_eval, base_eval, basis_code, basis_label) =
             ecosystem::persona_live_eval(self, person, Some(&self.work));
         if epoch > 0 || live_eval.is_some() {
             let mut open_lab = false;
@@ -956,7 +957,20 @@ impl App {
             if let Some(ev) = live_eval {
                 let drives = ecosystem::top_drives(ev, 3)
                     .into_iter()
-                    .map(|(k, v)| format!("{k} {:+.2}", v))
+                    .map(|(k, v)| {
+                        let delta = if basis_code == "contextual" {
+                            base_eval
+                                .and_then(|b| b.outputs.get(&k))
+                                .map(|b| v - b.value)
+                                .filter(|d| d.abs() >= 0.08)
+                        } else {
+                            None
+                        };
+                        match delta {
+                            Some(d) => format!("{} {:+.2} ({:+.2})", title(&k), v, d),
+                            None => format!("{} {:+.2}", title(&k), v),
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(" · ");
                 ui.label(RichText::new(drives).monospace().size(10.5).color(p.muted));
@@ -1262,6 +1276,7 @@ impl App {
         let p = theme::palette(ui);
         egui::Frame::new()
             .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(7)
             .inner_margin(11)
             .show(ui, |ui| {

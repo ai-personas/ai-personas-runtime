@@ -17,6 +17,7 @@ impl App {
         self.artifact_folders.directory.clear();
         self.asset_filter.clear();
         self.asset_owner.clear();
+        self.asset_work.clear();
         self.clear_file_preview();
     }
 
@@ -28,6 +29,33 @@ impl App {
                 ui.selectable_value(&mut self.retired_assets, false, "Current artifacts");
                 ui.selectable_value(&mut self.retired_assets, true, "Retired artifacts");
             });
+        if self.home_index.activities.len() > 1 {
+            let work_label = if self.asset_work.is_empty() {
+                "All activities".to_owned()
+            } else {
+                home::short_text(&self.work_name(&self.asset_work), 28)
+            };
+            let works: Vec<(String, String)> = self
+                .home_index
+                .activities
+                .iter()
+                .map(|a| (a.id.clone(), a.title.clone()))
+                .collect();
+            egui::ComboBox::from_id_salt("artifact-work")
+                .selected_text(work_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.asset_work, String::new(), "All activities");
+                    for (id, title) in works {
+                        ui.selectable_value(
+                            &mut self.asset_work,
+                            id,
+                            home::short_text(&title, 40),
+                        )
+                        .on_hover_text(title);
+                    }
+                });
+        }
         let owner = if self.asset_owner.is_empty() {
             "All personas"
         } else {
@@ -50,7 +78,7 @@ impl App {
     }
 
     pub(super) fn retained_library(&mut self, ui: &mut Ui) {
-        let before = (self.retired_assets, self.asset_owner.clone());
+        let before = (self.retired_assets, self.asset_owner.clone(), self.asset_work.clone());
         let field = |ui: &mut Ui, filter: &mut String| {
             ui.add(
                 egui::TextEdit::singleline(filter)
@@ -71,7 +99,7 @@ impl App {
             self.library_filters(ui);
             edited
         };
-        let scope_changed = before != (self.retired_assets, self.asset_owner.clone());
+        let scope_changed = before != (self.retired_assets, self.asset_owner.clone(), self.asset_work.clone());
         if scope_changed {
             self.artifact_folders.directory.clear();
         }
@@ -89,6 +117,7 @@ impl App {
             let path = s(b, "path");
             if scope
                 && (self.asset_owner.is_empty() || b["owner"] == self.asset_owner)
+                && (self.asset_work.is_empty() || b["work"] == self.asset_work)
                 && (!search
                     || path.to_lowercase().contains(&query)
                     || b["cues"].to_string().to_lowercase().contains(&query))
@@ -121,13 +150,15 @@ impl App {
                 "No files in this folder under these filters."
             });
         }
-        let height = self.compact_artifact_height(ui, search);
+        let show_work = self.home_index.activities.len() > 1 && self.asset_work.is_empty();
+        let height = self.compact_artifact_height(ui, search || show_work);
         let scroll = egui::Id::new((
             "library-folder-rows",
             &self.artifact_folders.directory,
             &query,
             self.retired_assets,
             &self.asset_owner,
+            &self.asset_work,
         ));
         egui::ScrollArea::vertical()
             .id_salt(scroll)

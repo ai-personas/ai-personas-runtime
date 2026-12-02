@@ -444,7 +444,8 @@ impl View {
         let mut center = body;
         center.set_left(x1);
         center.set_right(x2);
-        draw.rect_filled(center, 3, p.field);
+        draw.rect_filled(center, 6, p.field);
+        draw.rect_stroke(center, 6, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
         for t in [0.25, 0.5, 0.75] {
             draw.vline(
                 egui::lerp(x1..=x2, t),

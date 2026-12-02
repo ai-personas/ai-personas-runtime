@@ -77,25 +77,35 @@ impl App {
             .id_salt("deliveries-hub-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Hero header
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        eyebrow(ui, "PERSONA STUDIO  /  DELIVERIES SHOWCASE");
-                        ui.label(design::display("Deliveries", 30.).color(p.text));
+                // Hero header (responsive: avoids right-to-left overlap on narrow widths)
+                let hero_badges = |ui: &mut Ui, action: &mut Option<HubAction>| {
+                    theme::badge(ui, &counted(total_deliveries as u64, "edition", "editions"), theme::ACCENT);
+                    theme::badge(ui, &format!("{total_files} listed files"), TEAL);
+                    theme::badge(ui, &format!("✓ {checked_count} receiving checks"), theme::GREEN);
+                    theme::badge(ui, &format!("{reviewed_count} reviewed"), PURPLE);
+                    if ui
+                        .add_enabled(total_deliveries > 0, egui::Button::new("Export deliveries…"))
+                        .clicked()
+                    {
+                        *action = Some(HubAction::ExportAll);
+                    }
+                };
+                if ui.available_width() >= 760. {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            eyebrow(ui, "PERSONA STUDIO  /  DELIVERIES SHOWCASE");
+                            ui.label(design::display("Deliveries", 30.).color(p.text));
+                        });
+                        design::action_at_right(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| hero_badges(ui, &mut action));
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(total_deliveries > 0, egui::Button::new("Export deliveries…"))
-                            .clicked()
-                        {
-                            action = Some(HubAction::ExportAll);
-                        }
-                        theme::badge(ui, &format!("{reviewed_count} reviewed"), PURPLE);
-                        theme::badge(ui, &format!("✓ {checked_count} receiving checks"), theme::GREEN);
-                        theme::badge(ui, &format!("{total_files} listed files"), TEAL);
-                        theme::badge(ui, &counted(total_deliveries as u64, "edition", "editions"), theme::ACCENT);
-                    });
-                });
+                } else {
+                    eyebrow(ui, "PERSONA STUDIO  /  DELIVERIES SHOWCASE");
+                    ui.label(design::display("Deliveries", 28.).color(p.text));
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui| hero_badges(ui, &mut action));
+                }
                 ui.add_space(8.);
 
                 // Filter & Search bar
@@ -347,8 +357,7 @@ impl App {
             Some(HubAction::OpenDelivery(reference, work)) => self.open_home_delivery(&reference, &work),
             Some(HubAction::OpenFile { delivery, work, file }) => {
                 self.open_home_delivery(&delivery, &work);
-                self.delivery_desk.select_file_reference(&file);
-                self.open_home_delivery(&delivery, &work);
+                self.delivery_desk.select_file_reference(&delivery, &file);
             }
             Some(HubAction::OpenActivity(work)) => self.open_home_activity(&work),
             Some(HubAction::SaveHandoff(reference, title, count)) => {
@@ -413,6 +422,9 @@ impl App {
                     let (av, _) = ui.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
                     design::persona_mark(ui, av, self.label(owner), hue);
                     ui.label(RichText::new(self.label(owner)).strong().color(ink));
+                    if let Some((_, rev)) = href.rsplit_once('@') {
+                        theme::badge(ui, &format!("v{rev}"), p.muted);
+                    }
                     theme::badge(ui, scope_label, scope_tint);
                     if checks > 0 {
                         theme::badge(ui, &format!("✓ {checks} check{}", if checks == 1 { "" } else { "s" }), theme::GREEN);
@@ -449,23 +461,39 @@ impl App {
                 }
                 ui.add_space(6.);
 
-                // Proportional Visual File Composition Bar
+                // Proportional Visual File Composition Bar (normalized + hover summary)
                 if !files.is_empty() {
                     let bar_w = ui.available_width();
-                    let (bar_r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.), egui::Sense::hover());
+                    let (bar_r, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 7.), egui::Sense::hover());
                     let bp = ui.painter();
-                    bp.rect_filled(bar_r, 3, p.field);
-                    let mut x = bar_r.left();
+                    bp.rect_filled(bar_r, 3.5, p.field);
                     let total_f = files.len() as f32;
-                    for (_tag, (n, col)) in &counts {
-                        let seg_w = (bar_w * (*n as f32 / total_f)).max(4.);
+                    let raw: Vec<(&'static str, usize, Color32, f32)> = counts
+                        .iter()
+                        .map(|(&tag, &(n, col))| (tag, n, col, (bar_w * (n as f32 / total_f)).max(6.)))
+                        .collect();
+                    let sum_w: f32 = raw.iter().map(|r| r.3).sum::<f32>().max(1.);
+                    let scale = if sum_w > bar_w { bar_w / sum_w } else { 1. };
+                    let mut x = bar_r.left();
+                    for (idx, &(_tag, _n, col, w)) in raw.iter().enumerate() {
+                        let is_last = idx + 1 == raw.len();
+                        let next_x = if is_last { bar_r.right() } else { (x + w * scale).min(bar_r.right()) };
                         let seg = egui::Rect::from_min_max(
                             egui::pos2(x, bar_r.top()),
-                            egui::pos2((x + seg_w).min(bar_r.right()), bar_r.bottom()),
+                            egui::pos2(next_x, bar_r.bottom()),
                         );
-                        bp.rect_filled(seg, 3, p.ink(*col));
-                        x += seg_w;
+                        bp.rect_filled(seg, if idx == 0 || is_last { 2.5 } else { 0. }, p.ink(col));
+                        if !is_last && next_x < bar_r.right() {
+                            bp.vline(next_x, bar_r.y_range(), Stroke::new(1.0_f32, p.panel));
+                        }
+                        x = next_x;
                     }
+                    let summary = counts
+                        .iter()
+                        .map(|(tag, (n, _))| format!("{n} {tag}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    bar_resp.on_hover_text(format!("{} — {summary}", counted(files.len() as u64, "file", "files")));
                     ui.add_space(4.);
                     ui.horizontal_wrapped(|ui| {
                         ui.small(counted(files.len() as u64, "file", "files"));
@@ -485,14 +513,15 @@ impl App {
                     );
                 }
 
-                // Quick-open file chips
+                // Quick-open file chips (basename visible, full path on hover)
                 if !files.is_empty() {
                     ui.add_space(6.);
                     ui.horizontal_wrapped(|ui| {
                         for f in files.iter().take(6) {
                             let path = asset_paths.get(*f).map(String::as_str).unwrap_or(f);
                             let (tag, col) = format_pill(path);
-                            let short_name = home::short_text(path, 28);
+                            let basename = ai_personas::library_folders::split(path).1;
+                            let short_name = home::short_text(basename, 26);
                             let btn = egui::Button::new(
                                 RichText::new(format!("{tag} · {short_name}")).size(11.5).color(p.text),
                             )
@@ -507,8 +536,12 @@ impl App {
                                 });
                             }
                         }
-                        if files.len() > 6 {
-                            ui.small(format!("+{} more", files.len() - 6));
+                        if files.len() > 6
+                            && ui
+                                .link(RichText::new(format!("+{} more", files.len() - 6)).small())
+                                .clicked()
+                        {
+                            *action = Some(HubAction::OpenDelivery(href.clone(), work.to_owned()));
                         }
                     });
                 }

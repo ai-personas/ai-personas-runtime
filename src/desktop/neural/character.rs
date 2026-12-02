@@ -469,14 +469,43 @@ impl App {
             for p in self.records("personas").to_vec() {
                 let b = &p["body"];
                 let id = s(b, "id");
+                let ep = b["epoch"].as_u64().unwrap_or(0);
+                let label = if ep > 0 {
+                    format!("{}  E{ep}", s(b, "label"))
+                } else {
+                    s(b, "label").to_owned()
+                };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(s(b, "label")).color(self.color(id)))
+                        egui::Button::new(RichText::new(label).color(self.color(id)))
                             .selected(self.persona == id),
                     )
                     .clicked()
                 {
                     self.persona = id.into();
+                }
+            }
+            if self.home_index.activities.len() > 1 {
+                ui.add_space(12.);
+                ui.small("Activity context");
+                let cur_title = home::short_text(self.task_title(), 38);
+                let mut picked_work = None;
+                egui::ComboBox::from_id_salt("character-lab-activity")
+                    .selected_text(cur_title)
+                    .width(240.)
+                    .show_ui(ui, |ui| {
+                        for act in &self.home_index.activities {
+                            if ui
+                                .selectable_label(act.id == self.work, home::short_text(&act.title, 48))
+                                .on_hover_text(&act.title)
+                                .clicked()
+                            {
+                                picked_work = Some(act.id.clone());
+                            }
+                        }
+                    });
+                if let Some(work) = picked_work {
+                    self.select_activity(&work);
                 }
             }
         });
@@ -547,29 +576,94 @@ impl App {
             } else if self.character_input == InputView::Baseline {
                 ui.small("Showing the active model with all appraisal inputs unknown.");
             }
-            ui.add_space(14.);
-            let bars = |ui: &mut Ui| {
+            ui.add_space(12.);
+            let p = theme::palette(ui);
+            let hue = self.color(&self.persona);
+            let contract = FeatureContract::standard();
+            let radar_and_bars = |ui: &mut Ui| {
+                card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        eyebrow(ui, "12-axis character compass");
+                        ui.small(if contextual {
+                            "Solid: live contextual  ·  Outline: baseline"
+                        } else {
+                            "Active baseline signature (−1 center to +1 rim)"
+                        });
+                    });
+                    let (radar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().min(360.), 205.),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(radar_rect);
+                    ecosystem::paint_radar(
+                        &painter,
+                        radar_rect.center(),
+                        78.,
+                        &contract,
+                        Some(&evaluation),
+                        Some(&character.baseline),
+                        hue,
+                        p,
+                        true,
+                    );
+                });
+                ui.add_space(10.);
                 section(ui, "Forward inclinations", "−1 … +1");
                 self.output_bars(ui, &evaluation, false);
             };
             let intent = |ui: &mut Ui| {
-                section(ui, "Authored intent", "Active model");
-                ui.add(egui::Label::new(&character.model.intent).wrap());
-                ui.add_space(16.);
-                ui.collapsing("Starting profile & attribution", |ui| {
-                    ui.small(format!("From {}", s(person, "seed_author")));
-                    ui.label(s(person, "seed"));
+                if contextual {
+                    let mut shifts: Vec<(&str, f64, f64, f64)> = contract
+                        .outputs
+                        .iter()
+                        .filter_map(|axis| {
+                            let cur = evaluation.outputs.get(&axis.id)?.value;
+                            let base = character.baseline.outputs.get(&axis.id)?.value;
+                            let delta = cur - base;
+                            (delta.abs() >= 0.02).then_some((axis.id.as_str(), base, cur, delta))
+                        })
+                        .collect();
+                    shifts.sort_by(|a, b| b.3.abs().total_cmp(&a.3.abs()));
+                    if !shifts.is_empty() {
+                        card(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            section(ui, "Live situational shifts", "Baseline → Current");
+                            for (ax, base, cur, delta) in shifts.into_iter().take(6) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(title(ax));
+                                    ui.monospace(format!("{base:+.2} → {cur:+.2}"));
+                                    theme::badge(
+                                        ui,
+                                        &format!("{delta:+.2}"),
+                                        if delta >= 0. { TEAL } else { theme::ACCENT },
+                                    );
+                                });
+                            }
+                        });
+                        ui.add_space(12.);
+                    }
+                }
+                card(ui).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    section(ui, "Authored intent", "Active model");
+                    ui.add(egui::Label::new(&character.model.intent).wrap());
+                    ui.add_space(12.);
+                    ui.collapsing("Starting profile & attribution", |ui| {
+                        ui.small(format!("From {}", s(person, "seed_author")));
+                        ui.label(s(person, "seed"));
+                    });
+                    ui.add_space(8.);
+                    ui.small("The persona authors numerical edits. Activation and rollback have separate records.");
                 });
-                ui.add_space(12.);
-                ui.small("The persona authors numerical edits. Activation and rollback have separate records.");
             };
-            if ui.available_width() >= 600. {
+            if ui.available_width() >= 680. {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.;
-                    ui.columns(2, |cols| { bars(&mut cols[0]); intent(&mut cols[1]); });
+                    ui.columns(2, |cols| { radar_and_bars(&mut cols[0]); intent(&mut cols[1]); });
                 });
             } else {
-                bars(ui);
+                radar_and_bars(ui);
                 ui.add_space(14.);
                 intent(ui);
             }

@@ -24,9 +24,10 @@ impl App {
                 eyebrow(ui, "Dispatch slips");
                 ui.small(format!("{} / {}", index + 1, slips.len()));
                 if slips.len() > 1 {
+                    let current = s(&slips[index], "recipient");
                     egui::ComboBox::from_id_salt(("dispatch-selector", &p.reference))
-                        .selected_text("Choose recipient")
-                        .width(164.)
+                        .selected_text(if current.is_empty() { "Choose recipient" } else { current })
+                        .width(196.)
                         .show_ui(ui, |ui| {
                             ui.set_max_width(
                                 (ui.ctx().content_rect().width() - 40.).clamp(160., 480.),
@@ -125,7 +126,7 @@ impl App {
                     // A justified column can stretch a short word across the
                     // whole line before a long filename or checksum.
                     c[0].with_layout(egui::Layout::top_down(egui::Align::Min), direction);
-                    contents(&mut c[1]);
+                    c[1].with_layout(egui::Layout::top_down(egui::Align::Min), contents);
                 });
             } else {
                 direction(ui);

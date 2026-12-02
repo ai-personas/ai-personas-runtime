@@ -1510,21 +1510,42 @@ impl App {
                 }
                 for event in events.iter().skip(self.conversation_page * 40).take(40) {
                     ui.push_id(event["event"].as_i64().unwrap_or(0), |ui| {
-                        card(ui).show(ui, |ui| {
+                        let actor = s(event, "actor");
+                        let kind = s(event, "kind");
+                        let is_peer = Self::peer_exchange(event);
+                        let is_operator = operator_desk::author(event).is_some() || kind == "user_message";
+                        let is_delivery = matches!(kind, "delivery" | "request_delivery");
+                        let accent_color = if is_operator {
+                            theme::ACCENT
+                        } else if is_delivery {
+                            PURPLE
+                        } else {
+                            self.color(actor)
+                        };
+                        let frame = card(ui).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             self.message_heading(ui, event);
-                            match event["kind"].as_str() {
-                                Some("invitation") => { theme::badge(ui, "Invitation", TEAL); }
-                                Some("contribution_proposal") => { theme::badge(ui, "Contribution proposal", PURPLE); }
-                                Some(kind) if requested_activities::label(kind).is_some() => {
-                                    let (name,color)=requested_activities::label(kind).unwrap();
-                                    theme::badge(ui,name,color);
-                                    if ui.small_button("Follow requested activity →").clicked(){
-                                        self.requested_activities.open_request(ui.ctx(),&self.root,&self.work,event["body"]["request"].as_str(),self.cursor);
-                                    }
+                            ui.horizontal_wrapped(|ui| {
+                                if is_delivery {
+                                    theme::badge(ui, "Delivery", PURPLE);
+                                } else if is_peer {
+                                    theme::badge(ui, "Peer ↔ Peer", TEAL);
+                                } else if is_operator || event["target"] == "user" {
+                                    theme::badge(ui, "With you", theme::ACCENT);
                                 }
-                                _ => {}
-                            }
+                                match event["kind"].as_str() {
+                                    Some("invitation") => { theme::badge(ui, "Invitation", TEAL); }
+                                    Some("contribution_proposal") => { theme::badge(ui, "Contribution proposal", PURPLE); }
+                                    Some(kind) if requested_activities::label(kind).is_some() => {
+                                        let (name,color)=requested_activities::label(kind).unwrap();
+                                        theme::badge(ui,name,color);
+                                        if ui.small_button("Follow requested activity →").clicked(){
+                                            self.requested_activities.open_request(ui.ctx(),&self.root,&self.work,event["body"]["request"].as_str(),self.cursor);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
                             if let Some(parent) = event["body"]["reply_to"].as_str() {
                                 if ui.small_button("In reply to ↗").on_hover_text(parent).clicked() {
                                     self.open_resource(ui.ctx(),parent.into());
@@ -1621,6 +1642,14 @@ impl App {
                                 });
                             }
                         });
+                        let rect = frame.response.rect.shrink(1.);
+                        ui.painter().line_segment(
+                            [
+                                rect.left_top() + egui::vec2(1., 7.),
+                                rect.left_bottom() + egui::vec2(1., -7.),
+                            ],
+                            Stroke::new(3., accent_color),
+                        );
                     });
                     ui.add_space(12.);
                 }
@@ -1649,6 +1678,8 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_uppercase();
+        let (pill_tag, pill_color) = ecosystem::format_pill(path);
+        let show_work = compact && self.home_index.activities.len() > 1 && self.asset_work.is_empty();
         let selected = asset["reference"] == self.selected_reference;
         let response = egui::Frame::new()
             .fill(if selected {
@@ -1662,25 +1693,44 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_height(line_height);
-                    theme::glyph(ui, Icon::Files, theme::ACCENT);
+                    theme::glyph(ui, Icon::Files, pill_color);
                     ui.add(egui::Label::new(RichText::new(filename).strong()).truncate());
                 });
-                if compact && !self.asset_filter.trim().is_empty() {
+                if compact && (!self.asset_filter.trim().is_empty() || show_work) {
                     ui.horizontal(|ui| {
                         ui.set_height(line_height);
-                        ui.add(egui::Label::new(RichText::new(if folder.is_empty() { "Library root" } else { folder }).small()).truncate()).on_hover_text(path);
+                        let sub = if !self.asset_filter.trim().is_empty() {
+                            if folder.is_empty() {
+                                "Library root".to_owned()
+                            } else {
+                                folder.to_owned()
+                            }
+                        } else {
+                            let work_id = s(b, "work");
+                            if work_id.is_empty() {
+                                "Workspace".to_owned()
+                            } else {
+                                home::short_text(&self.work_name(work_id), 28)
+                            }
+                        };
+                        ui.add(egui::Label::new(RichText::new(sub).small().weak()).truncate())
+                            .on_hover_text(path);
                     });
                 }
                 ui.horizontal(|ui| {
                     ui.set_height(line_height);
                     ui.add(
-                        egui::Label::new(RichText::new(if extension.is_empty() {
-                            "FILE"
-                        } else {
-                            &extension
-                        })
-                        .size(10.)
-                        .color(theme::ACCENT)).truncate(),
+                        egui::Label::new(
+                            RichText::new(if extension.is_empty() {
+                                pill_tag
+                            } else {
+                                &extension
+                            })
+                            .size(10.)
+                            .strong()
+                            .color(pill_color),
+                        )
+                        .truncate(),
                     );
                     let owner = s(b, "owner");
                     let author = b["last_content_author"].as_str().unwrap_or(owner);

@@ -189,7 +189,7 @@ impl Board {
             self.refresh(ui.ctx(), root, work, cursor);
         }
         if let Some(error) = &self.error {
-            ui.colored_label(theme::ACCENT, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if self.pending.is_some() {
             ui.spinner();
@@ -248,20 +248,35 @@ impl Board {
                 let wide = ui.available_width() >= 630.;
                 let mut lane = |ui: &mut Ui, n: usize| {
                     let (label, color) = headers[n];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(color, RichText::new(label).strong());
-                        ui.small(lanes[n].len().to_string());
-                    });
-                    ui.separator();
-                    if lanes[n].is_empty() {
-                        ui.weak("No outcomes");
-                    }
-                    for outcome in &lanes[n] {
-                        if let Some(a) = outcome_card(ui, outcome, report, members) {
-                            action = Some(a);
-                        }
-                        ui.add_space(4.);
-                    }
+                    let p = theme::palette(ui);
+                    let ink = p.ink(color);
+                    let frame = egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(ink, RichText::new(label).strong());
+                                theme::badge(ui, &lanes[n].len().to_string(), color);
+                            });
+                            ui.add_space(6.);
+                            if lanes[n].is_empty() {
+                                ui.weak("No outcomes");
+                            }
+                            for outcome in &lanes[n] {
+                                if let Some(a) = outcome_card(ui, outcome, report, members) {
+                                    action = Some(a);
+                                }
+                                ui.add_space(4.);
+                            }
+                        });
+                    let r = frame.response.rect;
+                    ui.painter().line_segment(
+                        [egui::pos2(r.left() + 8., r.top() + 1.), egui::pos2(r.right() - 8., r.top() + 1.)],
+                        Stroke::new(2.0_f32, ink),
+                    );
                 };
                 if wide {
                     ui.columns(3, |cols| {
@@ -428,20 +443,33 @@ fn outcome_card(ui: &mut Ui, record: &Value, report: &Value, members: &[Value]) 
     let owner = s(body, "owner");
     let mut action = None;
     card(ui).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            let status = match s(ownership, "state") {
-                "unowned" => "Unowned",
-                "follow_through_gap" => "Owner stopped or unavailable",
-                "waiting_owner" => "Waiting",
-                "ready_owner" => "Ready",
-                "claimed_complete" => "Claimed complete",
-                _ => "Status unavailable",
+            let (status, status_color) = match s(ownership, "state") {
+                "unowned" => ("Unowned", theme::ACCENT),
+                "follow_through_gap" => ("Owner unavailable", theme::ACCENT),
+                "waiting_owner" => ("Waiting", TEAL),
+                "ready_owner" => ("Ready", TEAL),
+                "claimed_complete" => ("Claimed complete", PURPLE),
+                _ => ("Status unavailable", theme::palette(ui).muted),
             };
             let description = s(body, "description");
-            ui.strong(excerpt(description.lines().next().unwrap_or(""), 100));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(excerpt(description.lines().next().unwrap_or(""), 100)).strong(),
+                )
+                .wrap(),
+            );
             ui.horizontal_wrapped(|ui| {
-                ui.small(status);
-                if !owner.is_empty() { ui.label(person(members, owner)); }
+                theme::badge(ui, status, status_color);
+                if !owner.is_empty() {
+                    let p = theme::palette(ui);
+                    ui.label(
+                        RichText::new(person(members, owner))
+                            .strong()
+                            .color(p.ink(persona_color(owner))),
+                    );
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Outcome ↗").clicked() {

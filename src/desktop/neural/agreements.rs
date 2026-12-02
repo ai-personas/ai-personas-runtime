@@ -347,14 +347,18 @@ fn index(
         let selected = Some(reference) == selected;
         ui.push_id(reference, |ui| {
             let label = s(row, "title");
+            let id = ui.id().with(("agreement-edition-card", reference));
+            let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
             let frame = egui::Frame::new()
                 .fill(if selected {
                     palette.selection
+                } else if hovered {
+                    palette.hover
                 } else {
                     palette.panel
                 })
                 .stroke(Stroke::new(
-                    1.,
+                    1.0_f32,
                     if selected {
                         palette.accent
                     } else {
@@ -375,25 +379,21 @@ fn index(
                             ""
                         }
                     );
-                    ui.small(revision);
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).strong().size(16.))
-                                .frame(false)
-                                .wrap(),
-                        )
-                        .clicked()
-                    {
-                        *action = Some(Action::Edition(reference.into()));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(revision);
+                        if let Some(ts) = row["at_unix"].as_i64() {
+                            ui.weak(time_label(ts));
+                        }
+                    });
+                    ui.add(egui::Label::new(RichText::new(label).strong().size(15.5)).wrap());
                     ui.weak(name(&row["author"], people));
                 })
-                .response;
-            if response
+                .response
                 .interact(egui::Sense::click())
-                .on_hover_text(label)
-                .clicked()
-            {
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+            ui.ctx().data_mut(|d| d.insert_temp(id, response.hovered()));
+            if response.clicked() {
                 *action = Some(Action::Edition(reference.into()));
             }
             ui.add_space(3.);
@@ -454,22 +454,29 @@ fn reader(
             ui.label(RichText::new(s(record, "terms")).size(17.));
             ui.add_space(9.);
             ui.horizontal_wrapped(|ui| {
-                if open
-                    && ((current && current_brief) || standing)
-                    && ui
-                        .button(if detail["your_position"].is_object() {
-                            "Change my position…"
-                        } else {
-                            "Record my position…"
-                        })
-                        .clicked()
-                {
-                    *action = Some(Action::Compose(Form::response(
-                        work,
-                        operator,
-                        detail,
-                        !current || !current_brief,
-                    )));
+                if let Some(pos) = detail["your_position"]["body"]["position"].as_str() {
+                    let (pos_label, pos_color) = match pos {
+                        "endorse" => ("Your position · Endorsed", theme::GREEN),
+                        "dissent" => ("Your position · Dissented", PURPLE),
+                        _ => ("Your position · Withdrew", palette.muted),
+                    };
+                    theme::badge(ui, pos_label, pos_color);
+                }
+                if open && ((current && current_brief) || standing) {
+                    let has_pos = detail["your_position"].is_object();
+                    let btn = if has_pos {
+                        egui::Button::new("Change my position…")
+                    } else {
+                        theme::primary("Record my position…")
+                    };
+                    if ui.add(btn).clicked() {
+                        *action = Some(Action::Compose(Form::response(
+                            work,
+                            operator,
+                            detail,
+                            !current || !current_brief,
+                        )));
+                    }
                 }
                 if open && current && ui.small_button("Revise terms…").clicked() {
                     *action = Some(Action::Compose(Form::proposal(
@@ -521,7 +528,7 @@ fn reader(
             }
         });
         let (bar, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.), egui::Sense::hover());
         let mut x = bar.left();
         for (n, _, color) in counts {
             let end = x + bar.width() * n as f32 / total as f32;
@@ -531,7 +538,7 @@ fn reader(
                         egui::pos2(x, bar.top()),
                         egui::pos2(end, bar.bottom()),
                     ),
-                    1.,
+                    2.0_f32,
                     palette.ink(color),
                 );
             }
@@ -563,14 +570,24 @@ fn reader(
             ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, label, color);
                 ui.strong(author);
+                if let Some(ts) = item["at_unix"].as_i64() {
+                    ui.weak(time_label(ts));
+                }
                 if item["latest"] == false {
                     ui.weak("Earlier position");
                 }
             });
             ui.label(s(item, "reason"));
-            if ui.small_button("View signed record").clicked() {
-                *action = Some(Action::Inspect(s(item, "reference").into()));
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("View signed record").clicked() {
+                    *action = Some(Action::Inspect(s(item, "reference").into()));
+                }
+                if let Some(call) = item["decision"].as_str().filter(|c| !c.is_empty()) {
+                    if ui.small_button("Decision ↗").clicked() {
+                        *action = Some(Action::Inspect(format!("experience:{call}@1")));
+                    }
+                }
+            });
         });
     }
     if let Some(offset) = pager(ui, detail) {

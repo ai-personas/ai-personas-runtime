@@ -150,7 +150,10 @@ impl App {
                     if step["kind"] == "wait" {
                         let events = wake_labels(step, |id| self.label(id));
                         ui.small(if events.is_empty() { "Wake on any incoming event".into() } else { format!("Wake on: {}",events.join(" or ")) });
-                        if let Some(time) = step["wake_at_unix"].as_i64() { ui.small(format!("Scheduled wake · {time} (Unix time)")); }
+                        if let Some(time) = step["wake_at_unix"].as_i64() {
+                            ui.small(format!("Scheduled wake · {}", time_label(time)))
+                                .on_hover_text(format!("Unix timestamp {time}"));
+                        }
                     }
                 };
                 if ui.available_width() >= 630. {

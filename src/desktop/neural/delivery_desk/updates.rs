@@ -47,7 +47,7 @@ impl Updates {
 
     // The desk resets this state on navigation. Keep at most one worker for
     // this edition, and never paint a page from a previous workspace snapshot.
-    fn load(
+    pub(super) fn load(
         &mut self,
         ctx: &egui::Context,
         root: &std::path::Path,
