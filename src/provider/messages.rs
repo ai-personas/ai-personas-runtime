@@ -161,6 +161,7 @@ pub(super) struct Messages {
     event: Option<String>,
     observed: u64,
     events: u64,
+    frame_bytes: usize,
     blocks: BTreeMap<u64, Value>,
     partial: BTreeMap<u64, String>,
     raw_inputs: BTreeMap<u64, String>,
@@ -195,13 +196,43 @@ impl Messages {
 
     fn new(model: &str) -> Self {
         Self { model:model.into(), reported_model:None, id:None, line:vec![], data:vec![], event:None,
-            observed:0, events:0, blocks:BTreeMap::new(), partial:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
+            observed:0, events:0, frame_bytes:0, blocks:BTreeMap::new(), partial:BTreeMap::new(), raw_inputs:BTreeMap::new(), closed:BTreeSet::new(),
             stop_reason:None, stopped:false, usage:Usage::default(),
             diagnostic:None, remote_error_event:None }
     }
+    fn limit(&mut self, stage: &'static str, event_type: Option<&'static str>, field: &'static str) -> Failure {
+        let event_index = if stage == "sse_frame" {
+            self.events.saturating_add(1)
+        } else {
+            self.events
+        };
+        self.diagnostic = Some(StreamDiagnostic {
+            stage,
+            event_index: Some(event_index),
+            event_type,
+            event_type_sha256: None,
+            remote_error_type: None,
+            remote_error_code: None,
+            remote_error_type_sha256: None,
+            remote_error_code_sha256: None,
+            incomplete_reason: None,
+            incomplete_reason_sha256: None,
+            item_status: None,
+            rule: "resource_limit",
+            field: Some(field),
+        });
+        Failure::Limit
+    }
     fn push(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         self.observed = self.observed.checked_add(bytes.len() as u64).ok_or(Failure::Unrepresentable)?;
+        if self.observed > sse::MAX_STREAM_BYTES as u64 {
+            return Err(self.limit("sse_frame", None, "stream_bytes"));
+        }
         for &byte in bytes {
+            self.frame_bytes += 1;
+            if self.frame_bytes > sse::MAX_FRAME_BYTES {
+                return Err(self.limit("sse_frame", None, "frame_bytes"));
+            }
             if byte != b'\n' { self.line.push(byte); continue; }
             let mut line = std::mem::take(&mut self.line);
             if line.last() == Some(&b'\r') { line.pop(); }
@@ -213,6 +244,7 @@ impl Messages {
                     self.consume(value, data)?;
                 }
                 self.event = None;
+                self.frame_bytes = 0;
             } else if let Some(data) = line.strip_prefix(b"data:") {
                 if !self.data.is_empty() { self.data.push(b'\n'); }
                 self.data.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
@@ -274,7 +306,14 @@ impl Messages {
                 match block["type"].as_str() {
                     Some("tool_use") if block["name"] == TOOL && block["id"].as_str().is_some_and(identifier)
                         && block["input"].as_object().is_some_and(serde_json::Map::is_empty) => { self.partial.insert(index, String::new()); }
-                    Some("text" | "thinking" | "redacted_thinking") => (),
+                    Some("text" | "thinking" | "redacted_thinking") => {
+                        if ["text", "thinking", "signature"]
+                            .into_iter()
+                            .any(|field| block[field].as_str().is_some_and(|s| s.len() > sse::MAX_CARRIER_TEXT_BYTES))
+                        {
+                            return Err(self.limit("event", Some("content_block_start"), "carrier_text_bytes"));
+                        }
+                    }
                     _ => return Err(Failure::RemoteFailure),
                 }
                 self.blocks.insert(index, block.clone());
@@ -282,20 +321,35 @@ impl Messages {
             "content_block_delta" => {
                 let index = v["index"].as_u64().ok_or(Failure::Protocol)?;
                 if self.closed.contains(&index) { return Err(Failure::Protocol); }
-                let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
-                let delta = &v["delta"];
-                let (field, part) = match (block["type"].as_str(), delta["type"].as_str()) {
-                    (Some("tool_use"), Some("input_json_delta")) => {
-                        self.partial.get_mut(&index).ok_or(Failure::Protocol)?.push_str(delta["partial_json"].as_str().ok_or(Failure::Protocol)?);
-                        return Ok(());
-                    }
+                let (field, part) = match (
+                    self.blocks.get(&index).ok_or(Failure::Protocol)?["type"].as_str(),
+                    v["delta"]["type"].as_str(),
+                ) {
+                    (Some("tool_use"), Some("input_json_delta")) => ("", "partial_json"),
                     (Some("text"), Some("text_delta")) => ("text", "text"),
                     (Some("thinking"), Some("thinking_delta")) => ("thinking", "thinking"),
                     (Some("thinking"), Some("signature_delta")) => ("signature", "signature"),
                     _ => return Err(Failure::Protocol),
                 };
+                let piece = v["delta"][part].as_str().ok_or(Failure::Protocol)?;
+                if field.is_empty() {
+                    let current_len = self.partial.get(&index).ok_or(Failure::Protocol)?.len();
+                    if current_len.checked_add(piece.len()).is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES) {
+                        return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
+                    }
+                    self.partial.get_mut(&index).ok_or(Failure::Protocol)?.push_str(piece);
+                    return Ok(());
+                }
+                let current_len = self.blocks.get(&index).ok_or(Failure::Protocol)?[field]
+                    .as_str()
+                    .unwrap_or_default()
+                    .len();
+                if current_len.checked_add(piece.len()).is_none_or(|len| len > sse::MAX_CARRIER_TEXT_BYTES) {
+                    return Err(self.limit("event", Some("content_block_delta"), "carrier_text_bytes"));
+                }
+                let block = self.blocks.get_mut(&index).ok_or(Failure::Protocol)?;
                 let mut text = block[field].as_str().unwrap_or_default().to_owned();
-                text.push_str(delta[part].as_str().ok_or(Failure::Protocol)?);
+                text.push_str(piece);
                 block[field] = text.into();
             }
             "content_block_stop" => {

@@ -324,7 +324,7 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
             }
             if let Some(recovery) = context::pending_context_recovery(&store.db, work, actor)? {
                 if recovery["failed_invocation"] == snapshot.invocation {
-                    let event=if recovery["cause"]=="max_output_tokens" {"output_recovery_scheduled"} else {"context_recovery_scheduled"};
+                    let event=if matches!(recovery["cause"].as_str(),Some("max_output_tokens"|"local_output_limit")) {"output_recovery_scheduled"} else {"context_recovery_scheduled"};
                     store.transaction(|db| {
                         store::event(
                             db,

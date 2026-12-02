@@ -3,6 +3,14 @@ use crate::files::{parse_json_unique, JsonProfileError};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Defensive local ceilings on a single streaming provider response.
+/// Far above any valid decision JSON or normal SSE stream, while stopping
+/// runaway output or reasoning repetition locally instead of waiting for
+/// remote gateway timeouts.
+pub(super) const MAX_CARRIER_TEXT_BYTES: usize = 256 * 1024;
+pub(super) const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 struct StreamFailure {
     failure: Failure,
@@ -75,6 +83,9 @@ impl Carrier {
         self.messages += 1;
         if phase == Some(Phase::Commentary) {
             return Ok(());
+        }
+        if text.len() > MAX_CARRIER_TEXT_BYTES {
+            return Err(StreamFailure::from(Failure::Limit).at_field("carrier_text_bytes"));
         }
         if self.text.is_some() {
             return Err(protocol("ambiguous_response_carrier"));
@@ -253,7 +264,23 @@ impl Item {
         }
         Ok(())
     }
+    fn push_delta(&mut self, delta: &str) -> Result<()> {
+        if self
+            .deltas
+            .len()
+            .checked_add(delta.len())
+            .is_none_or(|len| len > MAX_CARRIER_TEXT_BYTES)
+        {
+            return Err(StreamFailure::from(Failure::Limit).at_field("carrier_text_bytes"));
+        }
+        self.deltas.push_str(delta);
+        self.saw_delta = true;
+        Ok(())
+    }
     fn text(&mut self, text: &str) -> Result<()> {
+        if text.len() > MAX_CARRIER_TEXT_BYTES {
+            return Err(StreamFailure::from(Failure::Limit).at_field("carrier_text_bytes"));
+        }
         if (self.saw_delta && self.deltas != text)
             || self.added_complete_text.as_deref().is_some_and(|old| old != text)
             || self.final_text.as_deref().is_some_and(|old| old != text)
@@ -531,8 +558,14 @@ impl Collector {
             .ok_or_else(|| {
                 unrepresentable("stream_byte_count_unrepresentable", "stream_bytes")
             })?;
+        if self.observed > MAX_STREAM_BYTES {
+            return Err(StreamFailure::from(Failure::Limit).at_field("stream_bytes"));
+        }
         for &byte in bytes {
             self.frame_bytes += 1;
+            if self.frame_bytes > MAX_FRAME_BYTES {
+                return Err(StreamFailure::from(Failure::Limit).at_field("frame_bytes"));
+            }
             if byte != b'\n' {
                 self.line.push(byte);
                 continue;
@@ -958,7 +991,12 @@ impl Collector {
                         // snapshot must agree with subsequent complete text;
                         // empty headers carry no text to adopt or compare.
                         if status == "completed" {
-                            item.added_complete_text = text.map(str::to_owned);
+                            if let Some(t) = text {
+                                if t.len() > MAX_CARRIER_TEXT_BYTES {
+                                    return Err(StreamFailure::from(Failure::Limit).at_field("carrier_text_bytes"));
+                                }
+                                item.added_complete_text = Some(t.to_owned());
+                            }
                         }
                         item.annotations.message_snapshot(value, false)?;
                     } else if kind_of_item == Kind::Decision {
@@ -1037,8 +1075,7 @@ impl Collector {
                             return Err(protocol("delta_after_text_done"));
                         }
                         let delta = string(&event, "delta")?;
-                        item.deltas.push_str(delta);
-                        item.saw_delta = true;
+                        item.push_delta(delta)?;
                     }
                     "response.output_text.done" => {
                         if item.text_done || item.part_done {
@@ -1076,8 +1113,7 @@ impl Collector {
                 let item = self.track(index(&event, "output_index")?, wire_id(&event, "item_id")?, Kind::Decision)?;
                 if item.done || item.text_done { return Err(protocol("decision_input_after_done")); }
                 if kind == "response.custom_tool_call_input.delta" {
-                    item.deltas.push_str(string(&event, "delta")?);
-                    item.saw_delta = true;
+                    item.push_delta(string(&event, "delta")?)?;
                 } else {
                     item.text(string(&event, "input")?)?;
                     item.text_done = true;

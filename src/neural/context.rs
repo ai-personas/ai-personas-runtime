@@ -530,7 +530,7 @@ pub fn pending_context_recovery(
     actor: &str,
 ) -> Result<Option<Value>> {
     let row: Option<(String, String, String)> = db.query_row(
-        "SELECT id,snapshot,receipt FROM invocations i WHERE work=?1 AND actor=?2 AND state='provider_failed' AND response IS NULL AND receipt IS NOT NULL AND rowid>COALESCE((SELECT MAX(rowid) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'),0)
+        "SELECT id,snapshot,receipt FROM invocations i WHERE work=?1 AND actor=?2 AND state='provider_failed' AND response IS NULL AND receipt IS NOT NULL AND i.id NOT LIKE 'appr-%' AND i.id NOT LIKE 'probe-%' AND rowid>COALESCE((SELECT MAX(rowid) FROM invocations WHERE work=?1 AND actor=?2 AND state='accepted'),0)
          AND NOT EXISTS(SELECT 1 FROM events e WHERE e.invocation=i.id AND e.kind='inference_recovery_scheduled')
          ORDER BY rowid DESC LIMIT 1",
         params![work, actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -539,10 +539,17 @@ pub fn pending_context_recovery(
         return Ok(None);
     };
     let attempt: Value = store::object(db, &receipt)?;
-    if attempt["reported_terminal_status"] == "incomplete" && attempt["http_status"] == 200
-        && attempt["response_completed"] == false && attempt["audit"]["invocation_id"] == invocation
+    let max_output_tokens = attempt["reported_terminal_status"] == "incomplete"
+        && attempt["http_status"] == 200
+        && attempt["response_completed"] == false
+        && attempt["audit"]["invocation_id"] == invocation
         && attempt["stream_diagnostic"]["event_type"] == "response.incomplete"
-        && attempt["stream_diagnostic"]["incomplete_reason"] == "max_output_tokens" {
+        && attempt["stream_diagnostic"]["incomplete_reason"] == "max_output_tokens";
+    let local_output_limit = attempt["http_status"] == 200
+        && attempt["response_completed"] == false
+        && attempt["audit"]["invocation_id"] == invocation
+        && attempt["stream_diagnostic"]["rule"] == "resource_limit";
+    if max_output_tokens || local_output_limit {
         let prior: Value = store::object(db, &snapshot)?;
         if prior.get("contract_object").is_none() || !prior["data"]["output_recovery"].is_null() {
             return Ok(None);
@@ -550,10 +557,24 @@ pub fn pending_context_recovery(
         let untouched: bool = db.query_row("SELECT NOT EXISTS(SELECT 1 FROM versions WHERE invocation=?1)
             AND NOT EXISTS(SELECT 1 FROM outbox WHERE invocation=?1)", [&invocation], |r| r.get(0))?;
         if !untouched {return Ok(None);}
-        return Ok(Some(json!({"cause":"max_output_tokens","failed_invocation":invocation,
-            "failed_snapshot":format!("object:{snapshot}"),"failed_receipt":format!("object:{receipt}"),
-            "reported_output_tokens":attempt["usage"]["output_tokens"],"prior_response_adopted":false,
-            "meaning":"The provider ran out of output space before returning a complete decision. No part of that answer was adopted or executed. Your ordinary input, chosen sources and prior accepted responsibility are still supplied. Choose a smaller useful operation you can finish in one decision; use a short program for repetitive data instead of spelling out a large artifact in your answer. Observe its result before the next increment."})));
+        if max_output_tokens {
+            return Ok(Some(json!({"cause":"max_output_tokens","failed_invocation":invocation,
+                "failed_snapshot":format!("object:{snapshot}"),"failed_receipt":format!("object:{receipt}"),
+                "reported_output_tokens":attempt["usage"]["output_tokens"],"prior_response_adopted":false,
+                "meaning":"The provider ran out of output space before returning a complete decision. No part of that answer was adopted or executed. Your ordinary input, chosen sources and prior accepted responsibility are still supplied. Choose a smaller useful operation you can finish in one decision; use a short program for repetitive data instead of spelling out a large artifact in your answer. Observe its result before the next increment."})));
+        }
+        return Ok(Some(json!({
+            "cause": "local_output_limit",
+            "failed_invocation": invocation,
+            "failed_snapshot": format!("object:{snapshot}"),
+            "failed_receipt": format!("object:{receipt}"),
+            "stream_bytes_observed": attempt["stream_bytes_observed"],
+            "limit_field": attempt["stream_diagnostic"]["field"],
+            "prior_response_adopted": false,
+            "remote_stop_confirmed": attempt["remote_stop_confirmed"],
+            "remote_effects_and_charges_may_remain": attempt["remote_effects_and_charges_may_remain"],
+            "meaning": "The local stream guard stopped reading before a complete response arrived because output exceeded the per-decision size limit. No part of that response was adopted or executed, and remote termination or zero charges are not assumed. Your ordinary input, chosen sources, and prior accepted responsibility are still supplied. Emit a compact DecisionV4 instead of spelling out large or repetitive payloads inline; for large or repetitive artifacts, write or run a small script via command.local and observe its result before the next increment."
+        })));
     }
     let image_capacity = attempt["audit"]["image_inputs"].as_array()
         .filter(|images| !images.is_empty())
@@ -1141,7 +1162,7 @@ pub(super) fn prepare_when(
         let work=store::required(db,"work",work_id)?;
         let contract=FeatureContract::standard();
         let capacity=pending_context_recovery(db,work_id,actor)?;
-        let (recovery,output_recovery)=if capacity.as_ref().is_some_and(|v|v["cause"]=="max_output_tokens") {
+        let (recovery,output_recovery)=if capacity.as_ref().is_some_and(|v|matches!(v["cause"].as_str(),Some("max_output_tokens"|"local_output_limit"))) {
             (None,capacity)
         } else { (capacity,None) };
         let events=store::events(db,work_id,actor,participation.cursor)?;
