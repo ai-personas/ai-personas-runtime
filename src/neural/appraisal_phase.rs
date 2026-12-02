@@ -174,6 +174,9 @@ fn is_consequential_event(event: &Value, actor: &str) -> bool {
     {
         return true;
     }
+    if kind == "model_changed" && from == actor {
+        return true;
+    }
     if kind == "tool_result" && from == actor {
         if let Some(body) = event.get("body") {
             let tool = body["tool"].as_str().unwrap_or("");

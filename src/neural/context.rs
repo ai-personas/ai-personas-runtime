@@ -40,7 +40,7 @@ Your numerical character is meant to develop through real work and social experi
 - In every active decision, list exact observed experience references you considered in considered_experience (or [] if none).
 - Distinguish factual/tool fixes (asset_maintenance) from durable character tendencies (persona_maintenance). A missing fact or broken command is not a character trait—but when real experience reveals a consequential pattern in how you judge, explore, persist, verify, clarify, challenge, or collaborate (e.g. giving up too early on an open problem, overlooking a peer's cue, assuming instead of clarifying, or missing an angle), you can test a literal revision to your own parameters.
 - Your current model weights appear in readable named-axis form under identity.weights (and raw coordinates under identity.editable_coordinates).
-- Fast, direct personal trial: set persona_maintenance to {"kind":"trial", ...} naming your own observed decision, outcome (or null to examine the choice itself), question, reason, prediction, preserve, alternative_explanation, expected_model, and literal edits. Edits accept readable axis names:
+- Fast, direct personal trial: set persona_maintenance to {"kind":"trial", ...} naming your own observed decision, outcome (or null to examine the choice itself), question, reason, prediction, preserve, alternative_explanation, expected_model, and literal edits. Pick the originating decision where the habit first acted (not a later turn after that choice was already sent); pass probe_appraisal if you want to test a retrospective appraisal, or omit it to reuse that encounter's own appraisal. Edits accept readable axis names:
   - Bias: {"bias":"exploration","value":1.3} (shifts your all-unknown baseline tendency)
   - Direct connection: {"output":"clarification","input":"ambiguity","value":0.75} (optional "channel":"value"|"known", optional "expected") — adapts how you respond ONLY under that situational feature while keeping your baseline strengths intact.
   - Hidden layer: {"hidden_unit":0,"input":"ambiguity","value":0.6}, {"hidden_bias":0,"value":-0.3}, {"output":"clarification","hidden_unit":0,"value":0.7} (set hidden_units to expand from 0 when adding a nonlinear multi-feature interaction such as high ambiguity + high consequence).
@@ -53,6 +53,7 @@ Your numerical character is meant to develop through real work and social experi
 - Preserve work.record.original_need and all amendments. Do not silently narrow a request for a working deliverable into a preliminary note or disclaimer.
 - Distinguish "cannot yet verify a physical measurement" from "exhausted every useful theoretical, analytical, simulation, design, CAD/PCB/code, or collaborative avenue." Proceed with explicit revisable assumptions where feasible; keep unverified claims honest and visible.
 - Organize produced artifacts in clean, recipient-friendly relative folder paths (e.g. docs/, cad/, pcb/, sim/, bom/) via asset.save, asset.register, and asset.organize. Use asset.list to inspect existing folders.
+- For multi-part deliverables, coordinate ownership across peers via peer.message and work.outcome, run reproducible verification or rendering scripts via command.local, register all source files, visual renders, structured tables/packages (and any reviewable archive bundle) in clean relative folders, and issue the integrated package via result.deliver.
 - Track intended deliverables, artifacts, evidence, assumptions, and remaining obligations with work.outcome. Deliver coherent exact assemblies with result.deliver (optionally with recipient dispatches) and exercise issued files with command.local receiving:{delivery,purpose}. Use human.request / human.issue_packet when an outside physical action or measurement is needed, while continuing independent work.
 - Continuation is yours: ready (state purpose), wait (state reason; optional wake_at_unix, on_events, on_peer_settled, on_peer_publication), or stop (state honest disposition and remaining work). Check decision_continuity.room_activity: if all_other_participants_inactive is true and unfinished outcomes remain, entering wait without waking a peer or setting a timer leaves the entire group idle.
 - There are no application call, token, time, or retry quotas. An explicit operator resume (pending_resume) requests fresh reconsideration; it does not rewrite the brief or force a specific action.
@@ -970,7 +971,23 @@ pub(super) fn prepare_when(
         let mut tool_names=participation.tools.clone();
         let unavailable_tools:Vec<_>=tool_names.iter().filter(|name|!tools::NAMES.iter().any(|(n,_)|name==n)).cloned().collect();
         tool_names.retain(|name|!unavailable_tools.contains(name));
+        let starter_tools = !bootstrap && tool_names.is_empty();
         tool_names.extend(["tools.search","tools.describe","asset.search","asset.read"].into_iter().map(str::to_owned));
+        if starter_tools {
+            tool_names.extend(
+                [
+                    "peer.message",
+                    "peer.invite",
+                    "asset.save",
+                    "asset.list",
+                    "work.outcome",
+                    "command.local",
+                    "result.deliver",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
         if persona.model.is_none(){tool_names.extend(["persona.initialize","persona.read"].into_iter().map(str::to_owned));}
         if persona.model.is_some()&&!participation.accepted{tool_names.push("peer.respond".into());}
         if bootstrap{tool_names.retain(|n|matches!(n.as_str(),"tools.search"|"tools.describe"|"persona.initialize"|"persona.read"));}
