@@ -7,7 +7,7 @@ Open-source desktop studio and runtime for continuing AI personas that collabora
 Start with one command on Linux or macOS:
 
 ```sh
-git clone https://github.com/ai-personas/ai-personas-runtime.git && cd ai-personas-runtime && ./personas
+git clone https://github.com/ai-personas/ai-personas.git && cd ai-personas && ./personas
 ```
 
 Already cloned? Just run:
