@@ -2504,7 +2504,7 @@ struct PeerArc<'a> {
     rect_a: Rect,
     rect_b: Rect,
     count: u32,
-    last_seq: i64,
+    event_seq: i64,
     snippet: Option<&'a str>,
 }
 
@@ -2534,7 +2534,7 @@ fn paint_peer_arcs(
         let Some(person_a) = model.persona(id_a) else {
             continue;
         };
-        for link in &person_a.peers {
+        for link in model.peer_links(person_a, view.scope_work) {
             if link.count == 0 {
                 continue;
             }
@@ -2552,7 +2552,7 @@ fn paint_peer_arcs(
                 rect_a: *rect_a,
                 rect_b,
                 count: link.count,
-                last_seq: link.last_seq,
+                event_seq: link.event_seq(),
                 snippet: link.last_snippet.as_deref(),
             });
         }
@@ -2661,11 +2661,11 @@ fn paint_peer_arcs(
         let label_b = model.label(arc.id_b);
         let tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
             Some(snip) => format!(
-                "{label_a} ↔ {label_b} · {} exchanges\nLatest: \"{}\"",
+                "{label_a} ↔ {label_b} · {} linked events\nLatest message: \"{}\"",
                 arc.count,
                 clip(snip, 140)
             ),
-            None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
+            None => format!("{label_a} ↔ {label_b} · {} linked events", arc.count),
         };
         let resp = ui
             .interact(pill_rect, ui.id().with(("peer-arc-pill", arc.id_a, arc.id_b)), Sense::click())
@@ -2681,7 +2681,7 @@ fn paint_peer_arcs(
             painter.circle_filled(ctrl[3], 2.6_f32, blended.gamma_multiply(0.92_f32));
         }
         if resp.clicked() {
-            *focus = Focus::Event(arc.last_seq);
+            *focus = Focus::Event(arc.event_seq);
         }
         pills_to_paint.push((pill_rect, galley, blended, endpoint_lit || hovered));
     }

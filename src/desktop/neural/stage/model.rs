@@ -75,6 +75,44 @@ pub(crate) struct PeerLink {
     pub count: u32,
     pub last_seq: i64,
     pub last_snippet: Option<String>,
+    last_snippet_seq: Option<i64>,
+}
+
+impl PeerLink {
+    pub(crate) fn event_seq(&self) -> i64 {
+        self.last_snippet_seq.unwrap_or(self.last_seq)
+    }
+}
+
+type PeerRoster = BTreeMap<String, BTreeMap<String, PeerLink>>;
+type ScopedPeers = BTreeMap<String, Arc<PeerRoster>>;
+
+fn record_peer_links(
+    roster: &mut PeerRoster,
+    from: &str,
+    to: &str,
+    seq: i64,
+    snippet: Option<&str>,
+) {
+    for (me, other) in [(from, to), (to, from)] {
+        let link = roster
+            .entry(me.to_owned())
+            .or_default()
+            .entry(other.to_owned())
+            .or_insert_with(|| PeerLink {
+                peer: other.to_owned(),
+                count: 0,
+                last_seq: seq,
+                last_snippet: None,
+                last_snippet_seq: None,
+            });
+        link.count = link.count.saturating_add(1);
+        link.last_seq = seq;
+        if let Some(text) = snippet {
+            link.last_snippet = Some(text.to_owned());
+            link.last_snippet_seq = Some(seq);
+        }
+    }
 }
 
 /// One top character drive axis with its contextual shift from baseline.
@@ -394,6 +432,7 @@ pub(crate) struct StageModel {
     /// Whole workspace timeline, oldest first.
     pub timeline: Arc<Vec<Entry>>,
     pub pulse: Pulse,
+    scoped_peers: Arc<ScopedPeers>,
     persona_idx: BTreeMap<String, usize>,
     work_idx: BTreeMap<String, usize>,
     outcome_idx: BTreeMap<String, usize>,
@@ -404,6 +443,17 @@ pub(crate) struct StageModel {
 impl StageModel {
     pub(crate) fn persona(&self, id: &str) -> Option<&PersonaNow> {
         self.persona_idx.get(id).and_then(|&i| self.personas.get(i))
+    }
+    pub(crate) fn peer_links<'a>(
+        &'a self,
+        person: &'a PersonaNow,
+        work: Option<&str>,
+    ) -> impl Iterator<Item = &'a PeerLink> + 'a {
+        let all = if work.is_none() { person.peers.as_slice() } else { &[] };
+        let scoped = work
+            .and_then(|work| self.scoped_peers.get(work))
+            .and_then(|roster| roster.get(&person.id));
+        all.iter().chain(scoped.into_iter().flat_map(|peers| peers.values()))
     }
     pub(crate) fn work(&self, id: &str) -> Option<&WorkNode> {
         self.work_idx.get(id).and_then(|&i| self.works.get(i))
@@ -802,7 +852,7 @@ fn summarize(event: &Value) -> String {
     clip(&line, 200)
 }
 
-/// Paragraph-preserving full body text for drawer & event inspection (≤ 1800 chars).
+/// Paragraph-preserving preview for the event drawer (≤ 1800 chars).
 fn full_text(event: &Value) -> String {
     let body = &event["body"];
     let text = |keys: &[&str]| {
@@ -1031,6 +1081,7 @@ pub(crate) struct Builder {
     work_events: BTreeMap<String, (usize, i64, i64)>,
     talk: BTreeMap<(Node, Node), (u32, i64)>,
     talk_snippet: BTreeMap<(Node, Node), (i64, String)>,
+    scoped_peers: Arc<ScopedPeers>,
     checks: BTreeMap<String, Vec<DeliveryCheck>>,
     issued: BTreeMap<String, (i64, i64)>,
     appraisal_reason_by_work: BTreeMap<(String, String), String>,
@@ -1114,6 +1165,7 @@ impl Builder {
             needs: self.needs.clone(),
             timeline: self.timeline.clone(),
             pulse,
+            scoped_peers: self.scoped_peers.clone(),
             persona_idx,
             work_idx: self.work_idx.clone(),
             outcome_idx: self.outcome_idx.clone(),
@@ -1197,8 +1249,19 @@ impl Builder {
                     let key = (from, to);
                     let t = self.talk.entry(key.clone()).or_insert((0, seq));
                     *t = (t.0 + 1, seq);
-                    if matches!(kind, "message" | "reply" | "user_message") && !entry.summary.is_empty() {
-                        self.talk_snippet.insert(key, (seq, clip(&entry.summary, 160)));
+                    let snippet = (matches!(kind, "message" | "reply" | "user_message")
+                        && !entry.summary.trim().is_empty())
+                        .then(|| clip(&entry.summary, 160));
+                    if !work.is_empty() {
+                        if let (Node::Persona(from), Node::Persona(to)) = &key {
+                            let roster = Arc::make_mut(&mut self.scoped_peers)
+                                .entry(work.to_owned())
+                                .or_default();
+                            record_peer_links(Arc::make_mut(roster), from, to, seq, snippet.as_deref());
+                        }
+                    }
+                    if let Some(snippet) = snippet {
+                        self.talk_snippet.insert(key, (seq, snippet));
                     }
                 }
             }
@@ -1653,6 +1716,7 @@ impl Builder {
                         count,
                         last_seq,
                         last_snippet: snippet.map(|(_, s)| s.to_owned()),
+                        last_snippet_seq: snippet.map(|(seq, _)| seq),
                     })
                     .collect();
                 peers.sort_by(|a, b| {

@@ -1745,11 +1745,11 @@ fn persona(
     }
 
     // Collaborates With
-    if !person.peers.is_empty() {
+    if model.peer_links(person, view.scope_work).next().is_some() {
         section(ui, "Collaborates with");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0_f32, 5.0_f32);
-            for peer in &person.peers {
+            for peer in model.peer_links(person, view.scope_work) {
                 let peer_label = model.label(&peer.peer);
                 let text = format!("{peer_label} ×{}", peer.count);
                 let resp = chip(ui, &text, view.color(&peer.peer), false);
@@ -3187,8 +3187,7 @@ fn event(
         }
     });
 
-    // Full untruncated message / event body
-    section(ui, "Full text");
+    section(ui, "Event excerpt");
     editorial_card(ui, None, |ui| {
         let body = non_empty(&e.full_text).unwrap_or(&e.summary);
         ui.add(
@@ -3224,7 +3223,12 @@ fn event(
                 *focus = Focus::Persona(e.actor.clone());
             }
         }
-        if !e.work.is_empty() && secondary_link(ui, "Activity board ↗").clicked() {
+        let activity_label = if matches!(e.kind.as_str(), "message" | "reply" | "user_message") {
+            "Read original in Activity ↗"
+        } else {
+            "Activity board ↗"
+        };
+        if !e.work.is_empty() && secondary_link(ui, activity_label).clicked() {
             actions.push(Action::OpenTool(Tool::Activity));
         }
     });
