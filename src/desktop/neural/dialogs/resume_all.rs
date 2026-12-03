@@ -3,19 +3,93 @@ use ai_personas::neural::{
     live::RunnerObservation, membership::ResumePlan, protocol::Continuation,
 };
 
+struct LoadedMember {
+    persona: String,
+    handle: String,
+    state: &'static str,
+    tone: Color32,
+    reason: String,
+    reason_excerpt: Option<String>,
+}
+
+struct LoadedPlan {
+    fingerprint: String,
+    members: Vec<LoadedMember>,
+    waiting_badge: Option<String>,
+    stopped_badge: Option<String>,
+    other_note: Option<String>,
+    confirm_label: String,
+}
+
+impl LoadedPlan {
+    fn from_plan(plan: ResumePlan) -> Self {
+        let mut stopped = 0usize;
+        let members: Vec<LoadedMember> = plan
+            .members
+            .into_iter()
+            .map(|member| {
+                let handle = member.participation.handle();
+                let (state, tone, reason) = match member.continuation {
+                    Continuation::Wait { reason, .. } => ("WAITING", TEAL, reason),
+                    Continuation::Stop { reason } => {
+                        stopped += 1;
+                        ("STOPPED", theme::ACCENT, reason)
+                    }
+                    Continuation::Ready { .. } => {
+                        unreachable!("ready participants are not resumable")
+                    }
+                };
+                let reason_excerpt = (!reason.trim().is_empty()).then(|| excerpt(&reason, 64));
+                LoadedMember {
+                    persona: member.persona,
+                    handle,
+                    state,
+                    tone,
+                    reason,
+                    reason_excerpt,
+                }
+            })
+            .collect();
+        let count = members.len();
+        let waiting = count - stopped;
+        Self {
+            fingerprint: plan.fingerprint,
+            members,
+            waiting_badge: (waiting > 0).then(|| format!("{waiting} waiting")),
+            stopped_badge: (stopped > 0).then(|| format!("{stopped} stopped")),
+            other_note: (plan.other_participants > 0).then(|| {
+                format!(
+                    "Not included: {} in this activity.",
+                    counted(
+                        plan.other_participants as u64,
+                        "other participant",
+                        "other participants"
+                    )
+                )
+            }),
+            confirm_label: if count > 0 {
+                format!("Resume {}", counted(count as u64, "persona", "personas"))
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
 enum PlanState {
     Loading,
-    Loaded(Result<ResumePlan, String>),
+    Loaded(Result<LoadedPlan, String>),
 }
 
 pub(in crate::desktop::neural) struct Form {
     root: std::path::PathBuf,
     work: String,
     title: String,
+    short_title: String,
     plan: PlanState,
     generation: u64,
     needs_inspect: bool,
-    rx: Option<std::sync::mpsc::Receiver<(u64, Result<ResumePlan, String>)>>,
+    rx: Option<std::sync::mpsc::Receiver<(u64, Result<LoadedPlan, String>)>>,
     reason: String,
 }
 
@@ -27,10 +101,13 @@ pub(super) struct BodyState {
 
 impl Form {
     pub(super) fn open(app: &App) -> Self {
+        let title = app.work_name(&app.work);
+        let short_title = excerpt(&title, 120);
         Self {
             root: app.root.clone(),
             work: app.work.clone(),
-            title: app.work_name(&app.work),
+            title,
+            short_title,
             plan: PlanState::Loading,
             generation: 1,
             needs_inspect: true,
@@ -48,7 +125,9 @@ impl Form {
         let ctx = ctx.clone();
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let result = ResumePlan::inspect(&root, &work).map_err(|e| e.to_string());
+            let result = ResumePlan::inspect(&root, &work)
+                .map(LoadedPlan::from_plan)
+                .map_err(|e| e.to_string());
             let _ = tx.send((generation, result));
             ctx.request_repaint();
         });
@@ -81,7 +160,7 @@ impl Form {
         let p = theme::palette(ui);
         if app.work != self.work {
             ui.add(
-                egui::Label::new(RichText::new(excerpt(&self.title, 120)).strong()).wrap(),
+                egui::Label::new(RichText::new(&self.short_title).strong()).wrap(),
             )
             .on_hover_text(&self.title);
             ui.add_space(6.0_f32);
@@ -114,7 +193,7 @@ impl Form {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new(excerpt(&self.title, 120))
+                            RichText::new(&self.short_title)
                                 .strong()
                                 .color(p.text),
                         )
@@ -181,23 +260,17 @@ impl Form {
                 shortcut_submit: false,
             };
         }
-        let stopped = plan
-            .members
-            .iter()
-            .filter(|m| matches!(m.continuation, Continuation::Stop { .. }))
-            .count();
-        let waiting = plan.members.len() - stopped;
         ui.add_space(6.0_f32);
         modal_plate(ui, Some(p.amber), |ui| {
             let pal = theme::palette(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.label(design::caption("Resumable ensemble", pal.muted));
-                if waiting > 0 {
-                    modal_pill(ui, &format!("{waiting} waiting"), TEAL);
+                if let Some(badge) = &plan.waiting_badge {
+                    modal_pill(ui, badge, TEAL);
                 }
-                if stopped > 0 {
-                    modal_pill(ui, &format!("{stopped} stopped"), theme::ACCENT);
+                if let Some(badge) = &plan.stopped_badge {
+                    modal_pill(ui, badge, theme::ACCENT);
                 }
             });
             ui.add_space(3.0_f32);
@@ -218,17 +291,6 @@ impl Form {
                         if idx > 0 {
                             ui.add_space(4.0_f32);
                         }
-                        let (state, tone, reason) = match &member.continuation {
-                            Continuation::Wait { reason, .. } => {
-                                ("WAITING", TEAL, reason.as_str())
-                            }
-                            Continuation::Stop { reason } => {
-                                ("STOPPED", theme::ACCENT, reason.as_str())
-                            }
-                            Continuation::Ready { .. } => {
-                                unreachable!("ready participants are not resumable")
-                            }
-                        };
                         let label = app.label(&member.persona);
                         let hue = persona_color(&member.persona);
                         ui.horizontal_wrapped(|ui| {
@@ -244,41 +306,33 @@ impl Form {
                                 Some(self.work.as_str()),
                             );
                             ui.label(RichText::new(label).strong().color(pal.ink(hue)))
-                                .on_hover_text(member.participation.handle());
+                                .on_hover_text(&member.handle);
                             ui.scope(|ui| {
-                                modal_pill(ui, state, tone);
+                                modal_pill(ui, member.state, member.tone);
                             })
                             .response
-                            .on_hover_text(reason);
-                            if !reason.trim().is_empty() {
+                            .on_hover_text(&member.reason);
+                            if let Some(short) = &member.reason_excerpt {
                                 ui.label(
-                                    RichText::new(excerpt(reason, 64))
+                                    RichText::new(short)
                                         .size(11.5_f32)
                                         .color(pal.muted),
                                 )
-                                .on_hover_text(reason);
+                                .on_hover_text(&member.reason);
                             }
                         });
                     }
                 });
-            if plan.other_participants > 0 {
+            if let Some(note) = &plan.other_note {
                 ui.add_space(5.0_f32);
                 ui.label(
-                    RichText::new(format!(
-                        "Not included: {} in this activity.",
-                        counted(
-                            plan.other_participants as u64,
-                            "other participant",
-                            "other participants"
-                        )
-                    ))
-                    .size(11.5_f32)
-                    .color(pal.muted),
+                    RichText::new(note)
+                        .size(11.5_f32)
+                        .color(pal.muted),
                 );
             }
         });
-        let count = plan.members.len();
-        let confirm = format!("Resume {}", counted(count as u64, "persona", "personas"));
+        let confirm = plan.confirm_label.clone();
         ui.add_space(8.0_f32);
         ui.strong("Reason for the requests");
         let can_submit_before = !self.reason.trim().is_empty();

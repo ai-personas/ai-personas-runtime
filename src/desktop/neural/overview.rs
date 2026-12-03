@@ -1,4 +1,164 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone)]
+struct AssetFormatCache {
+    assets_version: u64,
+    assets_len: usize,
+    by_ref: Arc<HashMap<String, (&'static str, Color32)>>,
+}
+
+struct CachedOpenRequest {
+    id: String,
+    title: String,
+    requester: String,
+    claimed_by: Option<String>,
+}
+
+struct CachedAmendment {
+    author: String,
+    text: String,
+    when: Option<String>,
+    revision: Option<String>,
+    attachments: Value,
+    has_attachments: bool,
+}
+
+struct CachedOverviewMember {
+    person: String,
+    reason: String,
+    reason_1col: String,
+    reason_2col: String,
+    epoch: u64,
+    my_outcomes: usize,
+    my_deliveries: usize,
+    has_eval: bool,
+    basis_code: &'static str,
+    basis_label: &'static str,
+    drives: Vec<(String, f64, Option<f64>)>,
+    drives_full_tip: String,
+    base_sigil: design::PersonaSigilSpec,
+    idle_state: Option<String>,
+}
+
+struct OverviewWorkCache {
+    work: String,
+    generation: u64,
+    events_len: usize,
+    brief: String,
+    brief_excerpt: String,
+    brief_truncated: bool,
+    ended: bool,
+    social: bool,
+    original_files: bool,
+    brief_source: String,
+    brief_materials: Value,
+    amendments_current_handle: String,
+    amendments: Vec<CachedAmendment>,
+    open_requests: Vec<CachedOpenRequest>,
+    active_human_roles: usize,
+    paused_count: usize,
+    unreviewed_deliveries: usize,
+    first_unreviewed_delivery: Option<String>,
+    outcomes_gap: usize,
+    outcomes_active: usize,
+    outcomes_complete: usize,
+    members: Vec<CachedOverviewMember>,
+    requester_sigils: HashMap<String, design::PersonaSigilSpec>,
+    deliveries: Vec<Value>,
+}
+
+fn eval_axes(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 12]> {
+    let mut out = [0.0_f32; 12];
+    let mut count = 0usize;
+    for (slot, axis) in out.iter_mut().zip(design::CANONICAL_AXES.iter()) {
+        if let Some(val) = eval
+            .outputs
+            .get(*axis)
+            .map(|o| o.value)
+            .filter(|v| v.is_finite())
+        {
+            *slot = (val as f32).clamp(-1.0_f32, 1.0_f32);
+            count += 1;
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+fn eval_vad(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        eval.appraisal
+            .features
+            .get(key)
+            .and_then(|f| f.value)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
+
+fn base_sigil_from_eval(
+    id: &str,
+    epoch: u64,
+    live_eval: Option<&ai_personas::persona_model::Evaluation>,
+    baseline_eval: Option<&ai_personas::persona_model::Evaluation>,
+    basis_code: &str,
+) -> design::PersonaSigilSpec {
+    let contextual = basis_code == "contextual";
+    let mut spec = design::PersonaSigilSpec::seeded(id);
+    spec.inclinations = live_eval.and_then(eval_axes);
+    spec.baseline = baseline_eval.and_then(eval_axes);
+    spec.epoch = epoch;
+    spec.vad = live_eval.filter(|_| contextual).and_then(eval_vad);
+    spec.contextual = contextual;
+    spec
+}
+
+fn collect_active_in_work<'a>(app: &'a App, work: &str) -> HashSet<&'a str> {
+    let mut active = HashSet::new();
+    if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } =
+        &app.runner_observation
+    {
+        for (pid, w) in workers {
+            if w == work {
+                active.insert(pid.as_str());
+            }
+        }
+    }
+    for call in &app.snapshot.active {
+        if s(call, "work") != work {
+            continue;
+        }
+        let actor = s(call, "actor");
+        if !actor.is_empty()
+            && app.runner_observation.has_worker(work, actor)
+            && matches!(
+                call["state"].as_str(),
+                Some(
+                    "dispatched"
+                        | "probe_dispatched"
+                        | "prepared"
+                        | "probe_prepared"
+                        | "responded"
+                )
+            )
+        {
+            active.insert(actor);
+        }
+    }
+    for effect in &app.snapshot.active_effects {
+        if s(effect, "work") != work || effect["state"] != "dispatched" {
+            continue;
+        }
+        let actor = s(effect, "actor");
+        if !actor.is_empty()
+            && (app.runner_observation.has_worker(work, actor) || effect["job"].is_string())
+        {
+            active.insert(actor);
+        }
+    }
+    active
+}
 
 fn is_display_safe(text: &str) -> bool {
     text.chars().all(|c| {
@@ -66,19 +226,15 @@ fn paint_overview_spectrum(ui: &mut Ui, segments: &[(usize, Color32, &str)], hei
     );
     let inner = rect.shrink(1.0_f32);
     if inner.width() > 2.0_f32 && inner.height() > 1.0_f32 {
-        let active_segs: Vec<(usize, Color32, &str)> = segments
-            .iter()
-            .copied()
-            .filter(|(n, _, _)| *n > 0)
-            .collect();
+        let active_len = segments.iter().filter(|(n, _, _)| *n > 0).count();
         let gap = 1.5_f32;
-        let total_gap = gap * (active_segs.len().saturating_sub(1) as f32);
+        let total_gap = gap * (active_len.saturating_sub(1) as f32);
         let usable_w = (inner.width() - total_gap).max(1.0_f32);
         let mut cursor_x = inner.left();
         let inner_r = rounding.saturating_sub(1);
-        for (idx, &(count, col, _)) in active_segs.iter().enumerate() {
+        for (idx, &(count, col, _)) in segments.iter().filter(|(n, _, _)| *n > 0).enumerate() {
             let is_first = idx == 0;
-            let is_last = idx + 1 == active_segs.len();
+            let is_last = idx + 1 == active_len;
             let seg_w = if is_last {
                 (inner.right() - cursor_x).max(2.0_f32)
             } else {
@@ -189,6 +345,374 @@ impl App {
         }
     }
 
+    fn asset_format_cache(
+        &self,
+        ctx: &egui::Context,
+    ) -> Arc<HashMap<String, (&'static str, Color32)>> {
+        let cache_id = egui::Id::new(("overview-asset-format-cache", &self.root));
+        let version = self.snapshot.assets_version;
+        let len = self.snapshot.assets.len();
+        if let Some(cached) = ctx.data(|d| d.get_temp::<AssetFormatCache>(cache_id)) {
+            if cached.assets_version == version && cached.assets_len == len {
+                return cached.by_ref;
+            }
+        }
+        let mut by_ref = HashMap::with_capacity(len);
+        for asset in &self.snapshot.assets {
+            let reference = s(asset, "reference");
+            if reference.is_empty() || by_ref.contains_key(reference) {
+                continue;
+            }
+            let path = s(&asset["body"], "path");
+            let target = if path.is_empty() { reference } else { path };
+            by_ref.insert(reference.to_owned(), widgets::format_pill(target));
+        }
+        let by_ref = Arc::new(by_ref);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                AssetFormatCache {
+                    assets_version: version,
+                    assets_len: len,
+                    by_ref: Arc::clone(&by_ref),
+                },
+            );
+        });
+        by_ref
+    }
+
+    fn overview_work_cache(&self, ctx: &egui::Context) -> Arc<OverviewWorkCache> {
+        let cache_id = egui::Id::new(("activity-overview-cache", &self.root));
+        let generation = self.home_index.generation;
+        let events_len = self.events.len();
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<OverviewWorkCache>>(cache_id)) {
+            if cached.work == self.work
+                && cached.generation == generation
+                && cached.events_len == events_len
+            {
+                return cached;
+            }
+        }
+
+        let brief = self.task_title().to_owned();
+        let brief_excerpt = excerpt(&brief, 180);
+        let brief_truncated = brief.chars().count() > 180;
+        let record_ref = self
+            .records("work")
+            .iter()
+            .find(|r| r["body"]["id"] == self.work);
+        let ended = record_ref.is_some_and(|r| r["body"]["phase"] == "dissolved");
+        let social = record_ref.is_some_and(|r| r["body"]["kind"] == "social");
+        let original_files = record_ref.is_some_and(|r| {
+            r["body"]["materials"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+        });
+        let brief_source = match record_ref {
+            Some(r) => format!("work:{}@1", s(&r["reference"], "id")),
+            None => "work:@1".to_owned(),
+        };
+        let brief_materials = if original_files {
+            record_ref
+                .map(|r| r["body"]["materials"].clone())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+
+        let amendments_raw = record_ref
+            .and_then(|r| r["body"]["amendments"].as_array())
+            .filter(|rows| !rows.is_empty());
+        let (amendments_current_handle, amendments) = if let Some(rows) = amendments_raw {
+            let current = record_ref.map(inbox::handle).unwrap_or_default();
+            let events: Vec<&Value> = self
+                .events
+                .iter()
+                .filter(|event| {
+                    event["work"] == self.work && event["kind"] == "requirements_amended"
+                })
+                .collect();
+            let mut cached = Vec::with_capacity(rows.len());
+            for (index, amendment) in rows.iter().enumerate() {
+                let event = events.get(index).copied().filter(|event| {
+                    event["actor"] == amendment["author"]
+                        && event["body"]["text"] == amendment["text"]
+                        && event["body"]["attachments"] == amendment["attachments"]
+                });
+                let has_attachments = amendment["attachments"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty());
+                cached.push(CachedAmendment {
+                    author: s(amendment, "author").to_owned(),
+                    text: s(amendment, "text").to_owned(),
+                    when: event
+                        .and_then(|e| e["created_utc"].as_str())
+                        .map(str::to_owned),
+                    revision: event
+                        .and_then(|e| e["body"]["reference"].as_str())
+                        .map(str::to_owned),
+                    attachments: if has_attachments {
+                        amendment["attachments"].clone()
+                    } else {
+                        Value::Null
+                    },
+                    has_attachments,
+                });
+            }
+            (current, cached)
+        } else {
+            (String::new(), Vec::new())
+        };
+
+        let mut open_requests = Vec::new();
+        for r in self.records("human_requests") {
+            let b = &r["body"];
+            if b["work"] == self.work && matches!(s(b, "state"), "open" | "in_progress") {
+                open_requests.push(CachedOpenRequest {
+                    id: s(&r["reference"], "id").to_owned(),
+                    title: s(b, "title").to_owned(),
+                    requester: s(b, "requester").to_owned(),
+                    claimed_by: b["claimed_by"].as_str().map(str::to_owned),
+                });
+            }
+        }
+
+        let active_human_roles = self
+            .records("human_task_roles")
+            .iter()
+            .filter(|r| r["body"]["work"] == self.work && r["body"]["state"] == "active")
+            .count();
+
+        let deliveries: Vec<Value> = if let Some(act) = self.home_index.activity(&self.work) {
+            let packages = self.records("deliveries");
+            act.deliveries
+                .iter()
+                .filter_map(|&i| packages.get(i))
+                .cloned()
+                .collect()
+        } else {
+            self.delivered_packages(|body| body["work"] == self.work)
+        };
+
+        let mut member_bodies: Vec<&Value> = Vec::new();
+        let mut member_ids: HashSet<&str> = HashSet::new();
+        for r in self.records("participation") {
+            let b = &r["body"];
+            if b["work"] == self.work {
+                member_bodies.push(b);
+                if let Some(pid) = b["persona"].as_str().filter(|pid| !pid.is_empty()) {
+                    member_ids.insert(pid);
+                }
+            }
+        }
+
+        let work_scope = format!("work:{}", self.work);
+        let paused_count = self
+            .records("controls")
+            .iter()
+            .filter(|c| {
+                if c["state"] == "running" {
+                    return false;
+                }
+                let scope = s(c, "scope");
+                if scope.starts_with("job:") {
+                    return false;
+                }
+                scope == "global"
+                    || scope == "admission"
+                    || scope == work_scope
+                    || scope
+                        .strip_prefix("persona:")
+                        .is_some_and(|pid| member_ids.contains(pid))
+            })
+            .count();
+
+        let mut unreviewed_deliveries = 0usize;
+        let mut first_unreviewed_delivery: Option<String> = None;
+        let mut owned_deliveries: HashMap<&str, usize> = HashMap::new();
+        let reviews = &self.snapshot.status["delivery_reviews"];
+        for d in &deliveries {
+            let href = inbox::handle(d);
+            let review = &reviews[&href];
+            if review["decision_count"].as_u64().unwrap_or(0) == 0
+                && review["accepted"].as_bool().is_none()
+            {
+                if first_unreviewed_delivery.is_none() {
+                    first_unreviewed_delivery = Some(href);
+                }
+                unreviewed_deliveries += 1;
+            }
+            let owner = s(&d["body"], "owner");
+            if !owner.is_empty() {
+                *owned_deliveries.entry(owner).or_insert(0) += 1;
+            }
+        }
+
+        let mut outcomes_gap = 0usize;
+        let mut outcomes_active = 0usize;
+        let mut outcomes_complete = 0usize;
+        let mut owned_outcomes: HashMap<&str, usize> = HashMap::new();
+        let ownership = &self.snapshot.status["outcome_ownership"];
+        for o in self.records("outcomes") {
+            if o["body"]["work"] != self.work {
+                continue;
+            }
+            let o_ref = inbox::handle(o);
+            let own_state = s(&ownership[&o_ref], "state");
+            match own_state {
+                "claimed_complete" => outcomes_complete += 1,
+                "ready_owner" | "waiting_owner" => outcomes_active += 1,
+                _ => outcomes_gap += 1,
+            }
+            let owner = s(&o["body"], "owner");
+            if !owner.is_empty() {
+                *owned_outcomes.entry(owner).or_insert(0) += 1;
+            }
+        }
+
+        let mut persona_epochs: HashMap<&str, u64> = HashMap::new();
+        for r in self.records("personas") {
+            if let Some(id) = r["body"]["id"].as_str() {
+                persona_epochs
+                    .entry(id)
+                    .or_insert_with(|| r["body"]["epoch"].as_u64().unwrap_or(0));
+            }
+        }
+
+        let mut live_state_actors: HashSet<&str> = HashSet::new();
+        for a in &self.snapshot.active {
+            let actor = s(a, "actor");
+            if !actor.is_empty() {
+                live_state_actors.insert(actor);
+            }
+        }
+        for e in &self.snapshot.active_effects {
+            let actor = s(e, "actor");
+            if !actor.is_empty() {
+                live_state_actors.insert(actor);
+            }
+        }
+        for actor in self.snapshot.inference_recovery.keys() {
+            live_state_actors.insert(actor.as_str());
+        }
+
+        let mut members = Vec::with_capacity(member_bodies.len());
+        let mut member_sigil_index: HashMap<&str, design::PersonaSigilSpec> = HashMap::new();
+        for member in member_bodies {
+            let person = s(member, "persona");
+            let reason = member["continuation"]["purpose"]
+                .as_str()
+                .or(member["continuation"]["reason"].as_str())
+                .unwrap_or("");
+            let epoch = persona_epochs.get(person).copied().unwrap_or(0);
+            let my_outcomes = owned_outcomes.get(person).copied().unwrap_or(0);
+            let my_deliveries = owned_deliveries.get(person).copied().unwrap_or(0);
+            let (live_eval, base_eval, basis_code, basis_label) =
+                widgets::persona_live_eval(self, person, Some(&self.work));
+            let base_sigil = base_sigil_from_eval(person, epoch, live_eval, base_eval, basis_code);
+            member_sigil_index.entry(person).or_insert(base_sigil);
+            let drives: Vec<(String, f64, Option<f64>)> = live_eval
+                .map(|ev| {
+                    widgets::top_drives(ev, 3)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let delta = if basis_code == "contextual" {
+                                base_eval
+                                    .and_then(|b| b.outputs.get(&k))
+                                    .map(|b| v - b.value)
+                                    .filter(|d| d.abs() >= 0.08_f64)
+                            } else {
+                                None
+                            };
+                            (title(&k), v, delta)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let drives_full_tip = if drives.len() > 2 {
+                drives
+                    .iter()
+                    .map(|(axis, val, delta)| match delta {
+                        Some(d) => format!("{axis} {val:+.2} ({d:+.2})"),
+                        None => format!("{axis} {val:+.2}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                String::new()
+            };
+            let (reason_1col, reason_2col) = if reason.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (excerpt(reason, 220), excerpt(reason, 112))
+            };
+            let idle_state =
+                (!live_state_actors.contains(person)).then(|| self.persona_state(person));
+            members.push(CachedOverviewMember {
+                person: person.to_owned(),
+                reason: reason.to_owned(),
+                reason_1col,
+                reason_2col,
+                epoch,
+                my_outcomes,
+                my_deliveries,
+                has_eval: live_eval.is_some(),
+                basis_code,
+                basis_label,
+                drives,
+                drives_full_tip,
+                base_sigil,
+                idle_state,
+            });
+        }
+
+        let mut requester_sigils = HashMap::new();
+        for req in &open_requests {
+            let requester = req.requester.as_str();
+            if requester.is_empty() || requester_sigils.contains_key(requester) {
+                continue;
+            }
+            let spec = if let Some(&spec) = member_sigil_index.get(requester) {
+                spec
+            } else {
+                let epoch = persona_epochs.get(requester).copied().unwrap_or(0);
+                let (live_eval, base_eval, basis_code, _) =
+                    widgets::persona_live_eval(self, requester, Some(&self.work));
+                base_sigil_from_eval(requester, epoch, live_eval, base_eval, basis_code)
+            };
+            requester_sigils.insert(requester.to_owned(), spec);
+        }
+
+        let built = Arc::new(OverviewWorkCache {
+            work: self.work.clone(),
+            generation,
+            events_len,
+            brief,
+            brief_excerpt,
+            brief_truncated,
+            ended,
+            social,
+            original_files,
+            brief_source,
+            brief_materials,
+            amendments_current_handle,
+            amendments,
+            open_requests,
+            active_human_roles,
+            paused_count,
+            unreviewed_deliveries,
+            first_unreviewed_delivery,
+            outcomes_gap,
+            outcomes_active,
+            outcomes_complete,
+            members,
+            requester_sigils,
+            deliveries,
+        });
+        ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&built)));
+        built
+    }
+
     pub(super) fn activity_overview(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
@@ -235,13 +759,7 @@ impl App {
             return;
         }
 
-        let brief = self.task_title().to_owned();
-        let record = self
-            .records("work")
-            .iter()
-            .find(|r| r["body"]["id"] == self.work)
-            .cloned()
-            .unwrap_or_default();
+        let cache = self.overview_work_cache(ui.ctx());
         let active = self
             .snapshot
             .active
@@ -250,103 +768,16 @@ impl App {
                 c["work"] == self.work && self.runner_observation.has_worker(&self.work, s(c, "actor"))
             })
             .count();
-        let ended = record["body"]["phase"] == "dissolved";
+        let ended = cache.ended;
         let focus_files = self.live_board.take_files_focus();
-        let original_files = record["body"]["materials"]
-            .as_array()
-            .is_some_and(|files| !files.is_empty());
-        let social = record["body"]["kind"] == "social";
-
-        // Gather real activity telemetry once for the above-the-fold command strip
-        let mut open_requests_count = 0usize;
-        let mut first_request_id: Option<String> = None;
-        for r in self.records("human_requests") {
-            if r["body"]["work"] == self.work
-                && matches!(s(&r["body"], "state"), "open" | "in_progress")
-            {
-                if first_request_id.is_none() {
-                    first_request_id = Some(s(&r["reference"], "id").to_owned());
-                }
-                open_requests_count += 1;
-            }
-        }
-        let active_human_roles = self
-            .records("human_task_roles")
-            .iter()
-            .filter(|r| r["body"]["work"] == self.work && r["body"]["state"] == "active")
-            .count();
-        let deliveries = self.delivered_packages(|body| body["work"] == self.work);
-        let work_scope = format!("work:{}", self.work);
-        let member_ids: BTreeSet<&str> = self
-            .records("participation")
-            .iter()
-            .filter(|r| r["body"]["work"] == self.work)
-            .filter_map(|r| r["body"]["persona"].as_str())
-            .filter(|pid| !pid.is_empty())
-            .collect();
-        let paused_count = self
-            .records("controls")
-            .iter()
-            .filter(|c| {
-                if c["state"] == "running" {
-                    return false;
-                }
-                let scope = s(c, "scope");
-                if scope.starts_with("job:") {
-                    return false;
-                }
-                scope == "global"
-                    || scope == "admission"
-                    || scope == work_scope
-                    || scope
-                        .strip_prefix("persona:")
-                        .is_some_and(|pid| member_ids.contains(pid))
-            })
-            .count();
-        let mut unreviewed_deliveries = 0usize;
-        let mut first_unreviewed_delivery: Option<String> = None;
-        for d in &deliveries {
-            let href = inbox::handle(d);
-            let review = &self.snapshot.status["delivery_reviews"][&href];
-            if review["decision_count"].as_u64().unwrap_or(0) == 0
-                && review["accepted"].as_bool().is_none()
-            {
-                if first_unreviewed_delivery.is_none() {
-                    first_unreviewed_delivery = Some(href);
-                }
-                unreviewed_deliveries += 1;
-            }
-        }
+        let original_files = cache.original_files;
+        let social = cache.social;
+        let open_requests_count = cache.open_requests.len();
+        let active_human_roles = cache.active_human_roles;
+        let paused_count = cache.paused_count;
+        let unreviewed_deliveries = cache.unreviewed_deliveries;
         let urgent_human = open_requests_count + paused_count;
-
-        let mut outcomes_gap = 0usize;
-        let mut outcomes_active = 0usize;
-        let mut outcomes_complete = 0usize;
-        let mut owned_outcomes: BTreeMap<String, usize> = BTreeMap::new();
-        for o in self.records("outcomes") {
-            if o["body"]["work"] != self.work {
-                continue;
-            }
-            let o_ref = inbox::handle(o);
-            let own_state = s(&self.snapshot.status["outcome_ownership"][&o_ref], "state");
-            match own_state {
-                "claimed_complete" => outcomes_complete += 1,
-                "ready_owner" | "waiting_owner" => outcomes_active += 1,
-                _ => outcomes_gap += 1,
-            }
-            let owner = s(&o["body"], "owner");
-            if !owner.is_empty() {
-                *owned_outcomes.entry(owner.to_owned()).or_insert(0) += 1;
-            }
-        }
-        let outcomes_total = outcomes_gap + outcomes_active + outcomes_complete;
-        let mut owned_deliveries: BTreeMap<String, usize> = BTreeMap::new();
-        for d in &deliveries {
-            let owner = s(&d["body"], "owner");
-            if !owner.is_empty() {
-                *owned_deliveries.entry(owner.to_owned()).or_insert(0) += 1;
-            }
-        }
+        let outcomes_total = cache.outcomes_gap + cache.outcomes_active + cache.outcomes_complete;
 
         let mut open_first_unreviewed = false;
         let mut open_first_request = false;
@@ -488,11 +919,11 @@ impl App {
 
                 ui.add_space(4.0_f32);
                 ui.add(
-                    egui::Label::new(safe_display(&excerpt(&brief, 180), 22.0_f32, p.text)).wrap(),
+                    egui::Label::new(safe_display(&cache.brief_excerpt, 22.0_f32, p.text)).wrap(),
                 );
-                if brief.chars().count() > 180 {
+                if cache.brief_truncated {
                     ui.collapsing("Read full brief", |ui| {
-                        ui.add(egui::Label::new(&brief).wrap());
+                        ui.add(egui::Label::new(&cache.brief).wrap());
                     });
                 }
 
@@ -503,8 +934,7 @@ impl App {
                     }
                     ui.strong("Files in the original brief");
                     ui.add_space(2.0_f32);
-                    let source = format!("work:{}@1", s(&record["reference"], "id"));
-                    self.source_file_links(ui, &record["body"]["materials"], &source);
+                    self.source_file_links(ui, &cache.brief_materials, &cache.brief_source);
                 }
 
                 if outcomes_total > 0 {
@@ -512,9 +942,9 @@ impl App {
                     paint_overview_spectrum(
                         ui,
                         &[
-                            (outcomes_gap, theme::ACCENT, "Needs follow-through"),
-                            (outcomes_active, TEAL, "Active with participant"),
-                            (outcomes_complete, PURPLE, "Claimed complete"),
+                            (cache.outcomes_gap, theme::ACCENT, "Needs follow-through"),
+                            (cache.outcomes_active, TEAL, "Active with participant"),
+                            (cache.outcomes_complete, PURPLE, "Claimed complete"),
                         ],
                         5.0_f32,
                     );
@@ -571,17 +1001,17 @@ impl App {
         );
 
         if open_first_unreviewed {
-            if let Some(reference) = first_unreviewed_delivery {
+            if let Some(reference) = cache.first_unreviewed_delivery.as_deref() {
                 let work = self.work.clone();
-                self.open_home_delivery(&reference, &work);
+                self.open_home_delivery(reference, &work);
             } else {
                 self.browse_editions();
             }
             return;
         }
         if open_first_request {
-            if let Some(id) = first_request_id {
-                self.show_human_request(&id);
+            if let Some(first) = cache.open_requests.first() {
+                self.show_human_request(&first.id);
                 return;
             }
         }
@@ -591,120 +1021,122 @@ impl App {
         }
 
         ui.add_space(10.0_f32);
-        self.brief_amendments(ui, &record, focus_files, original_files);
+        self.brief_amendments(ui, &cache, focus_files);
 
-        if open_requests_count > 0 {
+        if !cache.open_requests.is_empty() {
             let mut open_request = None;
             {
-                let requests: Vec<&Value> = self
-                    .records("human_requests")
-                    .iter()
-                    .filter(|r| {
-                        r["body"]["work"] == self.work
-                            && matches!(s(&r["body"], "state"), "open" | "in_progress")
-                    })
-                    .collect();
-                if !requests.is_empty() {
-                    let needs_card = egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            p.border.lerp_to_gamma(p.ink(theme::ACCENT), 0.32_f32),
-                        ))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .shadow(widgets::folio_shadow(dark))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                let active_in_work = collect_active_in_work(self, &self.work);
+                let needs_card = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        p.border.lerp_to_gamma(p.ink(theme::ACCENT), 0.32_f32),
+                    ))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .shadow(widgets::folio_shadow(dark))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            let (crest_r, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(20.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_human_crest(ui, crest_r, theme::ACCENT, true);
+                            ui.label(
+                                RichText::new("Needs from you")
+                                    .size(15.0_f32)
+                                    .strong()
+                                    .color(p.ink(theme::ACCENT)),
+                            );
+                            compact_pill(
+                                ui,
+                                &format!("{} active", cache.open_requests.len()),
+                                theme::ACCENT,
+                                true,
+                                "Open human requests waiting on operator action",
+                            );
+                        });
+                        ui.add_space(5.0_f32);
+                        for (index, r) in cache.open_requests.iter().enumerate() {
+                            if index > 0 {
+                                ui.add_space(4.0_f32);
+                            }
+                            let requester = r.requester.as_str();
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                let (crest_r, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(20.0_f32),
-                                    egui::Sense::hover(),
-                                );
-                                paint_human_crest(ui, crest_r, theme::ACCENT, true);
-                                ui.label(
-                                    RichText::new("Needs from you")
-                                        .size(15.0_f32)
-                                        .strong()
-                                        .color(p.ink(theme::ACCENT)),
-                                );
-                                compact_pill(
-                                    ui,
-                                    &format!("{} active", requests.len()),
-                                    theme::ACCENT,
-                                    true,
-                                    "Open human requests waiting on operator action",
-                                );
-                            });
-                            ui.add_space(5.0_f32);
-                            for (index, r) in requests.iter().enumerate() {
-                                if index > 0 {
-                                    ui.add_space(4.0_f32);
-                                }
-                                let b = &r["body"];
-                                let req_title = s(b, "title");
-                                let requester = s(b, "requester");
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                                    if !requester.is_empty() {
-                                        let (sig_rect, _) = ui.allocate_exact_size(
-                                            egui::Vec2::splat(20.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        self.paint_persona_sigil(
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                if !requester.is_empty() {
+                                    let (sig_rect, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(20.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(sig_rect) {
+                                        let mut spec = cache
+                                            .requester_sigils
+                                            .get(requester)
+                                            .copied()
+                                            .unwrap_or_else(|| {
+                                                design::PersonaSigilSpec::seeded(requester)
+                                            });
+                                        spec.active = active_in_work.contains(requester);
+                                        design::persona_sigil(
                                             ui,
                                             sig_rect,
-                                            requester,
-                                            Some(self.work.as_str()),
+                                            self.label(requester),
+                                            persona_color(requester),
+                                            &spec,
                                         );
                                     }
-                                    ui.label(
-                                        RichText::new(self.label(requester))
-                                            .strong()
-                                            .color(p.ink(self.color(requester))),
+                                }
+                                ui.label(
+                                    RichText::new(self.label(requester))
+                                        .strong()
+                                        .color(p.ink(self.color(requester))),
+                                );
+                                let prev_wrap = ui.style().wrap_mode;
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let link = ui
+                                    .link(r.title.as_str())
+                                    .on_hover_text(r.title.as_str());
+                                ui.style_mut().wrap_mode = prev_wrap;
+                                if link.clicked() {
+                                    open_request = Some(r.id.clone());
+                                }
+                                ui.label(RichText::new("→").color(p.muted));
+                                if let Some(who) = r.claimed_by.as_deref() {
+                                    let (hc, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
                                     );
-                                    let prev_wrap = ui.style().wrap_mode;
-                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                    let link = ui.link(req_title).on_hover_text(req_title);
-                                    ui.style_mut().wrap_mode = prev_wrap;
-                                    if link.clicked() {
-                                        open_request = Some(s(&r["reference"], "id").to_owned());
-                                    }
-                                    ui.label(RichText::new("→").color(p.muted));
-                                    if let Some(who) = b["claimed_by"].as_str() {
-                                        let (hc, _) = ui.allocate_exact_size(
-                                            egui::Vec2::splat(16.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        paint_human_crest(ui, hc, TEAL, true);
-                                        ui.weak(format!("Taken by {who}"));
-                                    } else {
-                                        let (hc, _) = ui.allocate_exact_size(
-                                            egui::Vec2::splat(16.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        paint_human_crest(ui, hc, theme::ACCENT, true);
-                                        compact_pill(
-                                            ui,
-                                            "Awaiting human",
-                                            theme::ACCENT,
-                                            false,
-                                            "Not yet claimed by a human operator",
-                                        );
-                                    }
-                                });
-                            }
-                        });
-                    design::specimen_card_chrome(
-                        ui.painter(),
-                        needs_card.response.rect,
-                        8.0_f32,
-                        Some(theme::ACCENT),
-                        p,
-                        dark,
-                    );
-                }
+                                    paint_human_crest(ui, hc, TEAL, true);
+                                    ui.weak(format!("Taken by {who}"));
+                                } else {
+                                    let (hc, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_human_crest(ui, hc, theme::ACCENT, true);
+                                    compact_pill(
+                                        ui,
+                                        "Awaiting human",
+                                        theme::ACCENT,
+                                        false,
+                                        "Not yet claimed by a human operator",
+                                    );
+                                }
+                            });
+                        }
+                    });
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    needs_card.response.rect,
+                    8.0_f32,
+                    Some(theme::ACCENT),
+                    p,
+                    dark,
+                );
             }
             if let Some(id) = open_request {
                 self.show_human_request(&id);
@@ -715,23 +1147,13 @@ impl App {
         let mut open_person_id = None;
         let mut open_lab_id = None;
         {
-            let members: Vec<&Value> = self
-                .records("participation")
-                .iter()
-                .filter(|r| r["body"]["work"] == self.work)
-                .map(|r| &r["body"])
-                .collect();
-            let persona_epochs: BTreeMap<&str, u64> = self
-                .records("personas")
-                .iter()
-                .filter_map(|r| Some((r["body"]["id"].as_str()?, r["body"]["epoch"].as_u64()?)))
-                .collect();
+            let active_in_work = collect_active_in_work(self, &self.work);
             section(
                 ui,
                 "People on this activity",
-                &counted(members.len() as u64, "persona", "personas"),
+                &counted(cache.members.len() as u64, "persona", "personas"),
             );
-            if members.is_empty() {
+            if cache.members.is_empty() {
                 ui.weak("No persona has been invited to this activity.");
             }
             let columns = if ui.available_width() >= 600.0_f32 {
@@ -739,54 +1161,38 @@ impl App {
             } else {
                 1
             };
-            let columns = columns.min(members.len().max(1));
+            let columns = columns.min(cache.members.len().max(1));
             let base_spacing_x = ui.spacing().item_spacing.x;
             let drive_limit = if columns >= 2 && ui.available_width() < 740.0_f32 {
                 2
             } else {
                 3
             };
-            for row in members.chunks(columns) {
+            for row in cache.members.chunks(columns) {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0_f32;
                     ui.columns(columns, |cols| {
-                        for (col, &member) in cols.iter_mut().zip(row) {
+                        for (col, member) in cols.iter_mut().zip(row) {
                             col.spacing_mut().item_spacing.x = base_spacing_x;
-                            let person = s(member, "persona");
+                            let person = member.person.as_str();
                             let name = self.label(person);
                             let color = self.color(person);
                             let ink = p.ink(color);
-                            let state = self.persona_state(person);
-                            let reason = member["continuation"]["purpose"]
-                                .as_str()
-                                .or(member["continuation"]["reason"].as_str())
-                                .unwrap_or("");
-                            let epoch = persona_epochs.get(person).copied().unwrap_or(0);
-                            let my_outcomes = owned_outcomes.get(person).copied().unwrap_or(0);
-                            let my_deliveries = owned_deliveries.get(person).copied().unwrap_or(0);
-                            let (has_eval, basis_code, basis_label, drives) = {
-                                let (live_eval, base_eval, code, label) =
-                                    widgets::persona_live_eval(self, person, Some(&self.work));
-                                let top: Vec<(String, f64, Option<f64>)> = live_eval
-                                    .map(|ev| {
-                                        widgets::top_drives(ev, 3)
-                                            .into_iter()
-                                            .map(|(k, v)| {
-                                                let delta = if code == "contextual" {
-                                                    base_eval
-                                                        .and_then(|b| b.outputs.get(&k))
-                                                        .map(|b| v - b.value)
-                                                        .filter(|d| d.abs() >= 0.08_f64)
-                                                } else {
-                                                    None
-                                                };
-                                                (title(&k), v, delta)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                (live_eval.is_some(), code, label, top)
+                            let live_state;
+                            let state: &str = match member.idle_state.as_deref() {
+                                Some(cached) => cached,
+                                None => {
+                                    live_state = self.persona_state(person);
+                                    &live_state
+                                }
                             };
+                            let epoch = member.epoch;
+                            let my_outcomes = member.my_outcomes;
+                            let my_deliveries = member.my_deliveries;
+                            let has_eval = member.has_eval;
+                            let basis_code = member.basis_code;
+                            let basis_label = member.basis_label;
+                            let drives = &member.drives;
                             let person_card = egui::Frame::new()
                                 .fill(p.panel)
                                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -806,12 +1212,11 @@ impl App {
                                             egui::vec2(34.0_f32, 34.0_f32),
                                             egui::Sense::click(),
                                         );
-                                        self.paint_persona_sigil(
-                                            ui,
-                                            av_rect,
-                                            person,
-                                            Some(self.work.as_str()),
-                                        );
+                                        if ui.is_rect_visible(av_rect) {
+                                            let mut spec = member.base_sigil;
+                                            spec.active = active_in_work.contains(person);
+                                            design::persona_sigil(ui, av_rect, name, color, &spec);
+                                        }
                                         if av_resp
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(format!("Open {name} profile"))
@@ -834,11 +1239,11 @@ impl App {
                                             }
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&state).small().color(p.muted),
+                                                    RichText::new(state).small().color(p.muted),
                                                 )
                                                 .truncate(),
                                             )
-                                            .on_hover_text(&state);
+                                            .on_hover_text(state);
                                             ui.style_mut().wrap_mode = prev_wrap;
                                         });
                                     });
@@ -929,39 +1334,30 @@ impl App {
                                                 }
                                                 if drives.len() > drive_limit {
                                                     let extra = drives.len() - drive_limit;
-                                                    let full = drives
-                                                        .iter()
-                                                        .map(|(axis, val, delta)| match delta {
-                                                            Some(d) => {
-                                                                format!("{axis} {val:+.2} ({d:+.2})")
-                                                            }
-                                                            None => format!("{axis} {val:+.2}"),
-                                                        })
-                                                        .collect::<Vec<_>>()
-                                                        .join("\n");
                                                     widgets::micro_badge(
                                                         ui,
                                                         &format!("+{extra}"),
                                                         p.muted,
-                                                        &full,
+                                                        &member.drives_full_tip,
                                                     );
                                                 }
                                             });
                                         }
                                     }
-                                    if !reason.is_empty() {
+                                    if !member.reason.is_empty() {
+                                        let reason_excerpt = if columns == 1 {
+                                            member.reason_1col.as_str()
+                                        } else {
+                                            member.reason_2col.as_str()
+                                        };
                                         ui.add_space(5.0_f32);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(excerpt(
-                                                    reason,
-                                                    if columns == 1 { 220 } else { 112 },
-                                                ))
-                                                .size(13.0_f32),
+                                                RichText::new(reason_excerpt).size(13.0_f32),
                                             )
                                             .wrap(),
                                         )
-                                        .on_hover_text(reason);
+                                        .on_hover_text(member.reason.as_str());
                                     }
                                 });
                             design::specimen_card_chrome(
@@ -1000,7 +1396,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.strong("Delivered work");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !deliveries.is_empty()
+                if !cache.deliveries.is_empty()
                     && ui
                         .link(RichText::new("Issued editions →").size(12.0_f32))
                         .on_hover_text("Browse issued editions")
@@ -1008,27 +1404,27 @@ impl App {
                 {
                     self.browse_editions();
                 }
-                ui.small(counted(deliveries.len() as u64, "package", "packages"));
+                ui.small(counted(cache.deliveries.len() as u64, "package", "packages"));
             });
         });
         ui.add_space(6.0_f32);
-        if deliveries.is_empty() {
+        if cache.deliveries.is_empty() {
             ui.weak("No package has been delivered in this activity yet.");
         }
         let inline_limit = 2usize;
-        for d in deliveries.iter().take(inline_limit) {
+        for d in cache.deliveries.iter().take(inline_limit) {
             self.delivery_card(ui, d);
             ui.add_space(7.0_f32);
         }
-        if deliveries.len() > inline_limit {
+        if cache.deliveries.len() > inline_limit {
             ui.collapsing(
                 counted(
-                    (deliveries.len() - inline_limit) as u64,
+                    (cache.deliveries.len() - inline_limit) as u64,
                     "earlier delivery",
                     "earlier deliveries",
                 ),
                 |ui| {
-                    for (index, d) in deliveries[inline_limit..].iter().enumerate() {
+                    for (index, d) in cache.deliveries[inline_limit..].iter().enumerate() {
                         if index > 0 {
                             ui.add_space(7.0_f32);
                         }
@@ -1040,37 +1436,20 @@ impl App {
         ui.add_space(16.0_f32);
     }
 
-    fn brief_amendments(
-        &mut self,
-        ui: &mut Ui,
-        record: &Value,
-        focus_files: bool,
-        original_files: bool,
-    ) {
-        let Some(amendments) = record["body"]["amendments"]
-            .as_array()
-            .filter(|rows| !rows.is_empty())
-        else {
+    fn brief_amendments(&mut self, ui: &mut Ui, cache: &OverviewWorkCache, focus_files: bool) {
+        if cache.amendments.is_empty() {
             return;
-        };
+        }
         let p = theme::palette(ui);
         let mut selected = None;
-        egui::CollapsingHeader::new(format!("Brief amendments · {}", amendments.len()))
+        egui::CollapsingHeader::new(format!("Brief amendments · {}", cache.amendments.len()))
             .id_salt(("brief-amendments", &self.work))
             .default_open(true)
             .open(focus_files.then_some(true))
             .show(ui, |ui| {
-                let events: Vec<_> = self
-                    .events
-                    .iter()
-                    .filter(|event| {
-                        event["work"] == self.work && event["kind"] == "requirements_amended"
-                    })
-                    .collect();
-                let current = inbox::handle(record);
-                let mut focus_amendment = focus_files && !original_files;
-                for (index, amendment) in amendments.iter().enumerate().rev() {
-                    if index + 1 < amendments.len() {
+                let mut focus_amendment = focus_files && !cache.original_files;
+                for (index, amendment) in cache.amendments.iter().enumerate().rev() {
+                    if index + 1 < cache.amendments.len() {
                         ui.add_space(4.0_f32);
                         ui.painter().hline(
                             ui.available_rect_before_wrap().x_range(),
@@ -1079,29 +1458,20 @@ impl App {
                         );
                         ui.add_space(4.0_f32);
                     }
-                    if focus_amendment
-                        && amendment["attachments"]
-                            .as_array()
-                            .is_some_and(|files| !files.is_empty())
-                    {
+                    if focus_amendment && amendment.has_attachments {
                         ui.scroll_to_cursor(Some(egui::Align::Min));
                         focus_amendment = false;
                     }
-                    let event = events.get(index).copied().filter(|event| {
-                        event["actor"] == amendment["author"]
-                            && event["body"]["text"] == amendment["text"]
-                            && event["body"]["attachments"] == amendment["attachments"]
-                    });
-                    let revision = event.and_then(|e| e["body"]["reference"].as_str());
+                    let revision = amendment.revision.as_deref();
                     ui.horizontal_wrapped(|ui| {
                         let (crest_r, _) = ui.allocate_exact_size(
                             egui::Vec2::splat(16.0_f32),
                             egui::Sense::hover(),
                         );
                         paint_human_crest(ui, crest_r, theme::ACCENT, false);
-                        ui.strong(s(amendment, "author"));
+                        ui.strong(amendment.author.as_str());
                         compact_pill(ui, "Operator", theme::ACCENT, false, "Human brief amendment");
-                        if let Some(when) = event.and_then(|e| e["created_utc"].as_str()) {
+                        if let Some(when) = amendment.when.as_deref() {
                             ui.small(when);
                         }
                         if let Some(reference) = revision {
@@ -1116,10 +1486,10 @@ impl App {
                             }
                         }
                     });
-                    ui.add(egui::Label::new(s(amendment, "text")).wrap());
-                    let source = revision.unwrap_or(&current);
+                    ui.add(egui::Label::new(amendment.text.as_str()).wrap());
+                    let source = revision.unwrap_or(cache.amendments_current_handle.as_str());
                     if let Some((reference, name)) =
-                        source_file_links(ui, &amendment["attachments"], source)
+                        source_file_links(ui, &amendment.attachments, source)
                     {
                         selected = Some((reference, Some((source.to_owned(), name))));
                     }
@@ -1148,14 +1518,10 @@ impl App {
         let b = &d["body"];
         let from_profile = self.tool == Some(Tool::Profile);
         let handle = inbox::handle(d);
-        let files: Vec<&str> = b["artifacts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let n = files.len();
         let check_summary = self.delivery_check_summary(&handle);
+        let check_hover = check_summary
+            .as_ref()
+            .map(widgets::DeliveryCheckSummary::hover_text);
         let check_all_passed = check_summary
             .as_ref()
             .is_some_and(widgets::DeliveryCheckSummary::all_passed);
@@ -1183,17 +1549,20 @@ impl App {
         };
         let mut open_delivery = false;
         let gaps = b["remaining"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let asset_formats = self.asset_format_cache(ui.ctx());
         let mut format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
-        for f in &files {
-            let path = self
-                .snapshot
-                .assets
-                .iter()
-                .find(|a| a["reference"] == *f)
-                .map(|a| s(&a["body"], "path"))
-                .filter(|path| !path.is_empty())
-                .unwrap_or(*f);
-            let (tag, col) = widgets::format_pill(path);
+        let mut n = 0usize;
+        for f in b["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            n += 1;
+            let (tag, col) = asset_formats
+                .get(f)
+                .copied()
+                .unwrap_or_else(|| widgets::format_pill(f));
             format_counts.entry(tag).or_insert((0, col)).0 += 1;
         }
         let card_resp = egui::Frame::new()
@@ -1207,10 +1576,9 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0_f32;
                     if check_all_passed {
-                        let hover = check_summary
-                            .as_ref()
-                            .map(widgets::DeliveryCheckSummary::hover_text)
-                            .unwrap_or_else(|| "All recorded receiving checks passed".to_owned());
+                        let hover = check_hover
+                            .as_deref()
+                            .unwrap_or("All recorded receiving checks passed");
                         let (med_rect, med_resp) = ui.allocate_exact_size(
                             egui::vec2(16.0_f32, 22.0_f32),
                             egui::Sense::hover(),
@@ -1226,10 +1594,7 @@ impl App {
                         );
                         med_resp.on_hover_text(hover);
                     } else if let Some(col) = issue_col {
-                        let hover = check_summary
-                            .as_ref()
-                            .map(widgets::DeliveryCheckSummary::hover_text)
-                            .unwrap_or_default();
+                        let hover = check_hover.as_deref().unwrap_or("");
                         let (med_rect, med_resp) = ui.allocate_exact_size(
                             egui::vec2(16.0_f32, 22.0_f32),
                             egui::Sense::hover(),
@@ -1284,6 +1649,7 @@ impl App {
                         "Issuer's declared scope for this edition",
                     );
                     if let Some(ref sum) = check_summary {
+                        let hover = check_hover.as_deref().unwrap_or("");
                         if check_has_issues {
                             let col = issue_col.unwrap_or(widgets::PEER_CONCERN_COLOR);
                             let issue_lbl = if sum.total > 1 {
@@ -1291,31 +1657,26 @@ impl App {
                             } else {
                                 "! CHECK ISSUE".to_owned()
                             };
-                            widgets::micro_badge(ui, &issue_lbl, col, &sum.hover_text());
+                            widgets::micro_badge(ui, &issue_lbl, col, hover);
                         } else if check_all_passed {
                             let ok_lbl = format!(
                                 "✓ {} passed",
                                 counted(sum.total as u64, "receiving check", "receiving checks")
                             );
-                            widgets::micro_badge(
-                                ui,
-                                &ok_lbl,
-                                theme::GREEN,
-                                &sum.hover_text(),
-                            );
+                            widgets::micro_badge(ui, &ok_lbl, theme::GREEN, hover);
                         } else if sum.is_partially_resolved() {
                             widgets::micro_badge(
                                 ui,
                                 &format!("{}/{} checks passed", sum.passed, sum.total),
                                 p.muted,
-                                &sum.hover_text(),
+                                hover,
                             );
                         } else {
                             widgets::micro_badge(
                                 ui,
                                 &counted(sum.total as u64, "receiving check", "receiving checks"),
                                 p.muted,
-                                &sum.hover_text(),
+                                hover,
                             );
                         }
                     } else if accepted_without_checks {

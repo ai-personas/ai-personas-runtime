@@ -6,6 +6,54 @@ mod resume;
 pub(super) use peer::is_peer_message;
 
 #[derive(Default)]
+struct ReportCache {
+    preview: Option<String>,
+    pending: bool,
+    has_pdf_pages: bool,
+}
+
+impl ReportCache {
+    fn from_report(report: &Value, build_preview: bool) -> Self {
+        let preview = if build_preview {
+            report["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .and_then(|text| {
+                    let short = excerpt(text, 600);
+                    (short != text).then_some(short)
+                })
+        } else {
+            None
+        };
+        let files = report["attachments"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pending = report["received"].is_null()
+            || report["read_elsewhere"].is_null()
+            || files.iter().any(|f| {
+                f["whole"].is_null()
+                    || f["local_command_inputs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|run| {
+                            run["stdout_bytes"]
+                                .as_u64()
+                                .is_some_and(|n| n > 0)
+                                && run["stdout_supplied"].is_null()
+                        })
+            });
+        let has_pdf_pages = files.iter().any(|f| f["pdf_pages"].is_array());
+        Self {
+            preview,
+            pending,
+            has_pdf_pages,
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Window {
     event: Option<i64>,
     peer: bool,
@@ -16,6 +64,10 @@ pub(super) struct Window {
     asking: outside::Asking,
     reader: Option<mpsc::Receiver<Result<Value, String>>>,
     report: Option<Result<Value, String>>,
+    subtitle: String,
+    source: String,
+    cache: ReportCache,
+    peer_cache: peer::Cache,
 }
 
 impl App {
@@ -26,6 +78,8 @@ impl App {
             event: Some(event),
             peer: entry.is_some_and(is_peer_message),
             resume: entry.and_then(resume::Request::at),
+            subtitle: format!("Event #{event}"),
+            source: format!("experience:event-{event}@1"),
             ..Default::default()
         };
         self.refresh_message_receipt(ctx, event);
@@ -34,7 +88,7 @@ impl App {
     fn refresh_message_receipt(&mut self, ctx: &egui::Context, event: i64) {
         let (root, ctx) = (self.root.clone(), ctx.clone());
         let (tx, rx) = mpsc::channel();
-        self.message_receipt.decisions = self.known_decisions.len();
+        self.message_receipt.decisions = self.character_decisions.len();
         self.message_receipt.cursor = self.cursor;
         self.message_receipt.reader = Some(rx);
         std::thread::spawn(move || {
@@ -69,6 +123,20 @@ impl App {
                         self.open_choice_or_record(ctx, reference);
                         return;
                     }
+                    if let Ok(report) = &result {
+                        if report["kind"] == "peer_exchange" {
+                            self.message_receipt.cache = Default::default();
+                            self.message_receipt.peer_cache.set_report(report);
+                        } else {
+                            let build_preview = self.message_receipt.resume.is_none();
+                            self.message_receipt.cache =
+                                ReportCache::from_report(report, build_preview);
+                            self.message_receipt.peer_cache = Default::default();
+                        }
+                    } else {
+                        self.message_receipt.cache = Default::default();
+                        self.message_receipt.peer_cache = Default::default();
+                    }
                     self.message_receipt.report = Some(result);
                     self.message_receipt.reader = None;
                 }
@@ -76,10 +144,24 @@ impl App {
                     let mut error = Err("The receipt reader stopped.".to_owned());
                     if let Some(request) = &mut self.message_receipt.resume {request.checked(&mut error);}
                     self.message_receipt.asking.checked(&error);
+                    self.message_receipt.cache = Default::default();
+                    self.message_receipt.peer_cache = Default::default();
                     self.message_receipt.report = Some(error);
                     self.message_receipt.reader = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(Ok(report)) = &self.message_receipt.report {
+            if report["kind"] == "peer_exchange" {
+                peer::sync_refs_cache(
+                    &mut self.message_receipt.peer_cache,
+                    report,
+                    &self.snapshot.assets,
+                    self.snapshot.assets_version,
+                    &self.snapshot.status,
+                    self.home_index.generation,
+                );
             }
         }
         let mut visible = true;
@@ -123,7 +205,6 @@ impl App {
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(16, 14))
             .shadow(pal.elevated_shadow());
-        let subtitle = format!("Event #{event}");
         let win = egui::Window::new(title)
             .id(id)
             .order(egui::Order::Foreground)
@@ -137,7 +218,12 @@ impl App {
             .constrain_to(viewport)
             .resizable(true)
             .show(ctx, |ui| {
-                if design::sheet_header_bar(ui, title, Some(&subtitle), true) {
+                if design::sheet_header_bar(
+                    ui,
+                    title,
+                    Some(self.message_receipt.subtitle.as_str()),
+                    true,
+                ) {
                     visible = false;
                 }
                 if let Some(previous) = self.message_receipt.trail.last() {
@@ -180,7 +266,13 @@ impl App {
                             return;
                         }
                         if report["kind"] == "peer_exchange" {
-                            match peer::show(ui, self, event, report) {
+                            match peer::show(
+                                ui,
+                                self,
+                                event,
+                                report,
+                                &self.message_receipt.peer_cache,
+                            ) {
                                 Some(peer::Action::Inspect(r)) => inspect = Some(r),
                                 Some(peer::Action::Follow(seq)) => follow = Some(seq),
                                 Some(peer::Action::Refresh) => refresh = true,
@@ -238,8 +330,7 @@ impl App {
                                 report["text"].as_str().filter(|text| !text.trim().is_empty())
                             {
                                 ui.add_space(6.0_f32);
-                                let preview = excerpt(text, 600);
-                                if preview != text {
+                                if let Some(preview) = self.message_receipt.cache.preview.as_deref() {
                                     let expand_id = ui.id().with((event, "original-text-expanded"));
                                     let expanded = ui
                                         .ctx()
@@ -272,14 +363,18 @@ impl App {
                         let recipient_state = if report["received"]["decision"].is_null() {
                             let work = s(report, "work");
                             let open = self
-                                .records("work")
-                                .iter()
-                                .any(|r| r["body"]["id"] == work && r["body"]["phase"] == "open");
-                            self.records("participation")
-                                .iter()
-                                .find(|r| {
-                                    r["body"]["work"] == work
-                                        && r["body"]["persona"] == report["recipient"]
+                                .home_index
+                                .activity(work)
+                                .is_some_and(|a| a.phase == "open");
+                            let parts = self.records("participation");
+                            report["recipient"]
+                                .as_str()
+                                .and_then(|pid| self.home_index.participations.get(pid))
+                                .and_then(|indices| {
+                                    indices
+                                        .iter()
+                                        .filter_map(|&idx| parts.get(idx))
+                                        .find(|r| r["body"]["work"] == work)
                                 })
                                 .and_then(|r| dialogs::RecipientState::read(r, open))
                         } else {
@@ -434,10 +529,10 @@ impl App {
                             .as_array()
                             .map(Vec::as_slice)
                             .unwrap_or_default();
-                        let source = format!("experience:event-{event}@1");
-                        let repeated = overview::repeated_file_names(files);
+                        let source = self.message_receipt.source.as_str();
                         let busy = self.busy;
                         if !files.is_empty() {
+                            let repeated = overview::repeated_file_names(files);
                             ui.add_space(8.0_f32);
                             card(ui).show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -460,7 +555,7 @@ impl App {
                                     ui.push_id(index, |ui| {
                                         let file_size = file["bytes"].as_u64().unwrap_or(0);
                                         if let Some(selected) =
-                                            overview::source_file_link(ui, file, &source, &repeated)
+                                            overview::source_file_link(ui, file, source, &repeated)
                                         {
                                             open_file = Some(selected);
                                         }
@@ -584,21 +679,6 @@ impl App {
                                 }
                             });
                         }
-                        let pending = report["received"].is_null()
-                            || elsewhere.is_null()
-                            || files.iter().any(|f| {
-                                f["whole"].is_null()
-                                    || f["local_command_inputs"]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .any(|run| {
-                                            run["stdout_bytes"]
-                                                .as_u64()
-                                                .is_some_and(|n| n > 0)
-                                                && run["stdout_supplied"].is_null()
-                                        })
-                            });
                         let unverified = report["unverified_candidates"].as_u64().unwrap_or(0)
                             + report["unverified_elsewhere"].as_u64().unwrap_or(0);
                         if unverified > 0 {
@@ -610,42 +690,36 @@ impl App {
                         {
                             ui.weak(format!("Unverified command inputs · {n}"));
                         }
+                        let mut should_refresh = refresh
+                            || (self.message_receipt.cache.pending
+                                && self.message_receipt.decisions != self.character_decisions.len());
                         let since = self.message_receipt.cursor;
-                        let new_command = !files.is_empty()
-                            && self.cursor != since
-                            && self
-                                .events
-                                .iter()
-                                .rev()
-                                .take_while(|e| {
-                                    e["event"].as_i64().is_some_and(|seq| seq > since)
-                                })
-                                .any(|e| {
-                                    e["work"] == report["work"]
-                                        && e["actor"] == report["recipient"]
-                                        && e["kind"] == "tool_result"
-                                        && e["body"]["tool"] == "command.local"
-                                });
-                        let new_answer = self.cursor != since
-                            && self
-                                .events
-                                .iter()
-                                .rev()
-                                .take_while(|e| {
-                                    e["event"].as_i64().is_some_and(|seq| seq > since)
-                                })
-                                .any(|e| {
-                                    e["work"] == report["work"]
-                                        && e["actor"] == report["recipient"]
-                                        && e["target"] == "user"
-                                        && e["body"]["reply_to"] == source
-                                });
-                        refresh |= (pending
-                            && self.message_receipt.decisions != self.known_decisions.len())
-                            || new_command
-                            || new_answer
-                            || (self.message_receipt.cursor != self.cursor
-                                && files.iter().any(|f| f["pdf_pages"].is_array()));
+                        if !should_refresh && self.cursor != since {
+                            if self.message_receipt.cache.has_pdf_pages {
+                                should_refresh = true;
+                            } else {
+                                let check_command = !files.is_empty();
+                                let work = &report["work"];
+                                let recipient_val = &report["recipient"];
+                                should_refresh = self
+                                    .events
+                                    .iter()
+                                    .rev()
+                                    .take_while(|e| {
+                                        e["event"].as_i64().is_some_and(|seq| seq > since)
+                                    })
+                                    .any(|e| {
+                                        e["work"] == *work
+                                            && e["actor"] == *recipient_val
+                                            && ((check_command
+                                                && e["kind"] == "tool_result"
+                                                && e["body"]["tool"] == "command.local")
+                                                || (e["target"] == "user"
+                                                    && e["body"]["reply_to"] == source))
+                                    });
+                            }
+                        }
+                        refresh = should_refresh;
                     });
             });
         if let Some(resp) = win {
@@ -695,8 +769,9 @@ impl App {
             self.message_receipt = Default::default();
             self.open_choice_or_record(ctx, reference);
         } else if let Some((reference, name)) = open_file {
+            let source = std::mem::take(&mut self.message_receipt.source);
             self.message_receipt = Default::default();
-            self.open_named_resource(ctx, reference, Some((format!("experience:event-{event}@1"), name)));
+            self.open_named_resource(ctx, reference, Some((source, name)));
         }
     }
 }

@@ -169,6 +169,11 @@ pub(crate) enum Action {
     OpenMindStream,
     OpenDockMode(stream::DockMode),
     ToggleDeltaStage,
+    InspectFlowRelay { relay_id: u64, expand: bool },
+    ToggleFlowStage,
+    OpenCommandReceipt(String),
+    RequestFlowDetail(crate::desktop::flow::FlowDetailKey),
+    LoadOlderFlow,
 }
 
 #[derive(Default)]
@@ -184,6 +189,8 @@ impl Actions {
 pub(crate) struct View<'a> {
     pub model: &'a StageModel,
     pub sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
+    pub flow: &'a crate::desktop::flow::FlowLedger,
+    pub flow_details: &'a crate::desktop::flow::FlowDetailCache,
     pub busy: bool,
     pub scope_work: Option<&'a str>,
     pub root: &'a std::path::Path,
@@ -194,11 +201,25 @@ impl View<'_> {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let spec = self.sigils.get(id).copied().unwrap_or_else(|| design::PersonaSigilSpec::seeded(id));
-        design::persona_sigil(ui, rect, self.model.label(id), persona_color(id), &spec);
+        let (spec, color) = self
+            .model
+            .persona(id)
+            .map(|p| (p.sigil, p.color))
+            .unwrap_or_else(|| {
+                let spec = self
+                    .sigils
+                    .get(id)
+                    .copied()
+                    .unwrap_or_else(|| design::PersonaSigilSpec::seeded(id));
+                (spec, persona_color(id))
+            });
+        design::persona_sigil(ui, rect, self.model.label(id), color, &spec);
     }
     pub(crate) fn color(&self, id: &str) -> Color32 {
-        persona_color(id)
+        self.model
+            .persona(id)
+            .map(|p| p.color)
+            .unwrap_or_else(|| persona_color(id))
     }
     /// Highlight set for the current focus (empty = nothing dimmed).
     pub(crate) fn lit(&self, focus: &Focus) -> BTreeSet<Node> {
@@ -317,7 +338,13 @@ impl App {
             {
                 self.stage.scope_work = None;
             }
-            if !self.focus.exists(&self.stage.model) {
+            let awaiting_event_backfill = matches!(
+                self.focus,
+                Focus::Event(seq)
+                    if !self.stage.model.hydration.events_complete
+                        && seq < self.stage.model.hydration.oldest_loaded_seq
+            );
+            if !awaiting_event_backfill && !self.focus.exists(&self.stage.model) {
                 self.focus = Focus::None;
             }
             let ui_now = ctx.input(|i| i.time);
@@ -330,12 +357,13 @@ impl App {
             return;
         }
         if self.stage.sigil_generation != self.stage.model.records_generation {
-            let ids: Vec<String> = self.stage.model.personas.iter().map(|p| p.id.clone()).collect();
-            let sigils = ids.into_iter().map(|id| {
-                let spec = self.persona_sigil_spec(&id, None);
-                (id, spec)
-            });
-            self.stage.sigils = sigils.collect();
+            self.stage.sigils = self
+                .stage
+                .model
+                .personas
+                .iter()
+                .map(|p| (p.id.clone(), p.sigil))
+                .collect();
             self.stage.sigil_generation = self.stage.model.records_generation;
         }
         let model = self.stage.model.clone();
@@ -344,6 +372,8 @@ impl App {
         let view = View {
             model: &model,
             sigils: &sigils,
+            flow: &self.flow_ledger,
+            flow_details: &self.flow_details,
             busy: self.busy,
             scope_work: scope_work.as_deref(),
             root: &self.root,
@@ -864,6 +894,41 @@ impl App {
                         ) {
                             actions.push(Action::ToggleMindStream);
                         }
+
+                        let hydration = &model.hydration;
+                        if !hydration.events_complete
+                            && hydration.total_events > hydration.loaded_events
+                        {
+                            let label = format!(
+                                "Syncing history · {}/{}",
+                                compact_event_count(hydration.loaded_events),
+                                compact_event_count(hydration.total_events),
+                            );
+                            let tip = format!(
+                                "Backfilling older timeline history ({} of {} events loaded)",
+                                number(hydration.loaded_events as u64),
+                                number(hydration.total_events as u64),
+                            );
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(0.75_f32, p.hairline))
+                                .corner_radius(10)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(tip);
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
@@ -1083,8 +1148,26 @@ impl App {
         self.sync_selection_from_focus();
     }
 
+    fn prioritize_for_tool(&self, tool: Tool) {
+        if self.snapshot.hydration.is_complete() {
+            return;
+        }
+        let prio = match tool {
+            Tool::Artifacts => Some(data::BackfillPriority::Assets),
+            Tool::Delivery | Tool::Inbox | Tool::Usage => Some(data::BackfillPriority::FullStatus),
+            Tool::Character | Tool::Atlas | Tool::Profile | Tool::Activity => {
+                Some(data::BackfillPriority::Decisions)
+            }
+            Tool::Responsibilities | Tool::Agreements => None,
+        };
+        if let Some(prio) = prio {
+            self.prioritize_backfill(prio);
+        }
+    }
+
     /// Open a deep tool for the current focus.
     pub(super) fn open_tool(&mut self, tool: Tool) {
+        self.prioritize_for_tool(tool);
         self.sync_selection_from_focus();
         match tool {
             Tool::Activity if !self.work.is_empty() => {
@@ -1122,6 +1205,7 @@ impl App {
     /// Switch between sibling tools inside an open sheet without snapping
     /// the sheet's active work/persona back to Stage focus.
     fn switch_sheet_tool(&mut self, tool: Tool) {
+        self.prioritize_for_tool(tool);
         match tool {
             Tool::Activity if !self.work.is_empty() => {
                 let work = self.work.clone();
@@ -1375,7 +1459,12 @@ impl App {
                 Action::FilterDeliveriesReview => {
                     self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
                 }
-                Action::Find => self.open_workspace_find(ctx),
+                Action::Find => {
+                    if !self.snapshot.hydration.is_complete() {
+                        self.prioritize_backfill(data::BackfillPriority::Events);
+                    }
+                    self.open_workspace_find(ctx);
+                }
                 Action::Settings => self.open_workspace_settings(),
                 Action::Library => self.open_library(),
                 Action::FileViewer => file_desk::request(ctx, false),
@@ -1437,6 +1526,40 @@ impl App {
                     }
                     self.stage.sync_dock_for_delta_expand(ctx, None);
                     ctx.request_repaint();
+                }
+                Action::InspectFlowRelay { relay_id, expand } => {
+                    if self.tool.is_some() {
+                        self.close_tool_sheet(ctx);
+                    }
+                    self.stage.delta_view.collapse();
+                    self.stage.stream.select_flow_relay(relay_id, expand);
+                    ctx.request_repaint();
+                }
+                Action::ToggleFlowStage => {
+                    if self.tool.is_some() {
+                        self.close_tool_sheet(ctx);
+                    }
+                    self.stage.delta_view.collapse();
+                    if self.stage.stream.mode == stream::DockMode::FlowAndOutputs
+                        && self.stage.stream.size == stream::DockSize::Expanded
+                    {
+                        self.stage.stream.set_size(stream::DockSize::Docked);
+                    } else {
+                        self.stage.stream.mode = stream::DockMode::FlowAndOutputs;
+                        self.stage.stream.set_size(stream::DockSize::Expanded);
+                    }
+                    ctx.request_repaint();
+                }
+                Action::OpenCommandReceipt(receipt) => {
+                    let cmd = self.command_bench.locate(receipt);
+                    self.command(ctx, cmd);
+                    ctx.request_repaint();
+                }
+                Action::RequestFlowDetail(key) => {
+                    let _ = self.flow_details.get_or_request(key, &self.flow_worker);
+                }
+                Action::LoadOlderFlow => {
+                    self.flow_worker.load_older(80);
                 }
             }
         }
@@ -2561,6 +2684,23 @@ fn request_id(reference: &str) -> Option<&str> {
         .strip_prefix("human_request:")
         .and_then(|rest| rest.rsplit_once('@'))
         .map(|(id, _)| id)
+}
+
+fn compact_event_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        let tenths = (n + 50) / 100;
+        if tenths % 10 == 0 {
+            format!("{}k", tenths / 10)
+        } else {
+            format!("{:.1}k", tenths as f64 / 10.0)
+        }
+    } else {
+        n.to_string()
+    }
 }
 
 fn workspace_name(path: &std::path::Path) -> String {

@@ -6,6 +6,7 @@ use eframe::egui::{
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) mod edition_links;
@@ -17,6 +18,9 @@ const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
 const MAX_EXCERPT_CACHE_ENTRIES: usize = 512;
 const MAX_PARSED_MARKDOWN_ENTRIES: usize = 128;
 const MAX_TRACKED_LOCAL_IMAGE_URIS: usize = 512;
+const MAX_CODE_GALLEY_CACHE_ENTRIES: usize = 16;
+const MAX_CODE_GALLEY_SINGLE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CODE_GALLEY_TOTAL_BYTES: usize = 1024 * 1024;
 
 type ParsedEvents = Arc<[(Event<'static>, std::ops::Range<usize>)]>;
 
@@ -334,7 +338,7 @@ pub(crate) fn truncate_head(head: String, next: Option<char>, limit: usize) -> S
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SyntaxFamily {
     Json,
     HashComments,
@@ -346,57 +350,129 @@ enum SyntaxFamily {
     Plain,
 }
 
-fn syntax_family(language: &str) -> SyntaxFamily {
-    match language.trim().to_ascii_lowercase().as_str() {
-        "json" | "jsonl" | "geojson" | "kicad_pro" => SyntaxFamily::Json,
-        "py" | "python" | "sh" | "bash" | "zsh" | "fish" | "toml" | "yaml" | "yml" | "ini"
-        | "cfg" | "conf" | "env" | "makefile" | "mk" | "cmake" | "dockerfile" | "r" | "rb"
-        | "pl" | "nix" | "tf" => SyntaxFamily::HashComments,
-        "rs" | "rust" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx" | "mjs"
-        | "cjs" | "ts" | "tsx" | "java" | "go" | "cs" | "swift" | "kt" | "zig" | "glsl"
-        | "wgsl" | "css" | "scss" | "v" | "sv" | "vh" | "ld" | "s" | "asm" => SyntaxFamily::CStyle,
-        "html" | "htm" | "xml" | "svg" | "xaml" | "plist" | "kicad_wks" => SyntaxFamily::Markup,
-        "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "lisp" | "scm" | "clj"
-        | "sexp" => SyntaxFamily::SExpr,
-        "sql" => SyntaxFamily::Sql,
-        "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
-        | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" | "exc" | "vcd" | "spice" | "cir"
-        | "sp" | "net" => SyntaxFamily::CamTrace,
-        _ => SyntaxFamily::Plain,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SyntaxMode {
+    family: SyntaxFamily,
+    char_single_quotes: bool,
+    is_rust: bool,
+}
+
+fn ascii_lower_stack<'a>(input: &str, buf: &'a mut [u8; 16]) -> Option<&'a str> {
+    let bytes = input.trim().as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+impl SyntaxMode {
+    fn from_language(language: &str) -> Self {
+        let mut buf = [0_u8; 16];
+        let Some(norm) = ascii_lower_stack(language, &mut buf) else {
+            return Self {
+                family: SyntaxFamily::Plain,
+                char_single_quotes: false,
+                is_rust: false,
+            };
+        };
+        let family = match norm {
+            "json" | "jsonl" | "geojson" | "kicad_pro" => SyntaxFamily::Json,
+            "py" | "python" | "sh" | "bash" | "zsh" | "fish" | "toml" | "yaml" | "yml" | "ini"
+            | "cfg" | "conf" | "env" | "makefile" | "mk" | "cmake" | "dockerfile" | "r" | "rb"
+            | "pl" | "nix" | "tf" => SyntaxFamily::HashComments,
+            "rs" | "rust" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx"
+            | "mjs" | "cjs" | "ts" | "tsx" | "java" | "go" | "cs" | "swift" | "kt" | "zig"
+            | "glsl" | "wgsl" | "css" | "scss" | "v" | "sv" | "vh" | "ld" | "s" | "asm" => {
+                SyntaxFamily::CStyle
+            }
+            "html" | "htm" | "xml" | "svg" | "xaml" | "plist" | "kicad_wks" => SyntaxFamily::Markup,
+            "kicad_sch" | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "lisp" | "scm" | "clj"
+            | "sexp" => SyntaxFamily::SExpr,
+            "sql" => SyntaxFamily::Sql,
+            "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
+            | "gbp" | "gko" | "gml" | "gm1" | "drl" | "xln" | "exc" | "vcd" | "spice" | "cir"
+            | "sp" | "net" => SyntaxFamily::CamTrace,
+            _ => SyntaxFamily::Plain,
+        };
+        let char_single_quotes = matches!(
+            norm,
+            "rs" | "rust"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hpp"
+                | "hh"
+                | "java"
+                | "go"
+                | "cs"
+                | "zig"
+                | "v"
+                | "sv"
+                | "vh"
+        );
+        let is_rust = matches!(norm, "rs" | "rust");
+        Self {
+            family,
+            char_single_quotes,
+            is_rust,
+        }
     }
 }
 
-pub(super) fn language_label(language: &str) -> String {
-    let norm = language.trim().to_ascii_lowercase();
-    match norm.as_str() {
-        "" | "txt" | "text" => "TEXT".into(),
-        "rs" | "rust" => "RUST".into(),
-        "py" | "python" => "PYTHON".into(),
-        "c" => "C".into(),
-        "h" => "C HEADER".into(),
-        "cc" | "cpp" | "cxx" => "C++".into(),
-        "hpp" | "hh" => "C++ HEADER".into(),
-        "js" | "mjs" | "cjs" => "JAVASCRIPT".into(),
-        "ts" => "TYPESCRIPT".into(),
-        "tsx" | "jsx" => norm.to_ascii_uppercase(),
-        "json" | "jsonl" => "JSON".into(),
-        "md" | "markdown" => "MARKDOWN".into(),
-        "sh" | "bash" | "zsh" => "SHELL".into(),
-        "toml" => "TOML".into(),
-        "yaml" | "yml" => "YAML".into(),
-        "sql" => "SQL".into(),
-        "html" | "htm" => "HTML".into(),
-        "xml" => "XML".into(),
-        "svg" => "SVG".into(),
-        "csv" => "CSV".into(),
-        "tsv" => "TSV".into(),
-        "kicad_sch" => "KICAD SCH".into(),
-        "kicad_pcb" => "KICAD PCB".into(),
-        "kicad_pro" => "KICAD PRO".into(),
-        "vcd" => "VCD TRACE".into(),
-        "cir" | "sp" | "spice" => "SPICE".into(),
-        other => other.chars().take(12).flat_map(char::to_uppercase).collect(),
+fn language_label_cow(language: &str) -> Cow<'static, str> {
+    let mut buf = [0_u8; 16];
+    if let Some(norm) = ascii_lower_stack(language, &mut buf) {
+        let label = match norm {
+            "" | "txt" | "text" => Some("TEXT"),
+            "rs" | "rust" => Some("RUST"),
+            "py" | "python" => Some("PYTHON"),
+            "c" => Some("C"),
+            "h" => Some("C HEADER"),
+            "cc" | "cpp" | "cxx" => Some("C++"),
+            "hpp" | "hh" => Some("C++ HEADER"),
+            "js" | "mjs" | "cjs" => Some("JAVASCRIPT"),
+            "ts" => Some("TYPESCRIPT"),
+            "tsx" => Some("TSX"),
+            "jsx" => Some("JSX"),
+            "json" | "jsonl" => Some("JSON"),
+            "md" | "markdown" => Some("MARKDOWN"),
+            "sh" | "bash" | "zsh" => Some("SHELL"),
+            "toml" => Some("TOML"),
+            "yaml" | "yml" => Some("YAML"),
+            "sql" => Some("SQL"),
+            "html" | "htm" => Some("HTML"),
+            "xml" => Some("XML"),
+            "svg" => Some("SVG"),
+            "csv" => Some("CSV"),
+            "tsv" => Some("TSV"),
+            "kicad_sch" => Some("KICAD SCH"),
+            "kicad_pcb" => Some("KICAD PCB"),
+            "kicad_pro" => Some("KICAD PRO"),
+            "vcd" => Some("VCD TRACE"),
+            "cir" | "sp" | "spice" => Some("SPICE"),
+            _ => None,
+        };
+        if let Some(static_label) = label {
+            return Cow::Borrowed(static_label);
+        }
     }
+    Cow::Owned(
+        language
+            .trim()
+            .chars()
+            .take(12)
+            .flat_map(char::to_uppercase)
+            .collect(),
+    )
+}
+
+pub(super) fn language_label(language: &str) -> String {
+    language_label_cow(language).into_owned()
 }
 
 #[derive(Clone, Copy)]
@@ -437,46 +513,56 @@ impl SyntaxColors {
 fn is_keyword(family: SyntaxFamily, word: &str) -> bool {
     match family {
         SyntaxFamily::Json => matches!(word, "true" | "false" | "null"),
-        SyntaxFamily::Sql => matches!(
-            word.to_ascii_uppercase().as_str(),
-            "SELECT"
-                | "FROM"
-                | "WHERE"
-                | "JOIN"
-                | "LEFT"
-                | "RIGHT"
-                | "INNER"
-                | "OUTER"
-                | "ON"
-                | "AS"
-                | "CREATE"
-                | "TABLE"
-                | "INDEX"
-                | "INSERT"
-                | "INTO"
-                | "VALUES"
-                | "UPDATE"
-                | "SET"
-                | "DELETE"
-                | "ORDER"
-                | "GROUP"
-                | "BY"
-                | "HAVING"
-                | "LIMIT"
-                | "OFFSET"
-                | "AND"
-                | "OR"
-                | "NOT"
-                | "NULL"
-                | "IS"
-                | "IN"
-                | "DISTINCT"
-                | "PRIMARY"
-                | "KEY"
-                | "BEGIN"
-                | "COMMIT"
-                | "PRAGMA"
-        ),
+        SyntaxFamily::Sql => {
+            let bytes = word.as_bytes();
+            if bytes.len() > 8 || !bytes.is_ascii() {
+                return false;
+            }
+            let mut upper = [0_u8; 8];
+            for (dst, &src) in upper.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_uppercase();
+            }
+            matches!(
+                &upper[..bytes.len()],
+                b"SELECT"
+                    | b"FROM"
+                    | b"WHERE"
+                    | b"JOIN"
+                    | b"LEFT"
+                    | b"RIGHT"
+                    | b"INNER"
+                    | b"OUTER"
+                    | b"ON"
+                    | b"AS"
+                    | b"CREATE"
+                    | b"TABLE"
+                    | b"INDEX"
+                    | b"INSERT"
+                    | b"INTO"
+                    | b"VALUES"
+                    | b"UPDATE"
+                    | b"SET"
+                    | b"DELETE"
+                    | b"ORDER"
+                    | b"GROUP"
+                    | b"BY"
+                    | b"HAVING"
+                    | b"LIMIT"
+                    | b"OFFSET"
+                    | b"AND"
+                    | b"OR"
+                    | b"NOT"
+                    | b"NULL"
+                    | b"IS"
+                    | b"IN"
+                    | b"DISTINCT"
+                    | b"PRIMARY"
+                    | b"KEY"
+                    | b"BEGIN"
+                    | b"COMMIT"
+                    | b"PRAGMA"
+            )
+        }
         SyntaxFamily::HashComments => matches!(
             word,
             "def"
@@ -661,31 +747,6 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_rust_language(language: &str) -> bool {
-    matches!(language.trim().to_ascii_lowercase().as_str(), "rs" | "rust")
-}
-
-fn uses_char_single_quotes(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "rs" | "rust"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "hpp"
-            | "hh"
-            | "java"
-            | "go"
-            | "cs"
-            | "zig"
-            | "v"
-            | "sv"
-            | "vh"
-    )
-}
-
 fn scan_char_literal(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'\'') {
@@ -808,14 +869,25 @@ fn scan_number(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenStyle {
+    Plain,
+    Comment,
+    Keyword,
+    String,
+    Number,
+    Type,
+    Punct,
+}
+
 fn highlight_code_job(
     text: &str,
-    language: &str,
+    mode: SyntaxMode,
     p: theme::Palette,
     dark: bool,
     max_width: f32,
 ) -> egui::text::LayoutJob {
-    let family = syntax_family(language);
+    let family = mode.family;
     let colors = SyntaxColors::new(p, dark);
     let font = FontId::monospace(theme::MONO_TEXT);
     let make_fmt = |color: Color32, italics: bool| egui::TextFormat {
@@ -824,19 +896,38 @@ fn highlight_code_job(
         italics,
         ..Default::default()
     };
-    let fmt_plain = make_fmt(colors.plain, false);
-    let fmt_comment = make_fmt(colors.comment, true);
-    let fmt_keyword = make_fmt(colors.keyword, false);
-    let fmt_string = make_fmt(colors.string, false);
-    let fmt_number = make_fmt(colors.number, false);
-    let fmt_type = make_fmt(colors.type_or_key, false);
-    let fmt_punct = make_fmt(colors.punct, false);
+    let formats = [
+        make_fmt(colors.plain, false),
+        make_fmt(colors.comment, true),
+        make_fmt(colors.keyword, false),
+        make_fmt(colors.string, false),
+        make_fmt(colors.number, false),
+        make_fmt(colors.type_or_key, false),
+        make_fmt(colors.punct, false),
+    ];
 
-    let mut job = egui::text::LayoutJob {
-        halign: Align::LEFT,
-        ..Default::default()
+    let mut sections: Vec<egui::text::LayoutSection> =
+        Vec::with_capacity((text.len() / 16).clamp(1, 4096));
+    let mut last_style: Option<TokenStyle> = None;
+    let mut push_span = |start: usize, end: usize, style: TokenStyle| {
+        if start >= end {
+            return;
+        }
+        if last_style == Some(style) {
+            if let Some(prev) = sections.last_mut() {
+                if prev.byte_range.end == start {
+                    prev.byte_range.end = end;
+                    return;
+                }
+            }
+        }
+        sections.push(egui::text::LayoutSection {
+            leading_space: 0.0_f32,
+            byte_range: start..end,
+            format: formats[style as usize].clone(),
+        });
+        last_style = Some(style);
     };
-    job.wrap.max_width = max_width;
 
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -861,7 +952,7 @@ fn highlight_code_job(
                     i += text[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = text[start..i].ends_with('\n');
             continue;
         }
@@ -879,7 +970,7 @@ fn highlight_code_job(
                     i += text[i..].chars().next().map_or(1, char::len_utf8);
                 }
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = text[start..i].ends_with('\n');
             continue;
         }
@@ -890,14 +981,14 @@ fn highlight_code_job(
             while i < len && bytes[i] >= 128 {
                 i += text[i..].chars().next().map_or(1, char::len_utf8);
             }
-            job.append(&text[start..i], 0.0_f32, fmt_plain.clone());
+            push_span(start, i, TokenStyle::Plain);
             at_line_start = false;
             after_open_paren = false;
             continue;
         }
 
         if b == b'\n' {
-            job.append("\n", 0.0_f32, fmt_plain.clone());
+            push_span(i, i + 1, TokenStyle::Plain);
             i += 1;
             at_line_start = true;
             after_open_paren = false;
@@ -908,7 +999,7 @@ fn highlight_code_job(
             while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r') {
                 i += 1;
             }
-            job.append(&text[start..i], 0.0_f32, fmt_plain.clone());
+            push_span(start, i, TokenStyle::Plain);
             continue;
         }
 
@@ -922,7 +1013,7 @@ fn highlight_code_job(
                     text[i..].chars().next().map_or(1, char::len_utf8)
                 };
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = false;
             continue;
         }
@@ -942,7 +1033,7 @@ fn highlight_code_job(
                     text[i..].chars().next().map_or(1, char::len_utf8)
                 };
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = text[start..i].ends_with('\n');
             continue;
         }
@@ -961,7 +1052,7 @@ fn highlight_code_job(
                     text[i..].chars().next().map_or(1, char::len_utf8)
                 };
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = false;
             continue;
         }
@@ -981,7 +1072,7 @@ fn highlight_code_job(
                     text[i..].chars().next().map_or(1, char::len_utf8)
                 };
             }
-            job.append(&text[start..i], 0.0_f32, fmt_comment.clone());
+            push_span(start, i, TokenStyle::Comment);
             at_line_start = text[start..i].ends_with('\n');
             continue;
         }
@@ -993,7 +1084,7 @@ fn highlight_code_job(
             while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'!')) {
                 i += 1;
             }
-            job.append(&text[start..i], 0.0_f32, fmt_type.clone());
+            push_span(start, i, TokenStyle::Type);
             at_line_start = false;
             continue;
         }
@@ -1009,7 +1100,7 @@ fn highlight_code_job(
             if i < len && bytes[i] == b']' {
                 i += 1;
             }
-            job.append(&text[start..i], 0.0_f32, fmt_type.clone());
+            push_span(start, i, TokenStyle::Type);
             at_line_start = false;
             continue;
         }
@@ -1019,7 +1110,7 @@ fn highlight_code_job(
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            job.append(&text[start..i], 0.0_f32, fmt_type.clone());
+            push_span(start, i, TokenStyle::Type);
             at_line_start = false;
             continue;
         }
@@ -1036,7 +1127,7 @@ fn highlight_code_job(
             {
                 i += 1;
             }
-            job.append(&text[start..i], 0.0_f32, fmt_type.clone());
+            push_span(start, i, TokenStyle::Type);
             at_line_start = false;
             continue;
         }
@@ -1053,39 +1144,40 @@ fn highlight_code_job(
                 }
                 bytes.get(look) == Some(&b':')
             };
-            let fmt = if is_json_key {
-                fmt_type.clone()
-            } else {
-                fmt_string.clone()
-            };
-            job.append(&text[start..end], 0.0_f32, fmt);
+            push_span(
+                start,
+                end,
+                if is_json_key {
+                    TokenStyle::Type
+                } else {
+                    TokenStyle::String
+                },
+            );
             at_line_start = false;
             after_open_paren = false;
             continue;
         }
         if b == b'\'' && family != SyntaxFamily::Plain {
-            if uses_char_single_quotes(language) {
+            if mode.char_single_quotes {
                 if let Some(end) = scan_char_literal(text, i) {
-                    job.append(&text[i..end], 0.0_f32, fmt_string.clone());
+                    push_span(i, end, TokenStyle::String);
                     i = end;
                     at_line_start = false;
                     after_open_paren = false;
                     continue;
                 }
-                if is_rust_language(language)
-                    && bytes.get(i + 1).is_some_and(|&c| is_ident_start(c))
-                {
+                if mode.is_rust && bytes.get(i + 1).is_some_and(|&c| is_ident_start(c)) {
                     let start = i;
                     i += 2;
                     while i < len && is_ident_cont(bytes[i]) {
                         i += 1;
                     }
-                    job.append(&text[start..i], 0.0_f32, fmt_type.clone());
+                    push_span(start, i, TokenStyle::Type);
                     at_line_start = false;
                     after_open_paren = false;
                     continue;
                 }
-                job.append("'", 0.0_f32, fmt_punct.clone());
+                push_span(i, i + 1, TokenStyle::Punct);
                 i += 1;
                 at_line_start = false;
                 after_open_paren = false;
@@ -1094,7 +1186,7 @@ fn highlight_code_job(
             let start = i;
             let end = scan_quoted(text, start, b);
             i = end;
-            job.append(&text[start..end], 0.0_f32, fmt_string.clone());
+            push_span(start, end, TokenStyle::String);
             at_line_start = false;
             after_open_paren = false;
             continue;
@@ -1112,7 +1204,7 @@ fn highlight_code_job(
             }
             let end = scan_number(bytes, i);
             i = end;
-            job.append(&text[start..end], 0.0_f32, fmt_number.clone());
+            push_span(start, end, TokenStyle::Number);
             at_line_start = false;
             after_open_paren = false;
             continue;
@@ -1142,21 +1234,21 @@ fn highlight_code_job(
                 && word.as_bytes()[0].is_ascii_uppercase()
                 && word.as_bytes().iter().any(u8::is_ascii_lowercase);
             let is_macro = family == SyntaxFamily::CStyle && bytes.get(i) == Some(&b'!');
-            let fmt = if is_keyword(family, word) {
-                fmt_keyword.clone()
+            let style = if is_keyword(family, word) {
+                TokenStyle::Keyword
             } else if after_open_paren && family == SyntaxFamily::SExpr {
-                fmt_type.clone()
+                TokenStyle::Type
             } else if is_mapping_key
                 || is_primitive_type(word)
                 || is_pascal_type
                 || is_macro
                 || (family == SyntaxFamily::Markup && bytes.get(look) == Some(&b'='))
             {
-                fmt_type.clone()
+                TokenStyle::Type
             } else {
-                fmt_plain.clone()
+                TokenStyle::Plain
             };
-            job.append(word, 0.0_f32, fmt);
+            push_span(start, i, style);
             at_line_start = false;
             after_open_paren = false;
             continue;
@@ -1187,10 +1279,197 @@ fn highlight_code_job(
         {
             i += 1;
         }
-        job.append(&text[start..i], 0.0_f32, fmt_punct.clone());
+        push_span(start, i, TokenStyle::Punct);
         at_line_start = false;
     }
+
+    let mut job = egui::text::LayoutJob {
+        text: text.to_owned(),
+        sections,
+        halign: Align::LEFT,
+        ..Default::default()
+    };
+    job.wrap.max_width = max_width;
     job
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CodeGalleyKey {
+    text_digest: u64,
+    text_len: usize,
+    syntax: SyntaxMode,
+    dark: bool,
+    wrap_width_px: u32,
+    font_size_bits: u32,
+    pixels_per_point_bits: u32,
+    first_line: usize,
+}
+
+#[derive(Clone)]
+struct CodeGalleyEntry {
+    galley: Arc<egui::Galley>,
+    line_count: usize,
+    stamp: u64,
+}
+
+#[derive(Clone, Default)]
+struct CodeGalleyCache {
+    clock: u64,
+    total_text_bytes: usize,
+    max_texture_side: usize,
+    text_alpha_from_coverage: Option<egui::epaint::AlphaFromCoverage>,
+    max_fill_ratio: f32,
+    max_atlas_height: usize,
+    families_ptr_hash: u64,
+    last_pass_nr: u64,
+    last_viewport_id: Option<egui::ViewportId>,
+    last_ppp_bits: u32,
+    last_digit_uv: Option<([u16; 2], [u16; 2])>,
+    last_digit_galley: Option<Arc<egui::Galley>>,
+    entries: HashMap<CodeGalleyKey, CodeGalleyEntry>,
+}
+
+fn font_families_identity(defs: &egui::FontDefinitions) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    defs.families.len().hash(&mut hasher);
+    for (family, names) in &defs.families {
+        family.hash(&mut hasher);
+        names.len().hash(&mut hasher);
+        (names.as_ptr() as usize).hash(&mut hasher);
+        for name in names {
+            (name.as_ptr() as usize).hash(&mut hasher);
+            name.len().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1_usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn code_galley_cache_id() -> egui::Id {
+    egui::Id::new("studio/document/code_galley_cache")
+}
+
+impl CodeGalleyCache {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_atlas(
+        &mut self,
+        max_texture_side: usize,
+        alpha_mode: egui::epaint::AlphaFromCoverage,
+        fill_ratio: f32,
+        atlas_height: usize,
+        families_ptr_hash: u64,
+        pass_nr: u64,
+        viewport_id: egui::ViewportId,
+        ppp_bits: u32,
+        digit_galley: &Arc<egui::Galley>,
+    ) {
+        let digit_uv = digit_galley
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first())
+            .map(|g| (g.uv_rect.min, g.uv_rect.max));
+        let same_ppp = self.last_ppp_bits == ppp_bits;
+        let consecutive_pass = self.last_viewport_id == Some(viewport_id)
+            && (pass_nr == self.last_pass_nr || pass_nr == self.last_pass_nr.wrapping_add(1));
+        let probe_reallocated = same_ppp
+            && consecutive_pass
+            && self
+                .last_digit_galley
+                .as_ref()
+                .is_some_and(|prev| !Arc::ptr_eq(prev, digit_galley));
+        let atlas_reset = self.text_alpha_from_coverage != Some(alpha_mode)
+            || self.max_texture_side != max_texture_side
+            || self.families_ptr_hash != families_ptr_hash
+            || fill_ratio + 1e-6_f32 < self.max_fill_ratio
+            || atlas_height < self.max_atlas_height
+            || (same_ppp && self.last_digit_uv.is_some() && self.last_digit_uv != digit_uv)
+            || probe_reallocated;
+        if atlas_reset {
+            self.entries.clear();
+            self.total_text_bytes = 0;
+            self.max_fill_ratio = fill_ratio;
+            self.max_atlas_height = atlas_height;
+        } else {
+            self.max_fill_ratio = self.max_fill_ratio.max(fill_ratio);
+            self.max_atlas_height = self.max_atlas_height.max(atlas_height);
+        }
+        self.max_texture_side = max_texture_side;
+        self.text_alpha_from_coverage = Some(alpha_mode);
+        self.families_ptr_hash = families_ptr_hash;
+        self.last_pass_nr = pass_nr;
+        self.last_viewport_id = Some(viewport_id);
+        self.last_ppp_bits = ppp_bits;
+        self.last_digit_uv = digit_uv;
+        self.last_digit_galley = Some(Arc::clone(digit_galley));
+    }
+
+    fn get(&mut self, key: CodeGalleyKey, display_text: &str) -> Option<(Arc<egui::Galley>, usize)> {
+        let entry = self.entries.get_mut(&key)?;
+        if entry.galley.job.text.as_str() != display_text {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.stamp = self.clock;
+        Some((Arc::clone(&entry.galley), entry.line_count))
+    }
+
+    fn insert(
+        &mut self,
+        key: CodeGalleyKey,
+        galley: Arc<egui::Galley>,
+        line_count: usize,
+        post_fill_ratio: f32,
+        post_atlas_height: usize,
+    ) {
+        self.max_fill_ratio = self.max_fill_ratio.max(post_fill_ratio);
+        self.max_atlas_height = self.max_atlas_height.max(post_atlas_height);
+        let new_bytes = galley.job.text.len();
+        if new_bytes > MAX_CODE_GALLEY_SINGLE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_text_bytes = self
+                .total_text_bytes
+                .saturating_sub(prev.galley.job.text.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_CODE_GALLEY_CACHE_ENTRIES
+                || self.total_text_bytes.saturating_add(new_bytes) > MAX_CODE_GALLEY_TOTAL_BYTES)
+        {
+            let Some(&oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.stamp)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_text_bytes = self
+                    .total_text_bytes
+                    .saturating_sub(evicted.galley.job.text.len());
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_text_bytes = self.total_text_bytes.saturating_add(new_bytes);
+        self.entries.insert(
+            key,
+            CodeGalleyEntry {
+                galley,
+                line_count,
+                stamp: self.clock,
+            },
+        );
+    }
 }
 
 /// Precision source/code surface with an aligned non-selectable line-number gutter
@@ -1208,25 +1487,112 @@ pub(super) fn code_view(
         .strip_suffix('\n')
         .map(|s| s.strip_suffix('\r').unwrap_or(s))
         .unwrap_or(text);
-    let line_count = display_text.split('\n').count().max(1);
     let first_line = start_line.max(1);
-    let max_line = first_line.saturating_add(line_count.saturating_sub(1));
     let mono_font = FontId::monospace(theme::MONO_TEXT);
-    let digit_w = ui
-        .painter()
-        .layout_no_wrap("0".to_owned(), mono_font.clone(), p.muted)
-        .size()
-        .x
-        .max(7.5_f32);
-    let digits = max_line.to_string().len().max(2);
-    let gutter_w = ((digits as f32) * digit_w + 18.0_f32).max(38.0_f32);
-    let code_max_w = if wrap {
-        (ui.available_width() - gutter_w - 14.0_f32).max(140.0_f32)
+    let (digit_galley, max_texture_side, fill_ratio, atlas_height, families_ptr_hash) =
+        ui.fonts_mut(|fonts| {
+            let max_texture_side = fonts.max_texture_side();
+            let families_ptr_hash = font_families_identity(fonts.definitions());
+            let digit_galley =
+                fonts.layout_no_wrap("0".to_owned(), mono_font.clone(), Color32::WHITE);
+            let fill_ratio = fonts.font_atlas_fill_ratio();
+            let atlas_height = fonts.font_image_size()[1];
+            (
+                digit_galley,
+                max_texture_side,
+                fill_ratio,
+                atlas_height,
+                families_ptr_hash,
+            )
+        });
+    let digit_w = digit_galley.size().x.max(7.5_f32);
+    let syntax = SyntaxMode::from_language(language);
+    let text_digest = content_digest(display_text);
+    let alpha_mode = ui.visuals().text_alpha_from_coverage;
+    let pass_nr = ui.ctx().cumulative_pass_nr();
+    let viewport_id = ui.ctx().viewport_id();
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+    let font_size_bits = mono_font.size.to_bits();
+
+    let (line_count_known, wrap_width_px) = if wrap {
+        let line_count = display_text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        let max_line = first_line.saturating_add(line_count.saturating_sub(1));
+        let digits = decimal_digits(max_line).max(2);
+        let gutter_w = ((digits as f32) * digit_w + 18.0_f32).max(38.0_f32);
+        let code_max_w = (ui.available_width() - gutter_w - 14.0_f32).max(140.0_f32);
+        let bucket_px = if code_max_w.is_finite() {
+            code_max_w.round().clamp(1.0_f32, (u32::MAX - 1) as f32) as u32
+        } else {
+            u32::MAX
+        };
+        (Some(line_count), bucket_px)
     } else {
-        f32::INFINITY
+        (None, u32::MAX)
     };
-    let job = highlight_code_job(display_text, language, p, dark, code_max_w);
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+
+    let cache_key = CodeGalleyKey {
+        text_digest,
+        text_len: display_text.len(),
+        syntax,
+        dark,
+        wrap_width_px,
+        font_size_bits,
+        pixels_per_point_bits: ppp_bits,
+        first_line,
+    };
+
+    let cached = ui.ctx().data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<CodeGalleyCache>(code_galley_cache_id());
+        cache.sync_atlas(
+            max_texture_side,
+            alpha_mode,
+            fill_ratio,
+            atlas_height,
+            families_ptr_hash,
+            pass_nr,
+            viewport_id,
+            ppp_bits,
+            &digit_galley,
+        );
+        cache.get(cache_key, display_text)
+    });
+
+    let (galley, line_count) = if let Some(hit) = cached {
+        hit
+    } else {
+        let line_count = line_count_known.unwrap_or_else(|| {
+            display_text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
+        });
+        let max_width = if wrap_width_px == u32::MAX {
+            f32::INFINITY
+        } else {
+            wrap_width_px as f32
+        };
+        let job = highlight_code_job(display_text, syntax, p, dark, max_width);
+        let (galley, post_fill_ratio, post_atlas_height) = ui.fonts_mut(|fonts| {
+            let galley = fonts.layout_job(job);
+            (
+                galley,
+                fonts.font_atlas_fill_ratio(),
+                fonts.font_image_size()[1],
+            )
+        });
+        ui.ctx().data_mut(|data| {
+            let cache = data.get_temp_mut_or_default::<CodeGalleyCache>(code_galley_cache_id());
+            cache.insert(
+                cache_key,
+                Arc::clone(&galley),
+                line_count,
+                post_fill_ratio,
+                post_atlas_height,
+            );
+        });
+        (galley, line_count)
+    };
+
+    let max_line = first_line.saturating_add(line_count.saturating_sub(1));
+    let digits = decimal_digits(max_line).max(2);
+    let gutter_w = ((digits as f32) * digit_w + 18.0_f32).max(38.0_f32);
     let min_line_h = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0_f32);
     let content_h = galley.size().y.max(min_line_h);
     let gutter_bg = if dark {
@@ -1268,8 +1634,11 @@ pub(super) fn code_view(
             let mut is_new_source_line = true;
             for placed in &galley.rows {
                 let row_top = code_resp.rect.top() + placed.pos.y;
+                if row_top > clip.bottom() + 4.0_f32 {
+                    break;
+                }
                 let row_bottom = row_top + placed.size.y;
-                if row_bottom >= clip.top() - 4.0_f32 && row_top <= clip.bottom() + 4.0_f32 {
+                if row_bottom >= clip.top() - 4.0_f32 {
                     let (label_str, fg) = if is_new_source_line {
                         (line_no.to_string(), gutter_fg)
                     } else {
@@ -1497,25 +1866,25 @@ fn paint_heading_underline(ui: &mut Ui, p: theme::Palette) {
     );
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum InlineTarget {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineTarget<'a> {
     Plain,
     IssuedFile(usize),
-    WebLink(String),
-    PassiveLink(String),
+    WebLink(&'a str),
+    PassiveLink(&'a str),
 }
 
 #[derive(Default)]
-struct InlineParagraph {
-    segments: Vec<(InlineTarget, egui::text::LayoutJob)>,
+struct InlineParagraph<'a> {
+    segments: Vec<(InlineTarget<'a>, egui::text::LayoutJob)>,
 }
 
-impl InlineParagraph {
+impl<'a> InlineParagraph<'a> {
     fn is_empty(&self) -> bool {
         self.segments.iter().all(|(_, job)| job.is_empty())
     }
 
-    fn part(&mut self, target: InlineTarget) -> &mut egui::text::LayoutJob {
+    fn part(&mut self, target: InlineTarget<'a>) -> &mut egui::text::LayoutJob {
         if self.segments.last().is_none_or(|(last, _)| *last != target) {
             self.segments.push((target, egui::text::LayoutJob::default()));
         }
@@ -1593,27 +1962,27 @@ impl InlineParagraph {
                         let resp = ui.add(egui::Link::new(job));
                         resp.context_menu(|ui| {
                             if ui.button("Copy link URL").clicked() {
-                                ui.ctx().copy_text(url.clone());
+                                ui.ctx().copy_text(url.to_owned());
                                 ui.close();
                             }
                         });
                         if resp.clicked_with_open_in_background() {
                             ui.ctx().open_url(egui::OpenUrl {
-                                url: url.clone(),
+                                url: url.to_owned(),
                                 new_tab: true,
                             });
                         } else if resp.clicked() {
                             ui.ctx().open_url(egui::OpenUrl {
-                                url: url.clone(),
+                                url: url.to_owned(),
                                 new_tab: false,
                             });
                         }
-                        resp.on_hover_text(&url);
+                        resp.on_hover_text(url);
                     }
                     InlineTarget::PassiveLink(url) => {
                         let resp = ui.add(egui::Label::new(job).wrap().selectable(true));
                         if !url.is_empty() {
-                            resp.on_hover_text(&url);
+                            resp.on_hover_text(url);
                         }
                     }
                 }
@@ -1635,14 +2004,14 @@ impl InlineParagraph {
     }
 }
 
-struct TableCell {
-    content: InlineParagraph,
+struct TableCell<'a> {
+    content: InlineParagraph<'a>,
     plain_len: usize,
     max_word_len: usize,
     is_header: bool,
 }
 
-impl TableCell {
+impl TableCell<'_> {
     fn new(is_header: bool) -> Self {
         Self {
             content: InlineParagraph::default(),
@@ -1660,27 +2029,27 @@ impl TableCell {
     }
 }
 
-struct TableState {
-    alignments: Vec<Alignment>,
-    rows: Vec<Vec<TableCell>>,
+struct TableState<'a> {
+    alignments: &'a [Alignment],
+    rows: Vec<Vec<TableCell<'a>>>,
     in_head: bool,
     hit_active: bool,
 }
 
-fn compute_table_column_widths(rows: &[Vec<TableCell>], columns: usize, avail: f32) -> Vec<f32> {
-    let mut max_chars = vec![3_usize; columns];
-    let mut max_word = vec![3_usize; columns];
+fn compute_table_column_widths(rows: &[Vec<TableCell<'_>>], columns: usize, avail: f32) -> Vec<f32> {
+    let mut metrics = vec![(3_usize, 3_usize); columns];
     for row in rows {
         for (c, cell) in row.iter().enumerate().take(columns) {
-            max_chars[c] = max_chars[c].max(cell.plain_len);
-            max_word[c] = max_word[c].max(cell.max_word_len);
+            metrics[c].0 = metrics[c].0.max(cell.plain_len);
+            metrics[c].1 = metrics[c].1.max(cell.max_word_len);
         }
     }
     let char_w = 7.4_f32;
-    let mut natural: Vec<f32> = (0..columns)
-        .map(|c| {
-            let content_w = (max_chars[c].min(52) as f32) * char_w + 22.0_f32;
-            let word_w = (max_word[c].min(18) as f32) * char_w + 20.0_f32;
+    let mut natural: Vec<f32> = metrics
+        .iter()
+        .map(|&(max_chars, max_word)| {
+            let content_w = (max_chars.min(52) as f32) * char_w + 22.0_f32;
+            let word_w = (max_word.min(18) as f32) * char_w + 20.0_f32;
             content_w.max(word_w).clamp(56.0_f32, 340.0_f32)
         })
         .collect();
@@ -1688,28 +2057,32 @@ fn compute_table_column_widths(rows: &[Vec<TableCell>], columns: usize, avail: f
     let sum_nat: f32 = natural.iter().sum();
     if sum_nat < target_total && sum_nat > 0.0_f32 {
         let extra = target_total - sum_nat;
-        let weights: Vec<f32> = max_chars
+        let sum_w: f32 = metrics
             .iter()
-            .map(|&n| (n.clamp(3, 64) as f32).powf(0.85_f32))
-            .collect();
-        let sum_w: f32 = weights.iter().sum::<f32>().max(1.0_f32);
-        for c in 0..columns {
-            natural[c] += extra * (weights[c] / sum_w);
+            .map(|&(n, _)| (n.clamp(3, 64) as f32).powf(0.85_f32))
+            .sum::<f32>()
+            .max(1.0_f32);
+        for (w, &(n, _)) in natural.iter_mut().zip(&metrics) {
+            let weight = (n.clamp(3, 64) as f32).powf(0.85_f32);
+            *w += extra * (weight / sum_w);
         }
     } else if sum_nat > target_total {
-        let mins: Vec<f32> = (0..columns)
-            .map(|c| {
-                let word_min = (max_word[c].min(14) as f32) * char_w + 18.0_f32;
-                word_min.min(natural[c]).clamp(54.0_f32, 110.0_f32)
-            })
-            .collect();
-        let sum_min: f32 = mins.iter().sum();
+        let col_min = |max_word: usize, nat: f32| {
+            let word_min = (max_word.min(14) as f32) * char_w + 18.0_f32;
+            word_min.min(nat).clamp(54.0_f32, 110.0_f32)
+        };
+        let sum_min: f32 = metrics
+            .iter()
+            .zip(&natural)
+            .map(|(&(_, max_word), &nat)| col_min(max_word, nat))
+            .sum();
         if sum_min <= target_total {
             let flex_total = (sum_nat - sum_min).max(1.0_f32);
             let budget = (target_total - sum_min).max(0.0_f32);
-            for c in 0..columns {
-                let flex = (natural[c] - mins[c]).max(0.0_f32);
-                natural[c] = mins[c] + budget * (flex / flex_total);
+            for (w, &(_, max_word)) in natural.iter_mut().zip(&metrics) {
+                let min_w = col_min(max_word, *w);
+                let flex = (*w - min_w).max(0.0_f32);
+                *w = min_w + budget * (flex / flex_total);
             }
         } else {
             for w in &mut natural {
@@ -1808,6 +2181,25 @@ fn trim_yaml_quotes(s: &str) -> &str {
     }
 }
 
+fn count_frontmatter_entries(raw: &str) -> usize {
+    let mut count = 0_usize;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if count > 0 && trimmed.starts_with("- ") {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once(':') {
+            if !key.trim().is_empty() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 fn render_frontmatter_card(
     ui: &mut Ui,
     raw: &str,
@@ -1815,15 +2207,15 @@ fn render_frontmatter_card(
     p: theme::Palette,
     dark: bool,
 ) {
-    let entries = parse_frontmatter_entries(raw);
-    let header_label = if entries.is_empty() {
-        "FRONTMATTER".to_owned()
+    let entry_count = count_frontmatter_entries(raw);
+    let header_label = if entry_count == 0 {
+        Cow::Borrowed("FRONTMATTER")
     } else {
-        format!(
+        Cow::Owned(format!(
             "FRONTMATTER  ·  {} {}",
-            entries.len(),
-            if entries.len() == 1 { "field" } else { "fields" }
-        )
+            entry_count,
+            if entry_count == 1 { "field" } else { "fields" }
+        ))
     };
     let card = egui::Frame::new()
         .fill(p.field)
@@ -1833,7 +2225,7 @@ fn render_frontmatter_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(1.0_f32));
             egui::CollapsingHeader::new(
-                RichText::new(header_label)
+                RichText::new(header_label.as_ref())
                     .monospace()
                     .size(11.5_f32)
                     .color(p.muted),
@@ -1841,6 +2233,7 @@ fn render_frontmatter_card(
             .id_salt(("md-frontmatter", meta_index, raw.len()))
             .default_open(false)
             .show(ui, |ui| {
+                let entries = parse_frontmatter_entries(raw);
                 ui.add_space(3.0_f32);
                 if entries.is_empty() {
                     ui.add(
@@ -2014,12 +2407,12 @@ fn append_with_find(
     }
 }
 
-fn current_inline_target(
+fn current_inline_target<'a>(
     bound: Option<usize>,
-    active_link: Option<&(String, bool)>,
+    active_link: Option<(&'a str, bool)>,
     is_issued: bool,
     preserve_lines: bool,
-) -> InlineTarget {
+) -> InlineTarget<'a> {
     if let Some(idx) = bound {
         return InlineTarget::IssuedFile(idx);
     }
@@ -2028,11 +2421,18 @@ fn current_inline_target(
             && (url.starts_with("https://") || url.starts_with("http://"))
             && (!preserve_lines || edition_links::target(url).is_none())
         {
-            return InlineTarget::WebLink(url.clone());
+            return InlineTarget::WebLink(url);
         }
-        return InlineTarget::PassiveLink(url.clone());
+        return InlineTarget::PassiveLink(url);
     }
     InlineTarget::Plain
+}
+
+fn display_font_family() -> FontFamily {
+    static FAMILY: OnceLock<FontFamily> = OnceLock::new();
+    FAMILY
+        .get_or_init(|| FontFamily::Name("Studio display".into()))
+        .clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2054,26 +2454,28 @@ fn table_cell_format(
     } else {
         FontId::proportional(theme::SMALL_TEXT + if is_strong { 0.6_f32 } else { 0.0_f32 })
     };
-    let (math_bg, math_fg, _) = math_colors(p, dark);
-    let background = if math {
-        math_bg
+    let (background, color) = if math {
+        let (math_bg, math_fg, _) = math_colors(p, dark);
+        (math_bg, if is_link { link_color } else { math_fg })
     } else if mono {
-        if dark {
-            p.plinth
-        } else {
-            p.header
-        }
+        let bg = if dark { p.plinth } else { p.header };
+        (
+            bg,
+            if is_link {
+                link_color
+            } else {
+                p.ink_on(p.accent, bg)
+            },
+        )
     } else {
-        Color32::TRANSPARENT
-    };
-    let color = if is_link {
-        link_color
-    } else if math {
-        math_fg
-    } else if mono {
-        p.ink_on(p.accent, background)
-    } else {
-        body_ink(p, dark, is_strong)
+        (
+            Color32::TRANSPARENT,
+            if is_link {
+                link_color
+            } else {
+                body_ink(p, dark, is_strong)
+            },
+        )
     };
     egui::TextFormat {
         font_id,
@@ -2120,6 +2522,7 @@ fn render_markdown_inner(
     };
     let names = issued.map_or(&[][..], |f| f.names);
     let follow = std::cell::Cell::new(None);
+    let parsed_events = cached_markdown_events(text);
     let mut cursor = issued_text::Cursor::default();
     let mut para = InlineParagraph::default();
     let mut heading: Option<HeadingLevel> = None;
@@ -2131,11 +2534,11 @@ fn render_markdown_inner(
     let mut quote_frames: Vec<(egui::layers::ShapeIdx, f32, usize, Option<BlockQuoteKind>)> =
         Vec::new();
     let mut lists: Vec<Option<u64>> = vec![];
-    let mut active_link: Option<(String, bool)> = None;
-    let mut active_image: Option<(String, String)> = None;
-    let mut code_block: Option<(String, String)> = None;
-    let mut metadata_block: Option<String> = None;
-    let mut table: Option<TableState> = None;
+    let mut active_link: Option<(&str, bool)> = None;
+    let mut active_image: Option<(String, &str)> = None;
+    let mut code_block: Option<(&str, Cow<'_, str>)> = None;
+    let mut metadata_block: Option<Cow<'_, str>> = None;
+    let mut table: Option<TableState<'_>> = None;
     let mut code_index = 0_usize;
     let mut math_index = 0_usize;
     let mut meta_index = 0_usize;
@@ -2144,7 +2547,7 @@ fn render_markdown_inner(
     let query = options.find_query;
 
     let flush = |ui: &mut Ui,
-                 para: &mut InlineParagraph,
+                 para: &mut InlineParagraph<'_>,
                  quote_depth: usize,
                  scroll_hit: &mut bool| {
         if *scroll_hit && options.scroll_to_match {
@@ -2175,7 +2578,6 @@ fn render_markdown_inner(
         }
     };
 
-    let parsed_events = cached_markdown_events(text);
     for (event, span) in parsed_events.iter() {
         if matches!(&reading, Reading::Issued(section, _) if !section.contains(&span.start)) {
             continue;
@@ -2189,10 +2591,16 @@ fn render_markdown_inner(
             match event {
                 Event::End(TagEnd::MetadataBlock(_)) => {
                     meta_index += 1;
-                    render_frontmatter_card(ui, raw_meta, meta_index, p, dark);
+                    render_frontmatter_card(ui, raw_meta.as_ref(), meta_index, p, dark);
                     metadata_block = None;
                 }
-                Event::Text(t) => raw_meta.push_str(t.as_ref()),
+                Event::Text(t) => {
+                    if raw_meta.is_empty() {
+                        *raw_meta = Cow::Borrowed(t.as_ref());
+                    } else {
+                        raw_meta.to_mut().push_str(t.as_ref());
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -2205,17 +2613,20 @@ fn render_markdown_inner(
                     let block_id = ui.id().with(("md-code-block", code_index));
                     let wrap_id = block_id.with("wrap");
                     let mut wrap = ui.data(|d| d.get_temp::<bool>(wrap_id)).unwrap_or(false);
-                    let lang_badge = language_label(language);
-                    let lines_n = source
+                    let lang_badge = language_label_cow(language);
+                    let source_str = source.as_ref();
+                    let lines_n = source_str
                         .strip_suffix('\n')
-                        .unwrap_or(source)
-                        .split('\n')
+                        .unwrap_or(source_str)
+                        .as_bytes()
+                        .iter()
+                        .filter(|&&b| b == b'\n')
                         .count()
-                        .max(1);
+                        + 1;
                     let line_stat = if lines_n == 1 {
-                        "1 line".to_owned()
+                        Cow::Borrowed("1 line")
                     } else {
-                        format!("{lines_n} lines")
+                        Cow::Owned(format!("{lines_n} lines"))
                     };
                     let mut render_plate = |ui: &mut Ui| {
                         let plate = egui::Frame::new()
@@ -2239,14 +2650,14 @@ fn render_markdown_inner(
                                                 .inner_margin(egui::Margin::symmetric(6, 1))
                                                 .show(ui, |ui| {
                                                     ui.label(
-                                                        RichText::new(&lang_badge)
+                                                        RichText::new(lang_badge.as_ref())
                                                             .monospace()
                                                             .size(10.5_f32)
                                                             .color(p.accent),
                                                     );
                                                 });
                                             ui.label(
-                                                RichText::new(&line_stat)
+                                                RichText::new(line_stat.as_ref())
                                                     .monospace()
                                                     .size(11.5_f32)
                                                     .color(p.muted),
@@ -2259,7 +2670,7 @@ fn render_markdown_inner(
                                                         .on_hover_text("Copy code block")
                                                         .clicked()
                                                     {
-                                                        ui.ctx().copy_text(source.clone());
+                                                        ui.ctx().copy_text(source_str.to_owned());
                                                     }
                                                     let wrap_label =
                                                         RichText::new("Wrap").size(12.0_f32).color(
@@ -2289,12 +2700,14 @@ fn render_markdown_inner(
                                     Stroke::new(1.0_f32, p.hairline),
                                 );
                                 if wrap {
-                                    code_view(ui, source, language, true, 1);
+                                    code_view(ui, source_str, language, true, 1);
                                 } else {
                                     egui::ScrollArea::horizontal()
-                                        .id_salt(("code-plate", code_index, source.len()))
+                                        .id_salt(("code-plate", code_index, source_str.len()))
                                         .auto_shrink([false, true])
-                                        .show(ui, |ui| code_view(ui, source, language, false, 1));
+                                        .show(ui, |ui| {
+                                            code_view(ui, source_str, language, false, 1)
+                                        });
                                 }
                             });
                         design::specimen_card_chrome(
@@ -2324,7 +2737,13 @@ fn render_markdown_inner(
                     ui.add_space(5.0_f32);
                     code_block = None;
                 }
-                Event::Text(t) => source.push_str(t.as_ref()),
+                Event::Text(t) => {
+                    if source.is_empty() {
+                        *source = Cow::Borrowed(t.as_ref());
+                    } else {
+                        source.to_mut().push_str(t.as_ref());
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -2355,7 +2774,7 @@ fn render_markdown_inner(
                 Event::Start(Tag::Strikethrough) => strike += 1,
                 Event::End(TagEnd::Strikethrough) => strike = strike.saturating_sub(1),
                 Event::Start(Tag::Link { dest_url, .. }) => {
-                    active_link = Some((dest_url.as_ref().to_owned(), false));
+                    active_link = Some((dest_url.as_ref(), false));
                 }
                 Event::End(TagEnd::Link) => {
                     if let Some((url, had_text)) = active_link.take() {
@@ -2363,7 +2782,7 @@ fn render_markdown_inner(
                             if let Some(cell) = tbl.rows.last_mut().and_then(|r| r.last_mut()) {
                                 let target = current_inline_target(
                                     bound,
-                                    Some(&(url.clone(), true)),
+                                    Some((url, true)),
                                     issued.is_some(),
                                     preserve_lines,
                                 );
@@ -2379,10 +2798,10 @@ fn render_markdown_inner(
                                     true,
                                     link_color,
                                 );
-                                cell.record_metrics(&url);
+                                cell.record_metrics(url);
                                 append_with_find(
                                     cell.content.part(target),
-                                    &url,
+                                    url,
                                     fmt,
                                     query,
                                     options.active_match,
@@ -2403,7 +2822,7 @@ fn render_markdown_inner(
                     if let Some(cell) = tbl.rows.last_mut().and_then(|r| r.last_mut()) {
                         let target = current_inline_target(
                             bound,
-                            active_link.as_ref(),
+                            active_link,
                             issued.is_some(),
                             preserve_lines,
                         );
@@ -2442,7 +2861,7 @@ fn render_markdown_inner(
                     if let Some(cell) = tbl.rows.last_mut().and_then(|r| r.last_mut()) {
                         let target = current_inline_target(
                             bound,
-                            active_link.as_ref(),
+                            active_link,
                             issued.is_some(),
                             preserve_lines,
                         );
@@ -2539,7 +2958,7 @@ fn render_markdown_inner(
                     if tbl.hit_active && options.scroll_to_match {
                         ui.scroll_to_cursor(Some(Align::Center));
                     }
-                    let alignments = std::mem::take(&mut tbl.alignments);
+                    let alignments = tbl.alignments;
                     let rows = std::mem::take(&mut tbl.rows);
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
                     let indent = if quote > 0 {
@@ -2553,12 +2972,6 @@ fn render_markdown_inner(
                     .max(120.0_f32);
                     let col_widths = compute_table_column_widths(&rows, columns, avail);
                     let total_w: f32 = col_widths.iter().sum();
-                    let mut col_offsets = Vec::with_capacity(columns);
-                    let mut acc_x = 0.0_f32;
-                    for &w in &col_widths {
-                        col_offsets.push(acc_x);
-                        acc_x += w;
-                    }
                     let zebra = if dark {
                         p.panel.lerp_to_gamma(p.field, 0.50_f32)
                     } else {
@@ -2650,8 +3063,11 @@ fn render_markdown_inner(
                                                     ),
                                                 );
                                             }
-                                            for &offset in col_offsets.iter().skip(1) {
-                                                let vx = row_rect.left() + offset;
+                                            let mut vx = row_rect.left();
+                                            for &col_w in
+                                                col_widths.iter().take(columns.saturating_sub(1))
+                                            {
+                                                vx += col_w;
                                                 ui.painter().line_segment(
                                                     [
                                                         egui::pos2(vx, row_rect.top()),
@@ -2743,7 +3159,7 @@ fn render_markdown_inner(
                         if is_serif_safe(sample) {
                             FontId::new(
                                 if preserve_lines { 24.0_f32 } else { 29.0_f32 },
-                                FontFamily::Name("Studio display".into()),
+                                display_font_family(),
                             )
                         } else {
                             FontId::proportional(if preserve_lines { 20.0_f32 } else { 23.0_f32 })
@@ -2753,7 +3169,7 @@ fn render_markdown_inner(
                         if is_serif_safe(sample) {
                             FontId::new(
                                 if preserve_lines { 20.5_f32 } else { 23.5_f32 },
-                                FontFamily::Name("Studio display".into()),
+                                display_font_family(),
                             )
                         } else {
                             FontId::proportional(if preserve_lines { 18.0_f32 } else { 20.0_f32 })
@@ -2833,22 +3249,20 @@ fn render_markdown_inner(
         match event {
             Event::Start(Tag::MetadataBlock(_)) => {
                 flush(ui, &mut para, quote, &mut hit_active_in_para);
-                metadata_block = Some(String::new());
+                metadata_block = Some(Cow::Borrowed(""));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush(ui, &mut para, quote, &mut hit_active_in_para);
                 let language = match kind {
-                    CodeBlockKind::Fenced(l) => {
-                        l.split_whitespace().next().unwrap_or("").to_string()
-                    }
-                    _ => String::new(),
+                    CodeBlockKind::Fenced(l) => l.split_whitespace().next().unwrap_or(""),
+                    _ => "",
                 };
-                code_block = Some((language, String::new()));
+                code_block = Some((language, Cow::Borrowed("")));
             }
             Event::Start(Tag::Table(alignments)) => {
                 flush(ui, &mut para, quote, &mut hit_active_in_para);
                 table = Some(TableState {
-                    alignments: alignments.clone(),
+                    alignments: alignments.as_slice(),
                     rows: vec![],
                     in_head: false,
                     hit_active: false,
@@ -2996,13 +3410,14 @@ fn render_markdown_inner(
             Event::Start(Tag::Item) => {
                 flush(ui, &mut para, quote, &mut hit_active_in_para);
                 let depth = lists.len().saturating_sub(1);
-                let (prefix, is_ordered) = if let Some(Some(n)) = lists.last_mut() {
-                    let s = format!("{n}. ");
+                let ordered_num = if let Some(Some(n)) = lists.last_mut() {
+                    let current = *n;
                     *n += 1;
-                    (s, true)
+                    Some(current)
                 } else {
-                    ("• ".into(), false)
+                    None
                 };
+                let is_ordered = ordered_num.is_some();
                 let marker_fmt = egui::TextFormat {
                     font_id: if is_ordered {
                         FontId::monospace(13.5_f32)
@@ -3017,11 +3432,22 @@ fn render_markdown_inner(
                     },
                     ..Default::default()
                 };
-                para.part(InlineTarget::Plain).append(
-                    &format!("{}{prefix}", "    ".repeat(depth)),
-                    0.0_f32,
-                    marker_fmt,
-                );
+                let target_job = para.part(InlineTarget::Plain);
+                if depth == 0 && !is_ordered {
+                    target_job.append("• ", 0.0_f32, marker_fmt);
+                } else {
+                    use std::fmt::Write as _;
+                    let mut marker = String::with_capacity(depth * 4 + 8);
+                    for _ in 0..depth {
+                        marker.push_str("    ");
+                    }
+                    if let Some(n) = ordered_num {
+                        let _ = write!(marker, "{n}. ");
+                    } else {
+                        marker.push_str("• ");
+                    }
+                    target_job.append(&marker, 0.0_f32, marker_fmt);
+                }
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 flush(ui, &mut para, quote, &mut hit_active_in_para);
@@ -3055,22 +3481,22 @@ fn render_markdown_inner(
                 );
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
-                active_link = Some((dest_url.as_ref().to_owned(), false));
+                active_link = Some((dest_url.as_ref(), false));
             }
             Event::End(TagEnd::Link) => {
                 if let Some((url, had_text)) = active_link.take() {
                     if !had_text && !url.is_empty() && !mark.closed_bound_link {
                         let target = current_inline_target(
                             bound,
-                            Some(&(url.clone(), true)),
+                            Some((url, true)),
                             issued.is_some(),
                             preserve_lines,
                         );
                         let is_link = !matches!(target, InlineTarget::Plain);
-                        let fmt = format_for(false, &url, is_link);
+                        let fmt = format_for(false, url, is_link);
                         append_with_find(
                             para.part(target),
-                            &url,
+                            url,
                             fmt,
                             query,
                             options.active_match,
@@ -3083,11 +3509,11 @@ fn render_markdown_inner(
                 }
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                active_image = Some((String::new(), dest_url.as_ref().to_owned()));
+                active_image = Some((String::new(), dest_url.as_ref()));
             }
             Event::End(TagEnd::Image) => {
                 if let Some((label, target)) = active_image.take() {
-                    if let Some(uri) = base.and_then(|b| resolve_local_image_uri(b, &target)) {
+                    if let Some(uri) = base.and_then(|b| resolve_local_image_uri(b, target)) {
                         record_local_image_uri(&uri);
                         flush(ui, &mut para, quote, &mut hit_active_in_para);
                         ui.add(
@@ -3107,7 +3533,7 @@ fn render_markdown_inner(
                             }
                             current_inline_target(
                                 bound,
-                                active_link.as_ref(),
+                                active_link,
                                 issued.is_some(),
                                 preserve_lines,
                             )
@@ -3217,7 +3643,7 @@ fn render_markdown_inner(
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     ui.add(
-                                        egui::Label::new(math_job.clone())
+                                        egui::Label::new(math_job)
                                             .selectable(true)
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                     );
@@ -3262,7 +3688,7 @@ fn render_markdown_inner(
                 }
                 let target = current_inline_target(
                     bound,
-                    active_link.as_ref(),
+                    active_link,
                     issued.is_some(),
                     preserve_lines,
                 );
@@ -3287,7 +3713,7 @@ fn render_markdown_inner(
                 }
                 let target = current_inline_target(
                     bound,
-                    active_link.as_ref(),
+                    active_link,
                     issued.is_some(),
                     preserve_lines,
                 );
@@ -3308,7 +3734,7 @@ fn render_markdown_inner(
             Event::SoftBreak => {
                 let target = current_inline_target(
                     bound,
-                    active_link.as_ref(),
+                    active_link,
                     issued.is_some(),
                     preserve_lines,
                 );
@@ -3322,7 +3748,7 @@ fn render_markdown_inner(
             Event::HardBreak => {
                 let target = current_inline_target(
                     bound,
-                    active_link.as_ref(),
+                    active_link,
                     issued.is_some(),
                     preserve_lines,
                 );

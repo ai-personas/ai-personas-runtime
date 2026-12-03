@@ -25,13 +25,17 @@ use crate::desktop::{
         ui::{paint_delta_inspector, paint_delta_mini_thumb, DeltaInspectorState},
         DeltaResult, FileRevision, FileRevisionLedger,
     },
+    flow::{
+        CommandRunSummary, FlowDetail, FlowRelay, FlowRelayKind, NextTurnReaction,
+        PersonaFlowSummary, RelayTarget, TurnResponseSummary,
+    },
     theme,
 };
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, RichText, Sense, Stroke, Ui};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::mpsc,
+    sync::{mpsc, Arc},
     time::Duration,
 };
 
@@ -71,6 +75,23 @@ struct QuickPeekEntry {
     rx: Option<mpsc::Receiver<QuickPeekLoaded>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrawerOutputStreamTab {
+    #[default]
+    All,
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrawerPassFilter {
+    #[default]
+    All,
+    Sent,
+    Recv,
+    SelfLoop,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     msg_draft: String,
@@ -92,6 +113,12 @@ pub(crate) struct State {
     timeline_cache: Option<TimelineCache>,
     pub(crate) delta_inspector: DeltaInspectorState,
     last_delta_scroll_rev: Option<u64>,
+    cmd_index_by_persona: BTreeMap<String, usize>,
+    cmd_stream_tab: DrawerOutputStreamTab,
+    cmd_expanded: bool,
+    response_expanded_persona: Option<String>,
+    pass_filter: DrawerPassFilter,
+    show_all_passes_persona: Option<String>,
 }
 
 impl State {
@@ -187,7 +214,7 @@ pub(crate) fn show(
                             focus,
                             actions,
                         ),
-                        Focus::Event(seq) => event(ui, view, seq, focus, actions),
+                        Focus::Event(seq) => event(ui, view, state, seq, focus, actions),
                         Focus::Request(r) => request(ui, view, state, &r, focus, actions),
                     }
                     ui.add_space(4.0_f32);
@@ -198,6 +225,34 @@ pub(crate) fn show(
 fn non_empty(s: &str) -> Option<&str> {
     let t = s.trim();
     (!t.is_empty()).then_some(t)
+}
+
+fn utf8_tail_ellipsis(text: &str, max_chars: usize, keep_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut rev = trimmed.char_indices().rev();
+    let mut keep_start: Option<usize> = None;
+    let mut exceeded = false;
+    for seen in 1..=max_chars.saturating_add(1) {
+        let Some((byte_idx, _)) = rev.next() else {
+            break;
+        };
+        if seen == keep_chars {
+            keep_start = Some(byte_idx);
+        }
+        if seen > max_chars {
+            exceeded = true;
+            break;
+        }
+    }
+    if exceeded {
+        if let Some(start) = keep_start {
+            return format!("…{}", trimmed[start..].trim_start());
+        }
+    }
+    trimmed.to_owned()
 }
 
 fn count_label(n: usize, singular: &str, plural: &str) -> String {
@@ -976,13 +1031,54 @@ fn timeline_for_node(
         &key_focus,
         limit,
         || {
-        model
-            .timeline_for(node)
-            .filter(|e| !e.is_quiet())
-            .take(limit)
-            .filter_map(|e| timeline_entry_index(model, e))
-            .collect()
-    });
+            let indexed_seqs: Option<&[i64]> = match node {
+                Node::Persona(id) => Some(
+                    model
+                        .recent_by_persona
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                ),
+                Node::Work(id) => Some(
+                    model
+                        .recent_by_work
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                ),
+                Node::Delivery(r) => Some(
+                    model
+                        .recent_by_delivery
+                        .get(r)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                ),
+                Node::Outcome(r) => Some(
+                    model
+                        .recent_by_outcome
+                        .get(r)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                ),
+                Node::User => None,
+            };
+            if let Some(seqs) = indexed_seqs {
+                seqs.iter()
+                    .filter_map(|&seq| model.entry(seq))
+                    .filter(|e| !e.is_quiet())
+                    .take(limit)
+                    .filter_map(|e| timeline_entry_index(model, e))
+                    .collect()
+            } else {
+                model
+                    .timeline_for(node)
+                    .filter(|e| !e.is_quiet())
+                    .take(limit)
+                    .filter_map(|e| timeline_entry_index(model, e))
+                    .collect()
+            }
+        },
+    );
     timeline_list(ui, view, indices, focus);
 }
 
@@ -1373,16 +1469,7 @@ fn overview(
                             .inner_margin(egui::Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                let tail_chars: String = {
-                                    let chars: Vec<char> = live_text.trim().chars().collect();
-                                    if chars.len() > 220 {
-                                        let tail_s: String =
-                                            chars[chars.len() - 210..].iter().collect();
-                                        format!("…{}", tail_s.trim_start())
-                                    } else {
-                                        live_text.trim().to_owned()
-                                    }
-                                };
+                                let tail_chars = utf8_tail_ellipsis(live_text, 220, 210);
                                 let mut job = egui::text::LayoutJob::default();
                                 job.append(
                                     &tail_chars,
@@ -1524,16 +1611,19 @@ fn overview(
     // Latest Visual Changes (newest 2–3 visual deltas across workspace)
     paint_overview_latest_deltas(ui, view, ledger, delta_service, delta_view, p, dark);
 
-    // Latest Team Dialogue (3 newest EntryKind::Dialogue in scope)
-    let dialogue: Vec<&Entry> = model
-        .timeline
+    // Latest Team Dialogue (3 newest EntryKind::Dialogue in scope — O(1) indexed lookup)
+    let dialogue_seqs: &[i64] = match view.scope_work {
+        Some(wid) => model
+            .recent_dialogue_by_work
+            .get(wid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        None => model.recent_dialogue.as_slice(),
+    };
+    let dialogue: Vec<&Entry> = dialogue_seqs
         .iter()
-        .rev()
-        .filter(|e| {
-            e.kind_group == EntryKind::Dialogue
-                && !e.is_quiet()
-                && view.scope_work.is_none_or(|wid| e.work == wid)
-        })
+        .filter_map(|&seq| model.entry(seq))
+        .filter(|e| !e.is_quiet())
         .take(3)
         .collect();
     section_with_meta(
@@ -1706,24 +1796,25 @@ fn paint_overview_latest_deltas(
     p: theme::Palette,
     dark: bool,
 ) {
+    let total_deltas = match view.scope_work {
+        Some(wid) => ledger.work_revision_count(wid),
+        None => ledger.revisions.len(),
+    };
+    if total_deltas == 0 {
+        return;
+    }
     let latest_deltas: Vec<&FileRevision> = match view.scope_work {
         Some(wid) => ledger
-            .revisions
+            .latest_indices_for_work(wid, 3)
             .iter()
             .rev()
-            .filter(|r| r.work_id == wid)
-            .take(3)
+            .filter_map(|&idx| ledger.revisions.get(idx))
             .collect(),
         None => ledger.latest_revisions(3),
     };
     if latest_deltas.is_empty() {
         return;
     }
-
-    let total_deltas = match view.scope_work {
-        Some(wid) => ledger.revisions.iter().filter(|r| r.work_id == wid).count(),
-        None => ledger.revisions.len(),
-    };
     section_with_meta(
         ui,
         "Latest visual changes",
@@ -1914,38 +2005,32 @@ fn overview_work_card(ui: &mut Ui, w: &WorkNode, focus: &mut Focus, p: theme::Pa
 // ---------------------------------------------------------------------------
 
 fn resolve_paused_scope(model: &StageModel, person: &PersonaNow) -> String {
+    let is_paused = |scope: &str| {
+        model
+            .need(scope)
+            .is_some_and(|n| n.kind == NeedKind::Paused)
+    };
     let persona_scope = format!("persona:{}", person.id);
-    if let Some(n) = model
-        .needs
-        .iter()
-        .find(|n| n.kind == NeedKind::Paused && n.reference == persona_scope)
-    {
-        return n.reference.clone();
+    if is_paused(&persona_scope) {
+        return persona_scope;
     }
     if let Some(w) = person.work.as_deref() {
         let work_scope = format!("work:{w}");
-        if let Some(n) = model
-            .needs
-            .iter()
-            .find(|n| n.kind == NeedKind::Paused && n.reference == work_scope)
-        {
-            return n.reference.clone();
+        if is_paused(&work_scope) {
+            return work_scope;
         }
     }
     for w in &person.works {
         let work_scope = format!("work:{w}");
-        if let Some(n) = model
-            .needs
-            .iter()
-            .find(|n| n.kind == NeedKind::Paused && n.reference == work_scope)
-        {
-            return n.reference.clone();
+        if is_paused(&work_scope) {
+            return work_scope;
         }
     }
-    if let Some(n) = model.needs.iter().find(|n| {
-        n.kind == NeedKind::Paused && matches!(n.reference.as_str(), "global" | "admission")
-    }) {
-        return n.reference.clone();
+    if is_paused("global") {
+        return "global".to_owned();
+    }
+    if is_paused("admission") {
+        return "admission".to_owned();
     }
     persona_scope
 }
@@ -2344,6 +2429,9 @@ fn persona(
         });
     }
 
+    // In-Place Last Response & Command Output (previous/last turn + interactive terminal + ↻ Next turn)
+    paint_persona_last_response_and_output(ui, view, person, hue, state, actions, p, dark);
+
     // In-Place Visual Delta Sequence (chronological filmstrip + interactive before/after diff)
     paint_persona_visual_deltas(
         ui,
@@ -2514,26 +2602,8 @@ fn persona(
         }
     }
 
-    // Collaborates With
-    if !person.peers.is_empty() {
-        section(ui, "Collaborates with");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0_f32, 5.0_f32);
-            for peer in &person.peers {
-                let peer_label = model.label(&peer.peer);
-                let text = format!("{peer_label} ×{}", peer.count);
-                let resp = chip(ui, &text, view.color(&peer.peer), false);
-                let resp = if let Some(snip) = peer.last_snippet.as_deref().and_then(non_empty) {
-                    resp.on_hover_text(snip)
-                } else {
-                    resp.on_hover_text(format!("Focus {peer_label}"))
-                };
-                if resp.clicked() {
-                    *focus = Focus::Persona(peer.peer.clone());
-                }
-            }
-        });
-    }
+    // Passed With Peers (directional peer relay ledger + live relay cards)
+    paint_persona_passed_with_peers(ui, view, person, hue, state, focus, actions, p, dark);
 
     // Also on (secondary works)
     if person.works.len() > 1 {
@@ -2554,6 +2624,1533 @@ fn persona(
     timeline_for_node(ui, view, state, &Node::Persona(id.to_owned()), focus, 25);
 }
 
+fn format_elapsed_ms(ms: Option<u64>) -> Option<String> {
+    let ms = ms?;
+    if ms < 1000 {
+        Some(format!("{ms}ms"))
+    } else if ms < 60_000 {
+        Some(format!("{:.1}s", ms as f64 / 1000.0_f64))
+    } else {
+        let mins = ms / 60_000;
+        let secs = (ms % 60_000) / 1000;
+        Some(format!("{mins}m {secs:02}s"))
+    }
+}
+
+fn short_path_leaf(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn mini_mono_pill(ui: &mut Ui, text: &str, tone: Color32, max_h: f32) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let fill = dual_wash(p, dark, tone);
+    let border = dual_border(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let rich = RichText::new(text).monospace().size(9.5_f32).strong().color(ink);
+    let max_w = (ui.max_rect().width() - 10.0_f32).max(28.0_f32);
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_w,
+        egui::FontSelection::Default,
+    );
+    let size = vec2(
+        (galley.size().x + 9.0_f32).ceil(),
+        (galley.size().y + 3.0_f32).ceil().min(max_h),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect(
+        rect,
+        4,
+        fill,
+        Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(rect.left() + 4.5_f32, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+    resp
+}
+
+fn micro_toggle_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    tone: Color32,
+    tint_inactive: bool,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let (fill, border, ink) = if active {
+        let f = dual_wash(p, dark, tone);
+        (f, dual_border(p, dark, tone), p.ink_on(tone, f))
+    } else if tint_inactive {
+        let f = p
+            .panel
+            .lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.06_f32 });
+        (f, dual_border(p, dark, tone).gamma_multiply(0.7_f32), p.ink_on(tone, f))
+    } else {
+        let f = if dark { p.canvas } else { p.panel };
+        (f, if dark { p.hairline } else { p.border }, p.muted)
+    };
+    let mut rt = RichText::new(label).monospace().size(9.5_f32).color(ink);
+    if active || tint_inactive {
+        rt = rt.strong();
+    }
+    let btn = egui::Button::new(rt)
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, border))
+        .corner_radius(4)
+        .min_size(vec2(0.0_f32, 18.0_f32))
+        .wrap_mode(egui::TextWrapMode::Extend);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(5.0_f32, 1.5_f32);
+        ui.spacing_mut().interact_size = vec2(0.0_f32, 18.0_f32);
+        ui.add(btn)
+    })
+    .inner
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn relay_target_badge(target: &RelayTarget, view: &View, p: theme::Palette) -> (String, Color32) {
+    match target {
+        RelayTarget::Peer(pid) => (
+            format!("→ {}", clip(view.model.label(pid), 16)),
+            view.color(pid),
+        ),
+        RelayTarget::SelfLoop { streak, .. } => {
+            if *streak > 1 {
+                (format!("↻ Self ×{streak}"), p.amber)
+            } else {
+                ("↻ Self".to_owned(), p.amber)
+            }
+        }
+        RelayTarget::User => ("→ You".to_owned(), p.blue),
+        RelayTarget::Team(scope) => {
+            let trimmed = scope.trim();
+            if trimmed.is_empty() || trimmed == "*" || trimmed.starts_with("work-") {
+                ("→ Team".to_owned(), TEAL)
+            } else {
+                (format!("→ Team ({})", clip(trimmed, 12)), TEAL)
+            }
+        }
+        RelayTarget::Operator(name) => {
+            let clean = name.strip_prefix("operator:").unwrap_or(name).trim();
+            if clean.is_empty() || clean.eq_ignore_ascii_case("user") {
+                ("→ You".to_owned(), p.blue)
+            } else {
+                (format!("→ {}", clip(clean, 14)), p.blue)
+            }
+        }
+        RelayTarget::Runtime => ("→ Runtime".to_owned(), p.muted),
+    }
+}
+
+fn relay_kind_badge(kind: FlowRelayKind, problem: bool, p: theme::Palette) -> (&'static str, Color32) {
+    match kind {
+        FlowRelayKind::Handoff => ("HANDOFF", p.blue),
+        FlowRelayKind::Message => ("MSG", TEAL),
+        FlowRelayKind::FileHandoff => ("FILE", p.amber),
+        FlowRelayKind::Command => ("CMD", if problem { CORAL } else { theme::GREEN }),
+        FlowRelayKind::Review => ("REVIEW", if problem { CORAL } else { theme::GREEN }),
+        FlowRelayKind::Delivery => ("DELIV", p.purple),
+    }
+}
+
+fn paint_next_turn_callout(ui: &mut Ui, rx: &NextTurnReaction, p: theme::Palette, dark: bool) {
+    let strip_fill = dual_wash(p, dark, p.amber);
+    let strip_border = dual_border(p, dark, p.amber);
+    let amber_ink = p.ink_on(p.amber, strip_fill);
+
+    let turn_prefix = if rx.turn_no > 0 {
+        format!("↻ Consumed in Turn #{}", rx.turn_no)
+    } else {
+        "↻ Consumed in next turn".to_owned()
+    };
+    let status_part = non_empty(&rx.work_status)
+        .map(|st| format!(" · [{}]", st.replace('_', " ")))
+        .unwrap_or_default();
+    let reason = non_empty(&rx.work_reason)
+        .or_else(|| non_empty(&rx.continuation_detail))
+        .unwrap_or("");
+
+    let mut job = egui::text::LayoutJob::default();
+    let header_txt = if reason.is_empty() {
+        format!("{turn_prefix}{status_part}")
+    } else {
+        format!("{turn_prefix}{status_part}: ")
+    };
+    job.append(
+        &header_txt,
+        0.0_f32,
+        egui::TextFormat {
+            font_id: FontId::monospace(10.0_f32),
+            color: amber_ink,
+            ..Default::default()
+        },
+    );
+    if !reason.is_empty() {
+        job.append(
+            reason,
+            0.0_f32,
+            egui::TextFormat {
+                font_id: FontId::proportional(11.0_f32),
+                color: p.text,
+                ..Default::default()
+            },
+        );
+    }
+
+    let frame_resp = egui::Frame::new()
+        .fill(strip_fill)
+        .stroke(Stroke::new(0.8_f32, strip_border))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(job).wrap().selectable(true));
+        })
+        .response;
+
+    if !rx.next_tools.is_empty() || rx.accepted_at > 0 {
+        let mut tip_parts = Vec::new();
+        if rx.accepted_at > 0 {
+            tip_parts.push(format!("Accepted at {} UTC", clock(rx.accepted_at)));
+        }
+        if !rx.next_tools.is_empty() {
+            tip_parts.push(format!("Next tools: {}", rx.next_tools.join(" › ")));
+        }
+        if !tip_parts.is_empty() {
+            frame_resp.on_hover_text(tip_parts.join("\n"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_command_terminal_card(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    id_scope: &str,
+    cmd: &CommandRunSummary,
+    stepper: Option<(usize, usize)>,
+    flow_button_label: &str,
+    actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+) -> Option<usize> {
+    let term_fill = if dark { p.plinth } else { p.field };
+    let stripe_tone = if cmd.is_live {
+        TEAL
+    } else if cmd.problem || !cmd.success {
+        CORAL
+    } else {
+        theme::GREEN
+    };
+    let status_badge = if cmd.is_live {
+        "RUN".to_owned()
+    } else if cmd.timed_out {
+        "TIMEOUT".to_owned()
+    } else if cmd.cancelled {
+        "CANCEL".to_owned()
+    } else if let Some(code) = cmd.exit_code {
+        if code == 0 && !cmd.problem {
+            "✓ 0".to_owned()
+        } else {
+            format!("✗ {code}")
+        }
+    } else if cmd.problem || !cmd.success {
+        "✗ ERR".to_owned()
+    } else {
+        "✓ OK".to_owned()
+    };
+
+    let prog = non_empty(&cmd.program)
+        .or_else(|| non_empty(&cmd.tool))
+        .or_else(|| non_empty(&cmd.command_line))
+        .unwrap_or("command");
+    let cmd_line = cmd.command_line.trim();
+    let elapsed_txt = format_elapsed_ms(cmd.elapsed_ms).or_else(|| {
+        (cmd.created > 0).then(|| clock(cmd.created))
+    });
+
+    // Lazy full stream hydration (zero blank flash — falls back to preview immediately)
+    let detail_key = cmd.detail_key();
+    let has_stream_objects = cmd.stdout_object.is_some()
+        || cmd.stderr_object.is_some()
+        || !cmd.receipt_digest.is_empty();
+    let wants_hydration = has_stream_objects
+        && (state.cmd_expanded
+            || (!cmd.stdout_complete && cmd.stdout_object.is_some())
+            || (!cmd.stderr_complete && cmd.stderr_object.is_some()));
+    let cached_detail = view.flow_details.peek(&detail_key);
+    let detail_loading = view.flow_details.is_loading(&detail_key);
+    if wants_hydration && cached_detail.is_none() && !detail_loading {
+        actions.push(Action::RequestFlowDetail(detail_key.clone()));
+    }
+
+    let (
+        hydrated_cmd_line,
+        stdout_text,
+        stdout_bytes,
+        stdout_truncated,
+        stderr_text,
+        stderr_bytes,
+        stderr_truncated,
+    ) = match cached_detail.map(Arc::as_ref) {
+        Some(FlowDetail::CommandStreams {
+            full_command_line,
+            stdout_text,
+            stdout_total_bytes,
+            stdout_truncated,
+            stderr_text,
+            stderr_total_bytes,
+            stderr_truncated,
+            ..
+        }) => (
+            non_empty(full_command_line).unwrap_or(cmd_line),
+            if stdout_text.is_empty() && !cmd.stdout_preview.is_empty() {
+                cmd.stdout_preview.as_str()
+            } else {
+                stdout_text.as_str()
+            },
+            (*stdout_total_bytes).max(cmd.stdout_bytes),
+            *stdout_truncated,
+            if stderr_text.is_empty() && !cmd.stderr_preview.is_empty() {
+                cmd.stderr_preview.as_str()
+            } else {
+                stderr_text.as_str()
+            },
+            (*stderr_total_bytes).max(cmd.stderr_bytes),
+            *stderr_truncated,
+        ),
+        _ => (
+            cmd_line,
+            cmd.stdout_preview.as_str(),
+            cmd.stdout_bytes,
+            !cmd.stdout_complete,
+            cmd.stderr_preview.as_str(),
+            cmd.stderr_bytes,
+            !cmd.stderr_complete,
+        ),
+    };
+
+    let mut next_step_idx: Option<usize> = None;
+
+    let frame = egui::Frame::new()
+        .fill(term_fill)
+        .stroke(Stroke::new(0.9_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin {
+            left: 11,
+            right: 9,
+            top: 7,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+            // Header: `$ <program>` left; `[✓ 0]` + elapsed right
+            egui::Sides::new()
+                .height(18.0_f32)
+                .spacing(6.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        let cmd_tip = if !cmd.working_directory.trim().is_empty() {
+                            format!("$ {hydrated_cmd_line}\ncwd: {}", cmd.working_directory.trim())
+                        } else {
+                            format!("$ {hydrated_cmd_line}")
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("$ {prog}"))
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .strong()
+                                    .color(p.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(cmd_tip);
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        // Right-to-left order: elapsed rightmost, status badge to its left
+                        if let Some(el) = elapsed_txt.as_deref() {
+                            ui.label(
+                                RichText::new(el)
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                        mini_mono_pill(ui, &status_badge, stripe_tone, 16.0_f32);
+                    },
+                );
+
+            // Args / full command line (when distinct from program name)
+            if !hydrated_cmd_line.is_empty() && hydrated_cmd_line != prog {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(hydrated_cmd_line)
+                            .monospace()
+                            .size(9.8_f32)
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(hydrated_cmd_line);
+            }
+
+            // Stream toggle bar (`All · stdout (X B) · stderr (Y B)` | `Copy` `Expand`)
+            let avail_w = ui.available_width();
+            let compact_tabs = avail_w < 310.0_f32;
+            let stdout_lbl = if compact_tabs {
+                format!("out {}", format_bytes(stdout_bytes))
+            } else {
+                format!("stdout ({})", format_bytes(stdout_bytes))
+            };
+            let stderr_lbl = if compact_tabs {
+                format!("err {}", format_bytes(stderr_bytes))
+            } else {
+                format!("stderr ({})", format_bytes(stderr_bytes))
+            };
+            let mut copy_clicked = false;
+            let mut toggle_expand = false;
+            let cmd_expanded = state.cmd_expanded;
+
+            egui::Sides::new()
+                .height(20.0_f32)
+                .spacing(4.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        if micro_toggle_pill(
+                            ui,
+                            "All",
+                            state.cmd_stream_tab == DrawerOutputStreamTab::All,
+                            p.blue,
+                            false,
+                        )
+                        .on_hover_text("Show combined stdout and stderr")
+                        .clicked()
+                        {
+                            state.cmd_stream_tab = DrawerOutputStreamTab::All;
+                        }
+                        if micro_toggle_pill(
+                            ui,
+                            &stdout_lbl,
+                            state.cmd_stream_tab == DrawerOutputStreamTab::Stdout,
+                            TEAL,
+                            false,
+                        )
+                        .on_hover_text(format!("stdout ({})", format_bytes(stdout_bytes)))
+                        .clicked()
+                        {
+                            state.cmd_stream_tab = DrawerOutputStreamTab::Stdout;
+                        }
+                        let has_err = stderr_bytes > 0 || !stderr_text.trim().is_empty();
+                        if micro_toggle_pill(
+                            ui,
+                            &stderr_lbl,
+                            state.cmd_stream_tab == DrawerOutputStreamTab::Stderr,
+                            if has_err { CORAL } else { p.muted },
+                            has_err,
+                        )
+                        .on_hover_text(format!("stderr ({})", format_bytes(stderr_bytes)))
+                        .clicked()
+                        {
+                            state.cmd_stream_tab = DrawerOutputStreamTab::Stderr;
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        // Right-to-left order: Expand/Compact rightmost, Copy to its left
+                        let exp_lbl = if cmd_expanded { "Compact" } else { "Expand" };
+                        if micro_toggle_pill(ui, exp_lbl, cmd_expanded, p.blue, false)
+                            .on_hover_text(if cmd_expanded {
+                                "Collapse terminal output well"
+                            } else {
+                                "Expand terminal output and load full stream"
+                            })
+                            .clicked()
+                        {
+                            toggle_expand = true;
+                        }
+                        if micro_toggle_pill(ui, "Copy", false, p.muted, false)
+                            .on_hover_text("Copy visible command output to clipboard")
+                            .clicked()
+                        {
+                            copy_clicked = true;
+                        }
+                    },
+                );
+
+            if toggle_expand {
+                state.cmd_expanded = !state.cmd_expanded;
+            }
+            if copy_clicked {
+                let payload = match state.cmd_stream_tab {
+                    DrawerOutputStreamTab::Stdout => stdout_text.to_owned(),
+                    DrawerOutputStreamTab::Stderr => stderr_text.to_owned(),
+                    DrawerOutputStreamTab::All => {
+                        let mut parts = Vec::new();
+                        if !hydrated_cmd_line.is_empty() {
+                            parts.push(format!("$ {hydrated_cmd_line}"));
+                        }
+                        if let Some(err) = cmd.error.as_deref().and_then(non_empty) {
+                            parts.push(format!("error: {err}"));
+                        }
+                        if !stdout_text.trim().is_empty() {
+                            parts.push(stdout_text.trim_end().to_owned());
+                        }
+                        if !stderr_text.trim().is_empty() {
+                            parts.push(format!("[stderr]\n{}", stderr_text.trim_end()));
+                        }
+                        parts.join("\n")
+                    }
+                };
+                ui.ctx().copy_text(payload);
+            }
+
+            // Scrollable selectable monospace output well
+            let well_fill = if dark {
+                Color32::from_rgb(17, 19, 22)
+            } else {
+                p.canvas
+            };
+            let well_max_h = if state.cmd_expanded {
+                240.0_f32
+            } else {
+                116.0_f32
+            };
+            let show_stdout = matches!(
+                state.cmd_stream_tab,
+                DrawerOutputStreamTab::All | DrawerOutputStreamTab::Stdout
+            ) && !stdout_text.trim().is_empty();
+            let show_stderr = matches!(
+                state.cmd_stream_tab,
+                DrawerOutputStreamTab::All | DrawerOutputStreamTab::Stderr
+            ) && !stderr_text.trim().is_empty();
+            let err_line = cmd.error.as_deref().and_then(non_empty);
+
+            egui::Frame::new()
+                .fill(well_fill)
+                .stroke(Stroke::new(0.75_f32, p.hairline))
+                .corner_radius(5)
+                .inner_margin(egui::Margin::symmetric(7, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt((
+                            "drawer-cmd-well",
+                            id_scope,
+                            cmd.id,
+                            state.cmd_stream_tab as u8,
+                        ))
+                        .max_height(well_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let err_ink = p.ink_on(CORAL, well_fill);
+                            let mut painted_any = false;
+
+                            if let Some(err) = err_line {
+                                painted_any = true;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("error: {err}"))
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .strong()
+                                            .color(err_ink),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+
+                            if show_stdout {
+                                if painted_any {
+                                    ui.add_space(4.0_f32);
+                                }
+                                painted_any = true;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(stdout_text.trim_end())
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.text),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+
+                            if show_stderr {
+                                if painted_any {
+                                    ui.add_space(4.0_f32);
+                                }
+                                painted_any = true;
+                                let bar_resp = ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0_f32;
+                                    ui.add_space(7.0_f32);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(ui.available_width().max(60.0_f32));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(stderr_text.trim_end())
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(err_ink),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                                });
+                                let br = bar_resp.response.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(br.left() + 1.5_f32, br.top() + 1.0_f32),
+                                        pos2(br.left() + 1.5_f32, br.bottom() - 1.0_f32),
+                                    ],
+                                    Stroke::new(2.0_f32, err_ink),
+                                );
+                            }
+
+                            if !painted_any {
+                                let placeholder = if cmd.is_live {
+                                    "Command running — awaiting output…"
+                                } else if detail_loading {
+                                    "Loading command output…"
+                                } else {
+                                    match state.cmd_stream_tab {
+                                        DrawerOutputStreamTab::All => "No stdout or stderr captured.",
+                                        DrawerOutputStreamTab::Stdout => "No stdout output.",
+                                        DrawerOutputStreamTab::Stderr => "No stderr output.",
+                                    }
+                                };
+                                ui.label(
+                                    RichText::new(placeholder)
+                                        .monospace()
+                                        .size(10.2_f32)
+                                        .color(p.muted),
+                                );
+                            } else if detail_loading {
+                                ui.add_space(3.0_f32);
+                                ui.label(
+                                    RichText::new("… loading full stream")
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                );
+                            } else {
+                                let trunc_note = match state.cmd_stream_tab {
+                                    DrawerOutputStreamTab::Stdout if stdout_truncated => Some(
+                                        format!("… stdout truncated ({})", format_bytes(stdout_bytes)),
+                                    ),
+                                    DrawerOutputStreamTab::Stderr if stderr_truncated => Some(
+                                        format!("… stderr truncated ({})", format_bytes(stderr_bytes)),
+                                    ),
+                                    DrawerOutputStreamTab::All
+                                        if stdout_truncated || stderr_truncated =>
+                                    {
+                                        Some("… output preview truncated".to_owned())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(note) = trunc_note {
+                                    ui.add_space(3.0_f32);
+                                    ui.label(
+                                        RichText::new(note)
+                                            .monospace()
+                                            .size(9.5_f32)
+                                            .color(p.muted),
+                                    );
+                                }
+                            }
+                        });
+                });
+
+            // Output file chips (up to 4 basenames)
+            if !cmd.outputs.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                    for path in cmd.outputs.iter().take(4) {
+                        let leaf = short_path_leaf(path);
+                        mini_mono_pill(ui, &clip(leaf, 24), p.amber, 16.0_f32)
+                            .on_hover_text(path.as_str());
+                    }
+                    if cmd.outputs.len() > 4 {
+                        let extra = cmd.outputs.len().saturating_sub(4);
+                        ui.label(
+                            RichText::new(format!("+{extra} more"))
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                });
+            }
+
+            // ↻ Next Turn callout strip
+            if let Some(rx) = cmd.next_turn.as_ref() {
+                paint_next_turn_callout(ui, rx, p, dark);
+            }
+
+            // Footer: `◀ 1/K ▶` stepper on left; `Flow ↗` + `Bench ↗` on right
+            egui::Sides::new()
+                .height(20.0_f32)
+                .spacing(4.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        if let Some((idx, total)) = stepper.filter(|&(_, k)| k > 1) {
+                            let can_newer = idx > 0;
+                            let can_older = idx.saturating_add(1) < total;
+                            if delta_pill_button(ui, "◀", p.muted, false, can_newer)
+                                .on_hover_text("Newer command")
+                                .clicked()
+                            {
+                                next_step_idx = Some(idx.saturating_sub(1));
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}/{total}", idx.saturating_add(1)))
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.text),
+                                )
+                                .extend(),
+                            );
+                            if delta_pill_button(ui, "▶", p.muted, false, can_older)
+                                .on_hover_text("Older command")
+                                .clicked()
+                            {
+                                next_step_idx = Some(idx.saturating_add(1));
+                            }
+                        } else if cmd.created > 0 {
+                            ui.label(
+                                RichText::new(format!("{} UTC", clock(cmd.created)))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        // Right-to-left order: Bench rightmost, Flow to its left
+                        if !cmd.receipt_handle.trim().is_empty()
+                            && delta_pill_button(ui, "Bench ↗", p.muted, false, true)
+                                .on_hover_text("Open command receipt in Command Bench")
+                                .clicked()
+                        {
+                            actions.push(Action::OpenCommandReceipt(cmd.receipt_handle.clone()));
+                        }
+                        if delta_pill_button(ui, flow_button_label, p.blue, true, true)
+                            .on_hover_text("Inspect this command in Flow & Outputs")
+                            .clicked()
+                        {
+                            actions.push(Action::InspectFlowRelay {
+                                relay_id: cmd.id,
+                                expand: true,
+                            });
+                        }
+                    },
+                );
+        });
+
+    // Crisp 3px left semantic stripe inside recessed terminal frame
+    let rect = frame.response.rect;
+    let stripe_rect = egui::Rect::from_min_max(
+        pos2(rect.left() + 1.0_f32, rect.top() + 3.0_f32),
+        pos2(rect.left() + 4.0_f32, rect.bottom() - 3.0_f32),
+    );
+    ui.painter().rect_filled(
+        stripe_rect,
+        egui::CornerRadius::same(2),
+        p.ink_on(stripe_tone, term_fill),
+    );
+
+    next_step_idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_persona_last_response_and_output(
+    ui: &mut Ui,
+    view: &View,
+    person: &PersonaNow,
+    hue: Color32,
+    state: &mut State,
+    actions: &mut Actions,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let flow_persona: Option<&PersonaFlowSummary> = view.flow.persona(&person.id);
+    let last_response: Option<&TurnResponseSummary> =
+        flow_persona.and_then(|fp| fp.last_response.as_deref());
+
+    let mut commands: Vec<&CommandRunSummary> = Vec::new();
+    if let Some(fp) = flow_persona {
+        if let Some(live) = fp.live_command.as_deref() {
+            commands.push(live);
+        }
+        for cmd in &fp.recent_commands {
+            if !commands.iter().any(|existing| existing.id == cmd.id) {
+                commands.push(cmd.as_ref());
+            }
+        }
+        if commands.is_empty() {
+            if let Some(last) = fp.last_command.as_deref() {
+                commands.push(last);
+            }
+        }
+    }
+
+    if last_response.is_none() && commands.is_empty() {
+        return;
+    }
+
+    // Section Header (`Sides::new().height(22.0).shrink_left()`)
+    ui.add_space(12.0_f32);
+    egui::Sides::new()
+        .height(22.0_f32)
+        .spacing(6.0_f32)
+        .shrink_left()
+        .show(
+            ui,
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("LAST RESPONSE & OUTPUT")
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted)
+                            .extra_letter_spacing(1.2_f32),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
+                if delta_pill_button(ui, "Flow ↗", p.blue, true, true)
+                    .on_hover_text("Open Flow & Outputs in the Bottom Dock")
+                    .clicked()
+                {
+                    actions.push(Action::OpenDockMode(stream::DockMode::FlowAndOutputs));
+                }
+            },
+        );
+    ui.add_space(4.0_f32);
+
+    // Card 1 — Last / Previous Response
+    if let Some(resp) = last_response {
+        let is_expanded = state.response_expanded_persona.as_deref() == Some(person.id.as_str());
+        let resp_detail = if is_expanded && !resp.response_digest.is_empty() {
+            let dk = resp.detail_key();
+            let cached = view.flow_details.peek(&dk);
+            if cached.is_none() && !view.flow_details.is_loading(&dk) {
+                actions.push(Action::RequestFlowDetail(dk));
+            }
+            cached
+        } else {
+            None
+        };
+
+        let (primary_text, cont_detail, working_note, stance_effect) =
+            match resp_detail.map(Arc::as_ref) {
+                Some(FlowDetail::TurnResponse {
+                    headline,
+                    work_reason,
+                    continuation_detail,
+                    stance_effect,
+                    working_note,
+                    ..
+                }) => {
+                    let body = resp
+                        .reply
+                        .as_deref()
+                        .and_then(non_empty)
+                        .filter(|r| r.len() > headline.len())
+                        .or_else(|| non_empty(headline))
+                        .or_else(|| non_empty(work_reason))
+                        .unwrap_or(resp.headline.as_str());
+                    (
+                        body,
+                        non_empty(continuation_detail)
+                            .or_else(|| non_empty(&resp.continuation_detail)),
+                        working_note
+                            .as_deref()
+                            .and_then(non_empty)
+                            .or_else(|| resp.working_note.as_deref().and_then(non_empty)),
+                        stance_effect
+                            .as_deref()
+                            .and_then(non_empty)
+                            .or_else(|| resp.stance_effect.as_deref().and_then(non_empty)),
+                    )
+                }
+                _ => {
+                    let body = resp
+                        .reply
+                        .as_deref()
+                        .and_then(non_empty)
+                        .or_else(|| non_empty(&resp.headline))
+                        .or_else(|| non_empty(&resp.work_reason))
+                        .unwrap_or("");
+                    (
+                        body,
+                        non_empty(&resp.continuation_detail),
+                        resp.working_note.as_deref().and_then(non_empty),
+                        resp.stance_effect.as_deref().and_then(non_empty),
+                    )
+                }
+            };
+
+        let distinct_cont = cont_detail.filter(|cd| *cd != primary_text && !primary_text.contains(*cd));
+        let has_expandable = is_expanded
+            || primary_text.len() > 160
+            || working_note.is_some()
+            || stance_effect.is_some();
+        let resp_ts = if resp.updated > 0 {
+            resp.updated
+        } else {
+            resp.created
+        };
+        let label_eyebrow = if person.state.is_live() {
+            "PREVIOUS RESPONSE"
+        } else {
+            "LAST RESPONSE"
+        };
+        let mut toggle_resp_expand = false;
+
+        editorial_card(ui, Some(hue), |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0_f32;
+            egui::Sides::new()
+                .height(18.0_f32)
+                .spacing(6.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label_eyebrow)
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .strong()
+                                    .color(p.ink(hue)),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(target) =
+                            flow_persona.and_then(|fp| fp.last_passed_to.as_ref())
+                        {
+                            let (pill_lbl, pill_tone) = relay_target_badge(target, view, p);
+                            let pill_resp = mini_mono_pill(ui, &pill_lbl, pill_tone, 16.0_f32);
+                            let tip = flow_persona
+                                .and_then(|fp| fp.last_passed_snippet.as_deref())
+                                .and_then(non_empty)
+                                .unwrap_or("Latest baton pass");
+                            if let Some(rid) = flow_persona.and_then(|fp| fp.last_passed_relay_id)
+                            {
+                                let click_resp = ui
+                                    .interact(
+                                        pill_resp.rect,
+                                        ui.make_persistent_id(("resp-pass-pill", &person.id, rid)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("{tip}\nClick to inspect in Flow"));
+                                if click_resp.clicked() {
+                                    actions.push(Action::InspectFlowRelay {
+                                        relay_id: rid,
+                                        expand: false,
+                                    });
+                                }
+                            } else {
+                                pill_resp.on_hover_text(tip);
+                            }
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        // Right-to-left order: Expand/Compact rightmost, HH:MM UTC to its left
+                        if has_expandable {
+                            let link_lbl = if is_expanded { "Compact" } else { "Expand" };
+                            let btn = egui::Button::new(
+                                RichText::new(link_lbl)
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.ink(p.blue)),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false);
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                toggle_resp_expand = true;
+                            }
+                        }
+                        if resp_ts > 0 {
+                            ui.label(
+                                RichText::new(format!("{} UTC", clock(resp_ts)))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    },
+                );
+
+            let body_max_h = if is_expanded { 240.0_f32 } else { 112.0_f32 };
+            egui::ScrollArea::vertical()
+                .id_salt(("drawer-last-resp", &person.id, resp.id))
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    if !primary_text.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(primary_text).size(11.5_f32).color(p.text),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                    if let Some(cd) = distinct_cont {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(cd).size(11.0_f32).color(p.muted),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                    if is_expanded {
+                        if let Some(wn) = working_note {
+                            hairline_divider(ui);
+                            ui.label(
+                                RichText::new("WORKING NOTE")
+                                    .monospace()
+                                    .size(9.0_f32)
+                                    .color(p.muted),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(wn).size(11.0_f32).color(p.muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                        if let Some(se) = stance_effect {
+                            hairline_divider(ui);
+                            ui.label(
+                                RichText::new("STANCE EFFECT")
+                                    .monospace()
+                                    .size(9.0_f32)
+                                    .color(p.muted),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(se)
+                                        .size(11.0_f32)
+                                        .italics()
+                                        .color(p.muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    }
+                });
+        });
+
+        if toggle_resp_expand {
+            if is_expanded {
+                state.response_expanded_persona = None;
+            } else {
+                state.response_expanded_persona = Some(person.id.clone());
+            }
+        }
+    }
+
+    // Card 2 — Last Command Output (Real Terminal + Stepper + ↻ Next Turn)
+    if !commands.is_empty() {
+        if last_response.is_some() {
+            ui.add_space(6.0_f32);
+        }
+        let total_cmds = commands.len();
+        let cmd_idx = state
+            .cmd_index_by_persona
+            .get(&person.id)
+            .copied()
+            .unwrap_or(0)
+            .min(total_cmds.saturating_sub(1));
+        let cmd = commands[cmd_idx];
+        if let Some(new_idx) = paint_command_terminal_card(
+            ui,
+            view,
+            state,
+            &person.id,
+            cmd,
+            Some((cmd_idx, total_cmds)),
+            "Flow ↗",
+            actions,
+            p,
+            dark,
+        ) {
+            state.cmd_index_by_persona.insert(person.id.clone(), new_idx);
+        }
+    }
+}
+
+struct DirectionalPeerRow {
+    id: String,
+    sent: u32,
+    recv: u32,
+    fallback_total: u32,
+    snippet: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_persona_passed_with_peers(
+    ui: &mut Ui,
+    view: &View,
+    person: &PersonaNow,
+    hue: Color32,
+    state: &mut State,
+    focus: &mut Focus,
+    actions: &mut Actions,
+    p: theme::Palette,
+    _dark: bool,
+) {
+    let model = view.model;
+    let flow_persona = view.flow.persona(&person.id);
+    let persona_relays = view.flow.persona_relay_indices(&person.id);
+    if person.peers.is_empty() && persona_relays.is_empty() {
+        return;
+    }
+
+    // Merge directional counts from StageModel peers and FlowLedger sent/recv maps
+    let mut peer_map: BTreeMap<String, DirectionalPeerRow> = BTreeMap::new();
+    for peer in &person.peers {
+        let snippet = peer
+            .last_outbound
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| peer.last_snippet.as_deref().and_then(non_empty))
+            .map(str::to_owned);
+        peer_map.insert(
+            peer.peer.clone(),
+            DirectionalPeerRow {
+                id: peer.peer.clone(),
+                sent: peer.sent_count,
+                recv: peer.recv_count,
+                fallback_total: peer.count,
+                snippet,
+            },
+        );
+    }
+    if let Some(fp) = flow_persona {
+        for (pid, &cnt) in &fp.sent_by_peer {
+            if pid == &person.id {
+                continue;
+            }
+            let entry = peer_map
+                .entry(pid.clone())
+                .or_insert_with(|| DirectionalPeerRow {
+                    id: pid.clone(),
+                    sent: 0,
+                    recv: 0,
+                    fallback_total: 0,
+                    snippet: None,
+                });
+            entry.sent = entry.sent.max(cnt);
+        }
+        for (pid, &cnt) in &fp.recv_by_peer {
+            if pid == &person.id {
+                continue;
+            }
+            let entry = peer_map
+                .entry(pid.clone())
+                .or_insert_with(|| DirectionalPeerRow {
+                    id: pid.clone(),
+                    sent: 0,
+                    recv: 0,
+                    fallback_total: 0,
+                    snippet: None,
+                });
+            entry.recv = entry.recv.max(cnt);
+        }
+    }
+    let mut peers: Vec<DirectionalPeerRow> = peer_map.into_values().collect();
+    peers.sort_by(|a, b| {
+        let ta = a.sent.saturating_add(a.recv).max(a.fallback_total);
+        let tb = b.sent.saturating_add(b.recv).max(b.fallback_total);
+        tb.cmp(&ta).then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Partition relays in one O(K) pass
+    let mut total_relays = 0usize;
+    let mut sent_relays = 0usize;
+    let mut recv_relays = 0usize;
+    let mut self_relays = 0usize;
+    for &idx in persona_relays {
+        let Some(relay) = view.flow.relays.get(idx) else {
+            continue;
+        };
+        total_relays = total_relays.saturating_add(1);
+        if relay.is_self_loop {
+            self_relays = self_relays.saturating_add(1);
+        } else if relay.from_actor == person.id {
+            sent_relays = sent_relays.saturating_add(1);
+        } else {
+            recv_relays = recv_relays.saturating_add(1);
+        }
+    }
+    let self_streak = flow_persona.map_or(0, |fp| fp.self_iteration_streak);
+
+    let mut summary_parts = Vec::new();
+    summary_parts.push(count_label(peers.len(), "peer", "peers"));
+    summary_parts.push(count_label(total_relays, "relay", "relays"));
+    if self_relays > 0 {
+        summary_parts.push(format!("↻ {self_relays} self"));
+    }
+    let summary_text = summary_parts.join(" · ");
+
+    // Header (`Sides::new().height(22.0).shrink_left()`)
+    ui.add_space(12.0_f32);
+    let narrow_hdr = ui.available_width() < 340.0_f32;
+    egui::Sides::new()
+        .height(22.0_f32)
+        .spacing(6.0_f32)
+        .shrink_left()
+        .show(
+            ui,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let hdr_text = if narrow_hdr {
+                    "PASSED WITH PEERS".to_owned()
+                } else {
+                    format!("PASSED WITH PEERS · {summary_text}")
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(hdr_text)
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted)
+                            .extra_letter_spacing(if narrow_hdr { 1.2_f32 } else { 0.6_f32 }),
+                    )
+                    .truncate(),
+                );
+            },
+            |ui| {
+                if delta_pill_button(ui, "Relay ↗", p.blue, true, true)
+                    .on_hover_text("Open Flow & Outputs relay timeline in Bottom Dock")
+                    .clicked()
+                {
+                    actions.push(Action::OpenDockMode(stream::DockMode::FlowAndOutputs));
+                }
+            },
+        );
+    if narrow_hdr {
+        ui.label(
+            RichText::new(&summary_text)
+                .monospace()
+                .size(9.5_f32)
+                .color(p.muted),
+        );
+    }
+    ui.add_space(4.0_f32);
+
+    // Directional peer chip strip + amber `↻ Self ×N` chip when streak >= 2
+    if !peers.is_empty() || self_streak >= 2 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 5.0_f32);
+            for dp in &peers {
+                let peer_label = model.label(&dp.id);
+                let chip_text = if dp.sent > 0 || dp.recv > 0 {
+                    format!("{peer_label}  →{} ←{}", dp.sent, dp.recv)
+                } else {
+                    format!("{peer_label} ×{}", dp.fallback_total)
+                };
+                let resp = chip(ui, &chip_text, view.color(&dp.id), false);
+                let mut tip = format!("{peer_label}: sent {}, received {}", dp.sent, dp.recv);
+                if let Some(snip) = dp.snippet.as_deref() {
+                    tip.push('\n');
+                    tip.push_str(snip);
+                }
+                tip.push_str("\nClick to focus");
+                if resp.on_hover_text(tip).clicked() {
+                    *focus = Focus::Persona(dp.id.clone());
+                }
+            }
+            if self_streak >= 2 {
+                let self_selected = state.pass_filter == DrawerPassFilter::SelfLoop;
+                let resp = chip(ui, &format!("↻ Self ×{self_streak}"), p.amber, self_selected)
+                    .on_hover_text(format!(
+                        "Self-iteration streak: {self_streak}\nClick to filter ↻ Self relays"
+                    ));
+                if resp.clicked() {
+                    state.pass_filter = if self_selected {
+                        DrawerPassFilter::All
+                    } else {
+                        DrawerPassFilter::SelfLoop
+                    };
+                }
+            }
+        });
+        ui.add_space(5.0_f32);
+    }
+
+    if total_relays == 0 {
+        return;
+    }
+
+    // Filter micro-row (`All | Sent → | Recv ← | ↻ Self`)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+        let all_lbl = format!("All ({total_relays})");
+        let sent_lbl = if sent_relays > 0 {
+            format!("Sent → ({sent_relays})")
+        } else {
+            "Sent →".to_owned()
+        };
+        let recv_lbl = if recv_relays > 0 {
+            format!("Recv ← ({recv_relays})")
+        } else {
+            "Recv ←".to_owned()
+        };
+        let self_lbl = if self_relays > 0 {
+            format!("↻ Self ({self_relays})")
+        } else {
+            "↻ Self".to_owned()
+        };
+        if micro_toggle_pill(
+            ui,
+            &all_lbl,
+            state.pass_filter == DrawerPassFilter::All,
+            p.blue,
+            false,
+        )
+        .clicked()
+        {
+            state.pass_filter = DrawerPassFilter::All;
+        }
+        if micro_toggle_pill(
+            ui,
+            &sent_lbl,
+            state.pass_filter == DrawerPassFilter::Sent,
+            hue,
+            false,
+        )
+        .clicked()
+        {
+            state.pass_filter = DrawerPassFilter::Sent;
+        }
+        if micro_toggle_pill(
+            ui,
+            &recv_lbl,
+            state.pass_filter == DrawerPassFilter::Recv,
+            TEAL,
+            false,
+        )
+        .clicked()
+        {
+            state.pass_filter = DrawerPassFilter::Recv;
+        }
+        if micro_toggle_pill(
+            ui,
+            &self_lbl,
+            state.pass_filter == DrawerPassFilter::SelfLoop,
+            p.amber,
+            false,
+        )
+        .clicked()
+        {
+            state.pass_filter = DrawerPassFilter::SelfLoop;
+        }
+    });
+    ui.add_space(5.0_f32);
+
+    // Newest-first filtered relays (5 visible by default, inline "Show all N" toggle)
+    let filtered: Vec<&FlowRelay> = persona_relays
+        .iter()
+        .rev()
+        .filter_map(|&idx| view.flow.relays.get(idx))
+        .filter(|relay| match state.pass_filter {
+            DrawerPassFilter::All => true,
+            DrawerPassFilter::Sent => !relay.is_self_loop && relay.from_actor == person.id,
+            DrawerPassFilter::Recv => !relay.is_self_loop && relay.from_actor != person.id,
+            DrawerPassFilter::SelfLoop => relay.is_self_loop,
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        ui.label(
+            RichText::new("No relays match this filter.")
+                .size(11.5_f32)
+                .color(p.muted),
+        );
+        return;
+    }
+
+    let show_all = state.show_all_passes_persona.as_deref() == Some(person.id.as_str());
+    let visible_len = if show_all {
+        filtered.len()
+    } else {
+        filtered.len().min(5)
+    };
+
+    for &relay in filtered.iter().take(visible_len) {
+        let (dir_lbl, dir_tone) = if relay.is_self_loop {
+            ("↻ Self".to_owned(), p.amber)
+        } else if relay.from_actor == person.id {
+            relay_target_badge(&relay.to, view, p)
+        } else if relay.from_is_operator || relay.from_actor.eq_ignore_ascii_case("user") {
+            ("← You".to_owned(), p.blue)
+        } else {
+            (
+                format!("← {}", clip(model.label(&relay.from_actor), 16)),
+                view.color(&relay.from_actor),
+            )
+        };
+        let (kind_lbl, kind_tone) = relay_kind_badge(relay.kind, relay.problem, p);
+        let card_tone = if relay.problem {
+            Some(CORAL)
+        } else {
+            Some(dir_tone)
+        };
+
+        let head = non_empty(&relay.headline)
+            .or_else(|| non_empty(&relay.body_preview))
+            .unwrap_or("");
+        let preview = non_empty(&relay.body_preview)
+            .filter(|bp| *bp != head && !head.contains(*bp));
+
+        let resp = clickable_card(
+            ui,
+            ("drawer-pass-relay", person.id.as_str(), relay.id),
+            card_tone,
+            false,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0_f32;
+                egui::Sides::new()
+                    .height(16.0_f32)
+                    .spacing(4.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            mini_mono_pill(ui, &dir_lbl, dir_tone, 15.0_f32);
+                            mini_mono_pill(ui, kind_lbl, kind_tone, 15.0_f32);
+                        },
+                        |ui| {
+                            if relay.created > 0 {
+                                ui.label(
+                                    RichText::new(clock(relay.created))
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                        },
+                    );
+
+                if !head.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(clip(head, 128)).size(11.5_f32).color(p.text),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                }
+                if let Some(bp) = preview {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(clip(bp, 110)).size(10.5_f32).color(p.muted),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                }
+                if let Some(first_file) = relay.file_paths.first() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        let leaf = short_path_leaf(first_file);
+                        mini_mono_pill(ui, &clip(leaf, 28), p.amber, 15.0_f32);
+                        if relay.file_paths.len() > 1 {
+                            let extra = relay.file_paths.len().saturating_sub(1);
+                            ui.label(
+                                RichText::new(format!("+{extra}"))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    });
+                }
+            },
+        );
+        let tip = if relay.file_paths.is_empty() {
+            format!("{dir_lbl} · {kind_lbl}\n{head}\nClick to inspect in Flow & Outputs")
+        } else {
+            format!(
+                "{dir_lbl} · {kind_lbl}\n{head}\nFiles: {}\nClick to inspect in Flow & Outputs",
+                relay.file_paths.join(", ")
+            )
+        };
+        if resp.on_hover_text(tip).clicked() {
+            actions.push(Action::InspectFlowRelay {
+                relay_id: relay.id,
+                expand: false,
+            });
+        }
+        ui.add_space(4.0_f32);
+    }
+
+    if filtered.len() > 5 {
+        let toggle_lbl = if show_all {
+            "Show newest 5".to_owned()
+        } else {
+            format!("Show all {}", filtered.len())
+        };
+        if subtle_expand_button(ui, &toggle_lbl).clicked() {
+            if show_all {
+                state.show_all_passes_persona = None;
+            } else {
+                state.show_all_passes_persona = Some(person.id.clone());
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_persona_visual_deltas(
     ui: &mut Ui,
@@ -2567,29 +4164,39 @@ fn paint_persona_visual_deltas(
     p: theme::Palette,
     dark: bool,
 ) {
-    let revs = ledger.persona_revisions(&person.id);
-    if revs.is_empty() {
+    let Some(rev_indices) = ledger.by_persona.get(&person.id).filter(|v| !v.is_empty()) else {
         return;
-    }
+    };
+    let rev_at = |i: usize| -> Option<&FileRevision> {
+        rev_indices.get(i).and_then(|&ri| ledger.revisions.get(ri))
+    };
 
-    let total_revs = revs.len();
+    let total_revs = rev_indices.len();
     let newest_idx = total_revs.saturating_sub(1);
     let selected_idx = if delta_view.follow_live {
         newest_idx
     } else {
         delta_view
             .selected_rev_id
-            .and_then(|sel_id| revs.iter().position(|r| r.id == sel_id))
+            .and_then(|sel_id| {
+                rev_indices
+                    .iter()
+                    .rposition(|&ri| ledger.revisions.get(ri).is_some_and(|r| r.id == sel_id))
+            })
             .unwrap_or(newest_idx)
     };
-    let selected_rev = revs[selected_idx];
+    let Some(selected_rev) = rev_at(selected_idx) else {
+        return;
+    };
     let step_num = selected_idx.saturating_add(1);
 
     let expanded_for_persona = delta_view.expanded
         && (delta_view.persona_filter.as_deref() == Some(person.id.as_str())
-            || delta_view
-                .selected_rev_id
-                .is_some_and(|sid| revs.iter().any(|r| r.id == sid)));
+            || delta_view.selected_rev_id.is_some_and(|sid| {
+                ledger
+                    .revision_by_id(sid)
+                    .is_some_and(|r| r.persona_id == person.id)
+            }));
 
     // Section header (height-bounded Sides)
     ui.add_space(12.0_f32);
@@ -2685,170 +4292,206 @@ fn paint_persona_visual_deltas(
         return;
     }
 
-    // 1. Chronological Filmstrip (94px tall, oldest -> newest, 104x84px frames, 94x48px thumbs)
+    // 1. Virtualized Chronological Filmstrip (94px tall, oldest -> newest, 104x84px frames, 94x48px thumbs)
     let should_scroll_to_active = state.last_delta_scroll_rev != Some(selected_rev.id);
     if should_scroll_to_active {
         state.last_delta_scroll_rev = Some(selected_rev.id);
     }
 
     // Prioritize the active revision and its visible filmstrip neighbors before scrolling
-    // so the newest frames (e.g. v28→v29 PCB/metric diffs) render crisply without waiting
-    // behind early off-target frames on the initial scroll-jump frame.
+    // so the newest frames render crisply without waiting behind early off-target frames.
     let target_lo = selected_idx.saturating_sub(3);
     let target_hi = selected_idx.saturating_add(2).min(newest_idx);
     delta_service.request(selected_rev.delta_key(), Priority::Interactive);
     for idx in (target_lo..=target_hi).rev() {
         if idx != selected_idx {
-            delta_service.request(revs[idx].delta_key(), Priority::Visible);
+            if let Some(rev) = rev_at(idx) {
+                delta_service.request(rev.delta_key(), Priority::Visible);
+            }
         }
     }
+
+    const CARD_W: f32 = 104.0_f32;
+    const CARD_H: f32 = 84.0_f32;
+    const CARD_GAP: f32 = 6.0_f32;
+    let stride = CARD_W + CARD_GAP;
+    let total_w = (total_revs as f32) * CARD_W + (total_revs.saturating_sub(1) as f32) * CARD_GAP;
 
     egui::ScrollArea::horizontal()
         .id_salt(("drawer-delta-strip", person.id.as_str()))
         .max_height(94.0_f32)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                for (idx, rev) in revs.iter().enumerate() {
-                    let is_selected = idx == selected_idx;
-                    let step = idx.saturating_add(1);
-                    let (card_rect, resp) =
-                        ui.allocate_exact_size(vec2(104.0_f32, 84.0_f32), Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if is_selected && should_scroll_to_active {
-                        let align = if selected_idx == newest_idx {
-                            egui::Align::Max
-                        } else {
-                            egui::Align::Center
-                        };
-                        resp.scroll_to_me(Some(align));
-                    }
-                    if ui.is_rect_visible(card_rect) {
-                        let in_target_window = idx >= target_lo && idx <= target_hi;
-                        let thumb_delta = if should_scroll_to_active && !in_target_window {
-                            delta_service.get(&rev.delta_key())
-                        } else {
-                            delta_service.get_or_request(
-                                rev.delta_key(),
-                                if is_selected {
-                                    Priority::Interactive
-                                } else {
-                                    Priority::Visible
-                                },
-                            )
-                        };
-                        let hovered = resp.hovered() || resp.has_focus();
-                        let card_fill = if is_selected {
-                            p.panel
-                                .lerp_to_gamma(hue, if dark { 0.16_f32 } else { 0.09_f32 })
-                        } else if hovered {
-                            p.panel
-                                .lerp_to_gamma(p.hover, if dark { 0.45_f32 } else { 0.55_f32 })
-                        } else {
-                            p.canvas
-                        };
-                        let card_border = if is_selected {
-                            Stroke::new(1.35_f32, p.ink_on(hue, card_fill))
-                        } else if hovered {
-                            Stroke::new(0.95_f32, dual_border(p, dark, hue))
-                        } else {
-                            Stroke::new(0.8_f32, p.border)
-                        };
-                        let painter = ui.painter().with_clip_rect(card_rect);
-                        painter.rect(
-                            card_rect,
-                            egui::CornerRadius::same(6),
-                            card_fill,
-                            card_border,
-                            egui::StrokeKind::Inside,
-                        );
+        .show_viewport(ui, |ui, viewport| {
+            let (content_rect, _) =
+                ui.allocate_exact_size(vec2(total_w.max(1.0_f32), CARD_H), Sense::hover());
 
-                        let inner_left = card_rect.left() + 5.0_f32;
-                        let inner_w = 94.0_f32;
+            if should_scroll_to_active {
+                let sel_x = content_rect.left() + (selected_idx as f32) * stride;
+                let sel_rect = egui::Rect::from_min_size(
+                    pos2(sel_x, content_rect.top()),
+                    vec2(CARD_W, CARD_H),
+                );
+                let align = if selected_idx == newest_idx {
+                    egui::Align::Max
+                } else {
+                    egui::Align::Center
+                };
+                ui.scroll_to_rect(sel_rect.expand2(vec2(8.0_f32, 0.0_f32)), Some(align));
+            }
 
-                        // Top step #k · rev_badge
-                        let top_text = format!("#{step} · {}", rev.rev_badge());
-                        let top_col = if is_selected {
-                            p.ink_on(hue, card_fill)
-                        } else {
-                            p.muted
-                        };
-                        let top_galley = egui::WidgetText::from(
-                            RichText::new(top_text)
-                                .monospace()
-                                .size(9.0_f32)
-                                .strong()
-                                .color(top_col),
+            let vis_start = ((viewport.min.x / stride).floor().max(0.0_f32) as usize)
+                .saturating_sub(1)
+                .min(total_revs);
+            let vis_end = (((viewport.max.x / stride).ceil().max(0.0_f32) as usize)
+                .saturating_add(2))
+            .max(vis_start)
+            .min(total_revs);
+
+            for idx in vis_start..vis_end {
+                let Some(rev) = rev_at(idx) else {
+                    continue;
+                };
+                let is_selected = idx == selected_idx;
+                let step = idx.saturating_add(1);
+                let card_rect = egui::Rect::from_min_size(
+                    pos2(
+                        content_rect.left() + (idx as f32) * stride,
+                        content_rect.top(),
+                    ),
+                    vec2(CARD_W, CARD_H),
+                );
+                let resp = ui
+                    .interact(
+                        card_rect,
+                        ui.make_persistent_id(("drawer-delta-card", person.id.as_str(), rev.id)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                if ui.is_rect_visible(card_rect) {
+                    let in_target_window = idx >= target_lo && idx <= target_hi;
+                    let thumb_delta = if should_scroll_to_active && !in_target_window {
+                        delta_service.get(&rev.delta_key())
+                    } else {
+                        delta_service.get_or_request(
+                            rev.delta_key(),
+                            if is_selected {
+                                Priority::Interactive
+                            } else {
+                                Priority::Visible
+                            },
                         )
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Truncate),
-                            inner_w,
-                            egui::FontSelection::Default,
-                        );
-                        painter.galley(
-                            pos2(inner_left, card_rect.top() + 3.5_f32),
-                            top_galley,
-                            top_col,
-                        );
+                    };
+                    let hovered = resp.hovered() || resp.has_focus();
+                    let card_fill = if is_selected {
+                        p.panel
+                            .lerp_to_gamma(hue, if dark { 0.16_f32 } else { 0.09_f32 })
+                    } else if hovered {
+                        p.panel
+                            .lerp_to_gamma(p.hover, if dark { 0.45_f32 } else { 0.55_f32 })
+                    } else {
+                        p.canvas
+                    };
+                    let card_border = if is_selected {
+                        Stroke::new(1.35_f32, p.ink_on(hue, card_fill))
+                    } else if hovered {
+                        Stroke::new(0.95_f32, dual_border(p, dark, hue))
+                    } else {
+                        Stroke::new(0.8_f32, p.border)
+                    };
+                    let painter = ui.painter().with_clip_rect(card_rect);
+                    painter.rect(
+                        card_rect,
+                        egui::CornerRadius::same(6),
+                        card_fill,
+                        card_border,
+                        egui::StrokeKind::Inside,
+                    );
 
-                        // Middle 94x48px visual delta mini-thumb (enables crisp PCB & hero metric headers)
-                        let thumb_rect = egui::Rect::from_min_size(
-                            pos2(inner_left, card_rect.top() + 17.5_f32),
-                            vec2(inner_w, 48.0_f32),
-                        );
-                        paint_delta_mini_thumb(
-                            ui,
-                            thumb_rect,
-                            rev,
-                            thumb_delta.as_deref(),
-                            delta_service,
-                            hue,
-                            p,
-                            dark,
-                        );
+                    let inner_left = card_rect.left() + 5.0_f32;
+                    let inner_w = 94.0_f32;
 
-                        // Bottom truncated filename
-                        let name_col = if is_selected { p.text } else { p.muted };
-                        let name_galley = egui::WidgetText::from(
-                            RichText::new(rev.short_name())
-                                .size(9.5_f32)
-                                .color(name_col),
-                        )
-                        .into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Truncate),
-                            inner_w,
-                            egui::FontSelection::Default,
-                        );
-                        painter.galley(
-                            pos2(
-                                inner_left,
-                                card_rect.bottom() - name_galley.size().y - 3.5_f32,
-                            ),
-                            name_galley,
-                            name_col,
-                        );
+                    // Top step #k · rev_badge
+                    let top_text = format!("#{step} · {}", rev.rev_badge());
+                    let top_col = if is_selected {
+                        p.ink_on(hue, card_fill)
+                    } else {
+                        p.muted
+                    };
+                    let top_galley = egui::WidgetText::from(
+                        RichText::new(top_text)
+                            .monospace()
+                            .size(9.0_f32)
+                            .strong()
+                            .color(top_col),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        inner_w,
+                        egui::FontSelection::Default,
+                    );
+                    painter.galley(
+                        pos2(inner_left, card_rect.top() + 3.5_f32),
+                        top_galley,
+                        top_col,
+                    );
 
-                        let tip_headline = delta_rev_headline(rev, thumb_delta.as_deref());
-                        let tip = format!(
-                            "Step #{step}/{total_revs} · {}\n{}\n{tip_headline}",
-                            rev.rev_badge(),
-                            rev.current.path
-                        );
-                        if resp.on_hover_text(tip).clicked() {
-                            delta_view.selected_rev_id = Some(rev.id);
-                            delta_view.follow_live = false;
-                            delta_view.playing = false;
-                        }
-                    } else if resp.clicked() {
+                    // Middle 94x48px visual delta mini-thumb
+                    let thumb_rect = egui::Rect::from_min_size(
+                        pos2(inner_left, card_rect.top() + 17.5_f32),
+                        vec2(inner_w, 48.0_f32),
+                    );
+                    paint_delta_mini_thumb(
+                        ui,
+                        thumb_rect,
+                        rev,
+                        thumb_delta.as_deref(),
+                        delta_service,
+                        hue,
+                        p,
+                        dark,
+                    );
+
+                    // Bottom truncated filename
+                    let name_col = if is_selected { p.text } else { p.muted };
+                    let name_galley = egui::WidgetText::from(
+                        RichText::new(rev.short_name())
+                            .size(9.5_f32)
+                            .color(name_col),
+                    )
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        inner_w,
+                        egui::FontSelection::Default,
+                    );
+                    painter.galley(
+                        pos2(
+                            inner_left,
+                            card_rect.bottom() - name_galley.size().y - 3.5_f32,
+                        ),
+                        name_galley,
+                        name_col,
+                    );
+
+                    let tip_headline = delta_rev_headline(rev, thumb_delta.as_deref());
+                    let tip = format!(
+                        "Step #{step}/{total_revs} · {}\n{}\n{tip_headline}",
+                        rev.rev_badge(),
+                        rev.current.path
+                    );
+                    if resp.on_hover_text(tip).clicked() {
                         delta_view.selected_rev_id = Some(rev.id);
                         delta_view.follow_live = false;
                         delta_view.playing = false;
                     }
+                } else if resp.clicked() {
+                    delta_view.selected_rev_id = Some(rev.id);
+                    delta_view.follow_live = false;
+                    delta_view.playing = false;
                 }
-            });
+            }
         });
 
     // 2. In-Place Before/After Visual Diff Card
@@ -2856,11 +4499,11 @@ fn paint_persona_visual_deltas(
     let selected_delta =
         delta_service.get_or_request(selected_rev.delta_key(), Priority::Interactive);
     if let Some(prev_idx) = selected_idx.checked_sub(1) {
-        if let Some(prev_rev) = revs.get(prev_idx) {
+        if let Some(prev_rev) = rev_at(prev_idx) {
             delta_service.request(prev_rev.delta_key(), Priority::Prefetch);
         }
     }
-    if let Some(next_rev) = revs.get(selected_idx.saturating_add(1)) {
+    if let Some(next_rev) = rev_at(selected_idx.saturating_add(1)) {
         delta_service.request(next_rev.delta_key(), Priority::Prefetch);
     }
 
@@ -2906,7 +4549,7 @@ fn paint_persona_visual_deltas(
                         .clicked()
                     {
                         if let Some(prev_idx) = selected_idx.checked_sub(1) {
-                            if let Some(prev_rev) = revs.get(prev_idx) {
+                            if let Some(prev_rev) = rev_at(prev_idx) {
                                 step_to_rev = Some(prev_rev.id);
                             }
                         }
@@ -2924,7 +4567,7 @@ fn paint_persona_visual_deltas(
                         .on_hover_text("Next revision")
                         .clicked()
                     {
-                        if let Some(next_rev) = revs.get(selected_idx.saturating_add(1)) {
+                        if let Some(next_rev) = rev_at(selected_idx.saturating_add(1)) {
                             step_to_rev = Some(next_rev.id);
                         }
                     }
@@ -2969,7 +4612,7 @@ fn paint_persona_visual_deltas(
             delta_view.follow_live = !delta_view.follow_live;
             if delta_view.follow_live {
                 delta_view.playing = false;
-                if let Some(last) = revs.last() {
+                if let Some(last) = rev_at(newest_idx) {
                     delta_view.selected_rev_id = Some(last.id);
                 }
             }
@@ -3868,7 +5511,7 @@ fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: 
         }
     }
 
-    // Filtered Timeline
+    // Filtered Timeline (O(1) indexed seq lookup via recent_by_outcome / recent_by_work)
     section(ui, "Timeline");
     let key_focus = Focus::Outcome(reference.to_owned());
     let indices = state.cached_timeline(
@@ -3877,27 +5520,56 @@ fn outcome(ui: &mut Ui, view: &View, state: &mut State, reference: &str, focus: 
         &key_focus,
         25,
         || {
-        let direct: Vec<usize> = model
-            .timeline_for(&Node::Outcome(reference.to_owned()))
-            .filter(|e| !e.is_quiet())
-            .take(25)
-            .filter_map(|e| timeline_entry_index(model, e))
-            .collect();
-        if !direct.is_empty() || o.work.is_empty() {
-            direct
-        } else {
-            model
-                .timeline_for(&Node::Work(o.work.clone()))
-                .filter(|e| {
-                    !e.is_quiet()
-                        && (e.kind_group == EntryKind::Outcome
-                            || owner.is_some_and(|ow| e.actor == ow))
-                })
-                .take(20)
+            let direct: Vec<usize> = model
+                .recent_by_outcome
+                .get(reference)
+                .or_else(|| model.recent_by_outcome.get(&o.id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|&seq| model.entry(seq))
+                .filter(|e| !e.is_quiet())
+                .take(25)
                 .filter_map(|e| timeline_entry_index(model, e))
-                .collect()
-        }
-    });
+                .collect();
+            if !direct.is_empty() || o.work.is_empty() {
+                direct
+            } else {
+                let from_work: Vec<usize> = model
+                    .recent_by_work
+                    .get(&o.work)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|&seq| model.entry(seq))
+                    .filter(|e| {
+                        !e.is_quiet()
+                            && (e.kind_group == EntryKind::Outcome
+                                || owner.is_some_and(|ow| e.actor == ow))
+                    })
+                    .take(20)
+                    .filter_map(|e| timeline_entry_index(model, e))
+                    .collect();
+                if !from_work.is_empty() {
+                    from_work
+                } else if let Some(ow) = owner {
+                    model
+                        .recent_by_persona
+                        .get(ow)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|&seq| model.entry(seq))
+                        .filter(|e| !e.is_quiet() && e.work == o.work)
+                        .take(20)
+                        .filter_map(|e| timeline_entry_index(model, e))
+                        .collect()
+                } else {
+                    from_work
+                }
+            }
+        },
+    );
     timeline_list(ui, view, indices, focus);
 }
 
@@ -4975,6 +6647,7 @@ fn paint_quick_peek_card(
 fn event(
     ui: &mut Ui,
     view: &View,
+    state: &mut State,
     seq: i64,
     focus: &mut Focus,
     actions: &mut Actions,
@@ -4986,6 +6659,8 @@ fn event(
         return;
     };
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let flow_relay = view.flow.relay_by_seq(seq);
 
     let kind_label = humanize_token(&e.kind);
     let eyebrow = if kind_label.is_empty() {
@@ -5030,32 +6705,210 @@ fn event(
         }
     });
 
-    // Full untruncated message / event body
-    section(ui, "Full text");
     let body = non_empty(&e.full_text).unwrap_or(&e.summary);
-    if e.kind_group == EntryKind::Tool {
-        egui::Frame::new()
-            .fill(p.plinth)
-            .stroke(Stroke::new(0.85_f32, p.border))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(11, 9))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(body)
-                            .monospace()
-                            .size(11.5_f32)
-                            .color(p.text),
-                    )
-                    .wrap()
-                    .selectable(true),
+
+    if let Some(relay) = flow_relay {
+        if let Some(cmd) = relay.command.as_deref() {
+            // Structured command terminal card (real stdout/stderr + ↻ Next turn + Flow/Bench links)
+            ui.add_space(12.0_f32);
+            egui::Sides::new()
+                .height(22.0_f32)
+                .spacing(6.0_f32)
+                .shrink_left()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("COMMAND EXECUTION")
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted)
+                                    .extra_letter_spacing(1.2_f32),
+                            )
+                            .truncate(),
+                        );
+                    },
+                    |ui| {
+                        if delta_pill_button(ui, "Inspect in Flow ↗", p.blue, true, true)
+                            .on_hover_text("Inspect this command run in Flow & Outputs")
+                            .clicked()
+                        {
+                            actions.push(Action::InspectFlowRelay {
+                                relay_id: relay.id,
+                                expand: true,
+                            });
+                        }
+                    },
                 );
+            ui.add_space(4.0_f32);
+            let scope = format!("event-{seq}");
+            let _ = paint_command_terminal_card(
+                ui,
+                view,
+                state,
+                &scope,
+                cmd,
+                None,
+                "Inspect in Flow ↗",
+                actions,
+                p,
+                dark,
+            );
+
+            if !body.trim().is_empty() && body.trim() != cmd.command_line.trim() {
+                ui.add_space(8.0_f32);
+                egui::CollapsingHeader::new(
+                    RichText::new("Raw event record")
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted),
+                )
+                .id_salt(("event-raw-cmd", seq))
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(p.plinth)
+                        .stroke(Stroke::new(0.85_f32, p.border))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(body)
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                });
+            }
+        } else {
+            // Peer handoff / message / file handoff / delivery / review direction strip + Inspect in Flow ↗
+            let from_label = if relay.from_is_operator || relay.from_actor.eq_ignore_ascii_case("user") {
+                "You"
+            } else {
+                model.label(&relay.from_actor)
+            };
+            let (to_badge, to_tone) = relay_target_badge(&relay.to, view, p);
+            let dir_text = format!("{} {to_badge}", clip(from_label, 14));
+            let (kind_lbl, kind_tone) = relay_kind_badge(relay.kind, relay.problem, p);
+
+            ui.add_space(10.0_f32);
+            editorial_card(ui, Some(if relay.problem { CORAL } else { to_tone }), |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                egui::Sides::new()
+                    .height(20.0_f32)
+                    .spacing(6.0_f32)
+                    .shrink_left()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            mini_mono_pill(ui, &dir_text, to_tone, 17.0_f32);
+                            mini_mono_pill(ui, kind_lbl, kind_tone, 17.0_f32);
+                            if let Some(verdict) = relay.verdict.as_deref().and_then(non_empty) {
+                                let vt = if relay.problem { CORAL } else { theme::GREEN };
+                                mini_mono_pill(ui, &clip(verdict, 18), vt, 17.0_f32);
+                            }
+                        },
+                        |ui| {
+                            if delta_pill_button(ui, "Inspect in Flow ↗", p.blue, true, true)
+                                .on_hover_text("Inspect this relay in Flow & Outputs")
+                                .clicked()
+                            {
+                                actions.push(Action::InspectFlowRelay {
+                                    relay_id: relay.id,
+                                    expand: false,
+                                });
+                            }
+                        },
+                    );
+                if !relay.file_paths.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0_f32, 3.0_f32);
+                        for path in relay.file_paths.iter().take(6) {
+                            let leaf = short_path_leaf(path);
+                            mini_mono_pill(ui, &clip(leaf, 28), p.amber, 16.0_f32)
+                                .on_hover_text(path.as_str());
+                        }
+                        if relay.file_paths.len() > 6 {
+                            let extra = relay.file_paths.len().saturating_sub(6);
+                            ui.label(
+                                RichText::new(format!("+{extra} more"))
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                    });
+                }
             });
+
+            // Full untruncated message / event body
+            let display_body = relay
+                .full_body
+                .as_deref()
+                .and_then(non_empty)
+                .filter(|fb| fb.len() > body.len())
+                .unwrap_or(body);
+            section(ui, "Full text");
+            if e.kind_group == EntryKind::Tool {
+                egui::Frame::new()
+                    .fill(p.plinth)
+                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_body)
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.text),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+            } else {
+                editorial_card(ui, None, |ui| {
+                    drawer_markdown(ui, display_body);
+                });
+            }
+        }
     } else {
-        editorial_card(ui, None, |ui| {
-            drawer_markdown(ui, body);
-        });
+        // Full untruncated message / event body
+        section(ui, "Full text");
+        if e.kind_group == EntryKind::Tool {
+            egui::Frame::new()
+                .fill(p.plinth)
+                .stroke(Stroke::new(0.85_f32, p.border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(11, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(body)
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+        } else {
+            editorial_card(ui, None, |ui| {
+                drawer_markdown(ui, body);
+            });
+        }
     }
 
     // Linked delivery / outcome cards

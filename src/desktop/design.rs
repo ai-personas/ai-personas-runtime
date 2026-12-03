@@ -1,6 +1,7 @@
 //! Studio surfaces and persona visual instruments shared by the launcher and workspace.
 use super::theme::{self, Icon};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Ui};
+use std::sync::OnceLock;
 
 pub fn display(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name("Studio display".into())))
@@ -236,6 +237,28 @@ fn crystal_facet_color(
     base.gamma_multiply(alpha)
 }
 
+fn vernier_trig_24() -> &'static [(f32, f32); 24] {
+    static LUT: OnceLock<[(f32, f32); 24]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let step = std::f32::consts::TAU / 24.0_f32;
+        std::array::from_fn(|k| {
+            let a = (k as f32) * step - std::f32::consts::FRAC_PI_2;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
+fn vernier_trig_36() -> &'static [(f32, f32); 36] {
+    static LUT: OnceLock<[(f32, f32); 36]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let step = std::f32::consts::TAU / 36.0_f32;
+        std::array::from_fn(|k| {
+            let a = (k as f32) * step - std::f32::consts::FRAC_PI_2;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
 fn crystal_star_points(
     center: Pos2,
     crystal_r: f32,
@@ -253,17 +276,16 @@ fn crystal_star_points(
         *slot = crystal_r * (0.24_f32 + 0.76_f32 * norm.powf(1.12_f32));
     }
     let mut pts = [center; 24];
-    let step = std::f32::consts::TAU / 12.0_f32;
-    let half_step = step * 0.5_f32;
+    let trig = vernier_trig_24();
     for k in 0..12 {
-        let theta = (k as f32) * step - std::f32::consts::FRAC_PI_2;
+        let (ca, sa) = trig[k * 2];
         let r_a = apex_r[k];
-        pts[k * 2] = center + egui::vec2(theta.cos() * r_a, theta.sin() * r_a);
+        pts[k * 2] = center + egui::vec2(ca * r_a, sa * r_a);
 
-        let theta_v = theta + half_step;
+        let (cv, sv) = trig[k * 2 + 1];
         let avg = 0.5_f32 * (apex_r[k] + apex_r[(k + 1) % 12]);
         let r_v = (avg * valley_factor).max(crystal_r * 0.18_f32);
-        pts[k * 2 + 1] = center + egui::vec2(theta_v.cos() * r_v, theta_v.sin() * r_v);
+        pts[k * 2 + 1] = center + egui::vec2(cv * r_v, sv * r_v);
     }
     pts
 }
@@ -448,10 +470,10 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 .lerp_to_gamma(p.muted, 0.36_f32)
                 .gamma_multiply(if dark { 0.58_f32 } else { 0.56_f32 });
 
-            let divisions: usize = match lod {
-                SigilLod::Micro | SigilLod::Compact => 0,
-                SigilLod::Standard => 24,
-                SigilLod::Portrait => 36,
+            let trig: &[(f32, f32)] = match lod {
+                SigilLod::Micro | SigilLod::Compact => &[],
+                SigilLod::Standard => &vernier_trig_24()[..],
+                SigilLod::Portrait => &vernier_trig_36()[..],
             };
             if lod == SigilLod::Portrait {
                 let channel_r = (well_r + channel_span * 0.52_f32).min(max_outer_r - 0.7_f32);
@@ -464,13 +486,11 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                     ),
                 );
             }
-            if divisions > 0 {
+            if !trig.is_empty() {
+                let divisions = trig.len();
                 let cardinal_mod = divisions / 4;
                 let major_mod = divisions / 12;
-                let step = std::f32::consts::TAU / (divisions as f32);
-                for k in 0..divisions {
-                    let a = (k as f32) * step - std::f32::consts::FRAC_PI_2;
-                    let (ca, sa) = (a.cos(), a.sin());
+                for (k, &(ca, sa)) in trig.iter().enumerate() {
                     let is_cardinal = k % cardinal_mod == 0;
                     let is_major = k % major_mod == 0;
                     let (len_frac, width, col) = if is_cardinal {
@@ -798,10 +818,9 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 );
                 if lod == SigilLod::Portrait {
                     let vernier_stroke = Stroke::new(0.65_f32, p.hairline.gamma_multiply(0.85_f32));
+                    let trig = vernier_trig_24();
                     for k in 0..12 {
-                        let a = (k as f32) * std::f32::consts::TAU / 12.0_f32
-                            - std::f32::consts::FRAC_PI_2;
-                        let (ca, sa) = (a.cos(), a.sin());
+                        let (ca, sa) = trig[k * 2];
                         let q0 = center + egui::vec2(ca * inner_track_r, sa * inner_track_r);
                         let q1 = center + egui::vec2(ca * orbit_r, sa * orbit_r);
                         painter.line_segment([q0, q1], vernier_stroke);

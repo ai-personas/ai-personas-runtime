@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     io::{Cursor, Read},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 const MAX_3MF_XML_BYTES: u64 = 64 * 1024 * 1024;
@@ -658,6 +658,12 @@ fn mesh_hud_divider(ui: &mut egui::Ui, border: egui::Color32) {
     }
 }
 
+struct CachedMeshStats {
+    mesh: Weak<Mesh>,
+    stats_label: String,
+    copy_text: String,
+}
+
 pub struct Viewport {
     gpu: Option<Arc<Mutex<Gpu>>>,
     pub error: Option<String>,
@@ -672,6 +678,7 @@ pub struct Viewport {
     prev_ctrl_rect: Option<egui::Rect>,
     prev_stats_rect: Option<egui::Rect>,
     copied_until: f64,
+    cached_stats: Option<CachedMeshStats>,
 }
 impl Viewport {
     pub fn new(gl: Option<&Arc<glow::Context>>) -> Self {
@@ -699,6 +706,7 @@ impl Viewport {
             prev_ctrl_rect: None,
             prev_stats_rect: None,
             copied_until: 0.0,
+            cached_stats: None,
         }
     }
     pub fn reset(&mut self) {
@@ -725,14 +733,30 @@ impl Viewport {
         let p = theme::palette(ui);
         let dark_stage = self.stage_dark.unwrap_or(app_dark);
 
-        let dim_x = format_dim(mesh.extent[0]);
-        let dim_y = format_dim(mesh.extent[1]);
-        let dim_z = format_dim(mesh.extent[2]);
-        let tri_summary = format!("{} tri", format_count(mesh.triangles));
-        let dim_hover = if mesh.units == "m" {
-            "Scene bounds in Studio’s Z-up view (X × Y × Z)"
+        let stats_fresh = self.cached_stats.as_ref().is_some_and(|cached| {
+            cached.mesh.strong_count() > 0 && std::ptr::eq(cached.mesh.as_ptr(), Arc::as_ptr(mesh))
+        });
+        if !stats_fresh {
+            let dim_x = format_dim(mesh.extent[0]);
+            let dim_y = format_dim(mesh.extent[1]);
+            let dim_z = format_dim(mesh.extent[2]);
+            let tri_count = format_count(mesh.triangles);
+            let stats_label = format!("{dim_x}×{dim_y}×{dim_z} {} · {tri_count} tri", mesh.units);
+            let copy_text = format!(
+                "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {tri_count}",
+                mesh.units
+            );
+            self.cached_stats = Some(CachedMeshStats {
+                mesh: Arc::downgrade(mesh),
+                stats_label,
+                copy_text,
+            });
+            self.prev_stats_rect = None;
+        }
+        let stats_tip = if mesh.units == "m" {
+            "Click to copy dimensions · Scene bounds in Studio’s Z-up view (X × Y × Z)\nDrag: orbit · Shift/Right-drag: pan · Scroll: zoom · Double-click: fit"
         } else {
-            "Bounding envelope X × Y × Z in file units"
+            "Click to copy dimensions · Bounding envelope X × Y × Z in file units\nDrag: orbit · Shift/Right-drag: pan · Scroll: zoom · Double-click: fit"
         };
 
         // Edge-to-edge 3D OpenGL viewport (0px top chrome).
@@ -748,8 +772,16 @@ impl Viewport {
         ui.painter().rect_filled(rect, 8, stage_bg);
 
         // Exclude floating HUD capsules from orbit, pan, wheel zoom, and double-click fit.
-        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let (pointer_pos, press_origin, delta, shift_down, scroll_y, now) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.press_origin(),
+                i.pointer.delta(),
+                i.modifiers.shift,
+                i.smooth_scroll_delta.y,
+                i.time,
+            )
+        });
         let interact_pos = response.interact_pointer_pos();
         let popup_open = egui::Popup::is_any_open(ui.ctx());
         let in_hud = |pos: egui::Pos2| {
@@ -761,10 +793,9 @@ impl Viewport {
             || press_origin.is_some_and(in_hud)
             || interact_pos.is_some_and(in_hud);
 
-        let delta = ui.input(|i| i.pointer.delta());
         let pan = !press_in_hud
             && (response.dragged_by(egui::PointerButton::Secondary)
-                || (response.dragged() && ui.input(|i| i.modifiers.shift)));
+                || (response.dragged() && shift_down));
         let compute_basis = |yaw: f32, pitch: f32| -> (Vec3, Vec3, Vec3) {
             let eye_dir = Vec3::new(
                 yaw.cos() * pitch.cos(),
@@ -787,10 +818,8 @@ impl Viewport {
             self.yaw -= delta.x * 0.009_f32;
             self.pitch = (self.pitch + delta.y * 0.009_f32).clamp(-1.565_f32, 1.565_f32);
         }
-        if response.hovered() && !pointer_over_hud {
-            self.distance = (self.distance
-                * (-ui.input(|i| i.smooth_scroll_delta.y) * 0.003_f32).exp())
-            .clamp(0.3_f32, 100.0_f32);
+        if response.hovered() && !pointer_over_hud && scroll_y != 0.0_f32 {
+            self.distance = (self.distance * (-scroll_y * 0.003_f32).exp()).clamp(0.3_f32, 100.0_f32);
         }
         if response.double_clicked() && !press_in_hud && !pointer_over_hud {
             self.reset();
@@ -895,7 +924,6 @@ impl Viewport {
             let inset = 10.0_f32;
             let gap = 8.0_f32;
             let hud_h = 26.0_f32;
-            let now = ui.input(|i| i.time);
             let show_copied = now < self.copied_until;
             if show_copied {
                 ui.ctx()
@@ -925,25 +953,30 @@ impl Viewport {
                     )
                 };
 
-            let stats_label = if show_copied {
-                "Copied dimensions ✓".to_owned()
-            } else {
-                format!("{dim_x}×{dim_y}×{dim_z} {} · {tri_summary}", mesh.units)
-            };
-            let est_stats_w = painter
-                .layout_no_wrap(
-                    stats_label.clone(),
-                    egui::FontId::monospace(11.0_f32),
-                    hud_text,
-                )
-                .size()
-                .x
-                + 24.0_f32;
             let max_avail_w = (rect.width() - inset * 2.0_f32).max(80.0_f32);
             let prev_ctrl_w = self.prev_ctrl_rect.map(|r| r.width());
             let prev_stats_w = self.prev_stats_rect.map(|r| r.width());
             let ctrl_w = prev_ctrl_w.unwrap_or(364.0_f32).min(max_avail_w);
-            let stats_w = prev_stats_w.unwrap_or(est_stats_w).min(max_avail_w);
+            let stats_w = prev_stats_w
+                .unwrap_or_else(|| {
+                    let label = if show_copied {
+                        "Copied dimensions ✓"
+                    } else {
+                        self.cached_stats
+                            .as_ref()
+                            .map_or("", |c| c.stats_label.as_str())
+                    };
+                    painter
+                        .layout_no_wrap(
+                            label.to_owned(),
+                            egui::FontId::monospace(11.0_f32),
+                            hud_text,
+                        )
+                        .size()
+                        .x
+                        + 24.0_f32
+                })
+                .min(max_avail_w);
 
             let bottom_y = rect.bottom() - inset;
             let stats_left = (rect.right() - inset - stats_w).max(rect.left() + inset);
@@ -1189,9 +1222,18 @@ impl Viewport {
             let show_stats = same_row || stats_bottom - hud_h > rect.top() + 86.0_f32;
             let mut stats_shifted = false;
             if show_stats {
-                let stats_tip = format!(
-                    "Click to copy dimensions · {dim_hover}\nDrag: orbit · Shift/Right-drag: pan · Scroll: zoom · Double-click: fit"
-                );
+                let stats_label = if show_copied {
+                    "Copied dimensions ✓"
+                } else {
+                    self.cached_stats
+                        .as_ref()
+                        .map_or("", |c| c.stats_label.as_str())
+                };
+                let copy_text = self
+                    .cached_stats
+                    .as_ref()
+                    .map_or("", |c| c.copy_text.as_str());
+                let copied_until = &mut self.copied_until;
                 let stats_resp = ui.scope_builder(
                     egui::UiBuilder::new()
                         .id_salt("mesh-viewport-stats-hud")
@@ -1220,7 +1262,7 @@ impl Viewport {
 
                                 if mesh_hud_btn(
                                     ui,
-                                    &stats_label,
+                                    stats_label,
                                     if show_copied { hud_accent } else { hud_muted },
                                     show_copied,
                                     hud_active_bg,
@@ -1229,12 +1271,8 @@ impl Viewport {
                                 .on_hover_text(stats_tip)
                                 .clicked()
                                 {
-                                    ui.ctx().copy_text(format!(
-                                        "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {}",
-                                        mesh.units,
-                                        format_count(mesh.triangles),
-                                    ));
-                                    self.copied_until = now + 1.2;
+                                    ui.ctx().copy_text(copy_text.to_owned());
+                                    *copied_until = now + 1.2;
                                     hud_changed = true;
                                 }
                             })
@@ -1263,12 +1301,17 @@ impl Viewport {
 struct Gpu {
     gl: Arc<glow::Context>,
     program: glow::Program,
+    u_matrix: Option<glow::UniformLocation>,
+    u_eye_pos: Option<glow::UniformLocation>,
+    u_mode: Option<glow::UniformLocation>,
+    u_edge_color: Option<glow::UniformLocation>,
     vao: glow::VertexArray,
     buffer: glow::Buffer,
     edges: glow::Buffer,
     grid_buffer: glow::Buffer,
     mesh: Option<Arc<Mesh>>,
     edge_count: Option<i32>,
+    edges_uploaded: bool,
     grid_count: i32,
     grid_state: Option<(u32, bool)>,
 }
@@ -1362,6 +1405,10 @@ void main() {
             gl.delete_program(program);
             return Err(error);
         }
+        let u_matrix = gl.get_uniform_location(program, "matrix");
+        let u_eye_pos = gl.get_uniform_location(program, "eye_pos");
+        let u_mode = gl.get_uniform_location(program, "mode");
+        let u_edge_color = gl.get_uniform_location(program, "edge_color");
         let vao = gl.create_vertex_array()?;
         let buffer = gl.create_buffer()?;
         let edges = gl.create_buffer()?;
@@ -1369,12 +1416,17 @@ void main() {
         Ok(Self {
             gl,
             program,
+            u_matrix,
+            u_eye_pos,
+            u_mode,
+            u_edge_color,
             vao,
             buffer,
             edges,
             grid_buffer,
             mesh: None,
             edge_count: None,
+            edges_uploaded: false,
             grid_count: 0,
             grid_state: None,
         })
@@ -1399,7 +1451,7 @@ void main() {
                 [0.32_f32, 0.56_f32, 0.34_f32],
             )
         };
-        let mut grid = Vec::new();
+        let mut grid = Vec::with_capacity(25 * 36);
         let mut push_segment = |a: [f32; 3], b: [f32; 3], col: [f32; 3]| {
             for p in [a, b] {
                 grid.extend_from_slice(&p);
@@ -1430,7 +1482,7 @@ void main() {
             .bind_buffer(glow::ARRAY_BUFFER, Some(self.grid_buffer));
         self.gl.buffer_data_u8_slice(
             glow::ARRAY_BUFFER,
-            &float_bytes(&grid),
+            float_bytes(&grid),
             glow::DYNAMIC_DRAW,
         );
         self.grid_count = (grid.len() / 9) as i32;
@@ -1459,25 +1511,39 @@ void main() {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffer));
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
-                &float_bytes(&mesh.vertices),
+                float_bytes(&mesh.vertices),
                 glow::STATIC_DRAW,
             );
-            let edge_count = mesh
+            self.edge_count = mesh
                 .triangles
                 .checked_mul(6)
                 .and_then(|c| i32::try_from(c).ok());
-            if let Some(count) = edge_count {
-                let mut edges = Vec::with_capacity(count as usize * 4);
-                for i in 0..mesh.triangles as u32 {
-                    for n in [i * 3, i * 3 + 1, i * 3 + 1, i * 3 + 2, i * 3 + 2, i * 3] {
-                        edges.extend_from_slice(&n.to_ne_bytes());
-                    }
-                }
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &edges, glow::STATIC_DRAW);
-            }
-            self.edge_count = edge_count;
+            self.edges_uploaded = false;
             self.mesh = Some(mesh.clone());
+        }
+        if mode != RenderMode::Shaded && !self.edges_uploaded {
+            if let Some(count) = self.edge_count {
+                let mut edges = Vec::with_capacity(count as usize);
+                for i in 0..mesh.triangles as u32 {
+                    let base = i * 3;
+                    edges.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 1,
+                        base + 2,
+                        base + 2,
+                        base,
+                    ]);
+                }
+                self.gl
+                    .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
+                self.gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    u32_bytes(&edges),
+                    glow::STATIC_DRAW,
+                );
+            }
+            self.edges_uploaded = true;
         }
         if grid {
             self.upload_grid(mesh.min_z - 0.004_f32, dark_stage);
@@ -1492,33 +1558,26 @@ void main() {
         gl.disable(glow::BLEND);
         gl.use_program(Some(self.program));
         gl.uniform_matrix_4_f32_slice(
-            gl.get_uniform_location(self.program, "matrix").as_ref(),
+            self.u_matrix.as_ref(),
             false,
             &matrix.to_cols_array(),
         );
-        gl.uniform_3_f32(
-            gl.get_uniform_location(self.program, "eye_pos").as_ref(),
-            eye.x,
-            eye.y,
-            eye.z,
-        );
-        let u_mode = gl.get_uniform_location(self.program, "mode");
-        let u_edge = gl.get_uniform_location(self.program, "edge_color");
+        gl.uniform_3_f32(self.u_eye_pos.as_ref(), eye.x, eye.y, eye.z);
         if grid && self.grid_count > 0 {
-            gl.uniform_1_i32(u_mode.as_ref(), 0);
+            gl.uniform_1_i32(self.u_mode.as_ref(), 0);
             self.attributes(self.grid_buffer);
             gl.draw_arrays(glow::LINES, 0, self.grid_count);
         }
         self.attributes(self.buffer);
         match mode {
             RenderMode::Shaded => {
-                gl.uniform_1_i32(u_mode.as_ref(), 1);
+                gl.uniform_1_i32(self.u_mode.as_ref(), 1);
                 gl.draw_arrays(glow::TRIANGLES, 0, (mesh.triangles * 3) as i32);
             }
             RenderMode::Edges => {
                 gl.enable(glow::POLYGON_OFFSET_FILL);
                 gl.polygon_offset(1.0_f32, 1.0_f32);
-                gl.uniform_1_i32(u_mode.as_ref(), 1);
+                gl.uniform_1_i32(self.u_mode.as_ref(), 1);
                 gl.draw_arrays(glow::TRIANGLES, 0, (mesh.triangles * 3) as i32);
                 gl.disable(glow::POLYGON_OFFSET_FILL);
                 if let Some(edge_count) = self.edge_count {
@@ -1527,8 +1586,8 @@ void main() {
                     } else {
                         [0.24_f32, 0.25_f32, 0.27_f32]
                     };
-                    gl.uniform_3_f32(u_edge.as_ref(), ec[0], ec[1], ec[2]);
-                    gl.uniform_1_i32(u_mode.as_ref(), 2);
+                    gl.uniform_3_f32(self.u_edge_color.as_ref(), ec[0], ec[1], ec[2]);
+                    gl.uniform_1_i32(self.u_mode.as_ref(), 2);
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
                     gl.draw_elements(glow::LINES, edge_count, glow::UNSIGNED_INT, 0);
                 }
@@ -1540,8 +1599,8 @@ void main() {
                     } else {
                         [0.22_f32, 0.28_f32, 0.36_f32]
                     };
-                    gl.uniform_3_f32(u_edge.as_ref(), wc[0], wc[1], wc[2]);
-                    gl.uniform_1_i32(u_mode.as_ref(), 2);
+                    gl.uniform_3_f32(self.u_edge_color.as_ref(), wc[0], wc[1], wc[2]);
+                    gl.uniform_1_i32(self.u_mode.as_ref(), 2);
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
                     gl.draw_elements(glow::LINES, edge_count, glow::UNSIGNED_INT, 0);
                 }
@@ -1559,6 +1618,26 @@ void main() {
         self.gl.delete_program(self.program);
     }
 }
-fn float_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+/// Zero-copy native-endian byte view of a contiguous `f32` slice for OpenGL buffer upload.
+fn float_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no padding bytes, `u8` has alignment 1, and `values` is valid
+    // for `size_of_val(values)` contiguous initialized bytes for the returned lifetime.
+    unsafe {
+        std::slice::from_raw_parts(
+            values.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(values),
+        )
+    }
+}
+
+/// Zero-copy native-endian byte view of a contiguous `u32` slice for OpenGL buffer upload.
+fn u32_bytes(values: &[u32]) -> &[u8] {
+    // SAFETY: `u32` has no padding bytes, `u8` has alignment 1, and `values` is valid
+    // for `size_of_val(values)` contiguous initialized bytes for the returned lifetime.
+    unsafe {
+        std::slice::from_raw_parts(
+            values.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(values),
+        )
+    }
 }

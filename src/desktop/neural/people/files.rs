@@ -1,8 +1,11 @@
 use super::*;
-use ai_personas::neural::asset_history::{author_catalog, AuthoredCatalog};
-use std::path::Path;
+use rusqlite::Connection;
+use serde_json::json;
+use std::{collections::VecDeque, path::Path};
 
 const PAGE_SIZE: usize = 10;
+const MAX_CACHED_PERSONAS: usize = 12;
+const VIEWS: [&str; 5] = ["all", "current", "superseded", "retired", "unknown"];
 
 fn footer_action_chip(ui: &mut Ui, label: &str, tone: Option<Color32>, hover: &str) -> bool {
     let p = theme::palette(ui);
@@ -99,19 +102,381 @@ impl Filter {
     }
 }
 
-type CatalogueResult = Result<AuthoredCatalog, String>;
+type Stamp = (u64, i64);
+
+struct FastName {
+    reference: String,
+    path: String,
+    ref_lower: String,
+    path_lower: String,
+}
+
+impl FastName {
+    fn matches(&self, query_lower: &str) -> bool {
+        self.path_lower.contains(query_lower) || self.ref_lower.contains(query_lower)
+    }
+}
+
+struct FastFile {
+    id: String,
+    state: &'static str,
+    last_write: i64,
+    contribution_count: usize,
+    authored: Value,
+    current: Option<Value>,
+    current_path_lower: Option<String>,
+    current_ref_lower: Option<String>,
+    current_uses_authored: Option<bool>,
+    names: Vec<FastName>,
+}
+
+struct FastAuthoredCatalog {
+    person: String,
+    files: Vec<FastFile>,
+    unverified_editions: usize,
+}
+
+impl FastAuthoredCatalog {
+    fn total(&self) -> usize {
+        self.files.len()
+    }
+
+    fn page(
+        &self,
+        query: &str,
+        view: &str,
+        offset: usize,
+        page_size: usize,
+    ) -> Result<Value, String> {
+        if page_size == 0 || !VIEWS.contains(&view) {
+            return Err("Choose a positive page size and a known file view".into());
+        }
+        let term = query.trim().to_lowercase();
+        let mut counts = BTreeMap::from(VIEWS.map(|v| (v, 0usize)));
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        for file in &self.files {
+            let current = file.current.as_ref();
+            let matches_current = current.is_some()
+                && (file
+                    .current_path_lower
+                    .as_deref()
+                    .is_some_and(|s| s.contains(&term))
+                    || file
+                        .current_ref_lower
+                        .as_deref()
+                        .is_some_and(|s| s.contains(&term)));
+            let matched = if term.is_empty() || matches_current {
+                None
+            } else {
+                let Some(name) = file.names.iter().find(|name| name.matches(&term)) else {
+                    continue;
+                };
+                (file.authored["reference"] != name.reference)
+                    .then(|| json!({"reference": name.reference, "path": name.path}))
+            };
+            *counts.get_mut("all").expect("all file views") += 1;
+            *counts.get_mut(file.state).expect("known file state") += 1;
+            if view != "all" && view != file.state {
+                continue;
+            }
+            if total >= offset && rows.len() < page_size {
+                rows.push(json!({
+                    "id": file.id,
+                    "state": file.state,
+                    "contribution_count": file.contribution_count,
+                    "authored": file.authored,
+                    "current": current,
+                    "current_uses_authored": file.current_uses_authored,
+                    "match": matched,
+                }));
+            }
+            total += 1;
+        }
+        Ok(json!({
+            "person": self.person,
+            "authored_total": self.total(),
+            "counts": counts,
+            "total": total,
+            "offset": offset,
+            "page_size": page_size,
+            "unverified_editions": self.unverified_editions,
+            "rows": rows,
+        }))
+    }
+}
+
+struct GroupState {
+    id: String,
+    prev_revision: Option<i64>,
+    prev_blob: Option<String>,
+    prev_origin: Value,
+    authored: Option<Value>,
+    current: Option<Value>,
+    names: Vec<FastName>,
+    last_write: i64,
+    contribution_count: usize,
+}
+
+impl GroupState {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            prev_revision: None,
+            prev_blob: None,
+            prev_origin: Value::Null,
+            authored: None,
+            current: None,
+            names: Vec::new(),
+            last_write: 0,
+            contribution_count: 0,
+        }
+    }
+
+    fn finish(mut self) -> Option<FastFile> {
+        self.names.reverse();
+        let authored = self.authored?;
+        let current = self.current;
+        let verified_head = current
+            .as_ref()
+            .filter(|row| row["bytes_verified"] == true && row["editor"].is_object());
+        let current_uses_authored = verified_head.and_then(|row| {
+            row["content_origin"]["reference"]
+                .as_str()
+                .map(|r| authored["reference"] == r)
+        });
+        let state = match current_uses_authored {
+            None => "unknown",
+            Some(_) if verified_head.is_some_and(|row| row["retired"] == true) => "retired",
+            Some(true) => "current",
+            Some(false) => "superseded",
+        };
+        let current_path_lower = current
+            .as_ref()
+            .and_then(|r| r["path"].as_str())
+            .map(str::to_lowercase);
+        let current_ref_lower = current
+            .as_ref()
+            .and_then(|r| r["reference"].as_str())
+            .map(str::to_lowercase);
+        Some(FastFile {
+            id: self.id,
+            state,
+            last_write: self.last_write,
+            contribution_count: self.contribution_count,
+            authored,
+            current,
+            current_path_lower,
+            current_ref_lower,
+            current_uses_authored,
+            names: self.names,
+        })
+    }
+}
+
+fn fast_author_catalog(db: &Connection, person: &str) -> Result<FastAuthoredCatalog, String> {
+    let _ = db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
+    );
+    let known: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE kind='persona' AND id=?1)",
+            [person],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !known {
+        return Err("Choose a retained persona to inspect their files".into());
+    }
+
+    let mut stmt = db
+        .prepare(
+            "SELECT v.id, v.revision, v.rowid,
+                    i.actor, i.work, i.state,
+                    CAST(vo.bytes AS TEXT),
+                    length(bo.bytes),
+                    (h.revision = v.revision AND h.digest = v.digest) AS is_head
+             FROM versions v
+             LEFT JOIN invocations i ON i.id = v.invocation
+             LEFT JOIN objects vo ON vo.digest = v.digest
+             LEFT JOIN objects bo ON bo.digest = json_extract(CAST(vo.bytes AS TEXT), '$.blob')
+             LEFT JOIN heads h ON h.kind = 'asset' AND h.id = v.id
+             WHERE v.kind = 'asset'
+               AND v.id IN (
+                   SELECT DISTINCT v2.id FROM versions v2
+                   JOIN invocations i2 ON i2.id = v2.invocation
+                   WHERE v2.kind = 'asset' AND i2.actor = ?1
+               )
+             ORDER BY v.id ASC, v.revision ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = stmt.query([person]).map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    let mut unverified_editions = 0usize;
+    let mut group: Option<GroupState> = None;
+
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: String = row.get(0).map_err(|e| e.to_string())?;
+        let revision: i64 = row.get(1).map_err(|e| e.to_string())?;
+        let rowid: i64 = row.get(2).map_err(|e| e.to_string())?;
+        let actor: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+        let work: Option<String> = row.get(4).map_err(|e| e.to_string())?;
+        let state: Option<String> = row.get(5).map_err(|e| e.to_string())?;
+        let body_text: Option<String> = row.get(6).map_err(|e| e.to_string())?;
+        let blob_len: Option<i64> = row.get(7).map_err(|e| e.to_string())?;
+        let is_head: Option<i64> = row.get(8).map_err(|e| e.to_string())?;
+
+        if group.as_ref().is_some_and(|g| g.id != id) {
+            if let Some(finished) = group.take().and_then(GroupState::finish) {
+                files.push(finished);
+            }
+        }
+        let g = group.get_or_insert_with(|| GroupState::new(id.clone()));
+
+        // A later revision invalidates any earlier row marked as head.
+        if g.current.is_some() {
+            g.current = None;
+        }
+
+        let reference = format!("asset:{id}@{revision}");
+        let body = body_text
+            .as_deref()
+            .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
+            .filter(Value::is_object);
+        let bytes = blob_len.and_then(|n| u64::try_from(n).ok());
+        let path = body.as_ref().and_then(|b| b["path"].as_str());
+        let blob = body.as_ref().and_then(|b| b["blob"].as_str());
+        let retired = body
+            .as_ref()
+            .and_then(|b| b["retired"].as_bool())
+            .unwrap_or(false);
+
+        let mut editor = Value::Null;
+        let mut content_origin = Value::Null;
+        let mut is_content_write = false;
+
+        if state.as_deref() == Some("accepted") {
+            if let (Some(actor_str), Some(work_str), Some(b), Some(_p), Some(blob_str), Some(_sz)) = (
+                actor.as_deref(),
+                work.as_deref(),
+                body.as_ref(),
+                path,
+                blob,
+                bytes,
+            ) {
+                let organized_by = b.get("organized_by").and_then(Value::as_str);
+                if revision > 1 && organized_by.is_some() {
+                    if organized_by == Some(actor_str)
+                        && b.get("organized_in_work")
+                            .is_none_or(|v| v.as_str() == Some(work_str))
+                    {
+                        editor = json!({
+                            "reference": reference,
+                            "person": actor_str,
+                            "work": work_str,
+                            "tool": "asset.organize",
+                        });
+                        if g.prev_revision == Some(revision - 1)
+                            && g.prev_blob.as_deref() == Some(blob_str)
+                        {
+                            content_origin = g.prev_origin.clone();
+                        }
+                    }
+                } else if b["owner"].as_str() == Some(actor_str)
+                    && b.get("last_content_author")
+                        .is_none_or(|v| v.as_str() == Some(actor_str))
+                    && b.get("work").is_none_or(|v| v.as_str() == Some(work_str))
+                {
+                    editor = json!({
+                        "reference": reference,
+                        "person": actor_str,
+                        "work": work_str,
+                        "tool": "asset.save",
+                    });
+                    content_origin = editor.clone();
+                    is_content_write = true;
+                }
+            }
+        }
+
+        let row_summary = json!({
+            "reference": reference,
+            "revision": revision,
+            "path": path,
+            "sha256": bytes.and(blob),
+            "bytes": bytes,
+            "bytes_verified": bytes.is_some(),
+            "retired": retired,
+            "tool": editor["tool"],
+            "editor": editor,
+            "content_origin": content_origin,
+        });
+        if is_head == Some(1) && body.is_some() {
+            g.current = Some(row_summary.clone());
+        }
+        g.prev_revision = Some(revision);
+        g.prev_blob = blob.map(str::to_owned);
+        g.prev_origin = content_origin;
+
+        if row_summary["editor"].is_null() || bytes.is_none() {
+            unverified_editions += usize::from(actor.as_deref() == Some(person));
+            continue;
+        }
+        if let Some(p) = path {
+            g.names.push(FastName {
+                ref_lower: reference.to_lowercase(),
+                path_lower: p.to_lowercase(),
+                reference: reference.clone(),
+                path: p.to_owned(),
+            });
+        }
+        if is_content_write
+            && row_summary["editor"]["person"] == person
+            && row_summary["content_origin"]["person"] == person
+            && row_summary["content_origin"]["reference"] == reference
+        {
+            g.contribution_count += 1;
+            g.authored = Some(row_summary);
+            g.last_write = rowid;
+        }
+    }
+
+    if let Some(finished) = group.take().and_then(GroupState::finish) {
+        files.push(finished);
+    }
+
+    files.sort_by_key(|f| std::cmp::Reverse(f.last_write));
+    Ok(FastAuthoredCatalog {
+        person: person.into(),
+        files,
+        unverified_editions,
+    })
+}
+
+fn asset_touches_person(asset: &Value, person: &str) -> bool {
+    let body = &asset["body"];
+    body["owner"] == person
+        || body["created_by"] == person
+        || body["last_content_author"] == person
+        || body["organized_by"] == person
+}
+
+type CatalogueResult = Result<(String, Stamp, Arc<FastAuthoredCatalog>), String>;
 
 #[derive(Default)]
 pub(in super::super) struct AuthoredFiles {
     root: PathBuf,
     person: String,
     generation: Option<u64>,
-    // Head revision totals include retired files. A later import receipt can
-    // establish authorship after the version itself has become visible.
-    stamp: (u64, i64),
-    requested: Option<(u64, i64)>,
+    // Scoped head revision totals for assets touching this persona plus the
+    // latest asset receipt sequence so unrelated writes do not thrash reloads.
+    stamp: Stamp,
+    requested: Option<Stamp>,
     reader: Option<mpsc::Receiver<CatalogueResult>>,
-    catalog: Option<AuthoredCatalog>,
+    catalog: Option<Arc<FastAuthoredCatalog>>,
+    cache: BTreeMap<String, (Stamp, Arc<FastAuthoredCatalog>)>,
+    cache_lru: VecDeque<String>,
     query: String,
     filter: Filter,
     offset: usize,
@@ -121,7 +486,19 @@ pub(in super::super) struct AuthoredFiles {
 
 impl AuthoredFiles {
     pub(super) fn total(&self) -> Option<usize> {
-        self.catalog.as_ref().map(AuthoredCatalog::total)
+        self.catalog.as_deref().map(FastAuthoredCatalog::total)
+    }
+
+    fn touch_lru(&mut self, person: &str) {
+        if let Some(pos) = self.cache_lru.iter().position(|p| p == person) {
+            self.cache_lru.remove(pos);
+        }
+        self.cache_lru.push_back(person.to_owned());
+        while self.cache_lru.len() > MAX_CACHED_PERSONAS {
+            if let Some(evicted) = self.cache_lru.pop_front() {
+                self.cache.remove(&evicted);
+            }
+        }
     }
 
     pub(super) fn observe(
@@ -132,21 +509,41 @@ impl AuthoredFiles {
         index: &home_index::Index,
         assets: &[Value],
     ) {
-        if self.person != person || self.root != root {
+        if self.root != root {
             *self = Self {
                 root: root.into(),
                 person: person.into(),
+                ..Default::default()
+            };
+        } else if self.person != person {
+            let cache = std::mem::take(&mut self.cache);
+            let cache_lru = std::mem::take(&mut self.cache_lru);
+            *self = Self {
+                root: root.into(),
+                person: person.into(),
+                cache,
+                cache_lru,
                 ..Default::default()
             };
         }
         if self.generation != Some(index.generation) {
             let versions = assets
                 .iter()
-                .filter(|a| a["current"] == true)
+                .filter(|a| a["current"] == true && asset_touches_person(a, person))
                 .filter_map(|a| a["revision"].as_u64())
                 .fold(0u64, u64::saturating_add);
             self.stamp = (versions, index.latest_asset_receipt);
             self.generation = Some(index.generation);
+        }
+        if self.catalog.is_none() {
+            if let Some((cached_stamp, cached_catalog)) = self.cache.get(person).cloned() {
+                self.touch_lru(person);
+                self.catalog = Some(cached_catalog);
+                self.repage();
+                if cached_stamp == self.stamp {
+                    self.requested = Some(self.stamp);
+                }
+            }
         }
         if let Some(reader) = &self.reader {
             let result = match reader.try_recv() {
@@ -158,9 +555,14 @@ impl AuthoredFiles {
             };
             self.reader = None;
             match result {
-                Ok(catalog) => {
-                    self.catalog = Some(catalog);
-                    self.repage();
+                Ok((loaded_person, loaded_stamp, catalog)) => {
+                    self.cache
+                        .insert(loaded_person.clone(), (loaded_stamp, Arc::clone(&catalog)));
+                    self.touch_lru(&loaded_person);
+                    if loaded_person == self.person {
+                        self.catalog = Some(catalog);
+                        self.repage();
+                    }
                 }
                 Err(error) => {
                     self.catalog = None;
@@ -175,12 +577,18 @@ impl AuthoredFiles {
         self.requested = Some(self.stamp);
         self.error = None;
         let (tx, rx) = mpsc::channel();
-        let (ctx, root, person) = (ctx.clone(), self.root.clone(), self.person.clone());
+        let (ctx, root, person_owned, stamp) = (
+            ctx.clone(),
+            self.root.clone(),
+            self.person.clone(),
+            self.stamp,
+        );
         self.reader = Some(rx);
         std::thread::spawn(move || {
             let result = data::open(&root)
-                .and_then(|db| author_catalog(&db, &person))
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.to_string())
+                .and_then(|db| fast_author_catalog(&db, &person_owned))
+                .map(|catalog| (person_owned, stamp, Arc::new(catalog)));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -315,6 +723,7 @@ impl App {
                 },
             );
             if retry {
+                self.profile_files.cache.remove(person);
                 self.profile_files.requested = None;
             }
             return;

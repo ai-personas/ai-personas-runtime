@@ -85,22 +85,30 @@ fn summarize_all(db: &rusqlite::Connection, edition: &str, page: &Page) -> (Summ
     (out, scanned)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct UpdatesStamp {
+    pub(super) deliveries_count: usize,
+    pub(super) deliveries_rev_sum: u64,
+    pub(super) package_reviews_count: u64,
+    pub(super) package_reviews_verdicts: (u64, u64, u64),
+}
+
 #[derive(Default)]
 pub(super) struct Updates {
     page: usize,
-    read: Option<(u64, usize, Read)>,
-    cached_summary: Option<(u64, Summary, usize)>,
+    read: Option<(String, UpdatesStamp, usize, Read)>,
+    cached_summary: Option<(String, UpdatesStamp, Summary, usize)>,
     expanded: Option<String>,
 }
 
 impl Updates {
     /// Summarize verified findings and citations across all pages of this edition for the desk header.
-    pub(super) fn summary(&self, generation: u64) -> Summary {
+    pub(super) fn summary(&self, edition: &str, stamp: UpdatesStamp) -> Summary {
         if let Some(result) = self
             .read
             .as_ref()
-            .filter(|(at, p, _)| *at == generation && *p == self.page)
-            .and_then(|(_, _, r)| r.get())
+            .filter(|(ed, at, p, _)| ed == edition && *at == stamp && *p == self.page)
+            .and_then(|(_, _, _, r)| r.get())
         {
             return match result {
                 Ok(loaded) => loaded.summary,
@@ -111,27 +119,38 @@ impl Updates {
                 },
             };
         }
-        if let Some((at, summary, _)) = self.cached_summary {
-            if at == generation {
-                return summary;
+        if let Some((ed, at, summary, _)) = &self.cached_summary {
+            if ed == edition && *at == stamp {
+                return *summary;
             }
         }
         Summary::default()
     }
 
     // The desk resets this state on navigation. Keep at most one worker for
-    // this edition, and never paint a page from a previous workspace snapshot.
+    // this edition, and never paint a page from a stale deliveries/reviews snapshot.
     pub(super) fn load(
         &mut self,
         ctx: &egui::Context,
         root: &std::path::Path,
         edition: &str,
-        generation: u64,
+        stamp: UpdatesStamp,
     ) -> Option<Read> {
-        if let Some((at, page, read)) = &self.read {
-            if *at == generation && *page == self.page {
+        if let Some((ed, at, page, read)) = &self.read {
+            if ed == edition && *at == stamp && *page == self.page {
                 if let Some(Ok(loaded)) = read.get() {
-                    self.cached_summary = Some((generation, loaded.summary, loaded.summarized));
+                    if self
+                        .cached_summary
+                        .as_ref()
+                        .is_none_or(|(ced, cat, _, _)| ced != edition || *cat != stamp)
+                    {
+                        self.cached_summary = Some((
+                            edition.to_owned(),
+                            stamp,
+                            loaded.summary,
+                            loaded.summarized,
+                        ));
+                    }
                 }
                 return Some(read.clone());
             }
@@ -141,22 +160,24 @@ impl Updates {
         }
         let cached = self
             .cached_summary
-            .filter(|(at, _, _)| *at == generation)
-            .map(|(_, summary, summarized)| (summary, summarized));
-        let edition = edition.to_owned();
+            .as_ref()
+            .filter(|(ed, at, _, _)| ed == edition && *at == stamp)
+            .map(|(_, _, summary, summarized)| (*summary, *summarized));
+        let edition_owned = edition.to_owned();
         let offset = self.page * PER_PAGE;
         let root = root.to_owned();
         let ctx = ctx.clone();
         let read = Arc::new(OnceLock::new());
         let output = read.clone();
+        let worker_edition = edition_owned.clone();
         std::thread::spawn(move || {
             let loaded = data::open(&root).and_then(|db| {
-                let page = after_issue::page(&db, &edition, offset, PER_PAGE)?;
+                let page = after_issue::page(&db, &worker_edition, offset, PER_PAGE)?;
                 let (summary, summarized) = match cached {
                     Some((summary, summarized)) if summary.total == page.total_candidates => {
                         (summary, summarized)
                     }
-                    _ => summarize_all(&db, &edition, &page),
+                    _ => summarize_all(&db, &worker_edition, &page),
                 };
                 Ok(Loaded {
                     page,
@@ -167,7 +188,7 @@ impl Updates {
             let _ = output.set(loaded.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
-        self.read = Some((generation, self.page, read.clone()));
+        self.read = Some((edition_owned, stamp, self.page, read.clone()));
         Some(read)
     }
 }
@@ -259,11 +280,12 @@ fn compact_check_pill(ui: &mut Ui, tally: ReceivingCheckTally) {
 
 impl App {
     pub(super) fn edition_updates(&mut self, ui: &mut Ui, p: &Package) {
+        let updates_stamp = self.updates_stamp();
         let read = self.delivery_desk.updates.load(
             ui.ctx(),
             &self.root,
             &p.reference,
-            self.home_index.generation,
+            updates_stamp,
         );
         let colors = theme::palette(ui);
         let mut edition = None;
@@ -324,7 +346,7 @@ impl App {
             } else {
                 "across checked records"
             };
-            let check_tally = self.receiving_check_tally(&p.reference, None);
+            let check_tally = self.cached_active_check_tally(&p.reference);
             let op_review = &self.snapshot.status["delivery_reviews"][&p.reference];
             let op_accepted = op_review["accepted"].as_bool();
             let findings_n = counts.concerns + counts.supported + counts.inconclusive;

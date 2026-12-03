@@ -2,14 +2,175 @@
 use super::*;
 use ai_personas::persona_model::Evaluation;
 use eframe::egui::{pos2, vec2, Pos2, Rect, Sense};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    fmt::Write as _,
+    path::PathBuf,
+    sync::Arc,
+};
+
+thread_local! {
+    static PROVENANCE_KEY: RefCell<(String, String)> =
+        const { RefCell::new((String::new(), String::new())) };
+    static TOOLCHAIN_TEXT_CACHE: RefCell<ToolchainTextCache> =
+        RefCell::new(ToolchainTextCache::default());
+    static DELIVERY_CHECK_CACHE: RefCell<DeliveryCheckCache> =
+        RefCell::new(DeliveryCheckCache::default());
+}
+
+const DELIVERY_CHECK_CACHE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct ToolchainTextCache {
+    directories: Vec<String>,
+    env_tooltip: Arc<str>,
+    path_joined: Arc<str>,
+    visible_dir_count: usize,
+    initialized: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct DeliveryCheckCacheKey {
+    root: PathBuf,
+    home_gen: u64,
+    events_len: usize,
+    first_seq: i64,
+    last_seq: i64,
+}
+
+#[derive(Default)]
+struct DeliveryCheckCache {
+    key: DeliveryCheckCacheKey,
+    entries: HashMap<String, DeliveryCheckSummary>,
+}
+
+fn lowercase_ascii_stack<'a>(s: &'a str, buf: &'a mut [u8; 24]) -> Cow<'a, str> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(s);
+    }
+    if s.len() <= buf.len() {
+        for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lowered) = std::str::from_utf8(&buf[..s.len()]) {
+            return Cow::Borrowed(lowered);
+        }
+    }
+    Cow::Owned(s.to_ascii_lowercase())
+}
+
+fn lookup_provenance<'a>(
+    map: &'a BTreeMap<(String, String), Value>,
+    work: &str,
+    person: &str,
+) -> Option<&'a Value> {
+    PROVENANCE_KEY.with(|cell| {
+        let mut key = cell.borrow_mut();
+        if key.0.as_str() != work {
+            key.0.clear();
+            key.0.push_str(work);
+        }
+        if key.1.as_str() != person {
+            key.1.clear();
+            key.1.push_str(person);
+        }
+        map.get(&*key)
+    })
+}
+
+fn cached_toolchain_text(directories: &[String]) -> (Arc<str>, Arc<str>, usize) {
+    TOOLCHAIN_TEXT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.initialized && cache.directories.as_slice() == directories {
+            return (
+                Arc::clone(&cache.env_tooltip),
+                Arc::clone(&cache.path_joined),
+                cache.visible_dir_count,
+            );
+        }
+        let has_venv_bin = directories.iter().any(|d| d == ".venv/bin");
+        let mut path_joined = String::new();
+        let mut visible_dir_count = 0usize;
+        for d in directories {
+            if d == ".venv" && has_venv_bin {
+                continue;
+            }
+            if visible_dir_count > 0 {
+                path_joined.push_str(" : ");
+            }
+            path_joined.push_str(d);
+            visible_dir_count += 1;
+        }
+        let mut env_tooltip = String::with_capacity(280 + directories.len() * 16);
+        env_tooltip.push_str(
+            "Workspace-local autonomous toolchain shared by all personas in command.local (directory: \"workspace\").\n\
+             • PATH prepends .bin, .venv/bin, .local/bin, .local/usr/bin, node_modules/.bin\n\
+             • VIRTUAL_ENV is set when .venv exists\n\
+             • LD_LIBRARY_PATH prepends .lib, .local/lib, .local/usr/lib\n\
+             Active directories: ",
+        );
+        if directories.is_empty() {
+            env_tooltip.push_str("none");
+        } else {
+            for (i, d) in directories.iter().enumerate() {
+                if i > 0 {
+                    env_tooltip.push_str(", ");
+                }
+                env_tooltip.push_str(d);
+            }
+        }
+        cache.directories.clear();
+        cache.directories.extend(directories.iter().cloned());
+        cache.env_tooltip = Arc::from(env_tooltip);
+        cache.path_joined = Arc::from(path_joined);
+        cache.visible_dir_count = visible_dir_count;
+        cache.initialized = true;
+        (
+            Arc::clone(&cache.env_tooltip),
+            Arc::clone(&cache.path_joined),
+            visible_dir_count,
+        )
+    })
+}
 
 pub(super) fn short_text(value: &str, limit: usize) -> String {
-    let mut chars = value
-        .split_whitespace()
-        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
-        .skip(1);
-    let head: String = chars.by_ref().take(limit).collect();
-    document::truncate_head(head, chars.next(), limit)
+    let mut head = String::with_capacity(value.len().min(limit).saturating_add(4));
+    let mut count = 0usize;
+    let mut next_char = None;
+    for (i, word) in value.split_whitespace().enumerate() {
+        if i > 0 {
+            if count == limit {
+                next_char = Some(' ');
+                break;
+            }
+            head.push(' ');
+            count += 1;
+        }
+        if count == limit {
+            next_char = word.chars().next();
+            break;
+        }
+        let rem = limit - count;
+        if word.is_ascii() && word.len() <= rem {
+            head.push_str(word);
+            count += word.len();
+            continue;
+        }
+        for c in word.chars() {
+            if count == limit {
+                next_char = Some(c);
+                break;
+            }
+            head.push(c);
+            count += 1;
+        }
+        if next_char.is_some() {
+            break;
+        }
+    }
+    document::truncate_head(head, next_char, limit)
 }
 
 pub(super) fn pager(ui: &mut Ui, page: &mut usize, total: usize, size: usize, noun: &str) {
@@ -45,11 +206,12 @@ pub(super) fn pager(ui: &mut Ui, page: &mut usize, total: usize, size: usize, no
 
 /// Color-coded short format tag for deliverables and artifacts.
 pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
+    let mut stack = [0u8; 24];
     let ext = path
         .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+        .map(|(_, e)| lowercase_ascii_stack(e, &mut stack))
+        .unwrap_or(Cow::Borrowed(""));
+    match ext.as_ref() {
         "md" | "txt" | "rst" => ("MD", TEAL),
         "py" | "rs" | "js" | "ts" | "sh" | "c" | "cpp" | "h" => ("CODE", theme::BLUE),
         "json" | "csv" | "tsv" | "yaml" | "yml" | "toml" => ("DATA", PURPLE),
@@ -96,13 +258,22 @@ pub(super) fn paint_radar(
     p: theme::Palette,
     show_labels: bool,
 ) {
+    let cull_margin = radius + if show_labels { 80.0_f32 } else { 4.0_f32 };
+    if !painter.clip_rect().intersects(Rect::from_center_size(
+        center,
+        vec2(cull_margin * 2.0_f32, cull_margin * 2.0_f32),
+    )) {
+        return;
+    }
     let dark = palette_is_dark(p);
     let n = contract.outputs.len().max(1);
-    let point_for = |i: usize, val: f64| -> Pos2 {
-        let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-        let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
-        let r = radius * (0.14_f32 + 0.86_f32 * norm);
-        center + vec2(angle.cos() * r, angle.sin() * r)
+    let mut stack_dirs = [(0.0_f32, 0.0_f32); 16];
+    let mut heap_dirs = Vec::new();
+    let dirs: &mut [(f32, f32)] = if n <= stack_dirs.len() {
+        &mut stack_dirs[..n]
+    } else {
+        heap_dirs.resize(n, (0.0_f32, 0.0_f32));
+        &mut heap_dirs
     };
     let label_pad = if radius <= 56.0_f32 { 8.0_f32 } else { 10.0_f32 };
     let label_size = if radius <= 56.0_f32 { 9.0_f32 } else { 9.5_f32 };
@@ -111,9 +282,11 @@ pub(super) fn paint_radar(
     } else {
         Stroke::new(0.65_f32, p.muted.gamma_multiply(0.28_f32))
     };
-    for i in 0..n {
+    let label_font = FontId::monospace(label_size);
+    for (i, dir) in dirs.iter_mut().enumerate() {
         let angle = std::f32::consts::TAU * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-        let (cos_a, sin_a) = (angle.cos(), angle.sin());
+        let (sin_a, cos_a) = angle.sin_cos();
+        *dir = (cos_a, sin_a);
         let tip = center + vec2(cos_a * radius, sin_a * radius);
         painter.line_segment([center, tip], spoke_stroke);
         if show_labels {
@@ -127,12 +300,18 @@ pub(super) fn paint_radar(
                     label_pos,
                     radar_label_align(cos_a, sin_a),
                     radar_axis_label(axis.id.as_str()),
-                    FontId::monospace(label_size),
+                    label_font.clone(),
                     p.muted,
                 );
             }
         }
     }
+    let point_for = |i: usize, val: f64| -> Pos2 {
+        let (cos_a, sin_a) = dirs[i];
+        let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+        let r = radius * (0.14_f32 + 0.86_f32 * norm);
+        center + vec2(cos_a * r, sin_a * r)
+    };
     // Concentric guide rings (−1 at 0.14r inner floor, 0 at dashed 0.57r neutral ring, +1 at outer rim)
     let rim_stroke = if dark {
         Stroke::new(0.8_f32, p.border)
@@ -189,26 +368,41 @@ pub(super) fn paint_radar(
                 point_for(i, v)
             })
             .collect();
-        if pts.len() >= 3 {
+        let len = pts.len();
+        if len >= 3 {
             // Triangle fan from center for clean translucent fill even for concave stars
             let ink = p.ink(hue);
             let fill = ink.gamma_multiply(if dark { 0.24_f32 } else { 0.20_f32 });
-            for i in 0..pts.len() {
-                let next = (i + 1) % pts.len();
-                painter.add(egui::Shape::convex_polygon(
+            painter.extend((0..len).map(|i| {
+                let next = (i + 1) % len;
+                egui::Shape::convex_polygon(
                     vec![center, pts[i], pts[next]],
                     fill,
                     Stroke::NONE,
-                ));
-            }
-            painter.add(egui::Shape::closed_line(
-                pts.clone(),
-                Stroke::new(1.6_f32, ink),
-            ));
+                )
+            }));
             if show_labels {
-                for pt in &pts {
-                    painter.circle_filled(*pt, 2.2_f32, ink);
+                if len <= 16 {
+                    let mut dots = [Pos2::ZERO; 16];
+                    dots[..len].copy_from_slice(&pts);
+                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.6_f32, ink)));
+                    painter.extend(
+                        dots[..len]
+                            .iter()
+                            .map(|&pt| egui::Shape::circle_filled(pt, 2.2_f32, ink)),
+                    );
+                } else {
+                    painter.add(egui::Shape::closed_line(
+                        pts.clone(),
+                        Stroke::new(1.6_f32, ink),
+                    ));
+                    painter.extend(
+                        pts.into_iter()
+                            .map(|pt| egui::Shape::circle_filled(pt, 2.2_f32, ink)),
+                    );
                 }
+            } else {
+                painter.add(egui::Shape::closed_line(pts, Stroke::new(1.6_f32, ink)));
             }
         }
     }
@@ -222,31 +416,31 @@ pub(super) fn persona_live_eval<'a>(
     work_filter: Option<&str>,
 ) -> (Option<&'a Evaluation>, Option<&'a Evaluation>, &'static str, &'static str) {
     let baseline = app.snapshot.characters.get(person).map(|c| &c.baseline);
-    let parts = app.records("participation");
-    let indices = app
-        .home_index
-        .participations
-        .get(person)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    for &idx in indices {
-        let Some(part) = parts.get(idx).map(|r| &r["body"]) else {
-            continue;
-        };
-        let work = s(part, "work");
-        if work_filter.is_some_and(|w| w != work) {
-            continue;
-        }
-        let prov = app
-            .snapshot
-            .appraisal_provenance
-            .get(&(work.to_owned(), person.to_owned()));
-        let basis = prov.and_then(|v| v["basis"].as_str()).unwrap_or("");
-        let method = prov.and_then(|v| v["method"].as_str()).unwrap_or("");
-        if basis == "contextual" {
-            if let Some(eval_ref) = part["last_evaluation"].as_str() {
+    if !app.snapshot.appraisal_provenance.is_empty() && !app.snapshot.evaluations.is_empty() {
+        let parts = app.records("participation");
+        let indices = app
+            .home_index
+            .participations
+            .get(person)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for &idx in indices {
+            let Some(part) = parts.get(idx).map(|r| &r["body"]) else {
+                continue;
+            };
+            let work = s(part, "work");
+            if work_filter.is_some_and(|w| w != work) {
+                continue;
+            }
+            let Some(eval_ref) = part["last_evaluation"].as_str() else {
+                continue;
+            };
+            let prov = lookup_provenance(&app.snapshot.appraisal_provenance, work, person);
+            if prov.and_then(|v| v["basis"].as_str()) == Some("contextual") {
                 if let Some(eval) = app.snapshot.evaluations.get(eval_ref) {
-                    let label = if method == "pre_decision_appraisal" {
+                    let label = if prov.and_then(|v| v["method"].as_str())
+                        == Some("pre_decision_appraisal")
+                    {
                         "Pre-decision appraisal"
                     } else {
                         "Contextual"
@@ -259,18 +453,17 @@ pub(super) fn persona_live_eval<'a>(
     if baseline.is_some() {
         (baseline, baseline, "baseline", "Baseline")
     } else {
-        let person_running = app.snapshot.active.iter().any(|c| c["actor"] == person)
+        let person_running = match &app.runner_observation {
+            ai_personas::neural::live::RunnerObservation::Observed { workers, .. } => {
+                workers.contains_key(person)
+            }
+            _ => false,
+        } || app.snapshot.active.iter().any(|c| c["actor"] == person)
             || app
                 .snapshot
                 .active_effects
                 .iter()
-                .any(|e| e["actor"] == person && e["state"] == "dispatched")
-            || match &app.runner_observation {
-                ai_personas::neural::live::RunnerObservation::Observed { workers, .. } => {
-                    workers.contains_key(person)
-                }
-                _ => false,
-            };
+                .any(|e| e["actor"] == person && e["state"] == "dispatched");
         if person_running {
             (None, None, "pending", "Initializing")
         } else {
@@ -294,30 +487,12 @@ pub(super) fn toolchain_strip(
     let dark = ui.visuals().dark_mode;
     let teal = p.ink(TEAL);
     let emerald = p.ink(PULSE_EMERALD);
-    let has_venv_bin = tc.directories.iter().any(|d| d == ".venv/bin");
-    let visible_dirs: Vec<&str> = tc
-        .directories
-        .iter()
-        .map(String::as_str)
-        .filter(|d| !(*d == ".venv" && has_venv_bin))
-        .collect();
+    let (env_tooltip, path_joined, visible_dir_count) = cached_toolchain_text(&tc.directories);
     let count_badge = if tc.total_tools > 0 {
         counted(tc.total_tools as u64, "tool", "tools")
     } else {
-        counted(visible_dirs.len() as u64, "dir", "dirs")
+        counted(visible_dir_count as u64, "dir", "dirs")
     };
-    let env_tooltip = format!(
-        "Workspace-local autonomous toolchain shared by all personas in command.local (directory: \"workspace\").\n\
-         • PATH prepends .bin, .venv/bin, .local/bin, .local/usr/bin, node_modules/.bin\n\
-         • VIRTUAL_ENV is set when .venv exists\n\
-         • LD_LIBRARY_PATH prepends .lib, .local/lib, .local/usr/lib\n\
-         Active directories: {}",
-        if tc.directories.is_empty() {
-            "none".to_owned()
-        } else {
-            tc.directories.join(", ")
-        },
-    );
     let expand_id = ui.id().with(("toolchain-expand", id_salt));
     let expanded = ui
         .ctx()
@@ -361,16 +536,17 @@ pub(super) fn toolchain_strip(
                 ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
                 let (beacon_r, beacon_resp) =
                     ui.allocate_exact_size(vec2(13.0_f32, 13.0_f32), Sense::hover());
-                paint_hex_socket_beacon(ui.painter(), beacon_r, TEAL, p, dark);
-                beacon_resp.on_hover_text(&env_tooltip);
+                if ui.is_rect_visible(beacon_r.expand(2.0_f32)) {
+                    paint_hex_socket_beacon(ui.painter(), beacon_r, TEAL, teal, emerald, p, dark);
+                }
+                beacon_resp.on_hover_text(env_tooltip.as_ref());
 
                 ui.label(design::caption("Autonomous toolchain", teal))
-                    .on_hover_text(&env_tooltip);
+                    .on_hover_text(env_tooltip.as_ref());
                 theme::badge(ui, &count_badge, TEAL);
 
-                if !visible_dirs.is_empty() {
+                if visible_dir_count > 0 {
                     let dir_size = if compact { 9.5_f32 } else { 10.5_f32 };
-                    let path_joined = visible_dirs.join(" : ");
                     let pad_x = 6.5_f32;
                     let pad_y = 2.5_f32;
                     let tag_g = egui::WidgetText::from(
@@ -386,7 +562,7 @@ pub(super) fn toolchain_strip(
                     let prefix_w = pad_x + tag_g.size().x + 11.0_f32;
                     let max_dirs_w = (max_rail_w - prefix_w - pad_x).max(40.0_f32);
                     let dirs_g = egui::WidgetText::from(
-                        RichText::new(&path_joined).monospace().size(dir_size),
+                        RichText::new(path_joined.as_ref()).monospace().size(dir_size),
                     )
                     .into_galley(
                         ui,
@@ -398,37 +574,39 @@ pub(super) fn toolchain_strip(
                     let rail_h = (tag_g.size().y.max(dirs_g.size().y) + pad_y * 2.0_f32).ceil();
                     let (rail_r, rail_resp) =
                         ui.allocate_exact_size(vec2(rail_w, rail_h), Sense::hover());
-                    let rp = ui.painter();
-                    rp.rect_filled(rail_r, 4.5_f32, if dark { p.plinth } else { p.field });
-                    rp.rect_stroke(
-                        rail_r,
-                        4.5_f32,
-                        Stroke::new(0.8_f32, p.hairline),
-                        egui::StrokeKind::Inside,
-                    );
-                    let tag_x = rail_r.left() + pad_x;
-                    let tag_w = tag_g.size().x;
-                    let tag_h = tag_g.size().y;
-                    rp.galley(
-                        pos2(tag_x, rail_r.center().y - tag_h * 0.5_f32),
-                        tag_g,
-                        teal.gamma_multiply(0.88_f32),
-                    );
-                    let sep_x = tag_x + tag_w + 5.5_f32;
-                    rp.line_segment(
-                        [
-                            pos2(sep_x, rail_r.top() + 3.0_f32),
-                            pos2(sep_x, rail_r.bottom() - 3.0_f32),
-                        ],
-                        Stroke::new(0.8_f32, p.hairline),
-                    );
-                    let dirs_h = dirs_g.size().y;
-                    rp.galley(
-                        pos2(sep_x + 5.5_f32, rail_r.center().y - dirs_h * 0.5_f32),
-                        dirs_g,
-                        p.text.lerp_to_gamma(p.muted, 0.34_f32),
-                    );
-                    rail_resp.on_hover_text(&env_tooltip);
+                    if ui.is_rect_visible(rail_r.expand(2.0_f32)) {
+                        let rp = ui.painter();
+                        rp.rect_filled(rail_r, 4.5_f32, if dark { p.plinth } else { p.field });
+                        rp.rect_stroke(
+                            rail_r,
+                            4.5_f32,
+                            Stroke::new(0.8_f32, p.hairline),
+                            egui::StrokeKind::Inside,
+                        );
+                        let tag_x = rail_r.left() + pad_x;
+                        let tag_w = tag_g.size().x;
+                        let tag_h = tag_g.size().y;
+                        rp.galley(
+                            pos2(tag_x, rail_r.center().y - tag_h * 0.5_f32),
+                            tag_g,
+                            teal.gamma_multiply(0.88_f32),
+                        );
+                        let sep_x = tag_x + tag_w + 5.5_f32;
+                        rp.line_segment(
+                            [
+                                pos2(sep_x, rail_r.top() + 3.0_f32),
+                                pos2(sep_x, rail_r.bottom() - 3.0_f32),
+                            ],
+                            Stroke::new(0.8_f32, p.hairline),
+                        );
+                        let dirs_h = dirs_g.size().y;
+                        rp.galley(
+                            pos2(sep_x + 5.5_f32, rail_r.center().y - dirs_h * 0.5_f32),
+                            dirs_g,
+                            p.text.lerp_to_gamma(p.muted, 0.34_f32),
+                        );
+                    }
+                    rail_resp.on_hover_text(env_tooltip.as_ref());
                 }
             });
 
@@ -436,38 +614,31 @@ pub(super) fn toolchain_strip(
                 ui.add_space(if compact { 5.0_f32 } else { 7.0_f32 });
                 let pill_font = if compact { 10.5_f32 } else { 11.0_f32 };
                 let mut toggle_clicked = false;
+                let mut domain_styles: [Option<ToolchainChipStyle>; 6] = [None; 6];
+                let fill_t = if dark { 0.10_f32 } else { 0.06_f32 };
+                let stroke_t = if dark { 0.40_f32 } else { 0.32_f32 };
+                let fg_t = if dark { 0.24_f32 } else { 0.18_f32 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(5.0_f32, 4.0_f32);
                     for tool in tc.tools.iter().take(shown_count) {
-                        let dom_col = p.ink(toolchain_domain_color(tool));
-                        let chip_fill = p
-                            .field
-                            .lerp_to_gamma(dom_col, if dark { 0.10_f32 } else { 0.06_f32 });
-                        let chip_stroke = p
-                            .border
-                            .lerp_to_gamma(dom_col, if dark { 0.40_f32 } else { 0.32_f32 });
-                        let chip_fg = p
-                            .text
-                            .lerp_to_gamma(dom_col, if dark { 0.24_f32 } else { 0.18_f32 });
-                        toolchain_pill(
-                            ui,
-                            tool,
+                        let domain = toolchain_domain_index(tool);
+                        let style = *domain_styles[domain].get_or_insert_with(|| {
+                            let dom_col = p.ink(TOOLCHAIN_DOMAIN_COLORS[domain]);
                             ToolchainChipStyle {
-                                fg: chip_fg,
-                                fill: chip_fill,
-                                stroke: chip_stroke,
+                                fg: p.text.lerp_to_gamma(dom_col, fg_t),
+                                fill: p.field.lerp_to_gamma(dom_col, fill_t),
+                                stroke: p.border.lerp_to_gamma(dom_col, stroke_t),
                                 dot: Some(dom_col),
                                 font_size: pill_font,
-                            },
-                            None,
-                            None,
-                        );
+                            }
+                        });
+                        toolchain_pill(ui, tool, style, None, None);
                     }
                     if can_expand {
-                        let toggle_label = if expanded {
-                            "Show fewer".to_owned()
+                        let toggle_label: Cow<'_, str> = if expanded {
+                            Cow::Borrowed("Show fewer")
                         } else {
-                            format!("+{hidden_count} more")
+                            Cow::Owned(format!("+{hidden_count} more"))
                         };
                         let toggle_tip = if expanded {
                             format!(
@@ -482,7 +653,7 @@ pub(super) fn toolchain_strip(
                         };
                         if toolchain_pill(
                             ui,
-                            &toggle_label,
+                            toggle_label.as_ref(),
                             ToolchainChipStyle {
                                 fg: p.text,
                                 fill: p.header,
@@ -519,21 +690,44 @@ pub(super) fn toolchain_strip(
         });
 
     let rect = frame_resp.response.rect;
-    design::specimen_card_chrome(ui.painter(), rect, radius, None, p, dark);
-    let inset = 6.0_f32.min((rect.height() * 0.25_f32).max(2.0_f32));
-    paint_workbench_spine(ui.painter(), rect, teal, emerald, inset);
+    if ui.is_rect_visible(rect.expand(2.0_f32)) {
+        design::specimen_card_chrome(ui.painter(), rect, radius, None, p, dark);
+        let inset = 6.0_f32.min((rect.height() * 0.25_f32).max(2.0_f32));
+        paint_workbench_spine(ui.painter(), rect, teal, emerald, inset);
+    }
 }
 
 /// Top N strongest inclination axes for a persona, sorted by magnitude/positive drive.
 pub(super) fn top_drives(eval: &Evaluation, count: usize) -> Vec<(String, f64)> {
-    let mut pairs: Vec<(String, f64)> = eval
-        .outputs
-        .iter()
-        .map(|(k, v)| (k.clone(), v.value))
-        .collect();
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    pairs.truncate(count);
-    pairs
+    if count == 0 || eval.outputs.is_empty() {
+        return Vec::new();
+    }
+    let len = eval.outputs.len();
+    let take = count.min(len);
+    if len <= 16 {
+        let mut stack = [("", 0.0_f64); 16];
+        for (slot, (k, v)) in stack.iter_mut().zip(eval.outputs.iter()) {
+            *slot = (k.as_str(), v.value);
+        }
+        let slice = &mut stack[..len];
+        slice.sort_by(|a, b| b.1.total_cmp(&a.1));
+        slice[..take]
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v))
+            .collect()
+    } else {
+        let mut pairs: Vec<(&str, f64)> = eval
+            .outputs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.value))
+            .collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        pairs
+            .into_iter()
+            .take(take)
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect()
+    }
 }
 
 pub(super) const PEER_CONCERN_COLOR: Color32 = Color32::from_rgb(237, 133, 130);
@@ -546,13 +740,6 @@ pub(super) fn verification_seal_stamp(
     is_issue: bool,
     hover: &str,
 ) {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
-    let wash = dual_wash(p, dark, color);
-    let stroke_col = p
-        .border
-        .lerp_to_gamma(ink, if dark { 0.58_f32 } else { 0.48_f32 });
     let medallion_d = 14.0_f32;
     let pad = egui::vec2(6.0_f32, 3.0_f32);
     let gap = 5.0_f32;
@@ -578,23 +765,32 @@ pub(super) fn verification_seal_stamp(
         medallion_d.max(text_h) + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        5,
-        wash,
-        Stroke::new(1.0_f32, stroke_col),
-        egui::StrokeKind::Inside,
-    );
-    let center = egui::pos2(rect.left() + pad.x + medallion_d * 0.5_f32, rect.center().y);
-    paint_seal_medallion(ui.painter(), center, medallion_d, color, p, dark, is_issue);
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x + medallion_d + gap,
-            rect.center().y - text_h * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
+    if ui.is_rect_visible(rect.expand(2.0_f32)) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let ink = p.ink(color);
+        let wash = dual_wash(p, dark, color);
+        let stroke_col = p
+            .border
+            .lerp_to_gamma(ink, if dark { 0.58_f32 } else { 0.48_f32 });
+        ui.painter().rect(
+            rect,
+            5,
+            wash,
+            Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let center = egui::pos2(rect.left() + pad.x + medallion_d * 0.5_f32, rect.center().y);
+        paint_seal_medallion_styled(ui.painter(), center, medallion_d, ink, wash, p, dark, is_issue);
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + pad.x + medallion_d + gap,
+                rect.center().y - text_h * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
     if !hover.is_empty() {
         resp.on_hover_text(hover);
     }
@@ -609,8 +805,6 @@ pub(super) fn operator_accepted_stamp(
     clickable: bool,
     hover: &str,
 ) -> bool {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let mark_d = 12.0_f32;
     let pad = egui::vec2(6.0_f32, 3.0_f32);
     let gap = 5.0_f32;
@@ -641,51 +835,55 @@ pub(super) fn operator_accepted_stamp(
         egui::Sense::hover()
     };
     let (rect, mut resp) = ui.allocate_exact_size(size, sense);
-    let hovered = clickable && resp.hovered();
-    let wash = if hovered {
-        p.panel
-            .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
-    } else {
-        dual_wash(p, dark, color)
-    };
-    let ink = p.ink_on(color, wash);
-    let stroke_col = p.border.lerp_to_gamma(
-        ink,
-        if hovered {
-            if dark { 0.72_f32 } else { 0.62_f32 }
-        } else if dark {
-            0.52_f32
+    if ui.is_rect_visible(rect.expand(2.0_f32)) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let hovered = clickable && resp.hovered();
+        let wash = if hovered {
+            p.panel
+                .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
         } else {
-            0.44_f32
-        },
-    );
-    ui.painter().rect(
-        rect,
-        5,
-        wash,
-        Stroke::new(1.0_f32, stroke_col),
-        egui::StrokeKind::Inside,
-    );
-    let center = egui::pos2(rect.left() + pad.x + mark_d * 0.5_f32, rect.center().y);
-    let outer_r = mark_d * 0.5_f32;
-    ui.painter().circle_stroke(center, outer_r, Stroke::new(1.05_f32, ink));
-    let d = 2.4_f32;
-    let diamond = vec![
-        egui::pos2(center.x, center.y - d),
-        egui::pos2(center.x + d, center.y),
-        egui::pos2(center.x, center.y + d),
-        egui::pos2(center.x - d, center.y),
-    ];
-    ui.painter()
-        .add(egui::Shape::closed_line(diamond, Stroke::new(1.05_f32, ink)));
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x + mark_d + gap,
-            rect.center().y - text_h * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
+            dual_wash(p, dark, color)
+        };
+        let ink = p.ink_on(color, wash);
+        let stroke_col = p.border.lerp_to_gamma(
+            ink,
+            if hovered {
+                if dark { 0.72_f32 } else { 0.62_f32 }
+            } else if dark {
+                0.52_f32
+            } else {
+                0.44_f32
+            },
+        );
+        ui.painter().rect(
+            rect,
+            5,
+            wash,
+            Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let center = egui::pos2(rect.left() + pad.x + mark_d * 0.5_f32, rect.center().y);
+        let outer_r = mark_d * 0.5_f32;
+        ui.painter().circle_stroke(center, outer_r, Stroke::new(1.05_f32, ink));
+        let d = 2.4_f32;
+        let diamond = vec![
+            egui::pos2(center.x, center.y - d),
+            egui::pos2(center.x + d, center.y),
+            egui::pos2(center.x, center.y + d),
+            egui::pos2(center.x - d, center.y),
+        ];
+        ui.painter()
+            .add(egui::Shape::closed_line(diamond, Stroke::new(1.05_f32, ink)));
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + pad.x + mark_d + gap,
+                rect.center().y - text_h * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
     if clickable {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -720,6 +918,19 @@ pub(super) fn paint_seal_medallion(
 ) {
     let ink = p.ink(color);
     let wash = dual_wash(p, dark, color);
+    paint_seal_medallion_styled(painter, center, diameter, ink, wash, p, dark, is_issue);
+}
+
+fn paint_seal_medallion_styled(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    diameter: f32,
+    ink: Color32,
+    wash: Color32,
+    p: theme::Palette,
+    dark: bool,
+    is_issue: bool,
+) {
     let outer_r = diameter * 0.5_f32;
     let inner_r = (outer_r - 2.1_f32).max(2.5_f32);
     painter.circle_filled(center, outer_r, wash);
@@ -773,16 +984,20 @@ pub fn paint_dashed_circle(
 ) {
     let dashes = dashes.max(8);
     let step = std::f32::consts::TAU / dashes as f32;
-    let dash_span = step * 0.55_f32;
-    for i in 0..dashes {
+    let half_span = step * 0.275_f32;
+    let (hs_sin, hs_cos) = half_span.sin_cos();
+    painter.extend((0..dashes).map(|i| {
         let mid = std::f32::consts::TAU * i as f32 / dashes as f32 - std::f32::consts::FRAC_PI_2;
-        let a0 = mid - dash_span * 0.5_f32;
-        let a1 = mid + dash_span * 0.5_f32;
-        let p0 = center + vec2(a0.cos() * radius, a0.sin() * radius);
-        let pm = center + vec2(mid.cos() * radius, mid.sin() * radius);
-        let p1 = center + vec2(a1.cos() * radius, a1.sin() * radius);
-        painter.add(egui::Shape::line(vec![p0, pm, p1], stroke));
-    }
+        let (sin_m, cos_m) = mid.sin_cos();
+        let cos_0 = cos_m * hs_cos + sin_m * hs_sin;
+        let sin_0 = sin_m * hs_cos - cos_m * hs_sin;
+        let cos_1 = cos_m * hs_cos - sin_m * hs_sin;
+        let sin_1 = sin_m * hs_cos + cos_m * hs_sin;
+        let p0 = center + vec2(cos_0 * radius, sin_0 * radius);
+        let pm = center + vec2(cos_m * radius, sin_m * radius);
+        let p1 = center + vec2(cos_1 * radius, sin_1 * radius);
+        egui::Shape::line(vec![p0, pm, p1], stroke)
+    }));
 }
 
 pub(super) const RADAR_ZERO_RATIO: f32 = 0.57_f32;
@@ -865,11 +1080,22 @@ pub(super) fn radar_zero_dashes(radius: f32, spokes: usize) -> usize {
     raw.clamp(12, 48)
 }
 
+const HEX_UNIT: [(f32, f32); 6] = [
+    (0.866_025_4_f32, -0.5_f32),
+    (0.866_025_4_f32, 0.5_f32),
+    (0.0_f32, 1.0_f32),
+    (-0.866_025_4_f32, 0.5_f32),
+    (-0.866_025_4_f32, -0.5_f32),
+    (0.0_f32, -1.0_f32),
+];
+
 /// Paint a crisp `13×13px` 6-sided machined hex-socket workbench beacon.
 fn paint_hex_socket_beacon(
     painter: &egui::Painter,
     rect: Rect,
     color: Color32,
+    ink: Color32,
+    pin_col: Color32,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -877,35 +1103,26 @@ fn paint_hex_socket_beacon(
     let outer_r = (rect.width().min(rect.height()) * 0.46_f32).max(3.5_f32);
     let inner_r = outer_r * 0.56_f32;
     let hex_pts = |r: f32| -> Vec<Pos2> {
-        (0..6)
-            .map(|k| {
-                let a = (k as f32) * (std::f32::consts::TAU / 6.0_f32) - std::f32::consts::FRAC_PI_6;
-                center + vec2(a.cos() * r, a.sin() * r)
-            })
+        HEX_UNIT
+            .iter()
+            .map(|&(cx, cy)| center + vec2(cx * r, cy * r))
             .collect()
     };
-    let ink = p.ink(color);
     let outer = hex_pts(outer_r);
     let inner = hex_pts(inner_r);
     let body_fill = p
         .plinth
         .lerp_to_gamma(color, if dark { 0.28_f32 } else { 0.16_f32 });
     painter.add(egui::Shape::convex_polygon(
-        outer.clone(),
+        outer,
         body_fill,
-        Stroke::NONE,
+        Stroke::new(1.15_f32, ink),
     ));
-    painter.add(egui::Shape::closed_line(outer, Stroke::new(1.15_f32, ink)));
     painter.add(egui::Shape::convex_polygon(
-        inner.clone(),
-        p.plinth,
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::closed_line(
         inner,
+        p.plinth,
         Stroke::new(0.7_f32, p.hairline.lerp_to_gamma(ink, 0.35_f32)),
     ));
-    let pin_col = p.ink(PULSE_EMERALD);
     painter.circle_filled(center, (outer_r * 0.27_f32).max(1.3_f32), pin_col);
     if dark {
         painter.circle_filled(
@@ -916,19 +1133,26 @@ fn paint_hex_socket_beacon(
     }
 }
 
-/// Semantic workbench domain color for an installed autonomous CLI executable.
-fn toolchain_domain_color(tool: &str) -> Color32 {
-    let base = tool
-        .rsplit('/')
-        .next()
-        .unwrap_or(tool)
-        .trim()
-        .to_ascii_lowercase();
+const TOOLCHAIN_DOMAIN_COLORS: [Color32; 6] = [
+    PULSE_SKY,
+    PULSE_EMERALD,
+    theme::ACCENT,
+    PULSE_GOLD,
+    PURPLE,
+    TEAL,
+];
+
+/// Semantic workbench domain index for an installed autonomous CLI executable.
+fn toolchain_domain_index(tool: &str) -> usize {
+    let raw = tool.rsplit('/').next().unwrap_or(tool).trim();
+    let mut stack = [0u8; 24];
+    let base = lowercase_ascii_stack(raw, &mut stack);
+    let base = base.as_ref();
     if base.starts_with("python")
         || base.starts_with("pip")
         || base.starts_with("py")
         || matches!(
-            base.as_str(),
+            base,
             "uv" | "ruff"
                 | "mypy"
                 | "black"
@@ -944,9 +1168,9 @@ fn toolchain_domain_color(tool: &str) -> Color32 {
                 | "gunicorn"
         )
     {
-        PULSE_SKY
+        0
     } else if matches!(
-        base.as_str(),
+        base,
         "node"
             | "npm"
             | "npx"
@@ -965,9 +1189,9 @@ fn toolchain_domain_color(tool: &str) -> Color32 {
             | "vitest"
             | "jest"
     ) {
-        PULSE_EMERALD
+        1
     } else if matches!(
-        base.as_str(),
+        base,
         "cargo"
             | "rustc"
             | "rustfmt"
@@ -988,11 +1212,11 @@ fn toolchain_domain_color(tool: &str) -> Color32 {
             | "maturin"
             | "pkg-config"
     ) {
-        theme::ACCENT
+        2
     } else if base.starts_with("kicad")
         || base.starts_with("freecad")
         || matches!(
-            base.as_str(),
+            base,
             "openscad"
                 | "ngspice"
                 | "spice"
@@ -1008,9 +1232,9 @@ fn toolchain_domain_color(tool: &str) -> Color32 {
                 | "povray"
         )
     {
-        PULSE_GOLD
+        3
     } else if matches!(
-        base.as_str(),
+        base,
         "pandoc"
             | "pdflatex"
             | "xelatex"
@@ -1033,9 +1257,9 @@ fn toolchain_domain_color(tool: &str) -> Color32 {
             | "d2"
             | "mmdc"
     ) {
-        PURPLE
+        4
     } else {
-        TEAL
+        5
     }
 }
 
@@ -1046,10 +1270,6 @@ fn toolchain_pill(
     click_id: Option<egui::Id>,
     tooltip: Option<&str>,
 ) -> egui::Response {
-    let rich = RichText::new(text)
-        .monospace()
-        .size(style.font_size)
-        .color(style.fg);
     let pad_l = if style.dot.is_some() { 15.0_f32 } else { 7.0_f32 };
     let pad_r = 7.0_f32;
     let pad_y = 2.5_f32;
@@ -1060,7 +1280,13 @@ fn toolchain_pill(
         clip_cap
     };
     let max_text_w = (max_row_w - pad_l - pad_r).max(28.0_f32);
-    let natural = egui::WidgetText::from(rich.clone()).into_galley(
+    let natural = egui::WidgetText::from(
+        RichText::new(text)
+            .monospace()
+            .size(style.font_size)
+            .color(style.fg),
+    )
+    .into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
@@ -1068,7 +1294,13 @@ fn toolchain_pill(
     );
     let clipped = natural.size().x > max_text_w;
     let galley = if clipped {
-        egui::WidgetText::from(rich).into_galley(
+        egui::WidgetText::from(
+            RichText::new(text)
+                .monospace()
+                .size(style.font_size)
+                .color(style.fg),
+        )
+        .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
             max_text_w,
@@ -1087,31 +1319,33 @@ fn toolchain_pill(
             .interact(rect, id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
     }
-    let hovered = click_id.is_some() && (resp.hovered() || resp.has_focus());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 5.0_f32, style.fill);
-    painter.rect_stroke(
-        rect,
-        5.0_f32,
-        Stroke::new(
-            if hovered { 1.0_f32 } else { 0.8_f32 },
-            if hovered { style.fg } else { style.stroke },
-        ),
-        egui::StrokeKind::Inside,
-    );
-    if let Some(dot_col) = style.dot {
-        let dot_c = pos2(rect.left() + 7.5_f32, rect.center().y);
-        painter.circle_filled(dot_c, 3.6_f32, dot_col.gamma_multiply(0.20_f32));
-        painter.circle_filled(dot_c, 2.2_f32, dot_col);
+    if ui.is_rect_visible(rect.expand(2.0_f32)) {
+        let hovered = click_id.is_some() && (resp.hovered() || resp.has_focus());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 5.0_f32, style.fill);
+        painter.rect_stroke(
+            rect,
+            5.0_f32,
+            Stroke::new(
+                if hovered { 1.0_f32 } else { 0.8_f32 },
+                if hovered { style.fg } else { style.stroke },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if let Some(dot_col) = style.dot {
+            let dot_c = pos2(rect.left() + 7.5_f32, rect.center().y);
+            painter.circle_filled(dot_c, 3.6_f32, dot_col.gamma_multiply(0.20_f32));
+            painter.circle_filled(dot_c, 2.2_f32, dot_col);
+        }
+        painter.galley(
+            pos2(
+                rect.left() + pad_l,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            style.fg,
+        );
     }
-    painter.galley(
-        pos2(
-            rect.left() + pad_l,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        style.fg,
-    );
     if let Some(tip) = tooltip {
         resp = resp.on_hover_text(tip);
     } else if clipped {
@@ -1148,11 +1382,12 @@ fn paint_workbench_spine(
     painter.circle_filled(pos2(cap_x, y1), 1.5_f32, bot_col);
 }
 
+#[derive(Clone)]
 pub(super) struct DeliveryCheckSummary {
     pub(super) total: usize,
     pub(super) passed: usize,
     pub(super) issues: usize,
-    latest_detail: Option<String>,
+    latest_detail: Option<Arc<str>>,
 }
 
 impl DeliveryCheckSummary {
@@ -1169,29 +1404,67 @@ impl DeliveryCheckSummary {
     }
 
     pub(super) fn hover_text(&self) -> String {
-        let mut hover = format!(
-            "Receiving verification: {}",
-            counted(self.total as u64, "run", "runs")
+        let mut hover = String::with_capacity(
+            64 + self.latest_detail.as_deref().map_or(0, |d| d.len() + 9),
         );
+        if self.total < 1000 {
+            let _ = write!(
+                hover,
+                "Receiving verification: {} {}",
+                self.total,
+                if self.total == 1 { "run" } else { "runs" }
+            );
+        } else {
+            let _ = write!(
+                hover,
+                "Receiving verification: {}",
+                counted(self.total as u64, "run", "runs")
+            );
+        }
         let unresolved = self.total.saturating_sub(self.passed + self.issues);
-        let mut parts = Vec::new();
-        if self.passed > 0 {
-            parts.push(format!("{} passed", self.passed));
+        if self.passed > 0 || self.issues > 0 || unresolved > 0 {
+            hover.push_str(" (");
+            let mut sep = false;
+            if self.passed > 0 {
+                let _ = write!(hover, "{} passed", self.passed);
+                sep = true;
+            }
+            if self.issues > 0 {
+                if sep {
+                    hover.push_str(", ");
+                }
+                let _ = write!(hover, "{} with issues", self.issues);
+                sep = true;
+            }
+            if unresolved > 0 {
+                if sep {
+                    hover.push_str(", ");
+                }
+                let _ = write!(hover, "{unresolved} awaiting details");
+            }
+            hover.push(')');
         }
-        if self.issues > 0 {
-            parts.push(format!("{} with issues", self.issues));
-        }
-        if unresolved > 0 {
-            parts.push(format!("{unresolved} awaiting details"));
-        }
-        if !parts.is_empty() {
-            hover.push_str(&format!(" ({})", parts.join(", ")));
-        }
-        if let Some(detail) = &self.latest_detail {
-            hover.push_str(&format!("\nLatest: {detail}"));
+        if let Some(detail) = self.latest_detail.as_deref() {
+            hover.push_str("\nLatest: ");
+            hover.push_str(detail);
         }
         hover
     }
+}
+
+fn receiving_check_passed(check: &Value) -> bool {
+    check["timed_out"] != true
+        && check["cancelled"] != true
+        && check["process_started"] == true
+        && check["exit_code"].as_i64() == Some(0)
+        && check["missing_outputs"]
+            .as_array()
+            .is_none_or(|items| items.is_empty())
+        && (check["error"].is_null()
+            || check["error"]
+                .as_str()
+                .is_some_and(|e| e.trim().is_empty()))
+        && check["success"].as_bool() != Some(false)
 }
 
 impl App {
@@ -1200,42 +1473,104 @@ impl App {
         if seqs.is_empty() {
             return None;
         }
+        let first_seq = self
+            .events
+            .first()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0);
+        let last_seq = self
+            .events
+            .last()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0);
+        if let Some(cached) = DELIVERY_CHECK_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            if cache.key.home_gen == self.home_index.generation
+                && cache.key.events_len == self.events.len()
+                && cache.key.first_seq == first_seq
+                && cache.key.last_seq == last_seq
+                && cache.key.root == self.root
+            {
+                cache.entries.get(href).cloned()
+            } else {
+                None
+            }
+        }) {
+            return Some(cached);
+        }
         let mut passed = 0usize;
         let mut issues = 0usize;
-        let mut latest_detail: Option<String> = None;
+        let mut latest_idx: Option<usize> = None;
+        let mut search_from = 0usize;
+        let mut prev_seq = i64::MIN;
         for &seq in seqs {
-            let Ok(idx) = self
-                .events
+            let base = if seq >= prev_seq { search_from } else { 0 };
+            prev_seq = seq;
+            let Ok(rel) = self.events[base..]
                 .binary_search_by_key(&seq, |e| e["event"].as_i64().unwrap_or(0))
             else {
                 continue;
             };
-            let ev = &self.events[idx];
-            let check = &ev["body"];
-            let (status_txt, ok) = classify_receiving_check(check);
-            if ok {
+            let idx = base + rel;
+            search_from = idx + 1;
+            let check = &self.events[idx]["body"];
+            if receiving_check_passed(check) {
                 passed += 1;
             } else {
                 issues += 1;
             }
+            latest_idx = Some(idx);
+        }
+        let latest_detail = latest_idx.map(|idx| {
+            let ev = &self.events[idx];
+            let check = &ev["body"];
+            let (status_txt, _) = classify_receiving_check(check);
             let checker = self.label(s(ev, "actor"));
             let program = s(check, "program");
-            let mut parts = Vec::new();
+            let mut detail =
+                String::with_capacity(checker.len() + program.len() + status_txt.len() + 6);
             if !checker.is_empty() {
-                parts.push(checker.to_owned());
+                detail.push_str(checker);
             }
             if !program.is_empty() {
-                parts.push(program.to_owned());
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str(program);
             }
-            parts.push(status_txt);
-            latest_detail = Some(parts.join(" · "));
-        }
-        Some(DeliveryCheckSummary {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            detail.push_str(&status_txt);
+            Arc::<str>::from(detail)
+        });
+        let summary = DeliveryCheckSummary {
             total: seqs.len(),
             passed,
             issues,
             latest_detail,
-        })
+        };
+        DELIVERY_CHECK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let same_key = cache.key.home_gen == self.home_index.generation
+                && cache.key.events_len == self.events.len()
+                && cache.key.first_seq == first_seq
+                && cache.key.last_seq == last_seq
+                && cache.key.root == self.root;
+            if !same_key {
+                cache.entries.clear();
+                cache.key.root.clear();
+                cache.key.root.push(&self.root);
+                cache.key.home_gen = self.home_index.generation;
+                cache.key.events_len = self.events.len();
+                cache.key.first_seq = first_seq;
+                cache.key.last_seq = last_seq;
+            } else if cache.entries.len() >= DELIVERY_CHECK_CACHE_LIMIT {
+                cache.entries.clear();
+            }
+            cache.entries.insert(href.to_owned(), summary.clone());
+        });
+        Some(summary)
     }
 }
 
@@ -1279,9 +1614,6 @@ const PULSE_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
 /// Atomic pill badge that measures its text before allocation so `horizontal_wrapped`
 /// always wraps cleanly onto the next row with zero right-edge overflow.
 pub(super) fn micro_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
     let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
     let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32)).into_galley(
         ui,
@@ -1295,21 +1627,29 @@ pub(super) fn micro_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) 
         galley.size().y + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        5,
-        dual_wash(p, dark, color),
-        Stroke::new(0.8_f32, dual_border(p, dark, color)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
+    if ui.is_rect_visible(rect.expand(2.0_f32)) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let ink = p.ink(color);
+        let border_col = p
+            .border
+            .lerp_to_gamma(ink, if dark { 0.42_f32 } else { 0.34_f32 });
+        ui.painter().rect(
+            rect,
+            5,
+            dual_wash(p, dark, color),
+            Stroke::new(0.8_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + pad.x,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
     if !hover.is_empty() {
         resp.on_hover_text(hover);
     }

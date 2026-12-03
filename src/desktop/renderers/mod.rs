@@ -221,8 +221,13 @@ impl RenderInput {
             return Err("No file path or byte buffer available.".into());
         };
         let mut file = File::open(path).map_err(|e| format!("Could not open file: {e}"))?;
-        let mut out = Vec::new();
         let limit = max_bytes.saturating_add(1);
+        let hint = file
+            .metadata()
+            .ok()
+            .map(|m| m.len().min(limit).min(64 * 1024 * 1024) as usize)
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(hint);
         file.by_ref()
             .take(limit)
             .read_to_end(&mut out)
@@ -235,10 +240,37 @@ impl RenderInput {
     }
 
     pub fn read_text_capped(&self, max_bytes: u64) -> Result<(String, bool), String> {
+        if let Some(buf) = &self.bytes {
+            let cap = (max_bytes as usize).min(buf.len());
+            let truncated = buf.len() > cap;
+            let decoded = decode_text_bytes(&buf[..cap])
+                .ok_or_else(|| "File bytes are not valid UTF-8 or UTF-16 text.".to_owned())?;
+            return Ok((decoded, truncated));
+        }
         let (raw, truncated) = self.read_bytes_capped(max_bytes)?;
-        let decoded = decode_text_bytes(&raw)
+        let decoded = decode_text_vec(raw)
             .ok_or_else(|| "File bytes are not valid UTF-8 or UTF-16 text.".to_owned())?;
         Ok((decoded, truncated))
+    }
+}
+
+fn decode_text_vec(raw: Vec<u8>) -> Option<String> {
+    if raw.starts_with(&[0xff, 0xfe])
+        || raw.starts_with(&[0xfe, 0xff])
+        || raw.starts_with(&[0xef, 0xbb, 0xbf])
+    {
+        return decode_text_bytes(&raw);
+    }
+    if raw
+        .iter()
+        .take(4096)
+        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
+    {
+        return None;
+    }
+    match String::from_utf8(raw) {
+        Ok(s) => Some(s),
+        Err(e) => Some(String::from_utf8_lossy(e.as_bytes()).into_owned()),
     }
 }
 
@@ -351,7 +383,7 @@ impl RendererRegistry {
     }
 
     pub fn match_all(&self, probe: &FileProbe, profile: RenderProfile) -> Vec<RendererOffer> {
-        let mut offers = Vec::new();
+        let mut offers = Vec::with_capacity(4);
         for renderer in &self.renderers {
             let desc = renderer.descriptor();
             if matches!(profile, RenderProfile::InlineBounded { .. }) && !desc.supports_inline {
@@ -396,19 +428,20 @@ impl RendererRegistry {
         profile: RenderProfile,
     ) -> Result<RenderOutcome, String> {
         let offers = self.match_all(&input.probe, profile);
-        let mut order: Vec<String> = Vec::with_capacity(offers.len());
+        let mut order: Vec<usize> = Vec::with_capacity(offers.len());
         if let Some(pref) = preferred_id {
-            if offers.iter().any(|o| o.id == pref) {
-                order.push(pref.to_owned());
+            if let Some(idx) = offers.iter().position(|o| o.id == pref) {
+                order.push(idx);
             }
         }
-        for offer in &offers {
-            if !order.iter().any(|id| id == &offer.id) {
-                order.push(offer.id.clone());
+        for idx in 0..offers.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
             }
         }
         let mut errors: Vec<String> = Vec::new();
-        for id in order {
+        for idx in order {
+            let id = offers[idx].id.as_str();
             if let Some(renderer) = self.renderers.iter().find(|r| r.descriptor().id == id) {
                 match renderer.render(input) {
                     Ok(mut view) => {
@@ -418,8 +451,9 @@ impl RendererRegistry {
                         } else {
                             Some(errors.join(" · "))
                         };
+                        let active_id = offers[idx].id.clone();
                         return Ok(RenderOutcome {
-                            active_id: id,
+                            active_id,
                             view,
                             offers,
                             fallback_note,

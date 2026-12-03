@@ -31,6 +31,9 @@ fn fetch(
     trace_reference: Option<&str>,
 ) -> neural::Result<View> {
     let db = data::open(root)?;
+    let _ = db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
+    );
     let contacts = match cached {
         Some(items) => items,
         None => {
@@ -836,7 +839,100 @@ fn pager(ui: &mut Ui, start: usize, total: u64) -> Option<usize> {
     }
 }
 
+fn is_relationship_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "invitation"
+            | "invitation_response"
+            | "message"
+            | "reply"
+            | "user_message"
+            | "requester_message"
+            | "requester_review"
+            | "contribution_proposal"
+            | "handoff_offered"
+            | "handoff_resolved"
+            | "asset_feedback"
+            | "user_acceptance"
+            | "requirements_amended"
+            | "commitment_changed"
+            | "delivery"
+            | "outcome_changed"
+            | "package_review"
+            | "participation_left"
+            | "responsibility_accepted"
+            | "agreement_proposed"
+            | "agreement_response"
+    )
+}
+
 impl App {
+    fn relationships_affected_since(&self, seen_cursor: i64) -> bool {
+        if seen_cursor <= 0 || self.cursor < seen_cursor {
+            return true;
+        }
+        let last_seq = self
+            .events
+            .last()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0);
+        if last_seq < self.cursor {
+            return true;
+        }
+        if let Some(first_seq) = self.events.first().and_then(|e| e["event"].as_i64()) {
+            if first_seq > seen_cursor + 1 {
+                return true;
+            }
+        }
+        let persona = self.persona.as_str();
+        let trace_active =
+            self.relationships.tab == 3 && self.relationships.trace_reference.is_some();
+        let mut persona_works: Option<BTreeSet<&str>> = None;
+        for e in self.events.iter().rev() {
+            let Some(seq) = e["event"].as_i64() else {
+                continue;
+            };
+            if seq <= seen_cursor {
+                break;
+            }
+            let actor = s(e, "actor");
+            let target = s(e, "target");
+            if actor == persona || target == persona {
+                return true;
+            }
+            let kind = s(e, "kind");
+            let body = &e["body"];
+            if kind == "asset_feedback" && s(body, "recipient") == persona {
+                return true;
+            }
+            if kind == "handoff_resolved"
+                && (s(body, "from") == persona || s(body, "to") == persona)
+            {
+                return true;
+            }
+            if trace_active && kind == "tool_result" && s(body, "tool") == "asset.read" {
+                return true;
+            }
+            let work_scoped_event = is_relationship_event_kind(kind)
+                && (target == "*"
+                    || matches!(kind, "asset_feedback" | "handoff_resolved" | "user_acceptance"));
+            if work_scoped_event {
+                let works = persona_works.get_or_insert_with(|| {
+                    self.records("participation")
+                        .iter()
+                        .filter(|p| p["body"]["persona"] == persona)
+                        .map(|p| s(&p["body"], "work"))
+                        .filter(|w| !w.is_empty())
+                        .collect()
+                });
+                if works.contains(s(e, "work")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn show_relationships(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.relationships.owner != self.persona {
@@ -848,11 +944,17 @@ impl App {
         if self.relationships.seen_cursor != Some(self.cursor)
             && self.relationships.pending.is_none()
         {
-            self.relationships.contacts = None;
-            let prior = self.relationships.result.take();
-            self.relationships.load(&ctx, &self.root);
-            self.relationships.result = prior;
+            let should_reload = match self.relationships.seen_cursor {
+                None => true,
+                Some(seen) => self.relationships_affected_since(seen),
+            };
             self.relationships.seen_cursor = Some(self.cursor);
+            if should_reload {
+                self.relationships.contacts = None;
+                let prior = self.relationships.result.take();
+                self.relationships.load(&ctx, &self.root);
+                self.relationships.result = prior;
+            }
         }
         let profile = self.tool == Some(Tool::Profile)
             && self.profile_view == people::ProfileView::Connections;

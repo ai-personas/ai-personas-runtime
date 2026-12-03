@@ -18,6 +18,7 @@ pub(in crate::desktop::neural) struct Form {
     key_file_edited: bool,
     key_file_root: Option<std::path::PathBuf>,
     key_file_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    persona_count_pill: (usize, String),
 }
 
 impl Form {
@@ -47,6 +48,7 @@ impl Form {
             key_file_edited: false,
             key_file_root: Some(app.root.clone()),
             key_file_rx: None,
+            persona_count_pill: (0, String::new()),
         }
     }
 
@@ -58,7 +60,7 @@ impl Form {
             std::thread::spawn(move || {
                 // Only recall the path explicitly selected in this workspace; do not
                 // open the key, inspect the environment or discover other accounts.
-                let key_file = ai_personas::neural::store::open_inspection(&root)
+                let key_file = data::open(&root)
                     .ok()
                     .and_then(|db| {
                         db.query_row(
@@ -94,18 +96,22 @@ impl Form {
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
         self.poll_key_file(ui.ctx());
         let palette = theme::palette(ui);
+        let personas_len = app.records("personas").len();
+        if personas_len > 0 && self.persona_count_pill.0 != personas_len {
+            self.persona_count_pill = (
+                personas_len,
+                counted(personas_len as u64, "persona", "personas"),
+            );
+        }
+        let count_pill = (personas_len > 0).then_some(self.persona_count_pill.1.as_str());
         modal_plate(ui, Some(TEAL), |ui| {
             let wf = (!app.work.is_empty()).then_some(app.work.as_str());
             let personas = app.records("personas");
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.label(design::caption("Model connection · current ensemble", palette.muted));
-                if !personas.is_empty() {
-                    modal_pill(
-                        ui,
-                        &counted(personas.len() as u64, "persona", "personas"),
-                        TEAL,
-                    );
+                if let Some(pill) = count_pill {
+                    modal_pill(ui, pill, TEAL);
                 }
             });
             ui.add_space(5.0_f32);

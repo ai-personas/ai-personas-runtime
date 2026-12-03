@@ -5,7 +5,7 @@ pub mod engines;
 pub mod service;
 pub mod ui;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,6 +23,16 @@ pub fn parse_digest_hex(hex_str: &str) -> Option<Digest32> {
 
 pub fn format_digest_hex(d: &Digest32) -> String {
     hex::encode(d)
+}
+
+#[inline]
+pub fn revision_id_for_asset(version_rowid: i64) -> u64 {
+    (version_rowid as u64) & !(1u64 << 63)
+}
+
+#[inline]
+pub fn revision_id_for_workspace(event_seq: i64) -> u64 {
+    (event_seq as u64) | (1u64 << 63)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,14 +152,39 @@ impl FileRevision {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FileRevisionLedger {
     pub generation: u64,
     pub max_version_rowid: i64,
     pub max_event_seq: i64,
+    pub is_complete: bool,
     pub revisions: Arc<Vec<FileRevision>>,
     pub by_persona: BTreeMap<String, Vec<usize>>,
     pub by_path: BTreeMap<String, Vec<usize>>,
+    pub by_work: BTreeMap<String, Vec<usize>>,
+    pub by_asset_handle: BTreeMap<String, usize>,
+    pub by_delivery_ref: BTreeMap<String, Vec<usize>>,
+    pub persona_counts: Vec<(String, usize)>,
+    pub(crate) by_id: Arc<HashMap<u64, usize>>,
+}
+
+impl Default for FileRevisionLedger {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            max_version_rowid: 0,
+            max_event_seq: 0,
+            is_complete: true,
+            revisions: Arc::new(Vec::new()),
+            by_persona: BTreeMap::new(),
+            by_path: BTreeMap::new(),
+            by_work: BTreeMap::new(),
+            by_asset_handle: BTreeMap::new(),
+            by_delivery_ref: BTreeMap::new(),
+            persona_counts: Vec::new(),
+            by_id: Arc::new(HashMap::new()),
+        }
+    }
 }
 
 impl FileRevisionLedger {
@@ -184,6 +219,54 @@ impl FileRevisionLedger {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn persona_revision_count(&self, persona_id: &str) -> usize {
+        self.by_persona.get(persona_id).map_or(0, Vec::len)
+    }
+
+    pub fn persona_tail_indices(&self, persona_id: &str, max: usize) -> &[usize] {
+        match self.by_persona.get(persona_id) {
+            Some(idxs) => {
+                let start = idxs.len().saturating_sub(max);
+                &idxs[start..]
+            }
+            None => &[],
+        }
+    }
+
+    pub fn work_revision_indices(&self, work_id: &str) -> &[usize] {
+        self.by_work.get(work_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn work_revision_count(&self, work_id: &str) -> usize {
+        self.by_work.get(work_id).map_or(0, Vec::len)
+    }
+
+    pub fn latest_for_work(&self, work_id: &str, max: usize) -> Vec<&FileRevision> {
+        self.work_revision_indices(work_id)
+            .iter()
+            .rev()
+            .take(max)
+            .filter_map(|&idx| self.revisions.get(idx))
+            .collect()
+    }
+
+    pub fn latest_indices_for_work(&self, work_id: &str, max: usize) -> &[usize] {
+        match self.by_work.get(work_id) {
+            Some(idxs) => {
+                let start = idxs.len().saturating_sub(max);
+                &idxs[start..]
+            }
+            None => &[],
+        }
+    }
+
+    pub fn revision_by_id(&self, id: u64) -> Option<&FileRevision> {
+        self.by_id
+            .get(&id)
+            .copied()
+            .and_then(|idx| self.revisions.get(idx))
     }
 }
 

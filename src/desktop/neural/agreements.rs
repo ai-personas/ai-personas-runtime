@@ -3,7 +3,11 @@ mod form;
 use super::*;
 use ai_personas::neural::{agreements as model, relationships::Contact};
 pub(super) use form::Form;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::mpsc::{Receiver, TryRecvError},
+};
 
 const PAGE: usize = 6;
 
@@ -15,6 +19,25 @@ struct Selection {
     index_offset: usize,
     response_offset: usize,
     history: bool,
+}
+
+impl Selection {
+    fn matches(
+        &self,
+        work: &str,
+        operator: &str,
+        edition: Option<&str>,
+        index_offset: usize,
+        response_offset: usize,
+        history: bool,
+    ) -> bool {
+        self.work == work
+            && self.operator == operator
+            && self.edition.as_deref() == edition
+            && self.index_offset == index_offset
+            && self.response_offset == response_offset
+            && self.history == history
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -41,7 +64,19 @@ impl PositionCounts {
 struct Report {
     index: Value,
     detail: Option<Value>,
+    clause_ranges: Vec<(usize, usize)>,
     positions: BTreeMap<String, PositionCounts>,
+}
+
+fn compute_clause_ranges(terms: &str) -> Vec<(usize, usize)> {
+    let base = terms.as_ptr() as usize;
+    split_agreement_clauses(terms)
+        .into_iter()
+        .map(|slice| {
+            let start = slice.as_ptr() as usize - base;
+            (start, start + slice.len())
+        })
+        .collect()
 }
 
 fn load(root: &std::path::Path, selection: &Selection) -> ai_personas::neural::Result<Report> {
@@ -68,6 +103,10 @@ fn load(root: &std::path::Path, selection: &Selection) -> ai_personas::neural::R
     let detail = selected
         .map(|edition| read(Some(edition.to_owned()), selection.response_offset))
         .transpose()?;
+    let clause_ranges = detail
+        .as_ref()
+        .map(|d| compute_clause_ranges(s(&d["record"], "terms")))
+        .unwrap_or_default();
     let mut positions = BTreeMap::new();
     if let (Some(sel), Some(det)) = (selected, &detail) {
         positions.insert(
@@ -102,6 +141,7 @@ fn load(root: &std::path::Path, selection: &Selection) -> ai_personas::neural::R
     Ok(Report {
         index,
         detail,
+        clause_ranges,
         positions,
     })
 }
@@ -117,7 +157,14 @@ pub(super) struct Book {
     requested: Option<(Selection, i64)>,
     pending: Option<Receiver<Result<Report, String>>>,
     report: Option<Report>,
+    report_serial: u64,
     error: Option<String>,
+    snapshot_cache_key: Option<(u64, String)>,
+    persona_labels: HashMap<String, String>,
+    base_sigils: BTreeMap<String, design::PersonaSigilSpec>,
+    participant_count: usize,
+    stance_cache_key: Option<(u64, usize)>,
+    stances: HashMap<String, StanceCue>,
 }
 
 enum Action {
@@ -156,6 +203,7 @@ impl Book {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.pending = None;
+                    self.report_serial = self.report_serial.wrapping_add(1);
                     match result {
                         Ok(report) => {
                             self.report = Some(report);
@@ -170,23 +218,22 @@ impl Book {
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.report = None;
+                    self.report_serial = self.report_serial.wrapping_add(1);
                     self.error = Some("The agreement reader closed.".into());
                 }
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let selection = Selection {
-            work: self.work.clone(),
-            operator: operator.to_owned(),
-            edition: self.edition.clone(),
-            index_offset: self.index_offset,
-            response_offset: self.response_offset,
-            history: self.history,
-        };
-        let same = self
-            .requested
-            .as_ref()
-            .is_some_and(|(s, _)| s == &selection);
+        let same = self.requested.as_ref().is_some_and(|(s, _)| {
+            s.matches(
+                &self.work,
+                operator,
+                self.edition.as_deref(),
+                self.index_offset,
+                self.response_offset,
+                self.history,
+            )
+        });
         if same
             && (self.pending.is_some()
                 || self
@@ -198,8 +245,17 @@ impl Book {
         }
         if !same {
             self.report = None;
+            self.report_serial = self.report_serial.wrapping_add(1);
             self.error = None;
         }
+        let selection = Selection {
+            work: self.work.clone(),
+            operator: operator.to_owned(),
+            edition: self.edition.clone(),
+            index_offset: self.index_offset,
+            response_offset: self.response_offset,
+            history: self.history,
+        };
         self.requested = Some((selection.clone(), cursor));
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -210,14 +266,46 @@ impl Book {
         });
     }
 
+    fn ensure_stance_cache(&mut self, decisions: &[Value]) {
+        let key = (self.report_serial, decisions.len());
+        if self.stance_cache_key == Some(key) {
+            return;
+        }
+        self.stance_cache_key = Some(key);
+        self.stances.clear();
+        let Some(detail) = self.report.as_ref().and_then(|r| r.detail.as_ref()) else {
+            return;
+        };
+        let mut pending_keys: HashSet<&str> = HashSet::new();
+        for item in detail["items"].as_array().into_iter().flatten() {
+            if let Some(call) = item["decision"].as_str().filter(|c| !c.is_empty()) {
+                pending_keys.insert(call);
+            }
+        }
+        if pending_keys.is_empty() {
+            return;
+        }
+        for decision in decisions.iter().rev() {
+            let Some(inv) = decision["invocation"].as_str() else {
+                continue;
+            };
+            if !pending_keys.remove(inv) {
+                continue;
+            }
+            if let Some(cue) = parse_stance_cue(decision) {
+                self.stances.insert(inv.to_owned(), cue);
+            }
+            if pending_keys.is_empty() {
+                break;
+            }
+        }
+    }
+
     fn page(
         &mut self,
         ui: &mut Ui,
         operator: &str,
-        people: &[Value],
-        decisions: &[Value],
-        sigils: &BTreeMap<String, design::PersonaSigilSpec>,
-        participant_count: usize,
+        active_in_work: &HashSet<&str>,
     ) -> Option<Action> {
         let mut action = None;
         let wide = ui.available_width() >= 730.0_f32;
@@ -377,9 +465,10 @@ impl Book {
                                 &report.index,
                                 &report.positions,
                                 selected,
-                                people,
-                                sigils,
-                                participant_count,
+                                &self.persona_labels,
+                                &self.base_sigils,
+                                active_in_work,
+                                self.participant_count,
                                 &mut action,
                             );
                         });
@@ -391,11 +480,13 @@ impl Book {
                                 reader(
                                     ui,
                                     detail,
+                                    &report.clause_ranges,
                                     operator,
-                                    people,
-                                    decisions,
-                                    sigils,
-                                    participant_count,
+                                    &self.persona_labels,
+                                    &self.stances,
+                                    &self.base_sigils,
+                                    active_in_work,
+                                    self.participant_count,
                                     self.history,
                                     &mut action,
                                 );
@@ -407,11 +498,13 @@ impl Book {
                         reader(
                             ui,
                             detail,
+                            &report.clause_ranges,
                             operator,
-                            people,
-                            decisions,
-                            sigils,
-                            participant_count,
+                            &self.persona_labels,
+                            &self.stances,
+                            &self.base_sigils,
+                            active_in_work,
+                            self.participant_count,
                             self.history,
                             &mut action,
                         );
@@ -422,9 +515,10 @@ impl Book {
                         &report.index,
                         &report.positions,
                         selected,
-                        people,
-                        sigils,
-                        participant_count,
+                        &self.persona_labels,
+                        &self.base_sigils,
+                        active_in_work,
+                        self.participant_count,
                         &mut action,
                     );
                 }
@@ -434,10 +528,147 @@ impl Book {
     }
 }
 
+fn eval_axes(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 12]> {
+    let mut out = [0.0_f32; 12];
+    let mut count = 0usize;
+    for (slot, axis) in out.iter_mut().zip(design::CANONICAL_AXES.iter()) {
+        if let Some(val) = eval
+            .outputs
+            .get(*axis)
+            .map(|o| o.value)
+            .filter(|v| v.is_finite())
+        {
+            *slot = (val as f32).clamp(-1.0_f32, 1.0_f32);
+            count += 1;
+        }
+    }
+    (count > 0).then_some(out)
+}
+
+fn eval_vad(eval: &ai_personas::persona_model::Evaluation) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        eval.appraisal
+            .features
+            .get(key)
+            .and_then(|f| f.value)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
+
+fn build_base_sigil(
+    app: &App,
+    id: &str,
+    epoch: u64,
+    work_filter: Option<&str>,
+) -> design::PersonaSigilSpec {
+    let (live_eval, baseline_eval, basis_code, _) =
+        widgets::persona_live_eval(app, id, work_filter);
+    let contextual = basis_code == "contextual";
+    let mut spec = design::PersonaSigilSpec::seeded(id);
+    spec.inclinations = live_eval.and_then(eval_axes);
+    spec.baseline = baseline_eval.and_then(eval_axes);
+    spec.epoch = epoch;
+    spec.vad = live_eval.filter(|_| contextual).and_then(eval_vad);
+    spec.contextual = contextual;
+    spec
+}
+
+fn collect_active_in_work<'a>(
+    runner_observation: &'a ai_personas::neural::live::RunnerObservation,
+    active_calls: &'a [Value],
+    active_effects: &'a [Value],
+    work: &str,
+) -> HashSet<&'a str> {
+    let mut active = HashSet::new();
+    if let ai_personas::neural::live::RunnerObservation::Observed { workers, .. } =
+        runner_observation
+    {
+        for (pid, w) in workers {
+            if w == work {
+                active.insert(pid.as_str());
+            }
+        }
+    }
+    for call in active_calls {
+        if s(call, "work") != work {
+            continue;
+        }
+        let actor = s(call, "actor");
+        if !actor.is_empty()
+            && runner_observation.has_worker(work, actor)
+            && matches!(
+                call["state"].as_str(),
+                Some(
+                    "dispatched"
+                        | "probe_dispatched"
+                        | "prepared"
+                        | "probe_prepared"
+                        | "responded"
+                )
+            )
+        {
+            active.insert(actor);
+        }
+    }
+    for effect in active_effects {
+        if s(effect, "work") != work || effect["state"] != "dispatched" {
+            continue;
+        }
+        let actor = s(effect, "actor");
+        if !actor.is_empty()
+            && (runner_observation.has_worker(work, actor) || effect["job"].is_string())
+        {
+            active.insert(actor);
+        }
+    }
+    active
+}
+
 impl App {
     pub(super) fn show_agreements(&mut self, edition: Option<String>) {
         self.agreement_book.open(&self.work, edition);
         self.tool = Some(Tool::Agreements);
+    }
+    fn ensure_agreements_snapshot_cache(&mut self) {
+        let generation = self.home_index.generation;
+        if self
+            .agreement_book
+            .snapshot_cache_key
+            .as_ref()
+            .is_some_and(|(g, w)| *g == generation && w == &self.work)
+        {
+            return;
+        }
+        let mut persona_labels = HashMap::new();
+        let mut base_sigils = BTreeMap::new();
+        for p in self.records("personas") {
+            let Some(id) = p["body"]["id"].as_str() else {
+                continue;
+            };
+            if !persona_labels.contains_key(id) {
+                let label = p["body"]["label"].as_str().unwrap_or(id);
+                persona_labels.insert(id.to_owned(), label.to_owned());
+                let epoch = p["body"]["epoch"].as_u64().unwrap_or(0);
+                base_sigils.insert(
+                    id.to_owned(),
+                    build_base_sigil(self, id, epoch, Some(&self.work)),
+                );
+            }
+        }
+        let participant_count = self
+            .records("participation")
+            .iter()
+            .filter(|r| {
+                let b = &r["body"];
+                b["work"] == self.work && b["accepted"] == true && b["departure"].is_null()
+            })
+            .count();
+        self.agreement_book.persona_labels = persona_labels;
+        self.agreement_book.base_sigils = base_sigils;
+        self.agreement_book.participant_count = participant_count;
+        self.agreement_book.snapshot_cache_key = Some((generation, self.work.clone()));
     }
     pub(super) fn agreements(&mut self, ui: &mut Ui) {
         if self.work.is_empty() {
@@ -464,33 +695,21 @@ impl App {
         }
         self.agreement_book
             .refresh(ui.ctx(), &self.root, self.operator.trim(), self.cursor);
-        let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
-            .records("personas")
-            .iter()
-            .filter_map(|p| {
-                let id = p["body"]["id"].as_str()?;
-                Some((id.to_owned(), self.persona_sigil_spec(id, Some(&self.work))))
-            })
-            .collect();
-        let participant_count = self
-            .records("participation")
-            .iter()
-            .filter(|r| {
-                let b = &r["body"];
-                b["work"] == self.work && b["accepted"] == true && b["departure"].is_null()
-            })
-            .count();
-        let people = self.snapshot.status["personas"]
-            .as_array()
-            .map_or(&[][..], |p| p.as_slice());
-        match self.agreement_book.page(
-            ui,
-            self.operator.trim(),
-            people,
-            &self.character_decisions,
-            &sigils,
-            participant_count,
-        ) {
+        self.ensure_agreements_snapshot_cache();
+        self.agreement_book
+            .ensure_stance_cache(&self.character_decisions);
+        let page_action = {
+            let active_in_work = collect_active_in_work(
+                &self.runner_observation,
+                &self.snapshot.active,
+                &self.snapshot.active_effects,
+                &self.work,
+            );
+            let operator = self.operator.trim();
+            let book = &mut self.agreement_book;
+            book.page(ui, operator, &active_in_work)
+        };
+        match page_action {
             Some(Action::Edition(reference)) => {
                 self.agreement_book.open(&self.work, Some(reference))
             }
@@ -520,6 +739,7 @@ fn paint_sigil_for_author(
     label: &str,
     mark_size: f32,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
 ) -> Color32 {
     let palette = theme::palette(ui);
     let id = s(author, "id");
@@ -544,42 +764,47 @@ fn paint_sigil_for_author(
         let hue = persona_color(id);
         let (mark, _) =
             ui.allocate_exact_size(egui::vec2(mark_size, mark_size), egui::Sense::hover());
-        if let Some(spec) = sigils.get(id) {
-            design::persona_sigil(ui, mark, label, hue, spec);
-        } else {
-            let seeded = design::PersonaSigilSpec::seeded(id);
-            design::persona_sigil(ui, mark, label, hue, &seeded);
+        if ui.is_rect_visible(mark) {
+            if let Some(&base) = sigils.get(id) {
+                let mut spec = base;
+                spec.active = active_in_work.contains(id);
+                design::persona_sigil(ui, mark, label, hue, &spec);
+            } else {
+                let seeded = design::PersonaSigilSpec::seeded(id);
+                design::persona_sigil(ui, mark, label, hue, &seeded);
+            }
         }
         palette.ink(hue)
     }
 }
 
-fn name(author: &Value, people: &[Value]) -> String {
+fn name<'a>(author: &'a Value, persona_labels: &'a HashMap<String, String>) -> Cow<'a, str> {
     let id = s(author, "id");
     if author["kind"] == "operator" {
-        return format!("{id} · Operator");
+        return Cow::Owned(format!("{id} · Operator"));
     }
-    people
-        .iter()
-        .find(|person| person["body"]["id"] == id)
-        .and_then(|p| p["body"]["label"].as_str())
-        .unwrap_or(id)
-        .to_owned()
+    Cow::Borrowed(
+        persona_labels
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(id),
+    )
 }
 
 fn author_chip_inline(
     ui: &mut Ui,
     author: &Value,
-    people: &[Value],
+    persona_labels: &HashMap<String, String>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
     mark_size: f32,
     small: bool,
     hover_id: bool,
 ) {
-    let label = name(author, people);
+    let label = name(author, persona_labels);
     let id = s(author, "id");
-    let color = paint_sigil_for_author(ui, author, &label, mark_size, sigils);
-    let text = RichText::new(label.as_str()).color(color);
+    let color = paint_sigil_for_author(ui, author, label.as_ref(), mark_size, sigils, active_in_work);
+    let text = RichText::new(label.as_ref()).color(color);
     let styled = if small {
         text.small().strong()
     } else {
@@ -594,15 +819,25 @@ fn author_chip_inline(
 fn author_chip(
     ui: &mut Ui,
     author: &Value,
-    people: &[Value],
+    persona_labels: &HashMap<String, String>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
     mark_size: f32,
     small: bool,
     hover_id: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
-        author_chip_inline(ui, author, people, sigils, mark_size, small, hover_id);
+        author_chip_inline(
+            ui,
+            author,
+            persona_labels,
+            sigils,
+            active_in_work,
+            mark_size,
+            small,
+            hover_id,
+        );
     });
 }
 
@@ -892,8 +1127,9 @@ fn index(
     report: &Value,
     positions: &BTreeMap<String, PositionCounts>,
     selected: Option<&str>,
-    people: &[Value],
+    persona_labels: &HashMap<String, String>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
     participant_count: usize,
     action: &mut Option<Action>,
 ) {
@@ -989,7 +1225,16 @@ fn index(
                         .wrap()
                         .selectable(false),
                     );
-                    author_chip(ui, &row["author"], people, sigils, 20.0_f32, true, false);
+                    author_chip(
+                        ui,
+                        &row["author"],
+                        persona_labels,
+                        sigils,
+                        active_in_work,
+                        20.0_f32,
+                        true,
+                        false,
+                    );
                     ui.add_space(2.0_f32);
                     consensus_meter_block(ui, counts, participant_count, 7.0_f32, true);
                 });
@@ -1049,6 +1294,7 @@ fn index(
 
 struct StanceCue {
     leading: Vec<String>,
+    leading_tip: String,
     effect: String,
 }
 
@@ -1066,13 +1312,8 @@ fn clean_stance_effect(raw: &str) -> String {
         .to_owned()
 }
 
-fn stance_for_decision(decisions: &[Value], invocation: &str) -> Option<StanceCue> {
-    let stance = decisions
-        .iter()
-        .rev()
-        .find(|d| d["invocation"].as_str() == Some(invocation))
-        .and_then(|d| d.get("character_stance"))
-        .and_then(Value::as_object)?;
+fn parse_stance_cue(decision: &Value) -> Option<StanceCue> {
+    let stance = decision.get("character_stance").and_then(Value::as_object)?;
     let leading: Vec<String> = stance
         .get("leading_drives")
         .and_then(Value::as_array)
@@ -1090,26 +1331,32 @@ fn stance_for_decision(decisions: &[Value], invocation: &str) -> Option<StanceCu
     if leading.is_empty() && effect.is_empty() {
         return None;
     }
-    Some(StanceCue { leading, effect })
+    let leading_tip = if leading.is_empty() {
+        String::new()
+    } else {
+        format!("\nStance: ↑ {}", leading.join(" · ↑ "))
+    };
+    Some(StanceCue {
+        leading,
+        leading_tip,
+        effect,
+    })
 }
 
 fn signatory_seal_strip(
     ui: &mut Ui,
     detail: &Value,
     counts: PositionCounts,
-    people: &[Value],
-    decisions: &[Value],
+    persona_labels: &HashMap<String, String>,
+    stances: &HashMap<String, StanceCue>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
     participant_count: usize,
     action: &mut Option<Action>,
 ) {
     let palette = theme::palette(ui);
-    let items: Vec<&Value> = detail["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["latest"] != false)
-        .collect();
+    let raw_items = detail["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let has_latest = raw_items.iter().any(|item| item["latest"] != false);
     egui::Frame::new()
         .fill(palette.field)
         .stroke(Stroke::new(0.85_f32, palette.hairline))
@@ -1172,7 +1419,7 @@ fn signatory_seal_strip(
                 }
             });
             ui.add_space(6.0_f32);
-            if items.is_empty() {
+            if !has_latest {
                 if counts.total() > 0 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -1194,7 +1441,7 @@ fn signatory_seal_strip(
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
-                    for item in &items {
+                    for item in raw_items.iter().filter(|item| item["latest"] != false) {
                         let pos = s(item, "position");
                         let (seal_tag, seal_col) = match pos {
                             "endorse" => ("✓ Endorsed", theme::GREEN),
@@ -1208,7 +1455,7 @@ fn signatory_seal_strip(
                         };
                         let seal_ink = palette.ink_on(seal_col, rest_fill);
                         let author = &item["author"];
-                        let who = name(author, people);
+                        let who = name(author, persona_labels);
                         let author_hue = if author["kind"] == "operator" {
                             theme::ACCENT
                         } else {
@@ -1219,7 +1466,7 @@ fn signatory_seal_strip(
                         let cue = item["decision"]
                             .as_str()
                             .filter(|c| !c.is_empty())
-                            .and_then(|call| stance_for_decision(decisions, call));
+                            .and_then(|call| stances.get(call));
                         let mut tip = format!("{who} · {seal_tag}");
                         if let Some(ts) = item["at_unix"].as_i64() {
                             tip.push_str(&format!(" · {}", time_label(ts)));
@@ -1227,9 +1474,9 @@ fn signatory_seal_strip(
                         if !reason.is_empty() {
                             tip.push_str(&format!("\n{reason}"));
                         }
-                        if let Some(ref c) = cue {
-                            if !c.leading.is_empty() {
-                                tip.push_str(&format!("\nStance: ↑ {}", c.leading.join(" · ↑ ")));
+                        if let Some(c) = cue {
+                            if !c.leading_tip.is_empty() {
+                                tip.push_str(&c.leading_tip);
                             }
                         }
                         let pill_ref = s(item, "reference");
@@ -1246,13 +1493,14 @@ fn signatory_seal_strip(
                                         let _ = paint_sigil_for_author(
                                             ui,
                                             author,
-                                            &who,
+                                            who.as_ref(),
                                             22.0_f32,
                                             sigils,
+                                            active_in_work,
                                         );
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&who)
+                                                RichText::new(who.as_ref())
                                                     .size(12.5_f32)
                                                     .strong()
                                                     .color(who_col),
@@ -1316,10 +1564,12 @@ fn signatory_seal_strip(
 fn reader(
     ui: &mut Ui,
     detail: &Value,
+    clause_ranges: &[(usize, usize)],
     operator: &str,
-    people: &[Value],
-    decisions: &[Value],
+    persona_labels: &HashMap<String, String>,
+    stances: &HashMap<String, StanceCue>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    active_in_work: &HashSet<&str>,
     participant_count: usize,
     history: bool,
     action: &mut Option<Action>,
@@ -1501,16 +1751,26 @@ fn reader(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.label(RichText::new("Proposed by").small().color(palette.muted));
-                author_chip_inline(ui, &record["author"], people, sigils, 22.0_f32, true, true);
+                author_chip_inline(
+                    ui,
+                    &record["author"],
+                    persona_labels,
+                    sigils,
+                    active_in_work,
+                    22.0_f32,
+                    true,
+                    true,
+                );
             });
             ui.add_space(9.0_f32);
             signatory_seal_strip(
                 ui,
                 detail,
                 counts,
-                people,
-                decisions,
+                persona_labels,
+                stances,
                 sigils,
+                active_in_work,
                 participant_count,
                 action,
             );
@@ -1520,15 +1780,14 @@ fn reader(
             ui.add(egui::Label::new(s(record, "scope")).wrap());
             ui.add_space(9.0_f32);
             let terms_text = s(record, "terms");
-            let clauses = split_agreement_clauses(terms_text);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
                 ui.label(design::caption("Terms", palette.muted));
-                if clauses.len() > 1 {
+                if clause_ranges.len() > 1 {
                     ui.label(
                         RichText::new(format!(
                             "· {}",
-                            counted(clauses.len() as u64, "clause", "clauses")
+                            counted(clause_ranges.len() as u64, "clause", "clauses")
                         ))
                         .monospace()
                         .size(10.5_f32)
@@ -1544,8 +1803,11 @@ fn reader(
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(1.0_f32));
-                    if clauses.len() > 1 {
-                        for (idx, clause) in clauses.iter().enumerate() {
+                    if clause_ranges.len() > 1 {
+                        for (idx, &(start, end)) in clause_ranges.iter().enumerate() {
+                            let Some(clause) = terms_text.get(start..end) else {
+                                continue;
+                            };
                             if idx > 0 {
                                 ui.add_space(5.0_f32);
                                 design::divider_h(ui);
@@ -1562,7 +1824,7 @@ fn reader(
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(*clause)
+                                        RichText::new(clause)
                                             .size(14.5_f32)
                                             .color(palette.text),
                                     )
@@ -1679,8 +1941,9 @@ fn reader(
                         author_chip_inline(
                             ui,
                             &item["author"],
-                            people,
+                            persona_labels,
                             sigils,
+                            active_in_work,
                             22.0_f32,
                             false,
                             true,
@@ -1704,7 +1967,7 @@ fn reader(
                     if let Some(cue) = item["decision"]
                         .as_str()
                         .filter(|c| !c.is_empty())
-                        .and_then(|call| stance_for_decision(decisions, call))
+                        .and_then(|call| stances.get(call))
                     {
                         ui.add_space(6.0_f32);
                         let leading_ink = palette.ink(TEAL);

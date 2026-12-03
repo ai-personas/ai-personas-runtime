@@ -4,7 +4,7 @@ mod library;
 mod restore;
 use ai_personas::{
     auth,
-    neural::{cli, store::Store},
+    neural::cli,
     provider::Cancellation,
 };
 use eframe::egui::{self, Color32, RichText};
@@ -29,6 +29,7 @@ enum Update {
     Models(Result<Value, String>),
     Account(Result<Value, String>),
     LoginEvent(Value),
+    Codex(journal::CodexPaths),
 }
 
 pub struct App {
@@ -51,6 +52,7 @@ pub struct App {
     saved: Vec<SavedWorkspace>,
     library_read: Option<mpsc::Receiver<Vec<SavedWorkspace>>>,
     codex: journal::CodexPaths,
+    codex_probed: bool,
     models: Value,
     model: String,
     effort: String,
@@ -455,17 +457,18 @@ impl App {
         let base = base_directory("XDG_STATE_HOME", ".local/state")
             .join("ai-personas/editable-workspaces");
         let name = journal::id("workspace");
-        let library_read = Some(read_library(ctx));
-        let codex = helpers::codex(None).unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            journal::CodexPaths {
-                executable: String::new(),
-                host_home: home.clone(),
-                codex_home: std::env::var("CODEX_HOME")
-                    .unwrap_or_else(|_| format!("{home}/.codex")),
-            }
-        });
-        let existing=requested.as_ref().filter(|p|p.join("neural.sqlite").is_file()).cloned();
+        let existing = requested
+            .as_ref()
+            .filter(|p| p.join("neural.sqlite").is_file())
+            .cloned();
+        let library_read = existing.is_none().then(|| read_library(ctx));
+        let home = std::env::var("HOME").unwrap_or_default();
+        let codex = journal::CodexPaths {
+            executable: String::new(),
+            host_home: home.clone(),
+            codex_home: std::env::var("CODEX_HOME")
+                .unwrap_or_else(|_| format!("{home}/.codex")),
+        };
         let state_root = requested.clone().filter(|_|existing.is_none())
             .unwrap_or_else(|| base.join(name.as_deref().unwrap_or("new-workspace")));
         let working = base_directory("XDG_DATA_HOME", ".local/share")
@@ -494,6 +497,7 @@ impl App {
             saved: Vec::new(),
             library_read,
             codex,
+            codex_probed: false,
             models: Value::Null,
             model: String::new(),
             effort: "low".into(),
@@ -538,6 +542,21 @@ impl App {
         self.working_directory = working.to_string_lossy().into_owned();
     }
 
+    fn ensure_codex_probed(&mut self, ctx: &egui::Context) {
+        if self.codex_probed || !self.codex.executable.trim().is_empty() {
+            return;
+        }
+        self.codex_probed = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(paths) = helpers::codex(None) {
+                let _ = tx.send(Update::Codex(paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn open(&mut self, ctx: &egui::Context, root: PathBuf) {
         if !root.join("neural.sqlite").is_file() && root.join("progress.json").is_file() {
             let opened = std::env::current_exe().and_then(|exe| {
@@ -557,12 +576,25 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = Store::open(&root)
-                .and_then(|mut store| {
-                    store.status()?;
-                    Ok(store.root)
-                })
-                .map_err(|e| e.to_string());
+            let result = (|| -> Result<PathBuf, String> {
+                let root = root.canonicalize().map_err(|e| e.to_string())?;
+                let db = rusqlite::Connection::open_with_flags(
+                    root.join("neural.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|e| e.to_string())?;
+                db.busy_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                let format: String = db
+                    .query_row("SELECT value FROM metadata WHERE key = 'format'", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| e.to_string())?;
+                if format != "neural-runtime-v2" {
+                    return Err("unsupported neural runtime format".into());
+                }
+                Ok(root)
+            })();
             let _ = tx.send(Update::Opened(result));
             ctx.request_repaint();
         });
@@ -686,15 +718,28 @@ impl App {
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 Update::LoginEvent(value) => self.login_event = value,
+                Update::Codex(paths) => {
+                    if self.codex.executable.trim().is_empty() {
+                        self.codex = paths;
+                    }
+                }
                 Update::Opened(result) => {
                     self.busy = false;
                     match result {
                         Ok(root) => {
                             self.restore_desk = None;
-                            let _=remember_workspace(&root);
+                            let remembered = root.clone();
+                            std::thread::spawn(move || {
+                                let _ = remember_workspace(&remembered);
+                            });
                             self.workspace = Some(neural::App::new(ctx, root, self.gl.as_ref(), self.operator.clone()))
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.error = Some(error);
+                            if self.saved.is_empty() && self.library_read.is_none() {
+                                self.library_read = Some(read_library(ctx));
+                            }
+                        }
                     }
                 }
                 Update::Models(result) => {
@@ -2179,6 +2224,7 @@ impl eframe::App for App {
             }
             return;
         }
+        let _timing = super::timings::frame(ctx, frame);
         self.library(ctx);
     }
 }

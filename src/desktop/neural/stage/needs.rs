@@ -22,19 +22,29 @@ const MAX_VISIBLE: usize = 24;
 
 /// Paint the strip as a bottom panel (sits above the timeline).
 pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions: &mut Actions) {
-    let urgent: Vec<&Need> = view
+    let scope_work = view.scope_work;
+    let mut urgent_iter = view
         .model
         .urgent_needs()
-        .filter(|need| match view.scope_work {
+        .filter(move |need| match scope_work {
             Some(w) => need.work.as_deref() == Some(w) || need.work.is_none(),
             None => true,
-        })
-        .collect();
+        });
 
-    let dark = ctx.style().visuals.dark_mode;
-    let p = theme::Palette::new(dark);
+    if let Some(first_urgent) = urgent_iter.next() {
+        let mut visible: Vec<&Need> =
+            Vec::with_capacity(MAX_VISIBLE.min(view.model.needs.len().max(1)));
+        visible.push(first_urgent);
+        let mut total_urgent = 1usize;
+        for need in urgent_iter {
+            total_urgent += 1;
+            if visible.len() < MAX_VISIBLE {
+                visible.push(need);
+            }
+        }
 
-    if !urgent.is_empty() {
+        let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
         let bg = p
             .panel
             .lerp_to_gamma(p.amber, if dark { 0.065_f32 } else { 0.055_f32 });
@@ -54,7 +64,7 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                         ui.allocate_exact_size(egui::vec2(6.0_f32, 6.0_f32), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 3.0_f32, amber_ink);
                     ui.label(
-                        RichText::new(format!("NEEDS YOU · {}", urgent.len()))
+                        RichText::new(format!("NEEDS YOU · {total_urgent}"))
                             .monospace()
                             .size(10.5_f32)
                             .strong()
@@ -67,13 +77,13 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                                 ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
-                                for (idx, need) in urgent.iter().take(MAX_VISIBLE).enumerate() {
+                                for (idx, need) in visible.iter().enumerate() {
                                     if idx > 0 {
                                         separator(ui, p);
                                     }
                                     item(ui, view, need, focus, actions, p, bg, dark);
                                 }
-                                let overflow = urgent.len().saturating_sub(MAX_VISIBLE);
+                                let overflow = total_urgent.saturating_sub(MAX_VISIBLE);
                                 if overflow > 0 {
                                     separator(ui, p);
                                     let more_ink = p.ink_on(p.muted, bg);
@@ -110,7 +120,12 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
     }
 
     // No urgent blockers: stay completely silent (0px) while the ensemble is active.
-    let partial_count = match view.scope_work {
+    let is_quiet = !view.model.pulse.runner && view.model.pulse.live == 0;
+    if !is_quiet {
+        return;
+    }
+
+    let partial_count = match scope_work {
         Some(sw) => view
             .model
             .deliveries
@@ -119,11 +134,12 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
             .count(),
         None => view.model.unreviewed_partial_count(),
     };
-    let is_quiet = !view.model.pulse.runner && view.model.pulse.live == 0;
-    if !is_quiet || partial_count == 0 {
+    if partial_count == 0 {
         return;
     }
 
+    let dark = ctx.style().visuals.dark_mode;
+    let p = theme::Palette::new(dark);
     let bg = p
         .panel
         .lerp_to_gamma(p.header, if dark { 0.28_f32 } else { 0.22_f32 });

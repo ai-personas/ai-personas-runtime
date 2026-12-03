@@ -2,16 +2,266 @@
 //! comparison editor: inspecting a notice never re-addresses a review draft.
 use super::*;
 use ai_personas::neural::package_review::{EvidenceFile, FindingNotice};
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
-type Report = Result<FindingNotice, String>;
+fn hover_str(resp: egui::Response, text: &str) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
+    })
+}
+
+fn lazy_hover_text(resp: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
+}
+
+struct CachedMember {
+    path: String,
+    reference: String,
+    link_label: String,
+    pres: crate::desktop::renderers::FormatPresentation,
+}
+
+struct CachedBasisItem {
+    reference: String,
+    label: String,
+    pres: Option<crate::desktop::renderers::FormatPresentation>,
+}
+
+#[derive(Default)]
+struct BasisCache {
+    stamp: Option<(u64, usize)>,
+    inputs: Vec<CachedBasisItem>,
+    evidence: Vec<CachedBasisItem>,
+}
+
+impl BasisCache {
+    fn clear(&mut self) {
+        self.stamp = None;
+        self.inputs.clear();
+        self.evidence.clear();
+    }
+
+    fn sync(&mut self, notice: &FindingNotice, assets: &[Value], assets_version: u64) {
+        let stamp = (assets_version, assets.len());
+        if self.stamp == Some(stamp) {
+            return;
+        }
+        let r = &notice.record.body;
+        let subject = &r["subject"];
+        let mut needed: HashSet<&str> = HashSet::new();
+        for list in [&subject["inputs"], &r["evidence"]] {
+            if let Some(items) = list.as_array() {
+                for item in items.iter().filter_map(Value::as_str) {
+                    needed.insert(item);
+                }
+            }
+        }
+        let mut asset_paths: HashMap<&str, &str> = HashMap::with_capacity(needed.len());
+        if !needed.is_empty() {
+            for asset in assets {
+                if let Some(reference) = asset["reference"].as_str() {
+                    if needed.remove(reference) {
+                        if let Some(path) = asset["body"]["path"].as_str().filter(|p| !p.is_empty())
+                        {
+                            asset_paths.insert(reference, path);
+                        }
+                        if needed.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        resolve_basis_items(&subject["inputs"], &asset_paths, &mut self.inputs);
+        resolve_basis_items(&r["evidence"], &asset_paths, &mut self.evidence);
+        self.stamp = Some(stamp);
+    }
+}
+
+fn resolve_basis_items(
+    list: &Value,
+    asset_paths: &HashMap<&str, &str>,
+    out: &mut Vec<CachedBasisItem>,
+) {
+    out.clear();
+    let Some(items) = list.as_array().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    out.reserve(items.len());
+    for item in items.iter().filter_map(Value::as_str) {
+        if let Some(&asset_path) = asset_paths.get(item) {
+            let pres = crate::desktop::renderers::probe_path(asset_path, None);
+            let ver = item.rsplit('@').next().unwrap_or(item);
+            out.push(CachedBasisItem {
+                reference: item.to_owned(),
+                label: format!("{asset_path} · v{ver}"),
+                pres: Some(pres),
+            });
+        } else {
+            out.push(CachedBasisItem {
+                reference: item.to_owned(),
+                label: evidence_label(item),
+                pres: None,
+            });
+        }
+    }
+}
+
+struct LoadedNotice {
+    notice: FindingNotice,
+    is_persona: bool,
+    is_operator: bool,
+    author_hue: Color32,
+    verdict_tone: Color32,
+    verdict_title: String,
+    source_label: String,
+    files_label: String,
+    inputs_label: Option<String>,
+    issue_label: Option<String>,
+    issuing_decision: Option<String>,
+    basis_count: usize,
+    reviewed_brief: Option<(String, String)>,
+    reporting_brief: Option<(String, String)>,
+    members: Vec<CachedMember>,
+    decision_ref: Option<String>,
+}
+
+impl LoadedNotice {
+    fn from_notice(notice: FindingNotice) -> Self {
+        let summary = notice.subject();
+        let r = &notice.record.body;
+        let subject = &r["subject"];
+        let author_id = s(r, "author");
+        let is_persona = r["author_kind"] == "persona";
+        let is_operator = r["author_kind"] == "operator";
+        let author_hue = if is_persona {
+            persona_color(author_id)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let verdict = s(r, "verdict");
+        let verdict_tone = match verdict {
+            "supported" => TEAL,
+            "concern" => widgets::PEER_CONCERN_COLOR,
+            _ => theme::ACCENT,
+        };
+        let verdict_title = title(verdict);
+        let source_label = if notice.event == notice.publication_event {
+            format!("Published · #{}", notice.event)
+        } else {
+            format!(
+                "Published · #{}  /  Returned to {} · #{}",
+                notice.publication_event,
+                notice.issuer_label().unwrap_or("issuer"),
+                notice.event
+            )
+        };
+        let files_label = counted(
+            summary["file_count"].as_u64().unwrap_or_default(),
+            "file",
+            "files",
+        );
+        let inputs_label = summary["input_count"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| counted(n, "governing input", "governing inputs"));
+        let issue_label = match (subject["delivery"].as_str(), summary["issue_event"].as_i64()) {
+            (Some(_), Some(seq)) => Some(format!(
+                "{} · Issue #{seq}",
+                notice.issuer_label().unwrap_or("Issuer")
+            )),
+            _ => None,
+        };
+        let issuing_decision = notice.issuing_decision();
+        let basis_count = subject["members"]
+            .as_object()
+            .map_or(0, serde_json::Map::len)
+            + subject["inputs"].as_array().map_or(0, Vec::len)
+            + r["evidence"].as_array().map_or(0, Vec::len)
+            + r["attachments"].as_array().map_or(0, Vec::len);
+        let reviewed_brief = subject["mandate"].as_str().map(|brief| {
+            let label = format!(
+                "Reviewed brief · {}",
+                brief.rsplit('@').next().unwrap_or(brief)
+            );
+            (brief.to_owned(), label)
+        });
+        let reporting_brief = r["reporting_mandate"]
+            .as_str()
+            .filter(|b| Some(*b) != subject["mandate"].as_str())
+            .map(|reporting| {
+                let label = format!(
+                    "Reporting brief · {}",
+                    reporting.rsplit('@').next().unwrap_or(reporting)
+                );
+                (reporting.to_owned(), label)
+            });
+        let members = subject["members"]
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .map(|(path, file)| {
+                        let reference = s(file, "reference");
+                        let pres = crate::desktop::renderers::probe_path(path, None);
+                        let link_label = format!(
+                            "{path} · v{}",
+                            reference.rsplit('@').next().unwrap_or(reference)
+                        );
+                        CachedMember {
+                            path: path.clone(),
+                            reference: reference.to_owned(),
+                            link_label,
+                            pres,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let decision_ref = r["decision"]
+            .as_str()
+            .map(|call| format!("experience:{call}@1"));
+        Self {
+            notice,
+            is_persona,
+            is_operator,
+            author_hue,
+            verdict_tone,
+            verdict_title,
+            source_label,
+            files_label,
+            inputs_label,
+            issue_label,
+            issuing_decision,
+            basis_count,
+            reviewed_brief,
+            reporting_brief,
+            members,
+            decision_ref,
+        }
+    }
+}
+
+type Report = Result<LoadedNotice, String>;
 pub(super) struct Reader {
     event: i64,
     digest: String,
     work: String,
+    return_label: String,
+    header_tag: String,
+    unavailable_title: String,
     pending: Option<mpsc::Receiver<Report>>,
     report: Option<Report>,
     basis: bool,
+    basis_cache: BasisCache,
+    epoch_gen: Option<u64>,
+    author_epoch: Option<(u64, String)>,
     follow: Option<Open>,
     back: Option<Place>,
 }
@@ -41,11 +291,15 @@ impl Reader {
     fn load(&mut self, ctx: &egui::Context, root: &Path) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
+        self.basis_cache.clear();
+        self.epoch_gen = None;
+        self.author_epoch = None;
         let previous = self
             .report
             .take()
             .and_then(Result::ok)
-            .filter(|_| self.follow.is_some());
+            .filter(|_| self.follow.is_some())
+            .map(|loaded| loaded.notice);
         let (ctx, root, event, work, digest) = (
             ctx.clone(),
             root.to_owned(),
@@ -62,7 +316,7 @@ impl Reader {
                             .into(),
                     );
                 }
-                Ok(r)
+                Ok(LoadedNotice::from_notice(r))
             });
             let _ = tx.send(r);
             ctx.request_repaint();
@@ -76,6 +330,9 @@ impl Reader {
                 Err(mpsc::TryRecvError::Disconnected) => Err("The finding reader stopped.".into()),
             });
             self.pending = None;
+            self.basis_cache.clear();
+            self.epoch_gen = None;
+            self.author_epoch = None;
         }
     }
 }
@@ -93,7 +350,7 @@ enum Open {
 }
 
 fn link(ui: &mut Ui, reference: &str, label: &str, action: &mut Option<Open>) {
-    if ui.link(label).on_hover_text(reference).clicked() {
+    if hover_str(ui.link(label), reference).clicked() {
         *action = Some(Open::Record(reference.into()));
     }
 }
@@ -102,10 +359,10 @@ fn evidence_label(reference: &str) -> String {
     let Some((kind, address)) = reference.split_once(':') else {
         return reference.into();
     };
-    let (id, edition) = address
-        .rsplit_once('@')
-        .map_or((address, String::new()), |(id, n)| (id, format!(" · v{n}")));
-    format!("{} · {}{edition}", title(kind), excerpt(id, 22))
+    match address.rsplit_once('@') {
+        Some((id, n)) => format!("{} · {} · v{n}", title(kind), excerpt(id, 22)),
+        None => format!("{} · {}", title(kind), excerpt(address, 22)),
+    }
 }
 
 fn persona_epoch_for(app: &App, id: &str) -> Option<u64> {
@@ -116,16 +373,14 @@ fn persona_epoch_for(app: &App, id: &str) -> Option<u64> {
         .filter(|&e| e > 0)
 }
 
-fn epoch_pill(ui: &mut Ui, epoch: u64, color: Color32) {
+fn epoch_pill(ui: &mut Ui, epoch: u64, label: &str, color: Color32) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let tone = if epoch > 1 { p.amber } else { color };
     let ink = p.ink(tone);
-    let galley = ui.painter().layout_no_wrap(
-        format!("E{epoch}"),
-        FontId::monospace(10.0_f32),
-        ink,
-    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::monospace(10.0_f32), ink);
     let w = galley.size().x + 10.0_f32;
     let h = (galley.size().y + 3.0_f32).max(16.0_f32);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
@@ -148,32 +403,30 @@ fn epoch_pill(ui: &mut Ui, epoch: u64, color: Color32) {
         galley,
         ink,
     );
-    resp.on_hover_text(format!("Active character epoch {epoch}"));
+    lazy_hover_text(resp, || format!("Active character epoch {epoch}"));
 }
 
 fn report(
     app: &App,
     ui: &mut Ui,
     work: &str,
-    notice: &FindingNotice,
+    loaded: &LoadedNotice,
+    author_epoch: Option<(u64, &str)>,
     basis: &mut bool,
+    basis_cache: &mut BasisCache,
     can_compare: bool,
 ) -> Option<Open> {
+    let notice = &loaded.notice;
     let r = &notice.record.body;
     let subject = &r["subject"];
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let mut open = None;
-    let summary = notice.subject();
     let delivery = subject["delivery"].as_str();
     let author_id = s(r, "author");
     let label = notice.author_label.as_deref().unwrap_or(author_id);
-    let is_persona = r["author_kind"] == "persona";
-    let verdict_tone = match s(r, "verdict") {
-        "supported" => TEAL,
-        "concern" => widgets::PEER_CONCERN_COLOR,
-        _ => theme::ACCENT,
-    };
+    let is_persona = loaded.is_persona;
+    let verdict_tone = loaded.verdict_tone;
     let work_filter = (!work.is_empty()).then_some(work);
 
     // Subject & author header specimen plate.
@@ -190,15 +443,17 @@ fn report(
                         egui::Sense::hover(),
                     );
                     app.paint_persona_sigil(ui, sig_rect, author_id, work_filter);
-                    sig_resp.on_hover_text(author_id);
-                    ui.label(
-                        RichText::new(label)
-                            .strong()
-                            .color(p.ink(persona_color(author_id))),
-                    )
-                    .on_hover_text(author_id);
-                    if let Some(ep) = persona_epoch_for(app, author_id) {
-                        epoch_pill(ui, ep, persona_color(author_id));
+                    hover_str(sig_resp, author_id);
+                    hover_str(
+                        ui.label(
+                            RichText::new(label)
+                                .strong()
+                                .color(p.ink(loaded.author_hue)),
+                        ),
+                        author_id,
+                    );
+                    if let Some((ep, ep_label)) = author_epoch {
+                        epoch_pill(ui, ep, ep_label, loaded.author_hue);
                     }
                 } else {
                     let (crest, _) = ui.allocate_exact_size(
@@ -217,28 +472,23 @@ fn report(
                 }
                 theme::badge(
                     ui,
-                    if r["author_kind"] == "operator" {
+                    if loaded.is_operator {
                         "Operator finding"
                     } else {
                         "Persona finding"
                     },
                     if is_persona {
-                        persona_color(author_id)
+                        loaded.author_hue
                     } else {
                         p.muted
                     },
                 );
-                let source = if notice.event == notice.publication_event {
-                    format!("Published · #{}", notice.event)
-                } else {
-                    format!(
-                        "Published · #{}  /  Returned to {} · #{}",
-                        notice.publication_event,
-                        notice.issuer_label().unwrap_or("issuer"),
-                        notice.event
-                    )
-                };
-                ui.label(RichText::new(source).monospace().size(10.5_f32).color(p.muted));
+                ui.label(
+                    RichText::new(&loaded.source_label)
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                );
             });
             ui.add_space(6.0_f32);
             ui.label(design::caption(
@@ -259,31 +509,23 @@ fn report(
             );
             ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.small(counted(
-                    summary["file_count"].as_u64().unwrap_or_default(),
-                    "file",
-                    "files",
-                ));
-                if let Some(n) = summary["input_count"].as_u64().filter(|n| *n > 0) {
-                    ui.small(counted(n, "governing input", "governing inputs"));
+                ui.small(&loaded.files_label);
+                if let Some(inputs_label) = &loaded.inputs_label {
+                    ui.small(inputs_label);
                 }
-                if let (Some(edition), Some(seq)) = (delivery, summary["issue_event"].as_i64()) {
-                    ui.small(format!(
-                        "{} · Issue #{seq}",
-                        notice.issuer_label().unwrap_or("Issuer")
-                    ));
-                    if ui.link("Open package ↗").on_hover_text(edition).clicked() {
+                if let (Some(edition), Some(issue_label)) = (delivery, &loaded.issue_label) {
+                    ui.small(issue_label);
+                    if hover_str(ui.link("Open package ↗"), edition).clicked() {
                         open = Some(Open::Edition(edition.into()));
                     }
-                    if let Some(choice) = notice.issuing_decision() {
-                        if ui
-                            .link("Issuing choice ↗")
-                            .on_hover_text(
-                                "Read the decision that issued these files, not a response to the later finding.",
-                            )
-                            .clicked()
+                    if let Some(choice) = &loaded.issuing_decision {
+                        if hover_str(
+                            ui.link("Issuing choice ↗"),
+                            "Read the decision that issued these files, not a response to the later finding.",
+                        )
+                        .clicked()
                         {
-                            open = Some(Open::Record(choice));
+                            open = Some(Open::Record(choice.clone()));
                         }
                     }
                 } else {
@@ -301,12 +543,7 @@ fn report(
     );
 
     ui.add_space(8.0_f32);
-    let basis_count = subject["members"]
-        .as_object()
-        .map_or(0, serde_json::Map::len)
-        + subject["inputs"].as_array().map_or(0, Vec::len)
-        + r["evidence"].as_array().map_or(0, Vec::len)
-        + r["attachments"].as_array().map_or(0, Vec::len);
+    let basis_count = loaded.basis_count;
     design::segmented_tabs(
         ui,
         ("finding-notice-tabs", notice.event),
@@ -320,94 +557,60 @@ fn report(
     ui.add_space(6.0_f32);
 
     if *basis {
+        basis_cache.sync(notice, &app.snapshot.assets, app.snapshot.assets_version);
         let basis_card = card(ui)
             .corner_radius(8)
             .stroke(Stroke::new(1.0_f32, p.border))
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-                if let Some(brief) = subject["mandate"].as_str() {
-                    link(
-                        ui,
-                        brief,
-                        &format!(
-                            "Reviewed brief · {}",
-                            brief.rsplit('@').next().unwrap_or(brief)
-                        ),
-                        &mut open,
-                    );
+                if let Some((brief, brief_label)) = &loaded.reviewed_brief {
+                    link(ui, brief, brief_label, &mut open);
                 }
-                if let Some(reporting) = r["reporting_mandate"]
-                    .as_str()
-                    .filter(|b| Some(*b) != subject["mandate"].as_str())
-                {
-                    link(
-                        ui,
-                        reporting,
-                        &format!(
-                            "Reporting brief · {}",
-                            reporting.rsplit('@').next().unwrap_or(reporting)
-                        ),
-                        &mut open,
-                    );
+                if let Some((reporting, reporting_label)) = &loaded.reporting_brief {
+                    link(ui, reporting, reporting_label, &mut open);
                 }
                 ui.add_space(4.0_f32);
                 ui.label(design::caption("File revisions at review", p.muted));
-                for (path, file) in subject["members"].as_object().into_iter().flatten() {
-                    let reference = s(file, "reference");
-                    let pres = crate::desktop::renderers::probe_path(path, None);
+                for member in &loaded.members {
+                    let pres = member.pres;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                        design::pill_tag(ui, pres.tag, pres.color, true, false)
-                            .on_hover_text(format!("{} · {}", pres.display_name, pres.discipline));
-                        if ui
-                            .link(format!(
-                                "{path} · v{}",
-                                reference.rsplit('@').next().unwrap_or(reference)
-                            ))
-                            .on_hover_text(reference)
-                            .clicked()
-                        {
+                        lazy_hover_text(
+                            design::pill_tag(ui, pres.tag, pres.color, true, false),
+                            || format!("{} · {}", pres.display_name, pres.discipline),
+                        );
+                        if hover_str(ui.link(&member.link_label), &member.reference).clicked() {
                             open = Some(match delivery {
                                 Some(edition) => Open::IssuedFile {
-                                    file: reference.into(),
+                                    file: member.reference.clone(),
                                     edition: edition.into(),
-                                    path: path.clone(),
+                                    path: member.path.clone(),
                                 },
-                                None => Open::Record(reference.into()),
+                                None => Open::Record(member.reference.clone()),
                             });
                         }
                     });
                 }
-                for (label, list) in [
-                    ("Governing inputs", &subject["inputs"]),
-                    ("Cited evidence", &r["evidence"]),
+                for (caption, items) in [
+                    ("Governing inputs", basis_cache.inputs.as_slice()),
+                    ("Cited evidence", basis_cache.evidence.as_slice()),
                 ] {
-                    if let Some(items) = list.as_array().filter(|v| !v.is_empty()) {
+                    if !items.is_empty() {
                         ui.add_space(4.0_f32);
-                        ui.label(design::caption(label, p.muted));
-                        for item in items.iter().filter_map(Value::as_str) {
-                            if let Some(asset_path) = app
-                                .snapshot
-                                .assets
-                                .iter()
-                                .find(|a| a["reference"] == item)
-                                .and_then(|a| a["body"]["path"].as_str())
-                                .filter(|p| !p.is_empty())
-                            {
-                                let pres = crate::desktop::renderers::probe_path(asset_path, None);
+                        ui.label(design::caption(caption, p.muted));
+                        for item in items {
+                            if let Some(pres) = item.pres {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                                    design::pill_tag(ui, pres.tag, pres.color, true, false)
-                                        .on_hover_text(format!(
-                                            "{} · {}",
-                                            pres.display_name, pres.discipline
-                                        ));
-                                    let ver = item.rsplit('@').next().unwrap_or(item);
-                                    link(ui, item, &format!("{asset_path} · v{ver}"), &mut open);
+                                    lazy_hover_text(
+                                        design::pill_tag(ui, pres.tag, pres.color, true, false),
+                                        || format!("{} · {}", pres.display_name, pres.discipline),
+                                    );
+                                    link(ui, &item.reference, &item.label, &mut open);
                                 });
                             } else {
-                                link(ui, item, &evidence_label(item), &mut open);
+                                link(ui, &item.reference, &item.label, &mut open);
                             }
                         }
                     }
@@ -451,7 +654,7 @@ fn report(
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
                 ui.horizontal_wrapped(|ui| {
-                    theme::badge(ui, &title(s(r, "verdict")), verdict_tone);
+                    theme::badge(ui, &loaded.verdict_title, verdict_tone);
                     ui.weak("On this criterion · not acceptance");
                 });
                 ui.add_space(4.0_f32);
@@ -465,13 +668,8 @@ fn report(
                 ui.add_space(6.0_f32);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if let Some(call) = r["decision"].as_str() {
-                        link(
-                            ui,
-                            &format!("experience:{call}@1"),
-                            "Reviewer's choice ↗",
-                            &mut open,
-                        );
+                    if let Some(decision_ref) = &loaded.decision_ref {
+                        link(ui, decision_ref, "Reviewer's choice ↗", &mut open);
                     }
                     link(ui, s(r, "reference"), "Review record ↗", &mut open);
                     if let Some(edition) = delivery {
@@ -506,9 +704,15 @@ impl App {
             event,
             digest: digest.into(),
             work: self.work.clone(),
+            return_label: format!("← Finding at #{event}"),
+            header_tag: format!("FINDING  ·  #{event}"),
+            unavailable_title: format!("Finding unavailable · #{event}"),
             pending: None,
             report: None,
             basis: false,
+            basis_cache: BasisCache::default(),
+            epoch_gen: None,
+            author_epoch: None,
             follow: None,
             back: None,
         };
@@ -523,7 +727,7 @@ impl App {
         else {
             return;
         };
-        let back = ui.link(format!("← Finding at #{}", r.event)).clicked();
+        let back = ui.link(&r.return_label).clicked();
         if matches!(r.back, Some(Place::Choice { issued: true, .. })) {
             ui.small("This choice issued the files. It does not show that the issuer read the finding.");
         }
@@ -576,8 +780,12 @@ impl App {
                         if self.preview_generation != prior {
                             reader.back = Some(Place::Preview(self.preview_generation));
                         } else if self.tool == Some(Tool::Activity) && self.live_board.holding_choice(&r) {
-                            let issued = reader.report.as_ref().and_then(|f| f.as_ref().ok())
-                                .and_then(FindingNotice::issuing_decision).as_ref() == Some(&r);
+                            let issued = reader
+                                .report
+                                .as_ref()
+                                .and_then(|f| f.as_ref().ok())
+                                .and_then(|f| f.issuing_decision.as_ref())
+                                == Some(&r);
                             reader.back = Some(Place::Choice { reference: r, issued });
                         }
                     }
@@ -597,8 +805,16 @@ impl App {
                 return;
             }
         }
-        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
+        if let Some(Ok(loaded)) = &reader.report {
+            if loaded.is_persona && reader.epoch_gen != Some(self.home_index.generation) {
+                let author_id = s(&loaded.notice.record.body, "author");
+                reader.author_epoch =
+                    persona_epoch_for(self, author_id).map(|ep| (ep, format!("E{ep}")));
+                reader.epoch_gen = Some(self.home_index.generation);
+            }
+        }
         let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
         let viewport = ctx.content_rect().shrink(10.0_f32);
         let bounds = viewport.size().max(egui::vec2(240.0_f32, 180.0_f32));
         let size = egui::vec2(660.0_f32, 560.0_f32).min(bounds);
@@ -609,11 +825,7 @@ impl App {
             .report
             .as_ref()
             .and_then(|r| r.as_ref().ok())
-            .map(|n| match s(&n.record.body, "verdict") {
-                "supported" => TEAL,
-                "concern" => widgets::PEER_CONCERN_COLOR,
-                _ => theme::ACCENT,
-            })
+            .map(|loaded| loaded.verdict_tone)
             .unwrap_or(TEAL);
         let popup_open_before = egui::Popup::is_any_open(ctx);
         let win = egui::Window::new("Published finding")
@@ -669,7 +881,7 @@ impl App {
                                         .truncate(),
                                     );
                                     ui.label(
-                                        RichText::new(format!("FINDING  ·  #{}", reader.event))
+                                        RichText::new(&reader.header_tag)
                                             .monospace()
                                             .size(10.0_f32)
                                             .color(p.muted),
@@ -683,11 +895,12 @@ impl App {
                                     .stroke(Stroke::new(0.8_f32, p.border))
                                     .corner_radius(5)
                                     .min_size(egui::vec2(24.0_f32, 22.0_f32));
-                                    if ui
-                                        .add(close_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Close (Esc)")
-                                        .clicked()
+                                    if hover_str(
+                                        ui.add(close_btn)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                        "Close (Esc)",
+                                    )
+                                    .clicked()
                                     {
                                         visible = false;
                                     }
@@ -710,21 +923,24 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 match &reader.report {
-                                    Some(Ok(f)) => {
+                                    Some(Ok(loaded)) => {
+                                        let author_epoch = reader
+                                            .author_epoch
+                                            .as_ref()
+                                            .map(|(ep, lbl)| (*ep, lbl.as_str()));
                                         open = report(
                                             self,
                                             ui,
                                             &reader.work,
-                                            f,
+                                            loaded,
+                                            author_epoch,
                                             &mut reader.basis,
+                                            &mut reader.basis_cache,
                                             self.package_reviews.can_browse(),
                                         );
                                     }
                                     Some(Err(e)) => {
-                                        ui.strong(format!(
-                                            "Finding unavailable · #{}",
-                                            reader.event
-                                        ));
+                                        ui.strong(&reader.unavailable_title);
                                         ui.label(
                                             "Studio could not verify this notice and its reviewed subject.",
                                         );

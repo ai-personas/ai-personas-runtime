@@ -75,6 +75,13 @@ pub struct ImageCanvasState {
     pub show_grid: bool,
     orientation: Orientation,
     prev_hud_rect: Option<Rect>,
+    cached_zoom_pct: Option<u32>,
+    cached_zoom_label: String,
+    cached_dims: Option<(u32, u32)>,
+    cached_dims_label: String,
+    cached_dims_tip: String,
+    cached_hover_px: Option<(u32, u32)>,
+    cached_hover_label: String,
 }
 
 impl Default for ImageCanvasState {
@@ -93,6 +100,13 @@ impl ImageCanvasState {
             show_grid: false,
             orientation: Orientation::Original,
             prev_hud_rect: None,
+            cached_zoom_pct: None,
+            cached_zoom_label: String::new(),
+            cached_dims: None,
+            cached_dims_label: String::new(),
+            cached_dims_tip: String::new(),
+            cached_hover_px: None,
+            cached_hover_label: String::new(),
         }
     }
 
@@ -174,26 +188,25 @@ pub fn show(
     };
 
     // Keyboard shortcuts (guarded against focused text boxes and open popups).
-    if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
-        let zoom_in = ui.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
-                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
-                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals)
-        });
-        let zoom_out = ui.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Minus)
-                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Minus)
-        });
-        let fit_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num0));
-        let actual_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Num1));
-        let grid_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::G));
-        let rot_ccw = ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::R));
-        let rot_cw = if rot_ccw {
-            false
-        } else {
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R))
-        };
+    let popup_open = egui::Popup::is_any_open(ui.ctx());
+    if !ui.ctx().wants_keyboard_input() && !popup_open {
+        let (zoom_in, zoom_out, fit_key, actual_key, grid_key, rot_ccw, rot_cw) =
+            ui.input_mut(|i| {
+                let zoom_in = i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals);
+                let zoom_out = i.consume_key(egui::Modifiers::NONE, egui::Key::Minus)
+                    || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Minus);
+                let fit_key = i.consume_key(egui::Modifiers::NONE, egui::Key::Num0);
+                let actual_key = i.consume_key(egui::Modifiers::NONE, egui::Key::Num1);
+                let grid_key = i.consume_key(egui::Modifiers::NONE, egui::Key::G);
+                let rot_ccw = i.consume_key(egui::Modifiers::SHIFT, egui::Key::R);
+                let rot_cw = !rot_ccw && i.consume_key(egui::Modifiers::NONE, egui::Key::R);
+                (
+                    zoom_in, zoom_out, fit_key, actual_key, grid_key, rot_ccw, rot_cw,
+                )
+            });
 
         if fit_key {
             state.reset();
@@ -221,10 +234,9 @@ pub fn show(
     }
 
     // Exclude floating HUD area from canvas pan, wheel zoom, double-click, and grab cursor.
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let press_origin = ui.input(|i| i.pointer.press_origin());
+    let (pointer_pos, press_origin) =
+        ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
     let interact_pos = response.interact_pointer_pos();
-    let popup_open = egui::Popup::is_any_open(ui.ctx());
     let hud_contains = |pos: Pos2| state.prev_hud_rect.is_some_and(|r| r.contains(pos));
     let pointer_over_hud = popup_open || pointer_pos.is_some_and(hud_contains);
     let press_in_hud = popup_open
@@ -328,7 +340,9 @@ pub fn show(
     let visible_target = target.intersect(rect);
     if visible_target.width() > 0.0_f32 && visible_target.height() > 0.0_f32 {
         match state.backdrop {
-            ImageBackdrop::Checker => paint_checkerboard(&painter, visible_target, target.min),
+            ImageBackdrop::Checker => {
+                paint_checkerboard(ui.ctx(), &painter, visible_target, target.min);
+            }
             ImageBackdrop::Paper => {
                 painter.rect_filled(visible_target, 0, Color32::from_rgb(252, 250, 245));
             }
@@ -385,6 +399,15 @@ pub fn show(
         Orientation::Original | Orientation::Half => (base_w, base_h),
     };
     let zoom_pct = (scale * 100.0_f32).round().max(1.0_f32) as u32;
+    if state.cached_zoom_pct != Some(zoom_pct) {
+        state.cached_zoom_pct = Some(zoom_pct);
+        state.cached_zoom_label = format!("{zoom_pct}%");
+    }
+    if state.cached_dims != Some((hud_w, hud_h)) {
+        state.cached_dims = Some((hud_w, hud_h));
+        state.cached_dims_label = format!("{hud_w}×{hud_h}");
+        state.cached_dims_tip = format!("{hud_w} × {hud_h} px");
+    }
 
     // Interactive floating translucent glass HUD capsule anchored at bottom-center.
     let mut active_hud_rect: Option<Rect> = None;
@@ -475,7 +498,6 @@ pub fn show(
                             state.zoom = (scale / 1.25_f32).clamp(MIN_ZOOM, MAX_ZOOM);
                             hud_changed = true;
                         }
-                        let zoom_label = format!("{zoom_pct}%");
                         let zoom_tip = if is_fit_now {
                             "Fit active — click for 1:1 actual size (1)"
                         } else {
@@ -483,7 +505,7 @@ pub fn show(
                         };
                         if hud_btn(
                             ui,
-                            &zoom_label,
+                            state.cached_zoom_label.as_str(),
                             if is_fit_now { hud_text } else { hud_accent },
                             false,
                             hud_active_bg,
@@ -528,8 +550,13 @@ pub fn show(
                                 hud_changed = true;
                             }
                             if state.rotation_degrees() != 0 {
-                                let deg_lbl = format!("{}°", state.rotation_degrees());
-                                if hud_btn(ui, &deg_lbl, hud_accent, true, hud_active_bg, true)
+                                let deg_lbl = match state.rotation_degrees() {
+                                    90 => "90°",
+                                    180 => "180°",
+                                    270 => "270°",
+                                    _ => "0°",
+                                };
+                                if hud_btn(ui, deg_lbl, hud_accent, true, hud_active_bg, true)
                                     .on_hover_text("Reset rotation to 0°")
                                     .clicked()
                                 {
@@ -548,15 +575,11 @@ pub fn show(
                         ] {
                             let active = state.backdrop == mat;
                             let tip = match mat {
-                                ImageBackdrop::Paper => {
-                                    format!("{} backdrop — archival warm mat", mat.label())
-                                }
+                                ImageBackdrop::Paper => "Paper backdrop — archival warm mat",
                                 ImageBackdrop::Checker => {
-                                    format!("{} backdrop — neutral transparency grid", mat.label())
+                                    "Checker backdrop — neutral transparency grid"
                                 }
-                                ImageBackdrop::Dark => {
-                                    format!("{} backdrop — deep studio mat", mat.label())
-                                }
+                                ImageBackdrop::Dark => "Dark backdrop — deep studio mat",
                             };
                             if backdrop_swatch_dot(ui, mat, active, hud_accent, light_glass)
                                 .on_hover_text(tip)
@@ -600,14 +623,14 @@ pub fn show(
                             hud_divider(ui, hud_border);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("{hud_w}×{hud_h}"))
+                                    RichText::new(state.cached_dims_label.as_str())
                                         .monospace()
                                         .size(11.0_f32)
                                         .color(hud_muted),
                                 )
                                 .selectable(false),
                             )
-                            .on_hover_text(format!("{hud_w} × {hud_h} px"));
+                            .on_hover_text(state.cached_dims_tip.as_str());
                         }
                     })
                     .response
@@ -642,6 +665,10 @@ pub fn show(
                     .floor()
                     .clamp(0.0_f32, (oriented_size.y - 1.0_f32).max(0.0_f32))
                     as u32;
+                if state.cached_hover_px != Some((px, py)) {
+                    state.cached_hover_px = Some((px, py));
+                    state.cached_hover_label = format!("x: {px}  y: {py}");
+                }
                 let coord_y = match active_hud_rect {
                     Some(hr) if rect.left() + 10.0_f32 + 96.0_f32 > hr.left() - 6.0_f32 => {
                         hr.top() - 6.0_f32
@@ -652,7 +679,7 @@ pub fn show(
                     &painter,
                     egui::pos2(rect.left() + 10.0_f32, coord_y),
                     egui::Align2::LEFT_BOTTOM,
-                    &format!("x: {px}  y: {py}"),
+                    state.cached_hover_label.as_str(),
                     light_glass,
                 );
             }
@@ -788,49 +815,51 @@ fn backdrop_swatch_dot(
     resp
 }
 
-/// Paint a crisp neutral mid-tone transparency checkerboard in a single GPU mesh draw call.
-fn paint_checkerboard(painter: &egui::Painter, visible: Rect, origin: Pos2) {
+/// Fetch or lazily upload the shared 2×2 repeating checkerboard backdrop texture.
+fn checkerboard_texture_id(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::new("visual-checkerboard-2x2-tex");
+    if let Some(tex_id) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id).map(|h| h.id())) {
+        return tex_id;
+    }
     // Mid-tone neutral grays ensure both #000 and #FFF transparent strokes stay legible.
-    let light_tile = Color32::from_rgb(154, 158, 164);
-    let dark_tile = Color32::from_rgb(116, 120, 126);
-    painter.rect_filled(visible, 0, light_tile);
+    const PIXELS: [u8; 16] = [
+        154, 158, 164, 255, // (0, 0) light
+        116, 120, 126, 255, // (1, 0) dark
+        116, 120, 126, 255, // (0, 1) dark
+        154, 158, 164, 255, // (1, 1) light
+    ];
+    let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &PIXELS);
+    let handle = ctx.load_texture(
+        "visual-checkerboard-2x2",
+        image,
+        egui::TextureOptions::NEAREST_REPEAT,
+    );
+    let tex_id = handle.id();
+    ctx.data_mut(|d| d.insert_temp(id, handle));
+    tex_id
+}
 
-    let area = (visible.width() * visible.height()).max(1.0_f32);
-    let tile = 12.0_f32.max((area / 5500.0_f32).sqrt());
-
-    let col0 = ((visible.left() - origin.x) / tile).floor() as i32;
-    let col1 = ((visible.right() - origin.x) / tile).ceil() as i32;
-    let row0 = ((visible.top() - origin.y) / tile).floor() as i32;
-    let row1 = ((visible.bottom() - origin.y) / tile).ceil() as i32;
-
-    let mut mesh = egui::Mesh::default();
-    for row in row0..row1 {
-        let y0 = (origin.y + (row as f32) * tile).max(visible.top());
-        let y1 = (origin.y + ((row + 1) as f32) * tile).min(visible.bottom());
-        if y1 <= y0 {
-            continue;
-        }
-        for col in col0..col1 {
-            if (col + row).rem_euclid(2) != 1 {
-                continue;
-            }
-            let x0 = (origin.x + (col as f32) * tile).max(visible.left());
-            let x1 = (origin.x + ((col + 1) as f32) * tile).min(visible.right());
-            if x1 <= x0 {
-                continue;
-            }
-            let idx = mesh.vertices.len() as u32;
-            mesh.colored_vertex(egui::pos2(x0, y0), dark_tile);
-            mesh.colored_vertex(egui::pos2(x1, y0), dark_tile);
-            mesh.colored_vertex(egui::pos2(x1, y1), dark_tile);
-            mesh.colored_vertex(egui::pos2(x0, y1), dark_tile);
-            mesh.add_triangle(idx, idx + 1, idx + 2);
-            mesh.add_triangle(idx, idx + 2, idx + 3);
-        }
-    }
-    if !mesh.vertices.is_empty() {
-        painter.add(mesh);
-    }
+/// Paint a crisp neutral mid-tone transparency checkerboard in a single textured GPU quad.
+fn paint_checkerboard(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    visible: Rect,
+    origin: Pos2,
+) {
+    let tex_id = checkerboard_texture_id(ctx);
+    let period = 24.0_f32; // 2×2 texels at 12 pt per checker cell
+    let u0_raw = (visible.left() - origin.x) / period;
+    let v0_raw = (visible.top() - origin.y) / period;
+    let u_shift = u0_raw.floor();
+    let v_shift = v0_raw.floor();
+    let uv = Rect::from_min_max(
+        egui::pos2(u0_raw - u_shift, v0_raw - v_shift),
+        egui::pos2(
+            (visible.right() - origin.x) / period - u_shift,
+            (visible.bottom() - origin.y) / period - v_shift,
+        ),
+    );
+    painter.image(tex_id, visible, uv, Color32::WHITE);
 }
 
 /// Paint a 1×1 source-pixel grid overlay when zoomed to >= 400%.
@@ -856,26 +885,43 @@ fn paint_pixel_grid(
 
     let x0 = ((visible.left() - target.left()) / scale).floor() as i32;
     let x1 = ((visible.right() - target.left()) / scale).ceil() as i32;
-    if (x1 - x0).abs() <= 600 {
+    let y0 = ((visible.top() - target.top()) / scale).floor() as i32;
+    let y1 = ((visible.bottom() - target.top()) / scale).ceil() as i32;
+
+    let nx = (x1 - x0).abs();
+    let ny = (y1 - y0).abs();
+    let cap = (if nx <= 600 { nx as usize + 1 } else { 0 })
+        + (if ny <= 600 { ny as usize + 1 } else { 0 });
+    let mut shapes = Vec::with_capacity(cap);
+
+    if nx <= 600 {
         for ix in x0..=x1 {
             let x = target.left() + (ix as f32) * scale;
             if x >= visible.left() && x <= visible.right() {
                 let stroke = if ix.rem_euclid(8) == 0 { major } else { minor };
-                painter.line_segment([egui::pos2(x, visible.top()), egui::pos2(x, visible.bottom())], stroke);
+                shapes.push(egui::Shape::line_segment(
+                    [egui::pos2(x, visible.top()), egui::pos2(x, visible.bottom())],
+                    stroke,
+                ));
             }
         }
     }
 
-    let y0 = ((visible.top() - target.top()) / scale).floor() as i32;
-    let y1 = ((visible.bottom() - target.top()) / scale).ceil() as i32;
-    if (y1 - y0).abs() <= 600 {
+    if ny <= 600 {
         for iy in y0..=y1 {
             let y = target.top() + (iy as f32) * scale;
             if y >= visible.top() && y <= visible.bottom() {
                 let stroke = if iy.rem_euclid(8) == 0 { major } else { minor };
-                painter.line_segment([egui::pos2(visible.left(), y), egui::pos2(visible.right(), y)], stroke);
+                shapes.push(egui::Shape::line_segment(
+                    [egui::pos2(visible.left(), y), egui::pos2(visible.right(), y)],
+                    stroke,
+                ));
             }
         }
+    }
+
+    if !shapes.is_empty() {
+        painter.extend(shapes);
     }
 }
 
@@ -1256,7 +1302,7 @@ impl RenderedView for ImageCanvasView {
         if self.texture.is_none() {
             if let Some(img) = self.pending.take() {
                 self.texture = Some(ui.ctx().load_texture(
-                    self.tex_name.clone(),
+                    std::mem::take(&mut self.tex_name),
                     img,
                     page_view::SAMPLING,
                 ));

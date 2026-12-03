@@ -6,7 +6,9 @@
 //! dock, and an on-demand top-right inspector card), frustum-culled vector painting,
 //! exact triangulated copper zone meshes, net highlighting, and spatial-grid picking.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, RichText, Sense,
@@ -29,6 +31,7 @@ const MAX_ZOOM: f32 = 64.0;
 const UNRELATED_ALPHA: f32 = 0.24;
 const LOD_MIN_TEXT_PX: f32 = 5.5;
 const HUD_INSET: f32 = 10.0;
+const MAX_CANVAS_GALLEYS: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Shared Viewport Transform & Low-Level Vector Primitives (also used by diff.rs)
@@ -184,6 +187,112 @@ pub(crate) fn format_scale_mm(mm: f64) -> String {
     }
 }
 
+#[inline]
+fn screen_bbox_of_two(a: Pos2, b: Pos2) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(a.x.min(b.x), a.y.min(b.y)),
+        Pos2::new(a.x.max(b.x), a.y.max(b.y)),
+    )
+}
+
+#[inline]
+fn points_bbox(pts: &[[f64; 2]]) -> BBox {
+    let mut bb = BBox::empty();
+    for pt in pts {
+        bb.include(*pt);
+    }
+    bb
+}
+
+#[inline]
+fn track_cull_bbox(track: &PcbTrack) -> BBox {
+    let bb = if track.bbox.valid {
+        track.bbox
+    } else {
+        points_bbox(&track.pts)
+    };
+    bb.expand(track.width.max(0.2))
+}
+
+#[inline]
+fn graphic_cull_bbox(g: &PcbGraphic) -> BBox {
+    match g {
+        PcbGraphic::Line { a, b, width, .. } => {
+            let mut bb = BBox::empty();
+            bb.include(*a);
+            bb.include(*b);
+            bb.expand(*width)
+        }
+        PcbGraphic::Rect {
+            min, max, width, ..
+        } => {
+            let mut bb = BBox::empty();
+            bb.include(*min);
+            bb.include(*max);
+            bb.expand(*width)
+        }
+        PcbGraphic::Circle {
+            center,
+            radius,
+            width,
+            ..
+        } => {
+            let bb = BBox {
+                min: [center[0] - radius, center[1] - radius],
+                max: [center[0] + radius, center[1] + radius],
+                valid: true,
+            };
+            bb.expand(*width)
+        }
+        PcbGraphic::Poly { pts, width, .. } => points_bbox(pts).expand(*width),
+    }
+}
+
+#[inline]
+fn sch_prim_cull_bbox(prim: &SchPrim) -> BBox {
+    match prim {
+        SchPrim::Rect {
+            min, max, width, ..
+        } => {
+            let mut bb = BBox::empty();
+            bb.include(*min);
+            bb.include(*max);
+            bb.expand((*width).max(0.25))
+        }
+        SchPrim::Circle {
+            center,
+            radius,
+            width,
+            ..
+        } => {
+            let pad = (*width).max(0.25);
+            BBox {
+                min: [center[0] - radius - pad, center[1] - radius - pad],
+                max: [center[0] + radius + pad, center[1] + radius + pad],
+                valid: true,
+            }
+        }
+        SchPrim::Polyline { pts, width, .. } => points_bbox(pts).expand((*width).max(0.25)),
+    }
+}
+
+#[inline]
+fn axis_aligned_rect_bbox(center: [f64; 2], size: [f64; 2], angle_deg: f64) -> Option<BBox> {
+    let a = angle_deg.rem_euclid(360.0);
+    let (hx, hy) = if a < 1e-4 || (a - 360.0).abs() < 1e-4 || (a - 180.0).abs() < 1e-4 {
+        ((size[0] * 0.5).max(1e-4), (size[1] * 0.5).max(1e-4))
+    } else if (a - 90.0).abs() < 1e-4 || (a - 270.0).abs() < 1e-4 {
+        ((size[1] * 0.5).max(1e-4), (size[0] * 0.5).max(1e-4))
+    } else {
+        return None;
+    };
+    Some(BBox {
+        min: [center[0] - hx, center[1] - hy],
+        max: [center[0] + hx, center[1] + hy],
+        valid: true,
+    })
+}
+
 pub(crate) fn paint_triangulated_mesh(
     painter: &egui::Painter,
     xf: &ViewportXform,
@@ -194,16 +303,105 @@ pub(crate) fn paint_triangulated_mesh(
     if verts.len() < 3 || tris.is_empty() || color.a() == 0 {
         return;
     }
-    let mut mesh = egui::Mesh::with_texture(TextureId::default());
-    mesh.vertices.reserve(verts.len());
-    for pt in verts {
-        mesh.colored_vertex(xf.to_screen(*pt), color);
-    }
-    mesh.indices.reserve(tris.len() * 3);
+    let clip = painter.clip_rect();
     let n = verts.len() as u32;
-    for tri in tris {
-        if tri[0] < n && tri[1] < n && tri[2] < n {
-            mesh.add_triangle(tri[0], tri[1], tri[2]);
+
+    if tris.len() <= 64 {
+        let mut mesh = egui::Mesh::with_texture(TextureId::default());
+        mesh.vertices.reserve(verts.len());
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for pt in verts {
+            let sp = xf.to_screen(*pt);
+            min_x = min_x.min(sp.x);
+            min_y = min_y.min(sp.y);
+            max_x = max_x.max(sp.x);
+            max_y = max_y.max(sp.y);
+            mesh.colored_vertex(sp, color);
+        }
+        if max_x < clip.min.x || min_x > clip.max.x || max_y < clip.min.y || min_y > clip.max.y {
+            return;
+        }
+        mesh.indices.reserve(tris.len() * 3);
+        for tri in tris {
+            if tri[0] < n && tri[1] < n && tri[2] < n {
+                mesh.add_triangle(tri[0], tri[1], tri[2]);
+            }
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(Shape::mesh(mesh));
+        }
+        return;
+    }
+
+    // Large meshes (e.g. board-wide copper pours when zoomed in): transform once,
+    // skip off-screen triangles, and compact vertex indices for minimal tessellation work.
+    let mut screen_pts = Vec::with_capacity(verts.len());
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for pt in verts {
+        let sp = xf.to_screen(*pt);
+        min_x = min_x.min(sp.x);
+        min_y = min_y.min(sp.y);
+        max_x = max_x.max(sp.x);
+        max_y = max_y.max(sp.y);
+        screen_pts.push(sp);
+    }
+    if max_x < clip.min.x || min_x > clip.max.x || max_y < clip.min.y || min_y > clip.max.y {
+        return;
+    }
+
+    let fully_inside = min_x >= clip.min.x
+        && max_x <= clip.max.x
+        && min_y >= clip.min.y
+        && max_y <= clip.max.y;
+
+    let mut mesh = egui::Mesh::with_texture(TextureId::default());
+    if fully_inside {
+        mesh.vertices.reserve(screen_pts.len());
+        for sp in screen_pts {
+            mesh.colored_vertex(sp, color);
+        }
+        mesh.indices.reserve(tris.len() * 3);
+        for tri in tris {
+            if tri[0] < n && tri[1] < n && tri[2] < n {
+                mesh.add_triangle(tri[0], tri[1], tri[2]);
+            }
+        }
+    } else {
+        let mut remap = vec![u32::MAX; verts.len()];
+        for tri in tris {
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            if i0 >= n || i1 >= n || i2 >= n {
+                continue;
+            }
+            let p0 = screen_pts[i0 as usize];
+            let p1 = screen_pts[i1 as usize];
+            let p2 = screen_pts[i2 as usize];
+            if p0.x.max(p1.x).max(p2.x) < clip.min.x
+                || p0.x.min(p1.x).min(p2.x) > clip.max.x
+                || p0.y.max(p1.y).max(p2.y) < clip.min.y
+                || p0.y.min(p1.y).min(p2.y) > clip.max.y
+            {
+                continue;
+            }
+            let mut map_vert = |orig: u32, sp: Pos2| -> u32 {
+                let slot = &mut remap[orig as usize];
+                if *slot == u32::MAX {
+                    let next = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(sp, color);
+                    *slot = next;
+                }
+                *slot
+            };
+            let m0 = map_vert(i0, p0);
+            let m1 = map_vert(i1, p1);
+            let m2 = map_vert(i2, p2);
+            mesh.add_triangle(m0, m1, m2);
         }
     }
     if !mesh.indices.is_empty() {
@@ -235,6 +433,36 @@ pub(crate) fn paint_zone_fill(
     }
 }
 
+fn paint_zone_fill_cached(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    zone: &PcbZone,
+    poly_bboxes: &[BBox],
+    fill_color: Color32,
+    outline_color: Color32,
+) {
+    if zone.bbox.valid && !zone.bbox.intersects(xf.visible_world) {
+        return;
+    }
+    if !zone.keepout && !zone.filled_polys.is_empty() {
+        for (pi, (verts, tris)) in zone.filled_polys.iter().enumerate() {
+            if let Some(&pbb) = poly_bboxes.get(pi) {
+                if pbb.valid && !pbb.intersects(xf.visible_world) {
+                    continue;
+                }
+            }
+            paint_triangulated_mesh(painter, xf, verts, tris, fill_color);
+        }
+    }
+    if (zone.keepout || zone.filled_polys.is_empty()) && zone.outline.len() >= 2 {
+        let mut pts: Vec<Pos2> = zone.outline.iter().map(|p| xf.to_screen(*p)).collect();
+        if pts.len() >= 3 {
+            pts.push(pts[0]);
+        }
+        painter.add(Shape::line(pts, Stroke::new(1.0_f32, outline_color)));
+    }
+}
+
 pub(crate) fn paint_pcb_track(
     painter: &egui::Painter,
     xf: &ViewportXform,
@@ -245,36 +473,82 @@ pub(crate) fn paint_pcb_track(
     if track.pts.len() < 2 {
         return;
     }
-    if track.bbox.valid
-        && !track
-            .bbox
-            .expand(track.width.max(0.2))
-            .intersects(xf.visible_world)
-    {
+    let cull_bb = track_cull_bbox(track);
+    if cull_bb.valid && !cull_bb.intersects(xf.visible_world) {
+        return;
+    }
+    paint_pcb_track_unchecked(painter, xf, track, color, min_px);
+}
+
+fn paint_pcb_track_unchecked(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    track: &PcbTrack,
+    color: Color32,
+    min_px: f32,
+) {
+    if track.pts.len() < 2 {
         return;
     }
     let w_px = xf.len_px(track.width).max(min_px);
     let stroke = Stroke::new(w_px, color);
+    let clip = painter.clip_rect();
     if track.pts.len() == 2 {
         let a = xf.to_screen(track.pts[0]);
         let b = xf.to_screen(track.pts[1]);
+        let seg_rect = screen_bbox_of_two(a, b).expand(w_px * 0.5 + 1.0);
+        if !clip.intersects(seg_rect) {
+            return;
+        }
         painter.line_segment([a, b], stroke);
         if w_px >= 2.6 {
             let r = w_px * 0.5;
-            painter.circle_filled(a, r, color);
-            painter.circle_filled(b, r, color);
+            let cap_clip = clip.expand(r + 1.0);
+            if cap_clip.contains(a) {
+                painter.circle_filled(a, r, color);
+            }
+            if cap_clip.contains(b) {
+                painter.circle_filled(b, r, color);
+            }
         }
     } else {
-        let pts: Vec<Pos2> = track.pts.iter().map(|p| xf.to_screen(*p)).collect();
+        let mut pts = Vec::with_capacity(track.pts.len());
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &track.pts {
+            let sp = xf.to_screen(*p);
+            min_x = min_x.min(sp.x);
+            min_y = min_y.min(sp.y);
+            max_x = max_x.max(sp.x);
+            max_y = max_y.max(sp.y);
+            pts.push(sp);
+        }
+        let pad = w_px * 0.5 + 1.0;
+        if max_x + pad < clip.min.x
+            || min_x - pad > clip.max.x
+            || max_y + pad < clip.min.y
+            || min_y - pad > clip.max.y
+        {
+            return;
+        }
         let cap_r = w_px * 0.5;
         let first = pts[0];
         let last = *pts.last().unwrap_or(&first);
         if w_px >= 2.6 {
-            painter.circle_filled(first, cap_r, color);
-            painter.circle_filled(last, cap_r, color);
+            let cap_clip = clip.expand(cap_r + 1.0);
+            if cap_clip.contains(first) {
+                painter.circle_filled(first, cap_r, color);
+            }
+            if cap_clip.contains(last) {
+                painter.circle_filled(last, cap_r, color);
+            }
             if !track.is_arc && w_px >= 3.2 && pts.len() <= 32 {
                 for pt in pts.iter().skip(1).take(pts.len().saturating_sub(2)) {
-                    painter.circle_filled(*pt, cap_r, color);
+                    if cap_clip.contains(*pt) {
+                        painter.circle_filled(*pt, cap_r, color);
+                    }
                 }
             }
         }
@@ -290,22 +564,40 @@ pub(crate) fn pad_world_polygon(
 ) -> Vec<[f64; 2]> {
     let hx = (size[0] * 0.5).max(1e-4);
     let hy = (size[1] * 0.5).max(1e-4);
-    let local: Vec<[f64; 2]> = match shape {
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    let xform = |p: [f64; 2]| -> [f64; 2] {
+        [
+            center[0] + p[0] * cos + p[1] * sin,
+            center[1] - p[0] * sin + p[1] * cos,
+        ]
+    };
+    match shape {
         PadShape::Circle => {
             let r = hx.max(hy);
             let segs = 16usize;
-            (0..segs)
-                .map(|i| {
-                    let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
-                    [r * a.cos(), r * a.sin()]
-                })
-                .collect()
+            let mut pts = Vec::with_capacity(segs);
+            for i in 0..segs {
+                let a = (i as f64) * std::f64::consts::TAU / (segs as f64);
+                let (sa, ca) = a.sin_cos();
+                pts.push(xform([r * ca, r * sa]));
+            }
+            pts
         }
-        PadShape::Rect => vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]],
+        PadShape::Rect => vec![
+            xform([-hx, -hy]),
+            xform([hx, -hy]),
+            xform([hx, hy]),
+            xform([-hx, hy]),
+        ],
         PadShape::RoundRect(ratio) => {
             let r = (ratio.clamp(0.0, 0.5) * size[0].min(size[1])).min(hx.min(hy));
             if r <= 1e-4 {
-                vec![[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]]
+                vec![
+                    xform([-hx, -hy]),
+                    xform([hx, -hy]),
+                    xform([hx, hy]),
+                    xform([-hx, hy]),
+                ]
             } else {
                 let mut pts = Vec::with_capacity(16);
                 let corners = [
@@ -326,14 +618,15 @@ pub(crate) fn pad_world_polygon(
                 for (c, a0, a1) in corners {
                     for s in 0..=steps {
                         let a = a0 + (a1 - a0) * (s as f64 / steps as f64);
-                        pts.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+                        let (sa, ca) = a.sin_cos();
+                        pts.push(xform([c[0] + r * ca, c[1] + r * sa]));
                     }
                 }
                 pts
             }
         }
         PadShape::Oval => {
-            let mut pts = Vec::with_capacity(18);
+            let mut pts = Vec::with_capacity(16);
             let steps = 7usize;
             if hx >= hy {
                 let r = hy;
@@ -341,36 +634,32 @@ pub(crate) fn pad_world_polygon(
                 for s in 0..=steps {
                     let a = -std::f64::consts::FRAC_PI_2
                         + std::f64::consts::PI * (s as f64 / steps as f64);
-                    pts.push([off + r * a.cos(), r * a.sin()]);
+                    let (sa, ca) = a.sin_cos();
+                    pts.push(xform([off + r * ca, r * sa]));
                 }
                 for s in 0..=steps {
                     let a = std::f64::consts::FRAC_PI_2
                         + std::f64::consts::PI * (s as f64 / steps as f64);
-                    pts.push([-off + r * a.cos(), r * a.sin()]);
+                    let (sa, ca) = a.sin_cos();
+                    pts.push(xform([-off + r * ca, r * sa]));
                 }
             } else {
                 let r = hx;
                 let off = (hy - r).max(0.0);
                 for s in 0..=steps {
                     let a = std::f64::consts::PI * (s as f64 / steps as f64);
-                    pts.push([r * a.cos(), off + r * a.sin()]);
+                    let (sa, ca) = a.sin_cos();
+                    pts.push(xform([r * ca, off + r * sa]));
                 }
                 for s in 0..=steps {
                     let a = std::f64::consts::PI + std::f64::consts::PI * (s as f64 / steps as f64);
-                    pts.push([r * a.cos(), -off + r * a.sin()]);
+                    let (sa, ca) = a.sin_cos();
+                    pts.push(xform([r * ca, -off + r * sa]));
                 }
             }
             pts
         }
-    };
-
-    local
-        .into_iter()
-        .map(|p| {
-            let r = geom::rotate_ccw_ydown(p, angle_deg);
-            [center[0] + r[0], center[1] + r[1]]
-        })
-        .collect()
+    }
 }
 
 pub(crate) fn paint_pcb_pad(
@@ -394,6 +683,10 @@ pub(crate) fn paint_pcb_pad(
     let center_px = xf.to_screen(pad.at_board);
     let w_px = xf.len_px(pad.size[0]);
     let h_px = xf.len_px(pad.size[1]);
+    let screen_r = w_px.max(h_px) * 0.5 + 2.0;
+    if !painter.clip_rect().expand(screen_r).contains(center_px) {
+        return;
+    }
 
     if pad.kind != PadKind::NpThruHole {
         if w_px < 1.8 && h_px < 1.8 {
@@ -404,6 +697,31 @@ pub(crate) fn paint_pcb_pad(
             painter.circle_filled(center_px, r, color);
             if let Some(st) = outline {
                 painter.circle_stroke(center_px, r, st);
+            }
+        } else if matches!(pad.shape, PadShape::Rect) {
+            if let Some(bb) = axis_aligned_rect_bbox(pad.at_board, pad.size, pad.abs_angle_deg) {
+                let sr = xf.rect_to_screen(bb);
+                painter.rect(
+                    sr,
+                    CornerRadius::ZERO,
+                    color,
+                    outline.unwrap_or(Stroke::NONE),
+                    StrokeKind::Middle,
+                );
+            } else {
+                let mut poly: Vec<Pos2> =
+                    pad_world_polygon(pad.at_board, pad.size, pad.abs_angle_deg, pad.shape)
+                        .into_iter()
+                        .map(|p| xf.to_screen(p))
+                        .collect();
+                if xf.flip_x {
+                    poly.reverse();
+                }
+                painter.add(Shape::convex_polygon(
+                    poly,
+                    color,
+                    outline.unwrap_or(Stroke::NONE),
+                ));
             }
         } else {
             let mut poly: Vec<Pos2> =
@@ -456,6 +774,87 @@ pub(crate) fn paint_pcb_pad(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_pcb_pad_cached(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    pad: &PcbPad,
+    entry: &PadIndexEntry,
+    color: Color32,
+    hole_bg: Color32,
+    outline: Option<Stroke>,
+) -> bool {
+    let center_px = xf.to_screen(pad.at_board);
+    let w_px = xf.len_px(pad.size[0]);
+    let h_px = xf.len_px(pad.size[1]);
+    let screen_r = w_px.max(h_px) * 0.5 + 2.0;
+    if !painter.clip_rect().expand(screen_r).contains(center_px) {
+        return false;
+    }
+
+    if pad.kind != PadKind::NpThruHole {
+        if w_px < 1.8 && h_px < 1.8 {
+            let r = w_px.max(h_px).max(1.2) * 0.5;
+            painter.circle_filled(center_px, r, color);
+        } else if matches!(pad.shape, PadShape::Circle) {
+            let r = (w_px.max(h_px) * 0.5).max(1.0);
+            painter.circle_filled(center_px, r, color);
+            if let Some(st) = outline {
+                painter.circle_stroke(center_px, r, st);
+            }
+        } else if let Some(bb) = entry.axis_rect {
+            let sr = xf.rect_to_screen(bb);
+            painter.rect(
+                sr,
+                CornerRadius::ZERO,
+                color,
+                outline.unwrap_or(Stroke::NONE),
+                StrokeKind::Middle,
+            );
+        } else if let Some(wpoly) = &entry.world_poly {
+            let mut poly: Vec<Pos2> = wpoly.iter().map(|p| xf.to_screen(*p)).collect();
+            if xf.flip_x {
+                poly.reverse();
+            }
+            painter.add(Shape::convex_polygon(
+                poly,
+                color,
+                outline.unwrap_or(Stroke::NONE),
+            ));
+        }
+    }
+
+    if let Some([dx, dy]) = pad.drill {
+        let dx_px = xf.len_px(dx);
+        let dy_px = xf.len_px(dy);
+        if dx_px.max(dy_px) >= 1.2 {
+            if let Some(dpoly) = &entry.drill_poly {
+                let mut poly: Vec<Pos2> = dpoly.iter().map(|p| xf.to_screen(*p)).collect();
+                if xf.flip_x {
+                    poly.reverse();
+                }
+                let rim = if pad.kind == PadKind::NpThruHole {
+                    Stroke::new(1.1_f32, Color32::from_rgb(186, 200, 214))
+                } else {
+                    Stroke::NONE
+                };
+                painter.add(Shape::convex_polygon(poly, hole_bg, rim));
+            } else {
+                let r = (dx_px * 0.5).max(0.8);
+                painter.circle_filled(center_px, r, hole_bg);
+                if pad.kind == PadKind::NpThruHole {
+                    painter.circle_stroke(
+                        center_px,
+                        r,
+                        Stroke::new(1.1_f32, Color32::from_rgb(186, 200, 214)),
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn paint_pcb_via(
     painter: &egui::Painter,
     xf: &ViewportXform,
@@ -473,8 +872,22 @@ pub(crate) fn paint_pcb_via(
     if !via_box.intersects(xf.visible_world) {
         return;
     }
+    paint_pcb_via_unchecked(painter, xf, via, ring_color, hole_bg, min_r_px);
+}
+
+fn paint_pcb_via_unchecked(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    via: &PcbVia,
+    ring_color: Color32,
+    hole_bg: Color32,
+    min_r_px: f32,
+) {
     let c = xf.to_screen(via.at);
     let outer_r = (xf.len_px(via.size) * 0.5).max(min_r_px);
+    if !painter.clip_rect().expand(outer_r + 1.0).contains(c) {
+        return;
+    }
     painter.circle_filled(c, outer_r, ring_color);
     let drill_r = xf.len_px(via.drill) * 0.5;
     if outer_r >= 2.2 && drill_r >= 0.7 {
@@ -489,16 +902,31 @@ pub(crate) fn paint_pcb_graphic(
     color: Color32,
     min_stroke_px: f32,
 ) {
+    let cull_bb = graphic_cull_bbox(g);
+    if !cull_bb.intersects(xf.visible_world) {
+        return;
+    }
+    paint_pcb_graphic_inner(painter, xf, g, None, color, min_stroke_px);
+}
+
+fn paint_pcb_graphic_inner(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    g: &PcbGraphic,
+    cached_tris: Option<&[[u32; 3]]>,
+    color: Color32,
+    min_stroke_px: f32,
+) {
+    let clip = painter.clip_rect();
     match g {
         PcbGraphic::Line { a, b, width, .. } => {
-            let mut bb = BBox::empty();
-            bb.include(*a);
-            bb.include(*b);
-            if !bb.expand(*width).intersects(xf.visible_world) {
+            let sa = xf.to_screen(*a);
+            let sb = xf.to_screen(*b);
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            if !clip.intersects(screen_bbox_of_two(sa, sb).expand(w_px * 0.5 + 1.0)) {
                 return;
             }
-            let w_px = xf.len_px(*width).max(min_stroke_px);
-            painter.line_segment([xf.to_screen(*a), xf.to_screen(*b)], Stroke::new(w_px, color));
+            painter.line_segment([sa, sb], Stroke::new(w_px, color));
         }
         PcbGraphic::Rect {
             min,
@@ -510,14 +938,14 @@ pub(crate) fn paint_pcb_graphic(
             let mut bb = BBox::empty();
             bb.include(*min);
             bb.include(*max);
-            if !bb.expand(*width).intersects(xf.visible_world) {
+            let r = xf.rect_to_screen(bb);
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            if !clip.intersects(r.expand(w_px * 0.5 + 1.0)) {
                 return;
             }
-            let r = xf.rect_to_screen(bb);
             if *fill {
                 painter.rect_filled(r, CornerRadius::ZERO, with_alpha(color, color.a() / 3));
             }
-            let w_px = xf.len_px(*width).max(min_stroke_px);
             painter.rect_stroke(
                 r,
                 CornerRadius::ZERO,
@@ -532,20 +960,15 @@ pub(crate) fn paint_pcb_graphic(
             fill,
             ..
         } => {
-            let bb = BBox {
-                min: [center[0] - radius, center[1] - radius],
-                max: [center[0] + radius, center[1] + radius],
-                valid: true,
-            };
-            if !bb.expand(*width).intersects(xf.visible_world) {
-                return;
-            }
             let c = xf.to_screen(*center);
             let r = xf.len_px(*radius).max(0.75);
+            let w_px = xf.len_px(*width).max(min_stroke_px);
+            if !clip.expand(r + w_px * 0.5 + 1.0).contains(c) {
+                return;
+            }
             if *fill {
                 painter.circle_filled(c, r, with_alpha(color, color.a() / 3));
             }
-            let w_px = xf.len_px(*width).max(min_stroke_px);
             painter.circle_stroke(c, r, Stroke::new(w_px, color));
         }
         PcbGraphic::Poly {
@@ -554,20 +977,26 @@ pub(crate) fn paint_pcb_graphic(
             if pts.len() < 2 {
                 return;
             }
-            let mut bb = BBox::empty();
-            for p in pts {
-                bb.include(*p);
-            }
-            if !bb.expand(*width).intersects(xf.visible_world) {
-                return;
-            }
-            if *fill && pts.len() >= 3 {
-                let tris = geom::triangulate_polygon(pts);
-                paint_triangulated_mesh(painter, xf, pts, &tris, with_alpha(color, color.a() / 3));
-            }
-            let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
             let w_px = xf.len_px(*width).max(min_stroke_px);
-            painter.add(Shape::line(spts, Stroke::new(w_px, color)));
+            if *fill && pts.len() >= 3 {
+                let fill_col = with_alpha(color, color.a() / 3);
+                if let Some(tris) = cached_tris {
+                    paint_triangulated_mesh(painter, xf, pts, tris, fill_col);
+                } else {
+                    let tris = geom::triangulate_polygon(pts);
+                    paint_triangulated_mesh(painter, xf, pts, &tris, fill_col);
+                }
+            }
+            if pts.len() == 2 {
+                let sa = xf.to_screen(pts[0]);
+                let sb = xf.to_screen(pts[1]);
+                if clip.intersects(screen_bbox_of_two(sa, sb).expand(w_px * 0.5 + 1.0)) {
+                    painter.line_segment([sa, sb], Stroke::new(w_px, color));
+                }
+            } else {
+                let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
+                painter.add(Shape::line(spts, Stroke::new(w_px, color)));
+            }
         }
     }
 }
@@ -580,6 +1009,22 @@ pub(crate) fn paint_sch_prim(
     fill_color: Color32,
     min_stroke_px: f32,
 ) {
+    if !sch_prim_cull_bbox(prim).intersects(xf.visible_world) {
+        return;
+    }
+    paint_sch_prim_inner(painter, xf, prim, None, stroke_color, fill_color, min_stroke_px);
+}
+
+fn paint_sch_prim_inner(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    prim: &SchPrim,
+    cached_tris: Option<&[[u32; 3]]>,
+    stroke_color: Color32,
+    fill_color: Color32,
+    min_stroke_px: f32,
+) {
+    let clip = painter.clip_rect();
     match prim {
         SchPrim::Rect {
             min,
@@ -591,10 +1036,13 @@ pub(crate) fn paint_sch_prim(
             bb.include(*min);
             bb.include(*max);
             let r = xf.rect_to_screen(bb);
+            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
+            if !clip.intersects(r.expand(w_px * 0.5 + 1.0)) {
+                return;
+            }
             if *fill {
                 painter.rect_filled(r, CornerRadius::ZERO, fill_color);
             }
-            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
             painter.rect_stroke(
                 r,
                 CornerRadius::ZERO,
@@ -610,23 +1058,38 @@ pub(crate) fn paint_sch_prim(
         } => {
             let c = xf.to_screen(*center);
             let r = xf.len_px(*radius).max(0.8);
+            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
+            if !clip.expand(r + w_px * 0.5 + 1.0).contains(c) {
+                return;
+            }
             if *fill {
                 painter.circle_filled(c, r, fill_color);
             }
-            let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
             painter.circle_stroke(c, r, Stroke::new(w_px, stroke_color));
         }
         SchPrim::Polyline { pts, width, fill } => {
             if pts.len() < 2 {
                 return;
             }
-            if *fill && pts.len() >= 3 {
-                let tris = geom::triangulate_polygon(pts);
-                paint_triangulated_mesh(painter, xf, pts, &tris, fill_color);
-            }
-            let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
             let w_px = xf.len_px((*width).max(0.18)).max(min_stroke_px);
-            painter.add(Shape::line(spts, Stroke::new(w_px, stroke_color)));
+            if *fill && pts.len() >= 3 {
+                if let Some(tris) = cached_tris {
+                    paint_triangulated_mesh(painter, xf, pts, tris, fill_color);
+                } else {
+                    let tris = geom::triangulate_polygon(pts);
+                    paint_triangulated_mesh(painter, xf, pts, &tris, fill_color);
+                }
+            }
+            if pts.len() == 2 {
+                let sa = xf.to_screen(pts[0]);
+                let sb = xf.to_screen(pts[1]);
+                if clip.intersects(screen_bbox_of_two(sa, sb).expand(w_px * 0.5 + 1.0)) {
+                    painter.line_segment([sa, sb], Stroke::new(w_px, stroke_color));
+                }
+            } else {
+                let spts: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
+                painter.add(Shape::line(spts, Stroke::new(w_px, stroke_color)));
+            }
         }
     }
 }
@@ -639,7 +1102,22 @@ pub(crate) fn paint_sch_label_flag(
     bg_fill: Color32,
     draw_text: bool,
 ) {
+    paint_sch_label_flag_inner(painter, xf, label, color, bg_fill, draw_text, None);
+}
+
+fn paint_sch_label_flag_inner(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    label: &SchLabel,
+    color: Color32,
+    bg_fill: Color32,
+    draw_text: bool,
+    galleys: Option<&mut CanvasGalleyCache>,
+) {
     let pos = xf.to_screen(label.at);
+    if !painter.clip_rect().expand(260.0).contains(pos) {
+        return;
+    }
     let show_text = draw_text && xf.scale >= 1.35;
     let font_px = xf.len_px(2.0).clamp(7.5, 14.0);
     let pad_h = xf.len_px(0.85).clamp(2.5, 9.0);
@@ -651,26 +1129,26 @@ pub(crate) fn paint_sch_label_flag(
     let perp_x = -dir_y;
     let perp_y = dir_x;
 
+    let make_galley = |cache: Option<&mut CanvasGalleyCache>| {
+        if let Some(gc) = cache {
+            gc.layout_no_wrap(painter, &label.text, true, font_px)
+        } else {
+            painter.layout_no_wrap(label.text.clone(), FontId::monospace(font_px), color)
+        }
+    };
+
     match label.kind {
         LabelKind::Local => {
             painter.circle_filled(pos, (xf.len_px(0.28)).clamp(1.2, 3.0), color);
             if show_text {
-                let galley = painter.layout_no_wrap(
-                    label.text.clone(),
-                    FontId::monospace(font_px),
-                    color,
-                );
+                let galley = make_galley(galleys);
                 let anchor = Pos2::new(pos.x + 3.0, pos.y - galley.size().y - 1.5);
                 painter.galley(anchor, galley, color);
             }
         }
         LabelKind::Global | LabelKind::Hierarchical => {
             let text_galley = if show_text {
-                Some(painter.layout_no_wrap(
-                    label.text.clone(),
-                    FontId::monospace(font_px),
-                    color,
-                ))
+                Some(make_galley(galleys))
             } else {
                 None
             };
@@ -841,12 +1319,161 @@ enum CameraMode {
     Free,
 }
 
+#[derive(Default)]
+struct CanvasGalleyCache {
+    ppp_bits: u32,
+    scale_bits: u64,
+    by_font: HashMap<(bool, u32), HashMap<String, Arc<egui::Galley>>>,
+    total_entries: usize,
+}
+
+impl CanvasGalleyCache {
+    fn begin_frame(&mut self, ppp_bits: u32, scale_bits: u64) {
+        if self.ppp_bits != ppp_bits || self.scale_bits != scale_bits {
+            self.by_font.clear();
+            self.total_entries = 0;
+            self.ppp_bits = ppp_bits;
+            self.scale_bits = scale_bits;
+        }
+    }
+
+    fn layout_no_wrap(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        mono: bool,
+        font_px: f32,
+    ) -> Arc<egui::Galley> {
+        let font_key = (mono, font_px.to_bits());
+        if let Some(cached) = self.by_font.get(&font_key).and_then(|m| m.get(text)) {
+            return Arc::clone(cached);
+        }
+        if self.total_entries >= MAX_CANVAS_GALLEYS {
+            self.by_font.clear();
+            self.total_entries = 0;
+        }
+        let font_id = if mono {
+            FontId::monospace(font_px)
+        } else {
+            FontId::proportional(font_px)
+        };
+        let galley = painter.layout_no_wrap(text.to_owned(), font_id, Color32::PLACEHOLDER);
+        self.by_font
+            .entry(font_key)
+            .or_default()
+            .insert(text.to_owned(), Arc::clone(&galley));
+        self.total_entries += 1;
+        galley
+    }
+}
+
+struct TrackIndexEntry {
+    idx: usize,
+    cull_bbox: BBox,
+    net_id: i32,
+}
+
+struct ZoneIndexEntry {
+    idx: usize,
+    poly_bboxes: Vec<BBox>,
+}
+
+struct GraphicIndexEntry {
+    idx: usize,
+    cull_bbox: BBox,
+    filled_tris: Vec<[u32; 3]>,
+}
+
+struct FpGraphicEntry {
+    fp_idx: usize,
+    g_idx: usize,
+    cull_bbox: BBox,
+    filled_tris: Vec<[u32; 3]>,
+}
+
+struct PadIndexEntry {
+    fp_idx: usize,
+    pad_idx: usize,
+    cull_bbox: BBox,
+    net_id: i32,
+    base_color: Color32,
+    axis_rect: Option<BBox>,
+    world_poly: Option<Vec<[f64; 2]>>,
+    drill_poly: Option<Vec<[f64; 2]>>,
+}
+
+struct ViaIndexEntry {
+    idx: usize,
+    cull_bbox: BBox,
+    net_id: i32,
+}
+
+struct RefDesEntry {
+    fp_idx: usize,
+    anchor: [f64; 2],
+    cull_bbox: BBox,
+}
+
+struct PcbRenderCache {
+    edge_loop_bboxes: Vec<BBox>,
+    zones_by_layer: HashMap<String, Vec<ZoneIndexEntry>>,
+    tracks_by_layer: HashMap<String, Vec<TrackIndexEntry>>,
+    board_graphics_by_layer: HashMap<String, Vec<GraphicIndexEntry>>,
+    fp_graphics_by_layer: HashMap<String, Vec<FpGraphicEntry>>,
+    smd_pads_by_layer: HashMap<String, Vec<PadIndexEntry>>,
+    tht_pads: Vec<PadIndexEntry>,
+    vias: Vec<ViaIndexEntry>,
+    top_refdes: Vec<RefDesEntry>,
+    bot_refdes: Vec<RefDesEntry>,
+}
+
+struct SchPrimCache {
+    cull_bbox: BBox,
+    filled_tris: Vec<[u32; 3]>,
+}
+
+struct SchSymbolCache {
+    cull_bbox: BBox,
+    prims: Vec<SchPrimCache>,
+}
+
+struct SchWireCache {
+    cull_bbox: BBox,
+}
+
+struct SchRenderCache {
+    symbols: Vec<SchSymbolCache>,
+    wires: Vec<SchWireCache>,
+}
+
+enum DocRenderCache {
+    Pcb(PcbRenderCache),
+    Sch(SchRenderCache),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HoverPickKey {
+    hx_bits: u32,
+    hy_bits: u32,
+    scale_bits: u64,
+    scx_bits: u32,
+    scy_bits: u32,
+    flip_x: bool,
+    layers_rev: u64,
+}
+
 pub struct KicadCanvasView {
     doc: KicadDoc,
     grid: SpatialGrid,
     edge_loops: Vec<(Vec<[f64; 2]>, Vec<[u32; 3]>)>,
+    render_cache: DocRenderCache,
+    galley_cache: CanvasGalleyCache,
+    top_left_badge: String,
     layers: Vec<LayerEntry>,
     visible_layers: HashSet<String>,
+    draw_layers_normal: Vec<usize>,
+    draw_layers_flipped: Vec<usize>,
+    layers_rev: u64,
     flip_bottom: bool,
 
     // Camera state
@@ -862,6 +1489,7 @@ pub struct KicadCanvasView {
     // Interactive selection & net highlight
     selected: Option<HitId>,
     hovered: Option<HitId>,
+    last_hover_pick: Option<HoverPickKey>,
     active_pcb_net: Option<i32>,
     active_sch_net: Option<u32>,
     cursor_world: Option<[f64; 2]>,
@@ -879,21 +1507,26 @@ pub struct KicadCanvasView {
 impl KicadCanvasView {
     pub fn new(doc: KicadDoc) -> Self {
         let grid = build_spatial_grid(&doc);
-        let (edge_loops, layers, visible_layers) = match &doc {
+        let top_left_badge = build_top_left_badge_text(&doc);
+        let (edge_loops, layers, visible_layers, render_cache) = match &doc {
             KicadDoc::Pcb(pcb) => {
                 let loops = triangulate_edge_loops(pcb);
                 let (entries, vis) = collect_pcb_layers(pcb, false);
-                (loops, entries, vis)
+                let cache = DocRenderCache::Pcb(build_pcb_render_cache(pcb, &loops));
+                (loops, entries, vis, cache)
             }
             KicadDoc::Footprint(pcb) => {
                 let loops = triangulate_edge_loops(pcb);
                 let (entries, vis) = collect_pcb_layers(pcb, true);
-                (loops, entries, vis)
+                let cache = DocRenderCache::Pcb(build_pcb_render_cache(pcb, &loops));
+                (loops, entries, vis, cache)
             }
-            KicadDoc::Schematic(_) | KicadDoc::SymbolLib(_) => {
-                (Vec::new(), Vec::new(), HashSet::new())
+            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
+                let cache = DocRenderCache::Sch(build_sch_render_cache(sch));
+                (Vec::new(), Vec::new(), HashSet::new(), cache)
             }
         };
+        let (draw_layers_normal, draw_layers_flipped) = compute_draw_layer_order(&layers);
 
         let show_grid = matches!(doc, KicadDoc::Footprint(_) | KicadDoc::SymbolLib(_));
         let camera_mode = if doc_is_tall_schematic(&doc) {
@@ -907,8 +1540,14 @@ impl KicadCanvasView {
             doc,
             grid,
             edge_loops,
+            render_cache,
+            galley_cache: CanvasGalleyCache::default(),
+            top_left_badge,
             layers,
             visible_layers,
+            draw_layers_normal,
+            draw_layers_flipped,
+            layers_rev: 0,
             flip_bottom: false,
             camera_mode,
             zoom: 1.0,
@@ -918,6 +1557,7 @@ impl KicadCanvasView {
             show_nets: true,
             selected: None,
             hovered: None,
+            last_hover_pick: None,
             active_pcb_net: None,
             active_sch_net: None,
             cursor_world: None,
@@ -1010,6 +1650,10 @@ impl KicadCanvasView {
                 self.visible_layers.insert(entry.name.clone());
             }
         }
+        let (normal, flipped) = compute_draw_layer_order(&self.layers);
+        self.draw_layers_normal = normal;
+        self.draw_layers_flipped = flipped;
+        self.layers_rev = self.layers_rev.wrapping_add(1);
     }
 
     fn sync_visible_set(&mut self) {
@@ -1019,6 +1663,10 @@ impl KicadCanvasView {
                 self.visible_layers.insert(entry.name.clone());
             }
         }
+        let (normal, flipped) = compute_draw_layer_order(&self.layers);
+        self.draw_layers_normal = normal;
+        self.draw_layers_flipped = flipped;
+        self.layers_rev = self.layers_rev.wrapping_add(1);
     }
 
     fn is_layer_visible(&self, layer: &str) -> bool {
@@ -1058,22 +1706,6 @@ impl KicadCanvasView {
                         (l.ends_with(".Cu") || l == "*.Cu") && self.is_layer_visible(l)
                     })
                 }
-            }
-        }
-    }
-
-    fn pad_color(&self, pad: &PcbPad, fp_layer: &str) -> Color32 {
-        match pad.kind {
-            PadKind::ThruHole => Color32::from_rgb(228, 194, 102),
-            PadKind::NpThruHole => Color32::from_rgb(168, 184, 198),
-            PadKind::Smd | PadKind::Connect => {
-                let cu = pad
-                    .layers
-                    .iter()
-                    .find(|l| l.ends_with(".Cu"))
-                    .map(String::as_str)
-                    .unwrap_or(fp_layer);
-                palette::pcb_layer_style(cu).color
             }
         }
     }
@@ -1384,63 +2016,6 @@ impl KicadCanvasView {
         format!("{} · {}", self.doc.kind_label(), counts.join(" · "))
     }
 
-    fn top_left_badge_text(&self) -> String {
-        match &self.doc {
-            KicadDoc::Pcb(pcb) => {
-                let bb = if pcb.edge_cuts_bbox.valid {
-                    pcb.edge_cuts_bbox
-                } else {
-                    pcb.bounds
-                };
-                let cu_count = count_copper_layers(pcb);
-                if bb.valid {
-                    format!(
-                        "PCB · {:.1} × {:.1} mm · {}L Cu",
-                        bb.width(),
-                        bb.height(),
-                        cu_count
-                    )
-                } else {
-                    format!("PCB · {} parts · {}L Cu", pcb.footprints.len(), cu_count)
-                }
-            }
-            KicadDoc::Footprint(pcb) => {
-                let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
-                let name = pcb
-                    .footprints
-                    .first()
-                    .map(|f| f.lib_id.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Footprint");
-                if pcb.bounds.valid {
-                    format!(
-                        "FOOTPRINT · {name} · {:.2} × {:.2} mm · {pads} pads",
-                        pcb.bounds.width(),
-                        pcb.bounds.height()
-                    )
-                } else {
-                    format!("FOOTPRINT · {name} · {pads} pads")
-                }
-            }
-            KicadDoc::Schematic(sch) => {
-                let nets = sch.net_names.len();
-                if nets > 0 {
-                    format!("SCHEMATIC · {} parts · {} nets", sch.symbols.len(), nets)
-                } else {
-                    format!(
-                        "SCHEMATIC · {} parts · {} wires",
-                        sch.symbols.len(),
-                        sch.wires.len()
-                    )
-                }
-            }
-            KicadDoc::SymbolLib(sch) => {
-                let pins: usize = sch.symbols.iter().map(|s| s.pins.len()).sum();
-                format!("SYMBOL LIB · {} symbols · {} pins", sch.symbols.len(), pins)
-            }
-        }
-    }
-
     fn pick_at_world(&self, wp: [f64; 2], pick_r: f64) -> Option<HitId> {
         let candidates = self.grid.query_point(wp, pick_r);
         if candidates.is_empty() {
@@ -1650,7 +2225,15 @@ impl KicadCanvasView {
     // Painting: PCB / Footprint
     // -----------------------------------------------------------------------
 
-    fn paint_pcb(&self, painter: &egui::Painter, rect: Rect, xf: &ViewportXform, pcb: &PcbDoc) {
+    fn paint_pcb(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        xf: &ViewportXform,
+        pcb: &PcbDoc,
+        cache: &PcbRenderCache,
+        galleys: &mut CanvasGalleyCache,
+    ) {
         painter.rect_filled(rect, CornerRadius::ZERO, palette::PCB_BG);
 
         if self.show_grid {
@@ -1667,37 +2250,26 @@ impl KicadCanvasView {
         // Board substrate fill under copper
         if self.is_layer_visible("Edge.Cuts") {
             if !self.edge_loops.is_empty() {
-                for (verts, tris) in &self.edge_loops {
+                for (idx, (verts, tris)) in self.edge_loops.iter().enumerate() {
+                    if let Some(&bb) = cache.edge_loop_bboxes.get(idx) {
+                        if bb.valid && !bb.intersects(xf.visible_world) {
+                            continue;
+                        }
+                    }
                     paint_triangulated_mesh(painter, xf, verts, tris, palette::PCB_SUBSTRATE);
                 }
-            } else if pcb.edge_cuts_bbox.valid {
+            } else if pcb.edge_cuts_bbox.valid && pcb.edge_cuts_bbox.intersects(xf.visible_world) {
                 let sr = xf.rect_to_screen(pcb.edge_cuts_bbox);
                 painter.rect_filled(sr, CornerRadius::same(2), palette::PCB_SUBSTRATE);
             }
         }
 
-        // Build ordered copper + technical layer draw list (bottom to top, reversed when flipped)
-        let mut draw_layers: Vec<&LayerEntry> =
-            self.layers.iter().filter(|l| l.visible).collect();
-        if self.flip_bottom {
-            draw_layers.sort_by(|a, b| {
-                let a_edge = a.name == "Edge.Cuts";
-                let b_edge = b.name == "Edge.Cuts";
-                a_edge
-                    .cmp(&b_edge)
-                    .then_with(|| b.z_order.cmp(&a.z_order))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
+        // Pre-sorted visible draw layer indices (bottom-to-top, or reversed when flipped)
+        let draw_order: &[usize] = if self.flip_bottom {
+            &self.draw_layers_flipped
         } else {
-            draw_layers.sort_by(|a, b| {
-                let a_edge = a.name == "Edge.Cuts";
-                let b_edge = b.name == "Edge.Cuts";
-                a_edge
-                    .cmp(&b_edge)
-                    .then_with(|| a.z_order.cmp(&b.z_order))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-        }
+            &self.draw_layers_normal
+        };
 
         let active_net = self.active_pcb_net;
         let dim_for_net = |net_id: i32| -> f32 {
@@ -1707,29 +2279,41 @@ impl KicadCanvasView {
             }
         };
 
-        // 1. Copper zones (by layer order)
-        for layer in &draw_layers {
+        // 1. Copper zones (pre-bucketed by layer, culled per zone AND per copper pour island)
+        for &li in draw_order {
+            let layer = &self.layers[li];
             if !layer.name.ends_with(".Cu") {
                 continue;
             }
-            for zone in &pcb.zones {
-                if zone.layer != layer.name {
-                    continue;
+            if let Some(zones) = cache.zones_by_layer.get(&layer.name) {
+                for entry in zones {
+                    let zone = &pcb.zones[entry.idx];
+                    if zone.bbox.valid && !zone.bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let f = dim_for_net(zone.net_id);
+                    let fill_alpha = if active_net == Some(zone.net_id) {
+                        108u8
+                    } else {
+                        (66.0 * f).round() as u8
+                    };
+                    let fill_col = with_alpha(layer.color, fill_alpha);
+                    let outline_col = scale_alpha(layer.color, 0.55 * f);
+                    paint_zone_fill_cached(
+                        painter,
+                        xf,
+                        zone,
+                        &entry.poly_bboxes,
+                        fill_col,
+                        outline_col,
+                    );
                 }
-                let f = dim_for_net(zone.net_id);
-                let fill_alpha = if active_net == Some(zone.net_id) {
-                    108u8
-                } else {
-                    (66.0 * f).round() as u8
-                };
-                let fill_col = with_alpha(layer.color, fill_alpha);
-                let outline_col = scale_alpha(layer.color, 0.55 * f);
-                paint_zone_fill(painter, xf, zone, fill_col, outline_col);
             }
         }
 
         // 2. Non-copper technical layers behind copper (Fab, Courtyard, User drawings)
-        for layer in &draw_layers {
+        for &li in draw_order {
+            let layer = &self.layers[li];
             if layer.name.ends_with(".Cu")
                 || layer.name == "Edge.Cuts"
                 || layer.name.contains("Silk")
@@ -1742,79 +2326,86 @@ impl KicadCanvasView {
                 0.72
             };
             let col = scale_alpha(layer.color, base_alpha);
-            for g in &pcb.graphics {
-                if graphic_layer(g) == layer.name {
-                    paint_pcb_graphic(painter, xf, g, col, 0.8);
+            if let Some(board_gs) = cache.board_graphics_by_layer.get(&layer.name) {
+                for entry in board_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(painter, xf, &pcb.graphics[entry.idx], tris, col, 0.8);
                 }
             }
-            for fp in &pcb.footprints {
-                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
-                    continue;
-                }
-                for g in &fp.graphics {
-                    if graphic_layer(g) == layer.name {
-                        paint_pcb_graphic(painter, xf, g, col, 0.8);
+            if let Some(fp_gs) = cache.fp_graphics_by_layer.get(&layer.name) {
+                for entry in fp_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
                     }
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(
+                        painter,
+                        xf,
+                        &pcb.footprints[entry.fp_idx].graphics[entry.g_idx],
+                        tris,
+                        col,
+                        0.8,
+                    );
                 }
             }
         }
 
-        // 3. Copper tracks per layer (B.Cu -> In*.Cu -> F.Cu, or reversed when flipped)
-        for layer in &draw_layers {
+        // 3. Copper tracks per layer (pre-bucketed + compact cull entries)
+        for &li in draw_order {
+            let layer = &self.layers[li];
             if !layer.name.ends_with(".Cu") {
                 continue;
             }
-            for tr in &pcb.tracks {
-                if tr.layer != layer.name {
-                    continue;
-                }
-                let f = dim_for_net(tr.net_id);
-                let col = if active_net == Some(tr.net_id) {
-                    brighten(layer.color, 0.25)
-                } else {
-                    scale_alpha(layer.color, f)
-                };
-                paint_pcb_track(painter, xf, tr, col, 1.25);
-            }
-        }
-
-        // 4. SMD pads per copper layer, then THT/NPTH pads on top of copper
-        for layer in &draw_layers {
-            if !layer.name.ends_with(".Cu") {
-                continue;
-            }
-            for fp in &pcb.footprints {
-                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
-                    continue;
-                }
-                for pad in &fp.pads {
-                    if !matches!(pad.kind, PadKind::Smd | PadKind::Connect) {
+            if let Some(tracks) = cache.tracks_by_layer.get(&layer.name) {
+                let hi_col = brighten(layer.color, 0.25);
+                let dim_col = scale_alpha(layer.color, UNRELATED_ALPHA);
+                for entry in tracks {
+                    if entry.cull_bbox.valid && !entry.cull_bbox.intersects(xf.visible_world) {
                         continue;
                     }
-                    let primary = pad
-                        .layers
-                        .iter()
-                        .find(|l| l.ends_with(".Cu"))
-                        .map(String::as_str)
-                        .unwrap_or(&fp.layer);
-                    if primary != layer.name {
-                        continue;
-                    }
-                    let f = dim_for_net(pad.net_id);
-                    let base = self.pad_color(pad, &fp.layer);
-                    let col = if active_net == Some(pad.net_id) {
-                        brighten(base, 0.28)
-                    } else {
-                        scale_alpha(base, f)
+                    let col = match active_net {
+                        Some(target) if entry.net_id == target => hi_col,
+                        Some(_) => dim_col,
+                        None => layer.color,
                     };
-                    let outline = if active_net == Some(pad.net_id) {
+                    paint_pcb_track_unchecked(painter, xf, &pcb.tracks[entry.idx], col, 1.25);
+                }
+            }
+        }
+
+        // 4. SMD pads per copper layer (pre-bucketed + cached polygons + off-screen net LOD culling)
+        for &li in draw_order {
+            let layer = &self.layers[li];
+            if !layer.name.ends_with(".Cu") {
+                continue;
+            }
+            if let Some(pads) = cache.smd_pads_by_layer.get(&layer.name) {
+                for entry in pads {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let is_active = active_net == Some(entry.net_id);
+                    let col = if is_active {
+                        brighten(entry.base_color, 0.28)
+                    } else if active_net.is_some() {
+                        scale_alpha(entry.base_color, UNRELATED_ALPHA)
+                    } else {
+                        entry.base_color
+                    };
+                    let outline = if is_active {
                         Some(Stroke::new(1.1_f32, Color32::WHITE))
                     } else {
                         None
                     };
-                    paint_pcb_pad(painter, xf, pad, col, palette::PCB_BG, outline);
-                    if self.show_nets && active_net.is_none_or(|n| n == pad.net_id) {
-                        paint_pad_net_lod(painter, xf, pad);
+                    let pad = &pcb.footprints[entry.fp_idx].pads[entry.pad_idx];
+                    if paint_pcb_pad_cached(painter, xf, pad, entry, col, palette::PCB_BG, outline)
+                        && self.show_nets
+                        && active_net.is_none_or(|n| n == entry.net_id)
+                    {
+                        paint_pad_net_lod(painter, xf, pad, galleys);
                     }
                 }
             }
@@ -1822,42 +2413,31 @@ impl KicadCanvasView {
 
         // Through-hole & NPTH pads
         if self.any_copper_visible() {
-            for fp in &pcb.footprints {
-                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
+            for entry in &cache.tht_pads {
+                if !entry.cull_bbox.intersects(xf.visible_world) {
                     continue;
                 }
-                for pad in &fp.pads {
-                    if !matches!(pad.kind, PadKind::ThruHole | PadKind::NpThruHole) {
-                        continue;
-                    }
-                    let f = if pad.kind == PadKind::NpThruHole {
-                        if active_net.is_some() {
-                            UNRELATED_ALPHA
-                        } else {
-                            1.0
-                        }
-                    } else {
-                        dim_for_net(pad.net_id)
-                    };
-                    let base = self.pad_color(pad, &fp.layer);
-                    let col = if active_net == Some(pad.net_id) && pad.kind != PadKind::NpThruHole {
-                        brighten(base, 0.28)
-                    } else {
-                        scale_alpha(base, f)
-                    };
-                    let outline =
-                        if active_net == Some(pad.net_id) && pad.kind != PadKind::NpThruHole {
-                            Some(Stroke::new(1.1_f32, Color32::WHITE))
-                        } else {
-                            None
-                        };
-                    paint_pcb_pad(painter, xf, pad, col, palette::PCB_BG, outline);
-                    if self.show_nets
-                        && pad.kind == PadKind::ThruHole
-                        && active_net.is_none_or(|n| n == pad.net_id)
-                    {
-                        paint_pad_net_lod(painter, xf, pad);
-                    }
+                let pad = &pcb.footprints[entry.fp_idx].pads[entry.pad_idx];
+                let is_npth = pad.kind == PadKind::NpThruHole;
+                let is_active = !is_npth && active_net == Some(entry.net_id);
+                let col = if is_active {
+                    brighten(entry.base_color, 0.28)
+                } else if active_net.is_some() {
+                    scale_alpha(entry.base_color, UNRELATED_ALPHA)
+                } else {
+                    entry.base_color
+                };
+                let outline = if is_active {
+                    Some(Stroke::new(1.1_f32, Color32::WHITE))
+                } else {
+                    None
+                };
+                if paint_pcb_pad_cached(painter, xf, pad, entry, col, palette::PCB_BG, outline)
+                    && self.show_nets
+                    && !is_npth
+                    && active_net.is_none_or(|n| n == entry.net_id)
+                {
+                    paint_pad_net_lod(painter, xf, pad, galleys);
                 }
             }
         }
@@ -1865,19 +2445,24 @@ impl KicadCanvasView {
         // 5. Vias
         if self.any_copper_visible() {
             let base_via = Color32::from_rgb(206, 214, 222);
-            for via in &pcb.vias {
-                let f = dim_for_net(via.net_id);
-                let col = if active_net == Some(via.net_id) {
-                    Color32::from_rgb(255, 240, 168)
-                } else {
-                    scale_alpha(base_via, f)
+            let dim_via = scale_alpha(base_via, UNRELATED_ALPHA);
+            let hi_via = Color32::from_rgb(255, 240, 168);
+            for entry in &cache.vias {
+                if !entry.cull_bbox.intersects(xf.visible_world) {
+                    continue;
+                }
+                let col = match active_net {
+                    Some(target) if entry.net_id == target => hi_via,
+                    Some(_) => dim_via,
+                    None => base_via,
                 };
-                paint_pcb_via(painter, xf, via, col, palette::PCB_BG, 1.5);
+                paint_pcb_via_unchecked(painter, xf, &pcb.vias[entry.idx], col, palette::PCB_BG, 1.5);
             }
         }
 
-        // 6. Silkscreen graphics + Footprint RefDes labels (LOD >= 5.5 px)
-        for layer in &draw_layers {
+        // 6. Silkscreen graphics + Footprint RefDes labels (LOD >= 5.5 px, frustum culled + galley cached)
+        for &li in draw_order {
+            let layer = &self.layers[li];
             if !layer.name.contains("Silk") {
                 continue;
             }
@@ -1887,46 +2472,56 @@ impl KicadCanvasView {
                 0.92
             };
             let col = scale_alpha(layer.color, silk_alpha);
-            for g in &pcb.graphics {
-                if same_silk_layer(graphic_layer(g), &layer.name) {
-                    paint_pcb_graphic(painter, xf, g, col, 1.0);
+            if let Some(board_gs) = cache.board_graphics_by_layer.get(&layer.name) {
+                for entry in board_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(painter, xf, &pcb.graphics[entry.idx], tris, col, 1.0);
                 }
             }
-            let is_top_silk = layer.name.starts_with("F.");
-            let text_px = xf.len_px(1.05).min(14.5);
-            for fp in &pcb.footprints {
-                if fp.bbox.valid && !fp.bbox.expand(2.0).intersects(xf.visible_world) {
-                    continue;
-                }
-                for g in &fp.graphics {
-                    if same_silk_layer(graphic_layer(g), &layer.name) {
-                        paint_pcb_graphic(painter, xf, g, col, 1.0);
+            if let Some(fp_gs) = cache.fp_graphics_by_layer.get(&layer.name) {
+                for entry in fp_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
                     }
-                }
-                let fp_is_top = !fp.layer.starts_with("B.");
-                if fp_is_top == is_top_silk && text_px >= LOD_MIN_TEXT_PX && !fp.reference.is_empty()
-                {
-                    let anchor_pt = if fp.bbox.valid {
-                        fp.bbox.center()
-                    } else {
-                        fp.at
-                    };
-                    let center = xf.to_screen(anchor_pt);
-                    let galley = painter.layout_no_wrap(
-                        fp.reference.clone(),
-                        FontId::monospace(text_px),
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(
+                        painter,
+                        xf,
+                        &pcb.footprints[entry.fp_idx].graphics[entry.g_idx],
+                        tris,
                         col,
+                        1.0,
                     );
+                }
+            }
+            let text_px = xf.len_px(1.05).min(14.5);
+            if text_px >= LOD_MIN_TEXT_PX {
+                let refdes_list = if layer.name.starts_with("F.") {
+                    &cache.top_refdes
+                } else {
+                    &cache.bot_refdes
+                };
+                let pill_bg = with_alpha(palette::PCB_BG, (170.0 * silk_alpha).round() as u8);
+                let label_clip = rect.expand(48.0);
+                for entry in refdes_list {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let center = xf.to_screen(entry.anchor);
+                    if !label_clip.contains(center) {
+                        continue;
+                    }
+                    let fp = &pcb.footprints[entry.fp_idx];
+                    let galley = galleys.layout_no_wrap(painter, &fp.reference, true, text_px);
                     let pos = Pos2::new(
                         center.x - galley.size().x * 0.5,
                         center.y - galley.size().y * 0.5,
                     );
                     let pill = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(2.0, 0.5));
-                    painter.rect_filled(
-                        pill,
-                        CornerRadius::same(2),
-                        with_alpha(palette::PCB_BG, (170.0 * silk_alpha).round() as u8),
-                    );
+                    painter.rect_filled(pill, CornerRadius::same(2), pill_bg);
                     painter.galley(pos, galley, col);
                 }
             }
@@ -1935,16 +2530,29 @@ impl KicadCanvasView {
         // 7. Edge.Cuts crisp outline on top
         if self.is_layer_visible("Edge.Cuts") {
             let edge_col = palette::pcb_layer_style("Edge.Cuts").color;
-            for g in &pcb.graphics {
-                if graphic_layer(g) == "Edge.Cuts" {
-                    paint_pcb_graphic(painter, xf, g, edge_col, 1.6);
+            if let Some(board_gs) = cache.board_graphics_by_layer.get("Edge.Cuts") {
+                for entry in board_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(painter, xf, &pcb.graphics[entry.idx], tris, edge_col, 1.6);
                 }
             }
-            for fp in &pcb.footprints {
-                for g in &fp.graphics {
-                    if graphic_layer(g) == "Edge.Cuts" {
-                        paint_pcb_graphic(painter, xf, g, edge_col, 1.4);
+            if let Some(fp_gs) = cache.fp_graphics_by_layer.get("Edge.Cuts") {
+                for entry in fp_gs {
+                    if !entry.cull_bbox.intersects(xf.visible_world) {
+                        continue;
                     }
+                    let tris = (!entry.filled_tris.is_empty()).then_some(entry.filled_tris.as_slice());
+                    paint_pcb_graphic_inner(
+                        painter,
+                        xf,
+                        &pcb.footprints[entry.fp_idx].graphics[entry.g_idx],
+                        tris,
+                        edge_col,
+                        1.4,
+                    );
                 }
             }
         }
@@ -1972,12 +2580,15 @@ impl KicadCanvasView {
     // Painting: Schematic / SymbolLib
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_schematic(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         xf: &ViewportXform,
         sch: &SchematicDoc,
+        cache: &SchRenderCache,
+        galleys: &mut CanvasGalleyCache,
         dark: bool,
     ) {
         let pal = SchPalette::for_theme(dark);
@@ -2028,21 +2639,23 @@ impl KicadCanvasView {
                 max: [pw - inset_mm, ph - inset_mm],
                 valid: true,
             });
-            painter.rect_stroke(
-                tb,
-                CornerRadius::ZERO,
-                Stroke::new(0.85_f32, scale_alpha(pal.paper_border, 0.8)),
-                StrokeKind::Inside,
-            );
-            let title_px = xf.len_px(3.2).clamp(4.0, 12.0);
-            if title_px >= LOD_MIN_TEXT_PX && !sch.title.is_empty() && tb.width() > 36.0 {
-                let g = painter.layout(
-                    sch.title.clone(),
-                    FontId::proportional(title_px),
-                    pal.note_text,
-                    (tb.width() - 8.0).max(16.0),
+            if tb.intersects(rect) {
+                painter.rect_stroke(
+                    tb,
+                    CornerRadius::ZERO,
+                    Stroke::new(0.85_f32, scale_alpha(pal.paper_border, 0.8)),
+                    StrokeKind::Inside,
                 );
-                painter.galley(Pos2::new(tb.left() + 4.0, tb.top() + 3.0), g, pal.note_text);
+                let title_px = xf.len_px(3.2).clamp(4.0, 12.0);
+                if title_px >= LOD_MIN_TEXT_PX && !sch.title.is_empty() && tb.width() > 36.0 {
+                    let g = painter.layout(
+                        sch.title.clone(),
+                        FontId::proportional(title_px),
+                        pal.note_text,
+                        (tb.width() - 8.0).max(16.0),
+                    );
+                    painter.galley(Pos2::new(tb.left() + 4.0, tb.top() + 3.0), g, pal.note_text);
+                }
             }
         }
 
@@ -2080,63 +2693,66 @@ impl KicadCanvasView {
 
             let label_px = xf.len_px(1.5).clamp(4.0, 13.0);
             if label_px >= LOD_MIN_TEXT_PX {
-                let name_g = painter.layout_no_wrap(
-                    sheet.name.clone(),
-                    FontId::proportional(label_px),
-                    scale_alpha(pal.sheet_stroke, f),
-                );
+                let sheet_col = scale_alpha(pal.sheet_stroke, f);
+                let name_g = galleys.layout_no_wrap(painter, &sheet.name, false, label_px);
                 painter.galley(
                     Pos2::new(sr.left() + 2.0, sr.top() - name_g.size().y - 2.0),
                     name_g,
-                    scale_alpha(pal.sheet_stroke, f),
+                    sheet_col,
                 );
                 if !sheet.file.is_empty() {
-                    let file_g = painter.layout_no_wrap(
-                        sheet.file.clone(),
-                        FontId::monospace((label_px * 0.82).max(LOD_MIN_TEXT_PX)),
-                        scale_alpha(pal.note_text, f),
+                    let note_col = scale_alpha(pal.note_text, f);
+                    let file_g = galleys.layout_no_wrap(
+                        painter,
+                        &sheet.file,
+                        true,
+                        (label_px * 0.82).max(LOD_MIN_TEXT_PX),
                     );
                     painter.galley(
                         Pos2::new(sr.left() + 2.0, sr.bottom() + 2.0),
                         file_g,
-                        scale_alpha(pal.note_text, f),
+                        note_col,
                     );
                 }
             }
             let pin_px = xf.len_px(1.15).clamp(4.0, 11.0);
+            let pin_world_clip = xf.visible_world.expand(12.0);
+            let hier_col = scale_alpha(pal.label_hier, f);
             for (pname, pat) in &sheet.pins {
+                if !pin_world_clip.contains(*pat) {
+                    continue;
+                }
                 let p = xf.to_screen(*pat);
-                painter.circle_filled(p, 2.4, scale_alpha(pal.label_hier, f));
+                painter.circle_filled(p, 2.4, hier_col);
                 if pin_px >= LOD_MIN_TEXT_PX {
-                    let g = painter.layout_no_wrap(
-                        pname.clone(),
-                        FontId::monospace(pin_px),
-                        scale_alpha(pal.label_hier, f),
-                    );
+                    let g = galleys.layout_no_wrap(painter, pname, true, pin_px);
                     let on_right = (pat[0] - sheet.at[0]) > sheet.size[0] * 0.5;
                     let tx = if on_right {
                         p.x - g.size().x - 4.0
                     } else {
                         p.x + 4.0
                     };
-                    painter.galley(
-                        Pos2::new(tx, p.y - g.size().y * 0.5),
-                        g,
-                        scale_alpha(pal.label_hier, f),
-                    );
+                    painter.galley(Pos2::new(tx, p.y - g.size().y * 0.5), g, hier_col);
                 }
             }
         }
 
-        // 2. Symbols (bodies, pins, refdes, values)
+        // 2. Symbols (bodies, pins, refdes, values — culled per symbol, per prim, and per pin)
         let is_symbol_lib = matches!(self.doc, KicadDoc::SymbolLib(_));
         let show_ref_text = xf.scale >= 1.35;
         let ref_px = xf.len_px(2.1).clamp(8.0, 13.5);
         let val_px = (ref_px * 0.88).clamp(7.0, 12.5);
         let show_pin_text = xf.scale >= 2.6;
         let pin_text_px = xf.len_px(1.7).clamp(6.0, 11.5);
+        let pin_num_px = (pin_text_px * 0.92).max(LOD_MIN_TEXT_PX);
+        let pin_cull_pad = if show_pin_text { 8.0 } else { 0.8 };
+        let label_clip = rect.expand(48.0);
         for (si, sym) in sch.symbols.iter().enumerate() {
-            if sym.bbox.valid && !sym.bbox.expand(6.0).intersects(xf.visible_world) {
+            let sym_cache = cache.symbols.get(si);
+            let sym_cull = sym_cache
+                .map(|sc| sc.cull_bbox)
+                .unwrap_or_else(|| sym.bbox.expand(6.0));
+            if sym_cull.valid && !sym_cull.intersects(xf.visible_world) {
                 continue;
             }
             let sym_touches_net = active_net.is_some_and(|target| {
@@ -2149,13 +2765,37 @@ impl KicadCanvasView {
             let s_stroke = scale_alpha(pal.symbol_stroke, body_alpha);
             let s_fill = scale_alpha(pal.symbol_fill, body_alpha);
 
-            for prim in &sym.prims {
-                paint_sch_prim(painter, xf, prim, s_stroke, s_fill, 1.15);
+            for (pi, prim) in sym.prims.iter().enumerate() {
+                if let Some(pc) = sym_cache.and_then(|sc| sc.prims.get(pi)) {
+                    if pc.cull_bbox.valid && !pc.cull_bbox.intersects(xf.visible_world) {
+                        continue;
+                    }
+                    let tris = (!pc.filled_tris.is_empty()).then_some(pc.filled_tris.as_slice());
+                    paint_sch_prim_inner(painter, xf, prim, tris, s_stroke, s_fill, 1.15);
+                } else {
+                    paint_sch_prim(painter, xf, prim, s_stroke, s_fill, 1.15);
+                }
             }
 
             let is_selected = self.selected == Some(HitId::SchSymbol(si));
+            let stem_w = xf.len_px(0.18).max(1.2);
+            let tip_r = xf.len_px(0.32).clamp(1.3, 3.2);
             for pin in &sym.pins {
                 if pin.hidden && !is_selected {
+                    continue;
+                }
+                let pin_bb = BBox {
+                    min: [
+                        pin.tip[0].min(pin.body[0]) - pin_cull_pad,
+                        pin.tip[1].min(pin.body[1]) - pin_cull_pad,
+                    ],
+                    max: [
+                        pin.tip[0].max(pin.body[0]) + pin_cull_pad,
+                        pin.tip[1].max(pin.body[1]) + pin_cull_pad,
+                    ],
+                    valid: true,
+                };
+                if !pin_bb.intersects(xf.visible_world) {
                     continue;
                 }
                 let pf = net_dim(pin.net_id);
@@ -2166,40 +2806,31 @@ impl KicadCanvasView {
                 };
                 let tip_s = xf.to_screen(pin.tip);
                 let body_s = xf.to_screen(pin.body);
-                let stem_w = xf.len_px(0.18).max(1.2);
                 painter.line_segment([tip_s, body_s], Stroke::new(stem_w, pin_col));
-                if xf.scale >= 1.8 {
-                    painter.circle_stroke(
-                        tip_s,
-                        xf.len_px(0.32).clamp(1.3, 3.2),
-                        Stroke::new(0.9_f32, pin_col),
-                    );
+                if xf.scale >= 1.8 && rect.expand(tip_r + 1.0).contains(tip_s) {
+                    painter.circle_stroke(tip_s, tip_r, Stroke::new(0.9_f32, pin_col));
                 }
                 if show_pin_text {
                     if !pin.number.is_empty() {
                         let mid = Pos2::new((tip_s.x + body_s.x) * 0.5, (tip_s.y + body_s.y) * 0.5);
-                        let g = painter.layout_no_wrap(
-                            pin.number.clone(),
-                            FontId::monospace((pin_text_px * 0.92).max(LOD_MIN_TEXT_PX)),
-                            scale_alpha(pal.pin, pf),
-                        );
-                        painter.galley(
-                            Pos2::new(mid.x - g.size().x * 0.5, mid.y - g.size().y - 1.0),
-                            g,
-                            scale_alpha(pal.pin, pf),
-                        );
+                        if label_clip.contains(mid) {
+                            let num_col = scale_alpha(pal.pin, pf);
+                            let g = galleys.layout_no_wrap(painter, &pin.number, true, pin_num_px);
+                            painter.galley(
+                                Pos2::new(mid.x - g.size().x * 0.5, mid.y - g.size().y - 1.0),
+                                g,
+                                num_col,
+                            );
+                        }
                     }
-                    if !pin.name.is_empty() && pin.name != "~" {
+                    if !pin.name.is_empty() && pin.name != "~" && label_clip.contains(body_s) {
                         let dx = body_s.x - tip_s.x;
                         let dy = body_s.y - tip_s.y;
                         let len = dx.hypot(dy).max(1.0);
                         let ux = dx / len;
                         let uy = dy / len;
-                        let g = painter.layout_no_wrap(
-                            pin.name.clone(),
-                            FontId::monospace(pin_text_px),
-                            scale_alpha(pal.refdes, pf),
-                        );
+                        let name_col = scale_alpha(pal.refdes, pf);
+                        let g = galleys.layout_no_wrap(painter, &pin.name, true, pin_text_px);
                         let anchor = if ux.abs() >= uy.abs() {
                             if ux >= 0.0 {
                                 Pos2::new(body_s.x + 3.0, body_s.y - g.size().y * 0.5)
@@ -2211,7 +2842,7 @@ impl KicadCanvasView {
                         } else {
                             Pos2::new(body_s.x - g.size().x * 0.5, body_s.y - g.size().y - 2.0)
                         };
-                        painter.galley(anchor, g, scale_alpha(pal.refdes, pf));
+                        painter.galley(anchor, g, name_col);
                     }
                 }
             }
@@ -2236,49 +2867,50 @@ impl KicadCanvasView {
                     let c = xf.to_screen(sym.at);
                     Rect::from_center_size(c, Vec2::splat(6.0))
                 };
-                if !sym.reference.is_empty() && !sym.reference.starts_with('#') {
-                    let g = painter.layout_no_wrap(
-                        sym.reference.clone(),
-                        FontId::monospace(ref_px),
-                        scale_alpha(pal.refdes, body_alpha),
-                    );
-                    painter.galley(
-                        Pos2::new(sr.center().x - g.size().x * 0.5, sr.top() - g.size().y - 2.0),
-                        g,
-                        scale_alpha(pal.refdes, body_alpha),
-                    );
-                }
-                if !sym.value.is_empty() {
-                    let val_text = if is_symbol_lib {
-                        let max_chars = (((sr.width() + xf.len_px(11.0)) / (val_px * 0.58))
-                            .floor() as usize)
-                            .max(6);
-                        truncate_chars(&sym.value, max_chars)
-                    } else if xf.scale < 2.5 {
-                        truncate_chars(&sym.value, 18)
-                    } else {
-                        sym.value.clone()
-                    };
-                    let g = painter.layout_no_wrap(
-                        val_text,
-                        FontId::proportional(val_px),
-                        scale_alpha(pal.value, body_alpha),
-                    );
-                    painter.galley(
-                        Pos2::new(sr.center().x - g.size().x * 0.5, sr.bottom() + 2.0),
-                        g,
-                        scale_alpha(pal.value, body_alpha),
-                    );
+                if sr.expand(48.0).intersects(rect) {
+                    if !sym.reference.is_empty() && !sym.reference.starts_with('#') {
+                        let ref_col = scale_alpha(pal.refdes, body_alpha);
+                        let g = galleys.layout_no_wrap(painter, &sym.reference, true, ref_px);
+                        painter.galley(
+                            Pos2::new(sr.center().x - g.size().x * 0.5, sr.top() - g.size().y - 2.0),
+                            g,
+                            ref_col,
+                        );
+                    }
+                    if !sym.value.is_empty() {
+                        let val_text: Cow<'_, str> = if is_symbol_lib {
+                            let max_chars = (((sr.width() + xf.len_px(11.0)) / (val_px * 0.58))
+                                .floor() as usize)
+                                .max(6);
+                            truncate_chars_cow(&sym.value, max_chars)
+                        } else if xf.scale < 2.5 {
+                            truncate_chars_cow(&sym.value, 18)
+                        } else {
+                            Cow::Borrowed(sym.value.as_str())
+                        };
+                        let val_col = scale_alpha(pal.value, body_alpha);
+                        let g = galleys.layout_no_wrap(painter, &val_text, false, val_px);
+                        painter.galley(
+                            Pos2::new(sr.center().x - g.size().x * 0.5, sr.bottom() + 2.0),
+                            g,
+                            val_col,
+                        );
+                    }
                 }
             }
         }
 
-        // 3. Wires & Buses
-        for wire in &sch.wires {
+        // 3. Wires & Buses (frustum culled + zero-alloc line_segment for 2-pt wires)
+        for (wi, wire) in sch.wires.iter().enumerate() {
             if wire.pts.len() < 2 {
                 continue;
             }
-            if wire.bbox.valid && !wire.bbox.expand(1.0).intersects(xf.visible_world) {
+            let cull_bb = cache
+                .wires
+                .get(wi)
+                .map(|wc| wc.cull_bbox)
+                .unwrap_or_else(|| wire.bbox.expand(1.0));
+            if cull_bb.valid && !cull_bb.intersects(xf.visible_world) {
                 continue;
             }
             let f = net_dim(wire.net_id);
@@ -2299,8 +2931,16 @@ impl KicadCanvasView {
                     base_w
                 }
             };
-            let pts: Vec<Pos2> = wire.pts.iter().map(|p| xf.to_screen(*p)).collect();
-            painter.add(Shape::line(pts, Stroke::new(w_px, col)));
+            if wire.pts.len() == 2 {
+                let a = xf.to_screen(wire.pts[0]);
+                let b = xf.to_screen(wire.pts[1]);
+                if rect.intersects(screen_bbox_of_two(a, b).expand(w_px * 0.5 + 1.0)) {
+                    painter.line_segment([a, b], Stroke::new(w_px, col));
+                }
+            } else {
+                let pts: Vec<Pos2> = wire.pts.iter().map(|p| xf.to_screen(*p)).collect();
+                painter.add(Shape::line(pts, Stroke::new(w_px, col)));
+            }
         }
 
         // 4. Junctions
@@ -2339,7 +2979,7 @@ impl KicadCanvasView {
             );
         }
 
-        // 6. Labels (Local, Global, Hierarchical)
+        // 6. Labels (Local, Global, Hierarchical — frustum culled + galley cached)
         let flag_bg = if dark {
             Color32::from_rgba_unmultiplied(28, 36, 44, 215)
         } else {
@@ -2347,8 +2987,8 @@ impl KicadCanvasView {
         };
         for lbl in &sch.labels {
             let lbox = BBox {
-                min: [lbl.at[0] - 12.0, lbl.at[1] - 6.0],
-                max: [lbl.at[0] + 24.0, lbl.at[1] + 6.0],
+                min: [lbl.at[0] - 24.0, lbl.at[1] - 8.0],
+                max: [lbl.at[0] + 24.0, lbl.at[1] + 8.0],
                 valid: true,
             };
             if !lbox.intersects(xf.visible_world) {
@@ -2366,13 +3006,14 @@ impl KicadCanvasView {
             } else {
                 scale_alpha(base, f)
             };
-            paint_sch_label_flag(
+            paint_sch_label_flag_inner(
                 painter,
                 xf,
                 lbl,
                 col,
                 scale_alpha(flag_bg, f),
                 self.show_nets || is_hi,
+                Some(galleys),
             );
         }
 
@@ -2382,18 +3023,19 @@ impl KicadCanvasView {
         } else {
             0.9
         };
+        let note_col = scale_alpha(pal.note_text, note_alpha);
+        let note_clip = rect.expand(120.0);
         for t in &sch.texts {
             let sz = xf.len_px(t.size.max(1.27) * 1.45).clamp(4.0, 15.0);
             if sz < LOD_MIN_TEXT_PX || t.text.is_empty() {
                 continue;
             }
             let pos = xf.to_screen(t.at);
-            if !rect.expand(120.0).contains(pos) {
+            if !note_clip.contains(pos) {
                 continue;
             }
-            let col = scale_alpha(pal.note_text, note_alpha);
-            let g = painter.layout_no_wrap(t.text.clone(), FontId::proportional(sz), col);
-            painter.galley(pos, g, col);
+            let g = galleys.layout_no_wrap(painter, &t.text, false, sz);
+            painter.galley(pos, g, note_col);
         }
 
         // 8. Find halos + Selection / Hover halo
@@ -2492,7 +3134,6 @@ impl KicadCanvasView {
                 (rect.top() + HUD_INSET + 34.0).min(rect.bottom()),
             ),
         );
-        let badge_text = self.top_left_badge_text();
         let is_pcb = self.is_pcb();
         let tl_resp = ui.scope_builder(
             UiBuilder::new()
@@ -2508,7 +3149,7 @@ impl KicadCanvasView {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(
-                            RichText::new(badge_text)
+                            RichText::new(self.top_left_badge.as_str())
                                 .monospace()
                                 .size(11.0_f32)
                                 .color(hud_text),
@@ -3796,22 +4437,41 @@ impl RenderedView for KicadCanvasView {
             }
         }
 
-        // Hover picking & cursor coordinate readout
+        // Hover picking & cursor coordinate readout (skipped while dragging; cached when stationary)
         let pick_r = (7.5 / xf.scale).max(0.25);
         if !pointer_in_hud {
             if let Some(hp) = response.hover_pos() {
                 let wp = xf.to_world(hp);
                 self.cursor_world = Some(wp);
-                self.hovered = self.pick_at_world(wp, pick_r);
-                if self.hovered.is_some() && !response.dragged() {
-                    response = response.on_hover_cursor(CursorIcon::PointingHand);
+                if response.dragged() {
+                    self.hovered = None;
+                    self.last_hover_pick = None;
+                } else {
+                    let pick_key = HoverPickKey {
+                        hx_bits: hp.x.to_bits(),
+                        hy_bits: hp.y.to_bits(),
+                        scale_bits: xf.scale.to_bits(),
+                        scx_bits: xf.screen_center.x.to_bits(),
+                        scy_bits: xf.screen_center.y.to_bits(),
+                        flip_x: xf.flip_x,
+                        layers_rev: self.layers_rev,
+                    };
+                    if self.last_hover_pick != Some(pick_key) {
+                        self.hovered = self.pick_at_world(wp, pick_r);
+                        self.last_hover_pick = Some(pick_key);
+                    }
+                    if self.hovered.is_some() {
+                        response = response.on_hover_cursor(CursorIcon::PointingHand);
+                    }
                 }
             } else {
                 self.cursor_world = None;
                 self.hovered = None;
+                self.last_hover_pick = None;
             }
         } else {
             self.hovered = None;
+            self.last_hover_pick = None;
         }
 
         // Click picking & net highlight
@@ -3825,14 +4485,18 @@ impl RenderedView for KicadCanvasView {
 
         // Paint vector scene clipped strictly to canvas rect
         let painter = ui.painter().with_clip_rect(rect);
-        match &self.doc {
-            KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb) => {
-                self.paint_pcb(&painter, rect, &xf, pcb);
+        let mut galleys = std::mem::take(&mut self.galley_cache);
+        galleys.begin_frame(ui.ctx().pixels_per_point().to_bits(), xf.scale.to_bits());
+        match (&self.doc, &self.render_cache) {
+            (KicadDoc::Pcb(pcb) | KicadDoc::Footprint(pcb), DocRenderCache::Pcb(cache)) => {
+                self.paint_pcb(&painter, rect, &xf, pcb, cache, &mut galleys);
             }
-            KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch) => {
-                self.paint_schematic(&painter, rect, &xf, sch, dark);
+            (KicadDoc::Schematic(sch) | KicadDoc::SymbolLib(sch), DocRenderCache::Sch(cache)) => {
+                self.paint_schematic(&painter, rect, &xf, sch, cache, &mut galleys, dark);
             }
+            _ => {}
         }
+        self.galley_cache = galleys;
 
         // Paint translucent floating HUD overlays inside canvas rect
         let mut next_hud_rects = Vec::with_capacity(6);
@@ -4071,8 +4735,364 @@ fn canonical_layer(layer: &str) -> &str {
     }
 }
 
-fn same_silk_layer(a: &str, b: &str) -> bool {
-    canonical_layer(a) == canonical_layer(b)
+fn compute_draw_layer_order(layers: &[LayerEntry]) -> (Vec<usize>, Vec<usize>) {
+    let mut normal: Vec<usize> = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, l)| l.visible.then_some(idx))
+        .collect();
+    normal.sort_by(|&a, &b| {
+        let la = &layers[a];
+        let lb = &layers[b];
+        let a_edge = la.name == "Edge.Cuts";
+        let b_edge = lb.name == "Edge.Cuts";
+        a_edge
+            .cmp(&b_edge)
+            .then_with(|| la.z_order.cmp(&lb.z_order))
+            .then_with(|| la.name.cmp(&lb.name))
+    });
+    let mut flipped = normal.clone();
+    flipped.sort_by(|&a, &b| {
+        let la = &layers[a];
+        let lb = &layers[b];
+        let a_edge = la.name == "Edge.Cuts";
+        let b_edge = lb.name == "Edge.Cuts";
+        a_edge
+            .cmp(&b_edge)
+            .then_with(|| lb.z_order.cmp(&la.z_order))
+            .then_with(|| la.name.cmp(&lb.name))
+    });
+    (normal, flipped)
+}
+
+fn compute_pad_color(pad: &PcbPad, fp_layer: &str) -> Color32 {
+    match pad.kind {
+        PadKind::ThruHole => Color32::from_rgb(228, 194, 102),
+        PadKind::NpThruHole => Color32::from_rgb(168, 184, 198),
+        PadKind::Smd | PadKind::Connect => {
+            let cu = pad
+                .layers
+                .iter()
+                .find(|l| l.ends_with(".Cu"))
+                .map(String::as_str)
+                .unwrap_or(fp_layer);
+            palette::pcb_layer_style(cu).color
+        }
+    }
+}
+
+fn build_top_left_badge_text(doc: &KicadDoc) -> String {
+    match doc {
+        KicadDoc::Pcb(pcb) => {
+            let bb = if pcb.edge_cuts_bbox.valid {
+                pcb.edge_cuts_bbox
+            } else {
+                pcb.bounds
+            };
+            let cu_count = count_copper_layers(pcb);
+            if bb.valid {
+                format!(
+                    "PCB · {:.1} × {:.1} mm · {}L Cu",
+                    bb.width(),
+                    bb.height(),
+                    cu_count
+                )
+            } else {
+                format!("PCB · {} parts · {}L Cu", pcb.footprints.len(), cu_count)
+            }
+        }
+        KicadDoc::Footprint(pcb) => {
+            let pads: usize = pcb.footprints.iter().map(|f| f.pads.len()).sum();
+            let name = pcb
+                .footprints
+                .first()
+                .map(|f| f.lib_id.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Footprint");
+            if pcb.bounds.valid {
+                format!(
+                    "FOOTPRINT · {name} · {:.2} × {:.2} mm · {pads} pads",
+                    pcb.bounds.width(),
+                    pcb.bounds.height()
+                )
+            } else {
+                format!("FOOTPRINT · {name} · {pads} pads")
+            }
+        }
+        KicadDoc::Schematic(sch) => {
+            let nets = sch.net_names.len();
+            if nets > 0 {
+                format!("SCHEMATIC · {} parts · {} nets", sch.symbols.len(), nets)
+            } else {
+                format!(
+                    "SCHEMATIC · {} parts · {} wires",
+                    sch.symbols.len(),
+                    sch.wires.len()
+                )
+            }
+        }
+        KicadDoc::SymbolLib(sch) => {
+            let pins: usize = sch.symbols.iter().map(|s| s.pins.len()).sum();
+            format!("SYMBOL LIB · {} symbols · {} pins", sch.symbols.len(), pins)
+        }
+    }
+}
+
+fn build_pcb_render_cache(
+    pcb: &PcbDoc,
+    edge_loops: &[(Vec<[f64; 2]>, Vec<[u32; 3]>)],
+) -> PcbRenderCache {
+    let edge_loop_bboxes: Vec<BBox> = edge_loops
+        .iter()
+        .map(|(verts, _)| points_bbox(verts))
+        .collect();
+
+    let mut zones_by_layer: HashMap<String, Vec<ZoneIndexEntry>> = HashMap::new();
+    for (idx, zone) in pcb.zones.iter().enumerate() {
+        let poly_bboxes: Vec<BBox> = zone
+            .filled_polys
+            .iter()
+            .map(|(verts, _)| points_bbox(verts))
+            .collect();
+        zones_by_layer
+            .entry(zone.layer.clone())
+            .or_default()
+            .push(ZoneIndexEntry { idx, poly_bboxes });
+    }
+
+    let mut tracks_by_layer: HashMap<String, Vec<TrackIndexEntry>> = HashMap::new();
+    for (idx, tr) in pcb.tracks.iter().enumerate() {
+        if tr.pts.len() < 2 {
+            continue;
+        }
+        tracks_by_layer
+            .entry(tr.layer.clone())
+            .or_default()
+            .push(TrackIndexEntry {
+                idx,
+                cull_bbox: track_cull_bbox(tr),
+                net_id: tr.net_id,
+            });
+    }
+
+    let mut board_graphics_by_layer: HashMap<String, Vec<GraphicIndexEntry>> = HashMap::new();
+    for (idx, g) in pcb.graphics.iter().enumerate() {
+        let filled_tris = match g {
+            PcbGraphic::Poly {
+                pts, fill: true, ..
+            } if pts.len() >= 3 => geom::triangulate_polygon(pts),
+            _ => Vec::new(),
+        };
+        board_graphics_by_layer
+            .entry(canonical_layer(graphic_layer(g)).to_owned())
+            .or_default()
+            .push(GraphicIndexEntry {
+                idx,
+                cull_bbox: graphic_cull_bbox(g),
+                filled_tris,
+            });
+    }
+
+    let mut fp_graphics_by_layer: HashMap<String, Vec<FpGraphicEntry>> = HashMap::new();
+    let mut smd_pads_by_layer: HashMap<String, Vec<PadIndexEntry>> = HashMap::new();
+    let mut tht_pads: Vec<PadIndexEntry> = Vec::new();
+    let mut top_refdes: Vec<RefDesEntry> = Vec::new();
+    let mut bot_refdes: Vec<RefDesEntry> = Vec::new();
+
+    for (fp_idx, fp) in pcb.footprints.iter().enumerate() {
+        for (g_idx, g) in fp.graphics.iter().enumerate() {
+            let filled_tris = match g {
+                PcbGraphic::Poly {
+                    pts, fill: true, ..
+                } if pts.len() >= 3 => geom::triangulate_polygon(pts),
+                _ => Vec::new(),
+            };
+            fp_graphics_by_layer
+                .entry(canonical_layer(graphic_layer(g)).to_owned())
+                .or_default()
+                .push(FpGraphicEntry {
+                    fp_idx,
+                    g_idx,
+                    cull_bbox: graphic_cull_bbox(g),
+                    filled_tris,
+                });
+        }
+
+        for (pad_idx, pad) in fp.pads.iter().enumerate() {
+            let max_r = pad.size[0].max(pad.size[1]) * 0.5;
+            let cull_bbox = BBox {
+                min: [pad.at_board[0] - max_r, pad.at_board[1] - max_r],
+                max: [pad.at_board[0] + max_r, pad.at_board[1] + max_r],
+                valid: true,
+            };
+            let axis_rect = if pad.kind != PadKind::NpThruHole && matches!(pad.shape, PadShape::Rect)
+            {
+                axis_aligned_rect_bbox(pad.at_board, pad.size, pad.abs_angle_deg)
+            } else {
+                None
+            };
+            let world_poly = if pad.kind != PadKind::NpThruHole
+                && !matches!(pad.shape, PadShape::Circle)
+                && axis_rect.is_none()
+            {
+                Some(pad_world_polygon(
+                    pad.at_board,
+                    pad.size,
+                    pad.abs_angle_deg,
+                    pad.shape,
+                ))
+            } else {
+                None
+            };
+            let drill_poly = pad.drill.and_then(|[dx, dy]| {
+                ((dx - dy).abs() >= 1e-3).then(|| {
+                    pad_world_polygon(pad.at_board, [dx, dy], pad.abs_angle_deg, PadShape::Oval)
+                })
+            });
+            let entry = PadIndexEntry {
+                fp_idx,
+                pad_idx,
+                cull_bbox,
+                net_id: pad.net_id,
+                base_color: compute_pad_color(pad, &fp.layer),
+                axis_rect,
+                world_poly,
+                drill_poly,
+            };
+            match pad.kind {
+                PadKind::Smd | PadKind::Connect => {
+                    let primary = pad
+                        .layers
+                        .iter()
+                        .find(|l| l.ends_with(".Cu"))
+                        .map(String::as_str)
+                        .unwrap_or(&fp.layer);
+                    smd_pads_by_layer
+                        .entry(primary.to_owned())
+                        .or_default()
+                        .push(entry);
+                }
+                PadKind::ThruHole | PadKind::NpThruHole => {
+                    tht_pads.push(entry);
+                }
+            }
+        }
+
+        if !fp.reference.is_empty() {
+            let anchor = if fp.bbox.valid {
+                fp.bbox.center()
+            } else {
+                fp.at
+            };
+            let cull_bbox = if fp.bbox.valid {
+                fp.bbox.expand(2.0)
+            } else {
+                BBox {
+                    min: [fp.at[0] - 2.0, fp.at[1] - 2.0],
+                    max: [fp.at[0] + 2.0, fp.at[1] + 2.0],
+                    valid: true,
+                }
+            };
+            let rd = RefDesEntry {
+                fp_idx,
+                anchor,
+                cull_bbox,
+            };
+            if !fp.layer.starts_with("B.") {
+                top_refdes.push(rd);
+            } else {
+                bot_refdes.push(rd);
+            }
+        }
+    }
+
+    let vias: Vec<ViaIndexEntry> = pcb
+        .vias
+        .iter()
+        .enumerate()
+        .map(|(idx, via)| {
+            let r_w = via.size * 0.5;
+            ViaIndexEntry {
+                idx,
+                cull_bbox: BBox {
+                    min: [via.at[0] - r_w, via.at[1] - r_w],
+                    max: [via.at[0] + r_w, via.at[1] + r_w],
+                    valid: true,
+                },
+                net_id: via.net_id,
+            }
+        })
+        .collect();
+
+    PcbRenderCache {
+        edge_loop_bboxes,
+        zones_by_layer,
+        tracks_by_layer,
+        board_graphics_by_layer,
+        fp_graphics_by_layer,
+        smd_pads_by_layer,
+        tht_pads,
+        vias,
+        top_refdes,
+        bot_refdes,
+    }
+}
+
+fn build_sch_render_cache(sch: &SchematicDoc) -> SchRenderCache {
+    let symbols: Vec<SchSymbolCache> = sch
+        .symbols
+        .iter()
+        .map(|sym| {
+            let prims: Vec<SchPrimCache> = sym
+                .prims
+                .iter()
+                .map(|prim| {
+                    let filled_tris = match prim {
+                        SchPrim::Polyline {
+                            pts, fill: true, ..
+                        } if pts.len() >= 3 => geom::triangulate_polygon(pts),
+                        _ => Vec::new(),
+                    };
+                    SchPrimCache {
+                        cull_bbox: sch_prim_cull_bbox(prim),
+                        filled_tris,
+                    }
+                })
+                .collect();
+            let cull_bbox = if sym.bbox.valid {
+                sym.bbox.expand(6.0)
+            } else {
+                let mut bb = BBox::empty();
+                bb.include(sym.at);
+                for pc in &prims {
+                    bb.include_bbox(pc.cull_bbox);
+                }
+                for pin in &sym.pins {
+                    bb.include(pin.tip);
+                    bb.include(pin.body);
+                }
+                bb.expand(6.0)
+            };
+            SchSymbolCache { cull_bbox, prims }
+        })
+        .collect();
+
+    let wires: Vec<SchWireCache> = sch
+        .wires
+        .iter()
+        .map(|w| {
+            let bb = if w.bbox.valid {
+                w.bbox
+            } else {
+                points_bbox(&w.pts)
+            };
+            SchWireCache {
+                cull_bbox: bb.expand(1.0),
+            }
+        })
+        .collect();
+
+    SchRenderCache { symbols, wires }
 }
 
 fn graphic_layer(g: &PcbGraphic) -> &str {
@@ -4147,22 +5167,27 @@ fn paint_metric_grid(
     }
 }
 
-fn paint_pad_net_lod(painter: &egui::Painter, xf: &ViewportXform, pad: &PcbPad) {
+fn paint_pad_net_lod(
+    painter: &egui::Painter,
+    xf: &ViewportXform,
+    pad: &PcbPad,
+    galleys: &mut CanvasGalleyCache,
+) {
     let w_px = xf.len_px(pad.size[0]);
     let h_px = xf.len_px(pad.size[1]);
     let min_dim = w_px.min(h_px);
     if min_dim < 14.0 {
         return;
     }
-    let text = if !pad.net_name.is_empty() && min_dim >= 22.0 {
-        truncate_chars(&pad.net_name, 8)
+    let text: Cow<'_, str> = if !pad.net_name.is_empty() && min_dim >= 22.0 {
+        truncate_chars_cow(&pad.net_name, 8)
     } else if !pad.number.is_empty() {
-        pad.number.clone()
+        Cow::Borrowed(pad.number.as_str())
     } else {
         return;
     };
     let font_sz = (min_dim * 0.34).clamp(6.5, 11.0);
-    let g = painter.layout_no_wrap(text, FontId::monospace(font_sz), Color32::from_rgb(16, 22, 26));
+    let g = galleys.layout_no_wrap(painter, &text, true, font_sz);
     if g.size().x <= w_px.max(h_px) * 0.92 {
         let c = xf.to_screen(pad.at_board);
         painter.galley(
@@ -4415,6 +5440,14 @@ fn dock_btn(ui: &mut Ui, label: &str, color: Color32, active: bool) -> egui::Res
 
 fn dock_sep(ui: &mut Ui, muted: Color32) {
     ui.label(RichText::new("·").size(11.0_f32).color(scale_alpha(muted, 0.6)));
+}
+
+fn truncate_chars_cow(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.chars().nth(max_chars).is_none() {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(truncate_chars(s, max_chars))
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

@@ -38,16 +38,28 @@ impl RecipientState {
     }
 }
 
-#[derive(Clone, PartialEq)]
-pub(in crate::desktop::neural) struct Choice {
-    work: String,
-    person: String,
-    participation: String,
+fn id_matches(id: &str, work: &str, person: &str) -> bool {
+    id.strip_prefix(work)
+        .and_then(|rest| rest.strip_prefix('/'))
+        == Some(person)
+}
+
+fn deciding(app: &App, work: &str, person: &str) -> bool {
+    app.snapshot
+        .active
+        .iter()
+        .any(|call| call["actor"] == person && call["work"] == work)
+}
+
+struct Parsed<'a> {
+    work: &'a str,
+    person: &'a str,
+    revision: u64,
     stop: bool,
 }
 
-impl Choice {
-    fn read(record: &Value) -> Option<Self> {
+impl<'a> Parsed<'a> {
+    fn read(record: &'a Value) -> Option<Self> {
         let part = &record["body"];
         if part["declined"] != false
             || !part["departure"].is_null()
@@ -64,25 +76,45 @@ impl Choice {
         let work = part["work"].as_str()?;
         let person = part["persona"].as_str()?;
         let r = &record["reference"];
+        let revision = r["revision"].as_u64()?;
         if r["kind"] != "participation"
-            || r["id"] != format!("{work}/{person}")
-            || r["revision"].as_u64()? == 0
+            || revision == 0
+            || r["id"]
+                .as_str()
+                .is_none_or(|id| !id_matches(id, work, person))
         {
             return None;
         }
         Some(Self {
-            work: work.into(),
-            person: person.into(),
-            participation: inbox::handle(record),
+            work,
+            person,
+            revision,
             stop,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(in crate::desktop::neural) struct Choice {
+    work: String,
+    person: String,
+    revision: u64,
+    stop: bool,
+}
+
+impl Choice {
+    fn read(record: &Value) -> Option<Self> {
+        let parsed = Parsed::read(record)?;
+        Some(Self {
+            work: parsed.work.into(),
+            person: parsed.person.into(),
+            revision: parsed.revision,
+            stop: parsed.stop,
         })
     }
 
     fn deciding(&self, app: &App) -> bool {
-        app.snapshot
-            .active
-            .iter()
-            .any(|call| call["actor"] == self.person && call["work"] == self.work)
+        deciding(app, &self.work, &self.person)
     }
 
     fn current<'a>(&self, app: &'a App) -> Option<&'a Value> {
@@ -96,7 +128,12 @@ impl Choice {
         app.records("participation").iter().find(|r| {
             r["body"]["work"] == self.work
                 && r["body"]["persona"] == self.person
-                && Self::read(r).as_ref() == Some(self)
+                && Parsed::read(r).is_some_and(|p| {
+                    p.work == self.work
+                        && p.person == self.person
+                        && p.revision == self.revision
+                        && p.stop == self.stop
+                })
         })
     }
 
@@ -125,28 +162,50 @@ pub(super) fn any_available(app: &App) -> bool {
     app.records("participation")
         .iter()
         .filter(|r| r["body"]["work"] == app.work)
-        .filter_map(Choice::read)
-        .any(|choice| !choice.deciding(app))
+        .filter_map(Parsed::read)
+        .any(|p| !deciding(app, p.work, p.person))
 }
 
 struct Target {
     choice: Choice,
+    participation: String,
     label: String,
     reason: String,
-    wake: Vec<String>,
-    time: Option<i64>,
+    wake_summary: Option<String>,
+    wake_at_summary: Option<String>,
     draft: String,
 }
 
 impl Target {
     fn new(app: &App, record: &Value, choice: Choice) -> Self {
         let continuation = &record["body"]["continuation"];
+        let (wake_summary, wake_at_summary) = if choice.stop {
+            (None, None)
+        } else {
+            let wake = live_board::wake_labels(continuation, |id| app.label(id));
+            let mut summary = String::from("Wake on: ");
+            if wake.is_empty() {
+                summary.push_str("any new arrival");
+            } else {
+                for (i, label) in wake.iter().enumerate() {
+                    if i > 0 {
+                        summary.push_str(" or ");
+                    }
+                    summary.push_str(label);
+                }
+            }
+            let wake_at_summary = continuation["wake_at_unix"]
+                .as_i64()
+                .map(|at| format!("Or at: {} (Unix time {at})", time_label(at)));
+            (Some(summary), wake_at_summary)
+        };
         Self {
+            participation: inbox::handle(record),
             label: app.label(&choice.person).into(),
             choice,
             reason: s(continuation, "reason").into(),
-            wake: live_board::wake_labels(continuation, |id| app.label(id)),
-            time: continuation["wake_at_unix"].as_i64(),
+            wake_summary,
+            wake_at_summary,
             draft: String::new(),
         }
     }
@@ -211,10 +270,9 @@ impl Form {
         }
         ui.add_space(4.0_f32);
         if self.targets.len() > 1 {
-            let current_person = self.targets[self.selected].choice.person.clone();
-            let current_work = self.targets[self.selected].choice.work.clone();
-            let current_label = self.targets[self.selected].label.clone();
-            let current_stop = self.targets[self.selected].choice.stop;
+            let mut next_selected = self.selected;
+            let current = &self.targets[self.selected];
+            let current_stop = current.choice.stop;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
                 let (sig_rect, _) = ui.allocate_exact_size(
@@ -224,17 +282,17 @@ impl Form {
                 app.paint_persona_sigil(
                     ui,
                     sig_rect,
-                    &current_person,
-                    Some(current_work.as_str()),
+                    &current.choice.person,
+                    Some(current.choice.work.as_str()),
                 );
                 let combo_w = (ui.available_width() - 96.0_f32).clamp(140.0_f32, 260.0_f32);
                 egui::ComboBox::from_id_salt("resume-target")
                     .width(combo_w)
-                    .selected_text(current_label)
+                    .selected_text(&current.label)
                     .show_ui(ui, |ui| {
                         let pal = theme::palette(ui);
                         for (i, target) in self.targets.iter().enumerate() {
-                            let selected = self.selected == i;
+                            let selected = next_selected == i;
                             let ink = pal.ink(persona_color(&target.choice.person));
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -267,10 +325,10 @@ impl Form {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
-                                    self.selected = i;
+                                    next_selected = i;
                                     ui.close();
                                 } else if resp.clicked() {
-                                    self.selected = i;
+                                    next_selected = i;
                                 }
                             });
                         }
@@ -281,6 +339,7 @@ impl Form {
                     if current_stop { theme::ACCENT } else { p.amber },
                 );
             });
+            self.selected = next_selected;
         } else {
             let person = &self.targets[0].choice.person;
             let work = &self.targets[0].choice.work;
@@ -331,21 +390,16 @@ impl Form {
                         .color(pal.muted),
                 );
             }
-            if !choice.stop {
+            if let Some(wake_summary) = &target.wake_summary {
                 ui.add_space(4.0_f32);
-                let triggers = if target.wake.is_empty() {
-                    "any new arrival".into()
-                } else {
-                    target.wake.join(" or ")
-                };
                 ui.label(
-                    RichText::new(format!("Wake on: {triggers}"))
+                    RichText::new(wake_summary)
                         .size(theme::SMALL_TEXT)
                         .color(pal.muted),
                 );
-                if let Some(at) = target.time {
+                if let Some(wake_at) = &target.wake_at_summary {
                     ui.label(
-                        RichText::new(format!("Or at: {} (Unix time {at})", time_label(at)))
+                        RichText::new(wake_at)
                             .size(theme::SMALL_TEXT)
                             .color(pal.muted),
                     );
@@ -353,7 +407,7 @@ impl Form {
             }
             ui.add_space(3.0_f32);
             ui.label(
-                RichText::new(&choice.participation)
+                RichText::new(&target.participation)
                     .monospace()
                     .size(10.5_f32)
                     .color(pal.muted),
@@ -418,7 +472,7 @@ impl Form {
             work: target.choice.work.clone(),
             persona: target.choice.person.clone(),
             reason: target.draft.clone(),
-            expected: target.choice.participation.clone(),
+            expected: target.participation.clone(),
         })
     }
 }

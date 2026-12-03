@@ -266,53 +266,19 @@ enum RowAction {
 #[derive(Clone, PartialEq, Eq)]
 struct AssetsGen {
     root: PathBuf,
-    generation: u64,
-    cursor: i64,
-    len: usize,
-    ptr: usize,
-    first_ref: String,
-    last_ref: String,
+    assets_version: u64,
 }
 
 impl AssetsGen {
     fn from_app(app: &App) -> Self {
         Self {
             root: app.root.clone(),
-            generation: app.home_index.generation,
-            cursor: app.snapshot.cursor,
-            len: app.snapshot.assets.len(),
-            ptr: app.snapshot.assets.as_ptr() as usize,
-            first_ref: app
-                .snapshot
-                .assets
-                .first()
-                .map_or_else(String::new, |a| s(a, "reference").to_owned()),
-            last_ref: app
-                .snapshot
-                .assets
-                .last()
-                .map_or_else(String::new, |a| s(a, "reference").to_owned()),
+            assets_version: app.snapshot.assets_version,
         }
     }
 
     fn matches(&self, app: &App) -> bool {
-        let first = app
-            .snapshot
-            .assets
-            .first()
-            .map_or("", |a| s(a, "reference"));
-        let last = app
-            .snapshot
-            .assets
-            .last()
-            .map_or("", |a| s(a, "reference"));
-        self.generation == app.home_index.generation
-            && self.cursor == app.snapshot.cursor
-            && self.len == app.snapshot.assets.len()
-            && self.ptr == app.snapshot.assets.as_ptr() as usize
-            && self.root == app.root
-            && self.first_ref == first
-            && self.last_ref == last
+        self.assets_version == app.snapshot.assets_version && self.root == app.root
     }
 }
 
@@ -438,10 +404,32 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
         let ext_code = probed.tag.to_owned();
         let ext_col = probed.color;
         let ext_desc = probed.display_name;
-        let cues_lower = if b["cues"].is_null() {
-            String::new()
-        } else {
-            b["cues"].to_string().to_lowercase()
+        let cues_lower = match &b["cues"] {
+            Value::Array(arr) if !arr.is_empty() => {
+                let cap: usize = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|cue| cue.len() + 1)
+                    .sum();
+                let mut buf = String::with_capacity(cap);
+                for cue in arr.iter().filter_map(Value::as_str) {
+                    if !buf.is_empty() {
+                        buf.push(' ');
+                    }
+                    for ch in cue.chars() {
+                        if ch.is_ascii() {
+                            buf.push(ch.to_ascii_lowercase());
+                        } else {
+                            for lc in ch.to_lowercase() {
+                                buf.push(lc);
+                            }
+                        }
+                    }
+                }
+                buf
+            }
+            Value::String(text) if !text.is_empty() => text.to_lowercase(),
+            _ => String::new(),
         };
         items.push(IndexedAsset {
             index,

@@ -2,11 +2,16 @@
 //! doing now → the work they share → outcomes & what they deliver. It is built
 //! on the monitor thread from each workspace refresh, so the UI thread only
 //! paints an `Arc<StageModel>` and stays at 0 Hz while the workspace is quiet.
-use super::super::{data, s, title, widgets};
+use super::super::{
+    data::{self, HydrationState},
+    s, title, widgets,
+};
+use crate::desktop::design;
 use ai_personas::{
     neural::live::{Progress, RunnerObservation},
     persona_model::{Evaluation, FeatureContract},
 };
+use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -120,6 +125,12 @@ pub(crate) struct PeerLink {
     pub count: u32,
     pub last_seq: i64,
     pub last_snippet: Option<String>,
+    #[allow(dead_code)]
+    pub sent_count: u32,
+    #[allow(dead_code)]
+    pub recv_count: u32,
+    #[allow(dead_code)]
+    pub last_outbound: Option<String>,
 }
 
 /// One top character drive axis with its contextual shift from baseline.
@@ -216,6 +227,12 @@ pub(crate) struct PersonaNow {
     /// Number of events authored (turn activity).
     #[allow(dead_code)]
     pub events: usize,
+    /// Precomputed optical-astrolabe sigil specification (built off-thread).
+    #[allow(dead_code)]
+    pub sigil: design::PersonaSigilSpec,
+    /// Precomputed OKLCH persona identity color (built off-thread).
+    #[allow(dead_code)]
+    pub color: egui::Color32,
 }
 
 /// One authored outcome edition and its ownership posture.
@@ -338,6 +355,7 @@ pub(crate) enum EdgeKind {
 pub(crate) struct Edge {
     pub from: Node,
     pub to: Node,
+    #[allow(dead_code)]
     pub kind: EdgeKind,
     #[allow(dead_code)]
     pub count: u32,
@@ -465,7 +483,7 @@ pub(crate) struct Pulse {
 pub(crate) struct StageModel {
     /// Bumps on every rebuild; kept for backwards compatibility with existing caches.
     pub generation: u64,
-    /// Bumps ONLY when new events are appended to `timeline`.
+    /// Bumps ONLY when new events are appended or prepended to `timeline`.
     #[allow(dead_code)]
     pub timeline_generation: u64,
     /// Bumps ONLY when a fresh DB snapshot is ingested.
@@ -476,6 +494,8 @@ pub(crate) struct StageModel {
     pub stream_generation: u64,
     #[allow(dead_code)]
     pub cursor: i64,
+    #[allow(dead_code)]
+    pub hydration: HydrationState,
     pub personas: Vec<PersonaNow>,
     /// Open works first, then most recent activity.
     pub works: SharedVec<WorkNode>,
@@ -485,8 +505,29 @@ pub(crate) struct StageModel {
     pub deliveries: SharedVec<DeliveryNode>,
     pub edges: SharedVec<Edge>,
     pub needs: SharedVec<Need>,
+    #[allow(dead_code)]
+    pub urgent_need_count: usize,
+    pub unreviewed_partial_count: usize,
     /// Whole workspace timeline, oldest first.
-    pub timeline: Arc<Vec<Entry>>,
+    pub timeline: Arc<Vec<Arc<Entry>>>,
+    /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries (newest first).
+    #[allow(dead_code)]
+    pub recent_dialogue: Arc<Vec<i64>>,
+    /// Seqs of newest 6 non-quiet `EntryKind::Dialogue` entries per work (newest first).
+    #[allow(dead_code)]
+    pub recent_dialogue_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    /// Seqs of newest 32 non-quiet entries touching each persona (newest first).
+    #[allow(dead_code)]
+    pub recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
+    /// Seqs of newest 32 non-quiet entries per work (newest first).
+    #[allow(dead_code)]
+    pub recent_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    /// Seqs of newest 32 non-quiet entries touching each delivery (newest first).
+    #[allow(dead_code)]
+    pub recent_by_delivery: Arc<BTreeMap<String, Vec<i64>>>,
+    /// Seqs of newest 32 non-quiet entries touching each outcome (newest first).
+    #[allow(dead_code)]
+    pub recent_by_outcome: Arc<BTreeMap<String, Vec<i64>>>,
     pub pulse: Pulse,
     /// Most recently exchanged peer-dialogue `(from_id, to_id, created_unix)`.
     pub hottest_peer_edge: Option<(String, String, i64)>,
@@ -514,7 +555,7 @@ impl StageModel {
         self.timeline
             .binary_search_by_key(&seq, |e| e.seq)
             .ok()
-            .map(|i| &self.timeline[i])
+            .map(|i| self.timeline[i].as_ref())
     }
     pub(crate) fn need(&self, reference: &str) -> Option<&Need> {
         self.need_idx.get(reference).and_then(|&i| self.needs.get(i))
@@ -583,7 +624,11 @@ impl StageModel {
     }
     /// Timeline rows touching `node`, newest first.
     pub(crate) fn timeline_for<'a>(&'a self, node: &'a Node) -> impl Iterator<Item = &'a Entry> + 'a {
-        self.timeline.iter().rev().filter(move |e| e.touches(node))
+        self.timeline
+            .iter()
+            .rev()
+            .map(Arc::as_ref)
+            .filter(move |e| e.touches(node))
     }
     /// Operator items requiring immediate attention (requests, pauses, complete deliveries).
     pub(crate) fn urgent_needs(&self) -> impl Iterator<Item = &Need> {
@@ -591,10 +636,7 @@ impl StageModel {
     }
     /// Unreviewed partial deliveries held out of the urgent strip.
     pub(crate) fn unreviewed_partial_count(&self) -> usize {
-        self.needs
-            .iter()
-            .filter(|n| n.kind == NeedKind::Review && !n.urgent)
-            .count()
+        self.unreviewed_partial_count
     }
 }
 
@@ -1243,6 +1285,191 @@ fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
     Some([read("valence")?, read("arousal")?, read("dominance")?])
 }
 
+const RECENT_DIALOGUE_CAP: usize = 6;
+const RECENT_NODE_CAP: usize = 32;
+
+fn eval_sigil_axes(eval: &Evaluation, radar: &[(String, f32)]) -> Option<[f32; 12]> {
+    if radar.len() < 12 {
+        return None;
+    }
+    let has_any = design::CANONICAL_AXES
+        .iter()
+        .any(|axis| eval.outputs.get(*axis).is_some_and(|o| o.value.is_finite()));
+    if !has_any {
+        return None;
+    }
+    let mut out = [0.0_f32; 12];
+    for (slot, (_, val)) in out.iter_mut().zip(radar.iter()) {
+        *slot = val.clamp(-1.0_f32, 1.0_f32);
+    }
+    Some(out)
+}
+
+fn insert_recent_seq(list: &mut Vec<i64>, seq: i64, cap: usize) -> bool {
+    if list.len() >= cap && list.last().is_some_and(|&oldest| seq <= oldest) {
+        return false;
+    }
+    match list.binary_search_by(|probe| seq.cmp(probe)) {
+        Ok(_) => false,
+        Err(pos) => {
+            list.insert(pos, seq);
+            if list.len() > cap {
+                list.truncate(cap);
+            }
+            true
+        }
+    }
+}
+
+fn outcome_base_id(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix("outcome:")
+        .and_then(|rest| rest.rsplit_once('@').map(|(id, _)| id))
+        .filter(|id| !id.is_empty())
+}
+
+fn extract_summary_outcome_refs(summary: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = summary;
+    while let Some(idx) = rest.find("outcome:") {
+        let candidate = &rest[idx..];
+        let end = candidate
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@')))
+            .unwrap_or(candidate.len());
+        let token = candidate[..end].trim_end_matches('.');
+        if outcome_base_id(token).is_some() && !out.contains(&token) {
+            out.push(token);
+        }
+        rest = &candidate[end.max("outcome:".len())..];
+    }
+    out
+}
+
+fn collect_sorted_events<'a>(
+    raw: &'a [Value],
+    accept: impl Fn(i64) -> bool,
+) -> Vec<(i64, &'a Value)> {
+    let mut out: Vec<(i64, &'a Value)> = Vec::new();
+    let mut prev = i64::MIN;
+    let mut sorted_unique = true;
+    for event in raw {
+        let Some(seq) = event["event"].as_i64().filter(|&q| accept(q)) else {
+            continue;
+        };
+        if seq <= prev {
+            sorted_unique = false;
+        } else {
+            prev = seq;
+        }
+        out.push((seq, event));
+    }
+    if !sorted_unique {
+        out.sort_by_key(|(seq, _)| *seq);
+        out.dedup_by_key(|(seq, _)| *seq);
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+struct WorkEventAcc {
+    loaded_count: usize,
+    seeded_count: usize,
+    max_seq: Option<i64>,
+    max_created: Option<i64>,
+}
+
+impl WorkEventAcc {
+    fn seed(&mut self, count: usize, max_seq: i64, max_created: i64) {
+        self.seeded_count = self.seeded_count.max(count);
+        if self.max_seq.is_none_or(|cur| max_seq > cur) {
+            self.max_seq = Some(max_seq);
+            self.max_created = Some(max_created);
+        }
+    }
+
+    fn observe(&mut self, seq: i64, created: i64, seed_cursor: Option<i64>) {
+        self.loaded_count += 1;
+        if seed_cursor.is_some_and(|sc| seq > sc) {
+            self.seeded_count += 1;
+        }
+        if self.max_seq.is_none_or(|cur| seq > cur) {
+            self.max_seq = Some(seq);
+            self.max_created = Some(created);
+        }
+    }
+
+    fn count(&self, events_complete: bool) -> usize {
+        if events_complete {
+            self.loaded_count
+        } else {
+            self.loaded_count.max(self.seeded_count)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AuthoredAcc {
+    loaded_count: usize,
+    seeded_count: usize,
+    max_seq: Option<i64>,
+    max_created: Option<i64>,
+    latest_summary_seq: Option<i64>,
+    latest_summary: Option<String>,
+}
+
+impl AuthoredAcc {
+    fn seed(&mut self, count: usize, max_seq: i64, max_created: i64) {
+        self.seeded_count = self.seeded_count.max(count);
+        if self.max_seq.is_none_or(|cur| max_seq > cur) {
+            self.max_seq = Some(max_seq);
+            self.max_created = Some(max_created);
+        }
+    }
+
+    fn observe(&mut self, seq: i64, created: i64, summary: &str, seed_cursor: Option<i64>) {
+        self.loaded_count += 1;
+        if seed_cursor.is_some_and(|sc| seq > sc) {
+            self.seeded_count += 1;
+        }
+        if self.max_seq.is_none_or(|cur| seq > cur) {
+            self.max_seq = Some(seq);
+            self.max_created = Some(created);
+        }
+        if self.latest_summary_seq.is_none_or(|cur| seq > cur) {
+            self.latest_summary_seq = Some(seq);
+            self.latest_summary = Some(summary.to_owned());
+        }
+    }
+
+    fn count(&self, events_complete: bool) -> usize {
+        if events_complete {
+            self.loaded_count
+        } else {
+            self.loaded_count.max(self.seeded_count)
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecentDirty {
+    dialogue: bool,
+    dialogue_by_work: bool,
+    by_persona: bool,
+    by_work: bool,
+    by_delivery: bool,
+    by_outcome: bool,
+}
+
+#[derive(Default)]
+struct PeerAcc<'a> {
+    count: u32,
+    sent_count: u32,
+    recv_count: u32,
+    last_seq: i64,
+    last_snippet: Option<(i64, &'a str)>,
+    last_outbound: Option<(i64, &'a str)>,
+}
+
 /// Accumulates the event-derived parts across incremental refreshes and caches
 /// the record-derived parts of the last snapshot, so a stream-only change only
 /// re-derives `PersonaNow`.
@@ -1253,18 +1480,34 @@ pub(crate) struct Builder {
     records_generation: u64,
     stream_generation: u64,
     cursor: i64,
-    timeline: Arc<Vec<Entry>>,
-    authored: BTreeMap<String, (usize, i64, i64, String)>,
-    work_events: BTreeMap<String, (usize, i64, i64)>,
+    hydration: HydrationState,
+    seed_cursor: Option<i64>,
+    timeline: Arc<Vec<Arc<Entry>>>,
+    authored: BTreeMap<String, AuthoredAcc>,
+    work_events: BTreeMap<String, WorkEventAcc>,
     talk: BTreeMap<(Node, Node), (u32, i64)>,
     talk_snippet: BTreeMap<(Node, Node), (i64, String)>,
     checks: BTreeMap<String, Vec<DeliveryCheck>>,
     issued: BTreeMap<String, (i64, i64)>,
-    appraisal_reason_by_work: BTreeMap<(String, String), String>,
-    appraisal_reason: BTreeMap<String, String>,
-    recent_tools: BTreeMap<String, Vec<String>>,
+    appraisal_reason_by_work: BTreeMap<(String, String), (i64, String)>,
+    appraisal_reason: BTreeMap<String, (i64, String)>,
+    recent_tools: BTreeMap<String, Vec<(i64, String)>>,
     hottest_peer_edge: Option<(String, String, i64, i64)>,
-    // Record-derived, refreshed with each snapshot.
+    // Precomputed O(1) recent-event indices (newest seq first).
+    recent_dialogue_acc: Vec<i64>,
+    recent_dialogue: Arc<Vec<i64>>,
+    recent_dialogue_by_work_acc: BTreeMap<String, Vec<i64>>,
+    recent_dialogue_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    recent_by_persona_acc: BTreeMap<String, Vec<i64>>,
+    recent_by_persona: Arc<BTreeMap<String, Vec<i64>>>,
+    recent_by_work_acc: BTreeMap<String, Vec<i64>>,
+    recent_by_work: Arc<BTreeMap<String, Vec<i64>>>,
+    recent_by_delivery_acc: BTreeMap<String, Vec<i64>>,
+    recent_by_delivery: Arc<BTreeMap<String, Vec<i64>>>,
+    recent_by_outcome_ref_acc: BTreeMap<String, Vec<i64>>,
+    recent_by_outcome_id_acc: BTreeMap<String, Vec<i64>>,
+    recent_by_outcome: Arc<BTreeMap<String, Vec<i64>>>,
+    // Record-derived, refreshed with each non-backfill snapshot.
     people: Vec<(String, String, u64, String)>,
     parts_by_persona: BTreeMap<String, Vec<Value>>,
     controls: Vec<Value>,
@@ -1279,6 +1522,8 @@ pub(crate) struct Builder {
     deliveries: SharedVec<DeliveryNode>,
     edges: SharedVec<Edge>,
     needs: SharedVec<Need>,
+    urgent_need_count: usize,
+    unreviewed_partial_count: usize,
     paused_count: usize,
     open_works: BTreeSet<String>,
     work_idx: Arc<BTreeMap<String, usize>>,
@@ -1302,11 +1547,19 @@ impl Builder {
         streams: &BTreeMap<String, Progress>,
     ) -> Arc<StageModel> {
         if let Some(snap) = snapshot {
-            if self.ingest_events(&snap.events) > 0 {
+            self.hydration = snap.hydration.clone();
+            let ingested = self.ingest_events(snap);
+            if ingested > 0 {
                 self.timeline_generation = self.timeline_generation.wrapping_add(1);
             }
-            self.ingest_records(snap);
-            self.records_generation = self.records_generation.wrapping_add(1);
+            if snap.is_backfill_only {
+                if ingested > 0 {
+                    self.rebuild_peers();
+                }
+            } else {
+                self.ingest_records(snap);
+                self.records_generation = self.records_generation.wrapping_add(1);
+            }
         } else {
             self.stream_generation = self.stream_generation.wrapping_add(1);
         }
@@ -1345,13 +1598,22 @@ impl Builder {
             records_generation: self.records_generation,
             stream_generation: self.stream_generation,
             cursor: self.cursor,
+            hydration: self.hydration.clone(),
             personas,
             works: self.works.clone(),
             outcomes: self.outcomes.clone(),
             deliveries: self.deliveries.clone(),
             edges: self.edges.clone(),
             needs: self.needs.clone(),
+            urgent_need_count: self.urgent_need_count,
+            unreviewed_partial_count: self.unreviewed_partial_count,
             timeline: Arc::clone(&self.timeline),
+            recent_dialogue: Arc::clone(&self.recent_dialogue),
+            recent_dialogue_by_work: Arc::clone(&self.recent_dialogue_by_work),
+            recent_by_persona: Arc::clone(&self.recent_by_persona),
+            recent_by_work: Arc::clone(&self.recent_by_work),
+            recent_by_delivery: Arc::clone(&self.recent_by_delivery),
+            recent_by_outcome: Arc::clone(&self.recent_by_outcome),
             pulse,
             hottest_peer_edge: self
                 .hottest_peer_edge
@@ -1365,172 +1627,516 @@ impl Builder {
         })
     }
 
-    fn ingest_events(&mut self, events: &[Value]) -> usize {
-        if events.is_empty() {
-            return 0;
+    fn record_delivery_check(&mut self, delivery_ref: &str, check: DeliveryCheck) {
+        let list = self.checks.entry(delivery_ref.to_owned()).or_default();
+        match list.binary_search_by_key(&check.seq, |c| c.seq) {
+            Ok(_) => {}
+            Err(pos) => list.insert(pos, check),
         }
-        let mut last = self.timeline.last().map_or(i64::MIN, |e| e.seq);
-        let new_count = events
-            .iter()
-            .filter(|event| event["event"].as_i64().is_some_and(|q| q > last))
-            .count();
-        if new_count == 0 {
-            return 0;
+    }
+
+    fn record_delivery_issued(&mut self, delivery_ref: &str, seq: i64, created: i64) {
+        self.issued
+            .entry(delivery_ref.to_owned())
+            .and_modify(|cur| {
+                if seq < cur.0 {
+                    *cur = (seq, created);
+                }
+            })
+            .or_insert((seq, created));
+    }
+
+    fn record_recent_tool(&mut self, actor: &str, seq: i64, tool_name: &str) {
+        let trail = self.recent_tools.entry(actor.to_owned()).or_default();
+        if trail.len() >= 3 && seq <= trail[0].0 {
+            return;
         }
-        let mut appended = Vec::with_capacity(new_count);
-        for event in events {
-            let Some(seq) = event["event"].as_i64().filter(|&q| q > last) else {
-                continue;
-            };
-            last = seq;
-            let (work, actor, kind) = (s(event, "work"), s(event, "actor"), s(event, "kind"));
-            let target = match kind {
-                "request_message_sent" | "request_review_sent" => s(&event["body"], "to"),
-                _ => s(event, "target"),
-            };
-            let created = event["created"].as_i64().unwrap_or(0);
-            let outcome = &event["tool_outcome"];
-            let file_path = outcome["file_path"]
-                .as_str()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned);
-            let file_reference = outcome["file_reference"]
-                .as_str()
-                .or_else(|| outcome["pdf"].as_str())
-                .or_else(|| outcome["captured_zip"].as_str())
-                .or_else(|| outcome["page_image"].as_str())
-                .or_else(|| outcome["retrieved_object"].as_str())
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(str::to_owned);
-            let quiet_tool =
-                kind == "tool_result" && s(&event["body"], "tool").starts_with("persona.");
-            let entry = Entry {
-                seq,
-                created,
-                work: work.to_owned(),
-                actor: actor.to_owned(),
-                target: target.to_owned(),
-                kind: kind.to_owned(),
-                kind_group: classify_kind(kind),
-                summary: summarize(event),
-                full_text: full_text(event),
-                links: links(event),
-                file_path,
-                file_reference,
-                quiet_tool,
-            };
-            let w = self.work_events.entry(entry.work.clone()).or_insert((0, seq, created));
-            *w = (w.0 + 1, seq, created);
-            if !event["invocation"].is_null() && kind != "appraisal_selected" {
-                let a = self
-                    .authored
-                    .entry(entry.actor.clone())
-                    .or_insert((0, seq, created, String::new()));
-                *a = (a.0 + 1, seq, created, entry.summary.clone());
-            }
-            if kind == "appraisal_selected" {
-                if let Some(reason) = event["body"]["reason"]
-                    .as_str()
-                    .filter(|r| !r.trim().is_empty())
-                {
-                    let clipped = clip(reason, 240);
-                    if !work.is_empty() && !actor.is_empty() {
-                        self.appraisal_reason_by_work
-                            .insert((work.to_owned(), actor.to_owned()), clipped.clone());
-                    }
-                    if !actor.is_empty() {
-                        self.appraisal_reason.insert(actor.to_owned(), clipped);
-                    }
-                }
-            }
-            if kind == "tool_result" && !actor.is_empty() {
-                let tool_name = s(&event["body"], "tool");
-                if !tool_name.is_empty() && !tool_name.starts_with("persona.") {
-                    let trail = self.recent_tools.entry(actor.to_owned()).or_default();
-                    if trail.last().map(String::as_str) != Some(tool_name) {
-                        if trail.len() >= 3 {
-                            trail.remove(0);
-                        }
-                        trail.push(tool_name.to_owned());
-                    }
-                }
-            }
-            let from = if actor.eq_ignore_ascii_case("user")
-                || (event["invocation"].is_null() && kind == "user_message")
-            {
-                Some(Node::User)
-            } else if !event["invocation"].is_null() {
-                Some(Node::Persona(actor.to_owned()))
+        match trail.binary_search_by_key(&seq, |(q, _)| *q) {
+            Ok(_) => return,
+            Err(pos) => trail.insert(pos, (seq, tool_name.to_owned())),
+        }
+        let mut i = 1;
+        while i < trail.len() {
+            if trail[i - 1].1 == trail[i].1 {
+                trail.remove(i - 1);
             } else {
-                None
-            };
-            let to = match target {
-                t if t.eq_ignore_ascii_case("user") => Some(Node::User),
-                "" | "*" => None,
-                t if t == actor => None,
-                t => Some(Node::Persona(t.to_owned())),
-            };
-            if matches!(
-                kind,
-                "message" | "reply" | "user_message" | "invitation" | "delivery" | "asset_feedback"
-            ) {
-                if let (Some(from), Some(to)) = (from, to) {
-                    if matches!(kind, "message" | "reply" | "invitation" | "asset_feedback") {
-                        if let (Node::Persona(a), Node::Persona(b)) = (&from, &to) {
-                            if a != b
-                                && self
-                                    .hottest_peer_edge
-                                    .as_ref()
-                                    .is_none_or(|(_, _, _, prev_seq)| seq >= *prev_seq)
+                i += 1;
+            }
+        }
+        while trail.len() > 3 {
+            trail.remove(0);
+        }
+    }
+
+    fn ingest_single_event(
+        &mut self,
+        seq: i64,
+        event: &Value,
+        dirty: &mut RecentDirty,
+    ) -> Arc<Entry> {
+        let (work, actor, kind) = (s(event, "work"), s(event, "actor"), s(event, "kind"));
+        let target = match kind {
+            "request_message_sent" | "request_review_sent" => s(&event["body"], "to"),
+            _ => s(event, "target"),
+        };
+        let created = event["created"].as_i64().unwrap_or(0);
+        let outcome = &event["tool_outcome"];
+        let file_path = outcome["file_path"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let file_reference = outcome["file_reference"]
+            .as_str()
+            .or_else(|| outcome["pdf"].as_str())
+            .or_else(|| outcome["captured_zip"].as_str())
+            .or_else(|| outcome["page_image"].as_str())
+            .or_else(|| outcome["retrieved_object"].as_str())
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        let quiet_tool =
+            kind == "tool_result" && s(&event["body"], "tool").starts_with("persona.");
+        let entry = Entry {
+            seq,
+            created,
+            work: work.to_owned(),
+            actor: actor.to_owned(),
+            target: target.to_owned(),
+            kind: kind.to_owned(),
+            kind_group: classify_kind(kind),
+            summary: summarize(event),
+            full_text: full_text(event),
+            links: links(event),
+            file_path,
+            file_reference,
+            quiet_tool,
+        };
+        self.work_events
+            .entry(entry.work.clone())
+            .or_default()
+            .observe(seq, created, self.seed_cursor);
+        if !event["invocation"].is_null() && kind != "appraisal_selected" {
+            self.authored
+                .entry(entry.actor.clone())
+                .or_default()
+                .observe(seq, created, &entry.summary, self.seed_cursor);
+        }
+        if kind == "appraisal_selected" {
+            if let Some(reason) = event["body"]["reason"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+            {
+                let clipped = clip(reason, 240);
+                if !work.is_empty() && !actor.is_empty() {
+                    let key = (work.to_owned(), actor.to_owned());
+                    if self
+                        .appraisal_reason_by_work
+                        .get(&key)
+                        .is_none_or(|(prev_seq, _)| seq > *prev_seq)
+                    {
+                        self.appraisal_reason_by_work
+                            .insert(key, (seq, clipped.clone()));
+                    }
+                }
+                if !actor.is_empty()
+                    && self
+                        .appraisal_reason
+                        .get(actor)
+                        .is_none_or(|(prev_seq, _)| seq > *prev_seq)
+                {
+                    self.appraisal_reason
+                        .insert(actor.to_owned(), (seq, clipped));
+                }
+            }
+        }
+        if kind == "tool_result" && !actor.is_empty() {
+            let tool_name = s(&event["body"], "tool");
+            if !tool_name.is_empty() && !tool_name.starts_with("persona.") {
+                self.record_recent_tool(actor, seq, tool_name);
+            }
+        }
+        let from = if actor.eq_ignore_ascii_case("user")
+            || (event["invocation"].is_null() && kind == "user_message")
+        {
+            Some(Node::User)
+        } else if !event["invocation"].is_null() {
+            Some(Node::Persona(actor.to_owned()))
+        } else {
+            None
+        };
+        let to = match target {
+            t if t.eq_ignore_ascii_case("user") => Some(Node::User),
+            "" | "*" => None,
+            t if t == actor => None,
+            t => Some(Node::Persona(t.to_owned())),
+        };
+        if matches!(
+            kind,
+            "message" | "reply" | "user_message" | "invitation" | "delivery" | "asset_feedback"
+        ) {
+            if let (Some(from), Some(to)) = (from, to) {
+                if matches!(kind, "message" | "reply" | "invitation" | "asset_feedback") {
+                    if let (Node::Persona(a), Node::Persona(b)) = (&from, &to) {
+                        if a != b
+                            && self
+                                .hottest_peer_edge
+                                .as_ref()
+                                .is_none_or(|(_, _, _, prev_seq)| seq >= *prev_seq)
+                        {
+                            self.hottest_peer_edge =
+                                Some((a.clone(), b.clone(), created, seq));
+                        }
+                    }
+                }
+                let key = (from, to);
+                let t = self.talk.entry(key.clone()).or_insert((0, seq));
+                t.0 = t.0.saturating_add(1);
+                if seq > t.1 {
+                    t.1 = seq;
+                }
+                if matches!(kind, "message" | "reply" | "user_message")
+                    && !entry.summary.is_empty()
+                    && self
+                        .talk_snippet
+                        .get(&key)
+                        .is_none_or(|(prev_seq, _)| seq >= *prev_seq)
+                {
+                    self.talk_snippet
+                        .insert(key, (seq, clip(&entry.summary, 160)));
+                }
+            }
+        }
+        if kind == "delivery_check" {
+            let body = &event["body"];
+            if let Some(d) = body["delivery"].as_str() {
+                self.record_delivery_check(
+                    d,
+                    DeliveryCheck {
+                        seq,
+                        passed: check_passed(body),
+                        purpose: clip(s(body, "purpose"), 180),
+                        program: s(body, "program").to_owned(),
+                    },
+                );
+            }
+        }
+        if kind == "delivery" {
+            if let Some(r) = event["body"]["reference"].as_str() {
+                self.record_delivery_issued(r, seq, created);
+            }
+        }
+        if !entry.is_quiet() {
+            if entry.kind_group == EntryKind::Dialogue {
+                dirty.dialogue |=
+                    insert_recent_seq(&mut self.recent_dialogue_acc, seq, RECENT_DIALOGUE_CAP);
+                if !entry.work.is_empty() {
+                    let slot = self
+                        .recent_dialogue_by_work_acc
+                        .entry(entry.work.clone())
+                        .or_default();
+                    dirty.dialogue_by_work |= insert_recent_seq(slot, seq, RECENT_DIALOGUE_CAP);
+                }
+            }
+            if !entry.work.is_empty() {
+                let slot = self
+                    .recent_by_work_acc
+                    .entry(entry.work.clone())
+                    .or_default();
+                dirty.by_work |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+            }
+            if !entry.actor.is_empty() && entry.actor != "*" {
+                let slot = self
+                    .recent_by_persona_acc
+                    .entry(entry.actor.clone())
+                    .or_default();
+                dirty.by_persona |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+            }
+            if !entry.target.is_empty() && entry.target != "*" && entry.target != entry.actor {
+                let slot = self
+                    .recent_by_persona_acc
+                    .entry(entry.target.clone())
+                    .or_default();
+                dirty.by_persona |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+            }
+            for link in &entry.links {
+                match link {
+                    Node::Persona(pid) => {
+                        let slot = self.recent_by_persona_acc.entry(pid.clone()).or_default();
+                        dirty.by_persona |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                    }
+                    Node::Delivery(r) => {
+                        let slot = self.recent_by_delivery_acc.entry(r.clone()).or_default();
+                        dirty.by_delivery |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                    }
+                    Node::Outcome(r) => {
+                        let slot = self
+                            .recent_by_outcome_ref_acc
+                            .entry(r.clone())
+                            .or_default();
+                        dirty.by_outcome |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                        if let Some(oid) = outcome_base_id(r) {
+                            let id_slot = self
+                                .recent_by_outcome_id_acc
+                                .entry(oid.to_owned())
+                                .or_default();
+                            dirty.by_outcome |= insert_recent_seq(id_slot, seq, RECENT_NODE_CAP);
+                        }
+                    }
+                    Node::Work(_) | Node::User => {}
+                }
+            }
+            if entry.summary.contains("outcome:") {
+                for r in extract_summary_outcome_refs(&entry.summary) {
+                    let slot = self
+                        .recent_by_outcome_ref_acc
+                        .entry(r.to_owned())
+                        .or_default();
+                    dirty.by_outcome |= insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                    if let Some(oid) = outcome_base_id(r) {
+                        let id_slot = self
+                            .recent_by_outcome_id_acc
+                            .entry(oid.to_owned())
+                            .or_default();
+                        dirty.by_outcome |= insert_recent_seq(id_slot, seq, RECENT_NODE_CAP);
+                    }
+                }
+            }
+        }
+        Arc::new(entry)
+    }
+
+    fn rebuild_recent_by_outcome(&mut self) {
+        let mut map = self.recent_by_outcome_ref_acc.clone();
+        for (oid, seqs) in &self.recent_by_outcome_id_acc {
+            let slot = map.entry(oid.clone()).or_default();
+            for &seq in seqs {
+                insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+            }
+        }
+        for o in &self.outcomes {
+            if let Some(seqs) = self.recent_by_outcome_id_acc.get(&o.id) {
+                let slot = map.entry(o.reference.clone()).or_default();
+                for &seq in seqs {
+                    insert_recent_seq(slot, seq, RECENT_NODE_CAP);
+                }
+            }
+        }
+        self.recent_by_outcome = Arc::new(map);
+    }
+
+    fn rebuild_peers(&mut self) {
+        let mut peer_acc: BTreeMap<&str, BTreeMap<&str, PeerAcc<'_>>> = BTreeMap::new();
+        for (key, &(count, last_seq)) in &self.talk {
+            if let (Node::Persona(a), Node::Persona(b)) = key {
+                if a != b {
+                    let snip = self.talk_snippet.get(key).map(|(seq, s)| (*seq, s.as_str()));
+                    // Outbound from `a` to `b`.
+                    {
+                        let slot = peer_acc
+                            .entry(a.as_str())
+                            .or_default()
+                            .entry(b.as_str())
+                            .or_insert_with(|| PeerAcc {
+                                last_seq: i64::MIN,
+                                ..Default::default()
+                            });
+                        slot.count = slot.count.saturating_add(count);
+                        slot.sent_count = slot.sent_count.saturating_add(count);
+                        if last_seq > slot.last_seq {
+                            slot.last_seq = last_seq;
+                        }
+                        if let Some((snip_seq, text)) = snip {
+                            if slot
+                                .last_snippet
+                                .is_none_or(|(prev_seq, _)| snip_seq >= prev_seq)
                             {
-                                self.hottest_peer_edge =
-                                    Some((a.clone(), b.clone(), created, seq));
+                                slot.last_snippet = Some((snip_seq, text));
+                            }
+                            if slot
+                                .last_outbound
+                                .is_none_or(|(prev_seq, _)| snip_seq >= prev_seq)
+                            {
+                                slot.last_outbound = Some((snip_seq, text));
                             }
                         }
                     }
-                    let key = (from, to);
-                    let t = self.talk.entry(key.clone()).or_insert((0, seq));
-                    *t = (t.0 + 1, seq);
-                    if matches!(kind, "message" | "reply" | "user_message") && !entry.summary.is_empty() {
-                        self.talk_snippet.insert(key, (seq, clip(&entry.summary, 160)));
+                    // Inbound to `b` from `a`.
+                    {
+                        let slot = peer_acc
+                            .entry(b.as_str())
+                            .or_default()
+                            .entry(a.as_str())
+                            .or_insert_with(|| PeerAcc {
+                                last_seq: i64::MIN,
+                                ..Default::default()
+                            });
+                        slot.count = slot.count.saturating_add(count);
+                        slot.recv_count = slot.recv_count.saturating_add(count);
+                        if last_seq > slot.last_seq {
+                            slot.last_seq = last_seq;
+                        }
+                        if let Some((snip_seq, text)) = snip {
+                            if slot
+                                .last_snippet
+                                .is_none_or(|(prev_seq, _)| snip_seq >= prev_seq)
+                            {
+                                slot.last_snippet = Some((snip_seq, text));
+                            }
+                        }
                     }
                 }
             }
-            if kind == "delivery_check" {
-                let body = &event["body"];
-                if let Some(d) = body["delivery"].as_str() {
-                    self.checks
-                        .entry(d.to_owned())
-                        .or_default()
-                        .push(DeliveryCheck {
-                            seq,
-                            passed: check_passed(body),
-                            purpose: clip(s(body, "purpose"), 180),
-                            program: s(body, "program").to_owned(),
-                        });
-                }
-            }
-            if kind == "delivery" {
-                if let Some(r) = event["body"]["reference"].as_str() {
-                    self.issued.entry(r.to_owned()).or_insert((seq, created));
-                }
-            }
-            appended.push(entry);
         }
-        let count = appended.len();
+        self.peers_by_persona = peer_acc
+            .into_iter()
+            .map(|(me, map)| {
+                let mut peers: Vec<PeerLink> = map
+                    .into_iter()
+                    .map(|(peer, acc)| PeerLink {
+                        peer: peer.to_owned(),
+                        count: acc.count,
+                        last_seq: acc.last_seq,
+                        last_snippet: acc.last_snippet.map(|(_, s)| s.to_owned()),
+                        sent_count: acc.sent_count,
+                        recv_count: acc.recv_count,
+                        last_outbound: acc.last_outbound.map(|(_, s)| s.to_owned()),
+                    })
+                    .collect();
+                peers.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| b.last_seq.cmp(&a.last_seq))
+                        .then_with(|| a.peer.cmp(&b.peer))
+                });
+                (me.to_owned(), peers)
+            })
+            .collect();
+    }
+
+    fn ingest_events(&mut self, snapshot: &data::Snapshot) -> usize {
+        // Phase-0 seeds: exact aggregates & delivery issue/check metadata across full history.
+        if let Some(seeds) = snapshot.event_seeds.as_ref() {
+            self.seed_cursor = Some(
+                self.seed_cursor
+                    .map_or(snapshot.cursor, |c| c.max(snapshot.cursor)),
+            );
+            for (work, &(count, max_seq, max_created)) in &seeds.work_agg {
+                self.work_events
+                    .entry(work.clone())
+                    .or_default()
+                    .seed(count, max_seq, max_created);
+            }
+            for (actor, &(count, max_seq, max_created)) in &seeds.actor_agg {
+                self.authored
+                    .entry(actor.clone())
+                    .or_default()
+                    .seed(count, max_seq, max_created);
+            }
+            for event in &seeds.delivery_events {
+                let Some(seq) = event["event"].as_i64() else {
+                    continue;
+                };
+                let created = event["created"].as_i64().unwrap_or(0);
+                match s(event, "kind") {
+                    "delivery_check" => {
+                        let body = &event["body"];
+                        if let Some(d) = body["delivery"].as_str() {
+                            self.record_delivery_check(
+                                d,
+                                DeliveryCheck {
+                                    seq,
+                                    passed: check_passed(body),
+                                    purpose: clip(s(body, "purpose"), 180),
+                                    program: s(body, "program").to_owned(),
+                                },
+                            );
+                        }
+                    }
+                    "delivery" => {
+                        if let Some(r) = event["body"]["reference"].as_str() {
+                            self.record_delivery_issued(r, seq, created);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if snapshot.older_events.is_empty() && snapshot.events.is_empty() {
+            return 0;
+        }
+
+        let first_loaded = self.timeline.first().map_or(i64::MAX, |e| e.seq);
+        let older_raw = collect_sorted_events(&snapshot.older_events, |q| q < first_loaded);
+        let last_loaded = self.timeline.last().map_or_else(
+            || older_raw.last().map_or(i64::MIN, |(q, _)| *q),
+            |e| e.seq,
+        );
+        let newer_raw = collect_sorted_events(&snapshot.events, |q| q > last_loaded);
+
+        if older_raw.is_empty() && newer_raw.is_empty() {
+            return 0;
+        }
+
+        let mut dirty = RecentDirty::default();
+        let mut prepended = Vec::with_capacity(older_raw.len());
+        for (seq, event) in older_raw {
+            prepended.push(self.ingest_single_event(seq, event, &mut dirty));
+        }
+        let mut appended = Vec::with_capacity(newer_raw.len());
+        for (seq, event) in newer_raw {
+            appended.push(self.ingest_single_event(seq, event, &mut dirty));
+        }
+
+        let count = prepended.len() + appended.len();
         if count == 0 {
             return 0;
         }
+
+        if dirty.dialogue {
+            self.recent_dialogue = Arc::new(self.recent_dialogue_acc.clone());
+        }
+        if dirty.dialogue_by_work {
+            self.recent_dialogue_by_work = Arc::new(self.recent_dialogue_by_work_acc.clone());
+        }
+        if dirty.by_persona {
+            self.recent_by_persona = Arc::new(self.recent_by_persona_acc.clone());
+        }
+        if dirty.by_work {
+            self.recent_by_work = Arc::new(self.recent_by_work_acc.clone());
+        }
+        if dirty.by_delivery {
+            self.recent_by_delivery = Arc::new(self.recent_by_delivery_acc.clone());
+        }
+        if dirty.by_outcome {
+            self.rebuild_recent_by_outcome();
+        }
+
         if self.timeline.is_empty() {
-            self.timeline = Arc::new(appended);
-        } else if let Some(timeline) = Arc::get_mut(&mut self.timeline) {
-            timeline.reserve(count);
-            timeline.extend(appended);
+            if prepended.is_empty() {
+                self.timeline = Arc::new(appended);
+            } else if appended.is_empty() {
+                self.timeline = Arc::new(prepended);
+            } else {
+                prepended.extend(appended);
+                self.timeline = Arc::new(prepended);
+            }
+        } else if prepended.is_empty() {
+            if let Some(timeline) = Arc::get_mut(&mut self.timeline) {
+                timeline.reserve(appended.len());
+                timeline.extend(appended);
+            } else {
+                let mut next = Vec::with_capacity(self.timeline.len() + appended.len());
+                next.extend(self.timeline.iter().map(Arc::clone));
+                next.extend(appended);
+                self.timeline = Arc::new(next);
+            }
         } else {
-            let mut next = Vec::with_capacity(self.timeline.len() + count);
-            next.extend(self.timeline.iter().cloned());
+            let mut next =
+                Vec::with_capacity(prepended.len() + self.timeline.len() + appended.len());
+            next.extend(prepended);
+            next.extend(self.timeline.iter().map(Arc::clone));
             next.extend(appended);
             self.timeline = Arc::new(next);
         }
@@ -1890,7 +2496,13 @@ impl Builder {
                 let (events, last_seq, last_created) = self
                     .work_events
                     .get(id)
-                    .map_or((0, None, None), |&(n, q, c)| (n, Some(q), Some(c)));
+                    .map_or((0, None, None), |acc| {
+                        (
+                            acc.count(self.hydration.events_complete),
+                            acc.max_seq,
+                            acc.max_created,
+                        )
+                    });
                 let (work_outcomes, outcomes_complete) =
                     outcomes_by_work.remove(id).unwrap_or_default();
                 let (
@@ -1954,8 +2566,6 @@ impl Builder {
                 });
             }
         }
-        let mut peer_acc: BTreeMap<&str, BTreeMap<&str, (u32, i64, Option<(i64, &str)>)>> =
-            BTreeMap::new();
         for (key, &(count, last_seq)) in &self.talk {
             let (from, to) = key;
             let snippet = self.talk_snippet.get(key);
@@ -1967,49 +2577,7 @@ impl Builder {
                 last_seq,
                 latest_snippet: snippet.map(|(_, snip)| snip.clone()),
             });
-            if let (Node::Persona(a), Node::Persona(b)) = (from, to) {
-                if a != b {
-                    let snip = snippet.map(|(seq, s)| (*seq, s.as_str()));
-                    for (me, other) in [(a.as_str(), b.as_str()), (b.as_str(), a.as_str())] {
-                        let slot = peer_acc
-                            .entry(me)
-                            .or_default()
-                            .entry(other)
-                            .or_insert((0, i64::MIN, None));
-                        slot.0 = slot.0.saturating_add(count);
-                        if last_seq > slot.1 {
-                            slot.1 = last_seq;
-                        }
-                        if let Some((snip_seq, text)) = snip {
-                            if slot.2.is_none_or(|(prev_seq, _)| snip_seq >= prev_seq) {
-                                slot.2 = Some((snip_seq, text));
-                            }
-                        }
-                    }
-                }
-            }
         }
-        let peers_by_persona: BTreeMap<String, Vec<PeerLink>> = peer_acc
-            .into_iter()
-            .map(|(me, map)| {
-                let mut peers: Vec<PeerLink> = map
-                    .into_iter()
-                    .map(|(peer, (count, last_seq, snippet))| PeerLink {
-                        peer: peer.to_owned(),
-                        count,
-                        last_seq,
-                        last_snippet: snippet.map(|(_, s)| s.to_owned()),
-                    })
-                    .collect();
-                peers.sort_by(|a, b| {
-                    b.count
-                        .cmp(&a.count)
-                        .then_with(|| b.last_seq.cmp(&a.last_seq))
-                        .then_with(|| a.peer.cmp(&b.peer))
-                });
-                (me.to_owned(), peers)
-            })
-            .collect();
         for h in rows("handoffs") {
             let b = if h["body"].is_object() { &h["body"] } else { h };
             let (from, to) = (s(b, "from"), s(b, "to"));
@@ -2048,6 +2616,11 @@ impl Builder {
                 latest_snippet: None,
             });
         }
+        self.urgent_need_count = needs.iter().filter(|n| n.urgent).count();
+        self.unreviewed_partial_count = needs
+            .iter()
+            .filter(|n| n.kind == NeedKind::Review && !n.urgent)
+            .count();
         self.paused_count = needs.iter().filter(|n| n.kind == NeedKind::Paused).count();
         self.open_works = works
             .iter()
@@ -2065,9 +2638,12 @@ impl Builder {
         self.need_idx = Arc::new(need_idx);
         self.outcomes_by_owner = outcomes_by_owner;
         self.deliveries_by_owner = deliveries_by_owner;
-        self.peers_by_persona = peers_by_persona;
+        self.rebuild_peers();
         self.work_last_seq = work_last_seq;
         self.open_works_by_persona = open_works_by_persona;
+        if !self.recent_by_outcome_id_acc.is_empty() || !self.recent_by_outcome_ref_acc.is_empty() {
+            self.rebuild_recent_by_outcome();
+        }
     }
 
     fn personas(&self, runner: &RunnerObservation, streams: &BTreeMap<String, Progress>) -> Vec<PersonaNow> {
@@ -2468,8 +3044,16 @@ impl Builder {
                 let vad = contextual_eval.and_then(eval_vad);
                 let stance = work
                     .as_deref()
-                    .and_then(|w| self.appraisal_reason_by_work.get(&(w.to_owned(), id.clone())).cloned())
-                    .or_else(|| self.appraisal_reason.get(id).cloned())
+                    .and_then(|w| {
+                        self.appraisal_reason_by_work
+                            .get(&(w.to_owned(), id.clone()))
+                            .map(|(_, reason)| reason.clone())
+                    })
+                    .or_else(|| {
+                        self.appraisal_reason
+                            .get(id)
+                            .map(|(_, reason)| reason.clone())
+                    })
                     .or_else(|| {
                         ordered_parts.iter().find_map(|p| {
                             p["appraisal_use"]["reason"]
@@ -2490,8 +3074,13 @@ impl Builder {
                 let (events, last_seq, last_created, last_line) = self
                     .authored
                     .get(id)
-                    .map_or((0, None, None, None), |(n, q, c, l)| {
-                        (*n, Some(*q), Some(*c), Some(l.clone()))
+                    .map_or((0, None, None, None), |acc| {
+                        (
+                            acc.count(self.hydration.events_complete),
+                            acc.max_seq,
+                            acc.max_created,
+                            acc.latest_summary.clone(),
+                        )
                     });
                 let owned_outcomes = self
                     .outcomes_by_owner
@@ -2511,13 +3100,26 @@ impl Builder {
                         (!on_active_work, !in_progress)
                     })
                     .map(|o| o.reference.clone());
-                let recent_tools = self.recent_tools.get(id).cloned().unwrap_or_default();
+                let recent_tools = self
+                    .recent_tools
+                    .get(id)
+                    .map(|trail| trail.iter().map(|(_, name)| name.clone()).collect())
+                    .unwrap_or_default();
+                let live = state.is_live();
+                let color = super::super::persona_color(id);
+                let mut sigil = design::PersonaSigilSpec::seeded(id);
+                sigil.inclinations = live_eval.and_then(|ev| eval_sigil_axes(ev, &radar_live));
+                sigil.baseline = baseline.and_then(|ev| eval_sigil_axes(ev, &radar_base));
+                sigil.epoch = *epoch;
+                sigil.vad = vad;
+                sigil.contextual = eval_basis == "Contextual";
+                sigil.active = live;
                 PersonaNow {
                     id: id.clone(),
                     label: label.clone(),
                     epoch: *epoch,
                     model: model.clone(),
-                    live: state.is_live(),
+                    live,
                     state,
                     doing,
                     work,
@@ -2561,6 +3163,8 @@ impl Builder {
                     last_created,
                     last_line,
                     events,
+                    sigil,
+                    color,
                 }
             })
             .collect()

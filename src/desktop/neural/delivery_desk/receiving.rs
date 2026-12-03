@@ -205,7 +205,7 @@ fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker:
     egui::CollapsingHeader::new("Issue & check")
         .id_salt(("receiving-decisions", &app.root, &reference))
         .show(ui, |ui| {
-            let id = ui.make_persistent_id((&app.root, &reference, app.home_index.generation));
+            let id = ui.make_persistent_id(("receiving-issue-and-check", &app.root, seq));
             let result: Linked = ui.data_mut(|d| d.get_temp_mut_or_insert_with(id, || {
                 let slot = Arc::new(OnceLock::new());
                 let reader = Arc::clone(&slot);

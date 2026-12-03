@@ -2,8 +2,43 @@
 //! choice moves the draft (including its already captured files) to new terms.
 use super::*;
 
+struct BasisView {
+    brief: String,
+    revision: Option<i64>,
+    brief_pill: String,
+    title: String,
+    last_excerpt: Option<String>,
+}
+
+impl BasisView {
+    fn from_basis(basis: &Value) -> Self {
+        let brief = inbox::handle(basis);
+        let revision = basis["reference"]["revision"].as_i64();
+        let brief_pill = revision.map_or_else(String::new, |n| format!("brief {n}"));
+        let body = &basis["body"];
+        let need = s(body, "original_need");
+        let title = if need.is_empty() {
+            "Open conversation".to_owned()
+        } else {
+            widgets::short_text(need, 80)
+        };
+        let last_excerpt = body["amendments"]
+            .as_array()
+            .and_then(|a| a.last())
+            .map(|change| excerpt(s(change, "text"), 240));
+        Self {
+            brief,
+            revision,
+            brief_pill,
+            title,
+            last_excerpt,
+        }
+    }
+}
+
 pub(in crate::desktop::neural) struct Form {
     basis: Value,
+    basis_view: BasisView,
     text: String,
     sources: SourceFiles,
     pub(super) retry: Option<(String, String)>,
@@ -21,7 +56,7 @@ fn current<'a>(app: &'a App, work: &str) -> Option<&'a Value> {
     })
 }
 
-fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value) {
+fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value, summary: &str) {
     let author = s(change, "author");
     let is_ai = app.is_persona(author);
     let accent = if is_ai {
@@ -50,7 +85,7 @@ fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value) {
             }
         });
         ui.add_space(3.0_f32);
-        ui.add(egui::Label::new(excerpt(s(change, "text"), 240)).wrap());
+        ui.add(egui::Label::new(summary).wrap());
     });
 }
 
@@ -62,11 +97,15 @@ pub(super) struct BodyState {
 impl Form {
     pub(super) fn open(app: &App) -> Option<Self> {
         let basis = current(app, &app.work)?;
-        (basis["body"]["phase"] == "open").then(|| Self {
-            basis: basis.clone(),
-            text: String::new(),
-            sources: SourceFiles::default(),
-            retry: None,
+        (basis["body"]["phase"] == "open").then(|| {
+            let basis_view = BasisView::from_basis(basis);
+            Self {
+                basis: basis.clone(),
+                basis_view,
+                text: String::new(),
+                sources: SourceFiles::default(),
+                retry: None,
+            }
         })
     }
 
@@ -75,29 +114,23 @@ impl Form {
     }
 
     pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> BodyState {
-        let brief = inbox::handle(&self.basis);
-        let work_id = self.work().to_owned();
+        let work_id = s(&self.basis["reference"], "id");
         let body = &self.basis["body"];
-        let Some(n) = self.basis["reference"]["revision"].as_i64() else {
+        let Some(n) = self.basis_view.revision else {
             return BodyState {
                 ready: false,
                 shortcut_submit: false,
             };
         };
         let mut inspect = None;
-        let need = s(body, "original_need");
         modal_plate(ui, Some(theme::ACCENT), |ui| {
             let p = theme::palette(ui);
             eyebrow(ui, "Activity  /  Change of terms");
             ui.add(
                 egui::Label::new(
-                    RichText::new(if need.is_empty() {
-                        "Open conversation".to_owned()
-                    } else {
-                        widgets::short_text(need, 80)
-                    })
-                    .strong()
-                    .color(p.text),
+                    RichText::new(&self.basis_view.title)
+                        .strong()
+                        .color(p.text),
                 )
                 .wrap(),
             );
@@ -111,15 +144,15 @@ impl Form {
                         .color(p.muted),
                 );
                 modal_pill(ui, "OPERATOR", theme::ACCENT);
-                modal_pill(ui, &format!("brief {n}"), theme::ACCENT);
+                modal_pill(ui, &self.basis_view.brief_pill, theme::ACCENT);
             });
         });
         ui.add_space(5.0_f32);
-        brief_terms::show(ui, &brief, body, "Draft basis", &mut inspect);
+        brief_terms::show(ui, &self.basis_view.brief, body, "Draft basis", &mut inspect);
 
         let mut ready = false;
         let mut rebase_to: Option<Value> = None;
-        match current(app, &work_id) {
+        match current(app, work_id) {
             Some(now) if now["body"]["phase"] == "dissolved" => {
                 ui.add_space(5.0_f32);
                 modal_notice(
@@ -139,9 +172,12 @@ impl Form {
             Some(now) if now["body"]["phase"] == "open" => {
                 let latest = &now["reference"];
                 if latest == &self.basis["reference"] {
-                    if let Some(last) = body["amendments"].as_array().and_then(|a| a.last()) {
+                    if let (Some(last), Some(summary)) = (
+                        body["amendments"].as_array().and_then(|a| a.last()),
+                        self.basis_view.last_excerpt.as_deref(),
+                    ) {
                         ui.add_space(5.0_f32);
-                        latest_change(ui, app, &work_id, last);
+                        latest_change(ui, app, work_id, last, summary);
                     }
                     ready = true;
                 } else if let Some(next) = latest["revision"].as_i64().filter(|next| *next > n) {
@@ -162,7 +198,7 @@ impl Form {
                             .and_then(|added| added.last())
                         {
                             ui.add_space(5.0_f32);
-                            latest_change(ui, app, &work_id, last);
+                            latest_change(ui, app, work_id, last, &excerpt(s(last, "text"), 240));
                         }
                     }
                     ui.add_space(4.0_f32);
@@ -199,6 +235,7 @@ impl Form {
             }
         }
         if let Some(next_basis) = rebase_to {
+            self.basis_view = BasisView::from_basis(&next_basis);
             self.basis = next_basis;
             app.error = None;
         }
@@ -228,7 +265,7 @@ impl Form {
 
     pub(super) fn build_command(&self) -> Command {
         Command::Amend {
-            brief: inbox::handle(&self.basis),
+            brief: self.basis_view.brief.clone(),
             expect_digest: Some(s(&self.basis["reference"], "digest").to_owned()),
             text: self.text.clone(),
             files: InputFiles::from(self.sources.files.clone()),

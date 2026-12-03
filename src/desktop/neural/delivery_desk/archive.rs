@@ -10,7 +10,7 @@ pub(in crate::desktop::neural) struct Member {
     pub index: usize,
     pub path: String,
     bytes: u64,
-    crc: u32,
+    pub(super) crc: u32,
     pub(super) kind: Kind,
 }
 
@@ -85,10 +85,28 @@ impl ListingItem {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RegularMeta {
+    pill_label: &'static str,
+    pill_color: Color32,
+    format_desc: &'static str,
+}
+
 pub(super) struct Listing {
     entries: Vec<ListingItem>,
+    lower_paths: Vec<String>,
+    regular_meta: Vec<Option<RegularMeta>>,
+    has_cam: bool,
+    total_bytes: u64,
+    max_bytes: u64,
+    summary_label: String,
     query: String,
     folders: crate::desktop::folder_nav::Folders,
+    cached_raw_query: String,
+    cached_needle: String,
+    cached_dir: String,
+    cached_rows: Vec<ai_personas::library_folders::Entry>,
+    cache_valid: bool,
 }
 
 impl Listing {
@@ -126,30 +144,79 @@ impl Listing {
                 }));
             }
         }
-        Ok(Self {
-            entries,
-            query: String::new(),
-            folders: Default::default(),
-        })
-    }
-
-    pub(super) fn show(&mut self, ui: &mut Ui, stage_height: Option<f32>) -> Option<Member> {
-        let palette = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
-        let regular_count = self
-            .entries
+        let has_cam = entries.iter().any(|e| {
+            matches!(e, ListingItem::Regular(m) if matches!(m.kind, Kind::Cam(_)))
+        });
+        let lower_paths: Vec<String> = entries.iter().map(|e| e.path().to_lowercase()).collect();
+        let regular_meta: Vec<Option<RegularMeta>> = entries
+            .iter()
+            .map(|e| match e {
+                ListingItem::Regular(member) => {
+                    let probed = probe_path(&member.path, None);
+                    let fallback = super::super::classify_artifact(&member.path);
+                    let (pill_label, pill_color, format_desc) = if probed.tag != "FILE" {
+                        (probed.tag, probed.color, probed.display_name)
+                    } else {
+                        (fallback.label, fallback.color, fallback.label)
+                    };
+                    Some(RegularMeta {
+                        pill_label,
+                        pill_color,
+                        format_desc,
+                    })
+                }
+                ListingItem::NonRegular { .. } => None,
+            })
+            .collect();
+        let regular_count = entries
             .iter()
             .filter(|e| matches!(e, ListingItem::Regular(_)))
             .count();
-        let non_regular_count = self.entries.len().saturating_sub(regular_count);
-        let total_bytes: u64 = self.entries.iter().map(ListingItem::bytes).sum();
-        let max_bytes: u64 = self
-            .entries
+        let non_regular_count = entries.len().saturating_sub(regular_count);
+        let total_bytes: u64 = entries.iter().map(ListingItem::bytes).sum();
+        let max_bytes: u64 = entries
             .iter()
             .map(ListingItem::bytes)
             .max()
             .unwrap_or(1)
             .max(1);
+        let mut summary_label = if total_bytes > 0 {
+            format!(
+                "{} · {}",
+                counted(entries.len() as u64, "entry", "entries"),
+                size(total_bytes)
+            )
+        } else {
+            counted(entries.len() as u64, "entry", "entries")
+        };
+        if non_regular_count > 0 {
+            summary_label.push_str(&format!(" · {non_regular_count} non-regular"));
+        }
+        Ok(Self {
+            entries,
+            lower_paths,
+            regular_meta,
+            has_cam,
+            total_bytes,
+            max_bytes,
+            summary_label,
+            query: String::new(),
+            folders: Default::default(),
+            cached_raw_query: String::new(),
+            cached_needle: String::new(),
+            cached_dir: String::new(),
+            cached_rows: Vec::new(),
+            cache_valid: false,
+        })
+    }
+
+    pub(super) fn has_cam(&self) -> bool {
+        self.has_cam
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, stage_height: Option<f32>) -> Option<Member> {
+        let palette = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let mut selected = None;
         egui::Frame::new()
             .fill(palette.canvas)
@@ -161,20 +228,8 @@ impl Listing {
                 ui.horizontal(|ui| {
                     eyebrow(ui, "Inside this archive");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut summary = if total_bytes > 0 {
-                            format!(
-                                "{} · {}",
-                                counted(self.entries.len() as u64, "entry", "entries"),
-                                size(total_bytes)
-                            )
-                        } else {
-                            counted(self.entries.len() as u64, "entry", "entries")
-                        };
-                        if non_regular_count > 0 {
-                            summary.push_str(&format!(" · {non_regular_count} non-regular"));
-                        }
                         ui.label(
-                            RichText::new(summary)
+                            RichText::new(&self.summary_label)
                                 .monospace()
                                 .small()
                                 .color(palette.muted),
@@ -188,50 +243,74 @@ impl Listing {
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0_f32);
-                let needle = self.query.trim().to_lowercase();
                 use ai_personas::library_folders::{self, Entry};
+                let query_changed = !self.cache_valid || self.query != self.cached_raw_query;
+                if query_changed {
+                    self.cached_raw_query.clone_from(&self.query);
+                    self.cached_needle = self.query.trim().to_lowercase();
+                }
                 self.folders
-                    .location(ui, "Package folders", !needle.is_empty());
-                let rows = library_folders::entries(
-                    needle.is_empty().then_some(&self.folders.directory),
-                    self.entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, m)| {
-                            needle.is_empty() || m.path().to_lowercase().contains(&needle)
-                        })
-                        .map(|(i, m)| (i, m.path())),
-                );
-                let found = rows.len();
+                    .location(ui, "Package folders", !self.cached_needle.is_empty());
+                if query_changed || self.folders.directory != self.cached_dir {
+                    self.cached_dir.clone_from(&self.folders.directory);
+                    let needle = self.cached_needle.as_str();
+                    self.cached_rows = library_folders::entries(
+                        needle.is_empty().then_some(&self.folders.directory),
+                        self.entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| {
+                                needle.is_empty() || self.lower_paths[*i].contains(needle)
+                            })
+                            .map(|(i, m)| (i, m.path())),
+                    );
+                    self.cache_valid = true;
+                }
+                let found = self.cached_rows.len();
                 if found > 0 {
                     ui.add_space(3.0_f32);
                 }
                 let list_max_h = stage_height
                     .map(|h| (h - 92.0_f32).clamp(200.0_f32, 920.0_f32))
                     .unwrap_or(380.0_f32);
+                let Self {
+                    entries,
+                    regular_meta,
+                    folders,
+                    cached_needle,
+                    cached_rows,
+                    total_bytes,
+                    max_bytes,
+                    ..
+                } = self;
+                let total_bytes = *total_bytes;
+                let max_bytes = *max_bytes;
+                let searching = !cached_needle.is_empty();
                 egui::ScrollArea::vertical()
-                    .id_salt(("zip-archive-members", self.entries.len()))
+                    .id_salt(("zip-archive-members", entries.len()))
                     .max_height(list_max_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for row in rows {
+                        for row in cached_rows.iter() {
                             match row {
                                 Entry::Folder { name, files } => {
-                                    self.folders.open_button(ui, &name, files);
+                                    folders.open_button(ui, name, *files);
                                     ui.add_space(3.0_f32);
                                 }
-                                Entry::File(i) => match &self.entries[i] {
+                                Entry::File(i) => match &entries[*i] {
                                     ListingItem::Regular(member) => {
                                         let (parent, basename) =
                                             library_folders::split(&member.path);
-                                        let probed = probe_path(&member.path, None);
-                                        let fallback = super::super::classify_artifact(&member.path);
-                                        let (pill_label, pill_color, format_desc) =
-                                            if probed.tag != "FILE" {
-                                                (probed.tag, probed.color, probed.display_name)
-                                            } else {
-                                                (fallback.label, fallback.color, fallback.label)
-                                            };
+                                        let meta = regular_meta[*i].unwrap_or(RegularMeta {
+                                            pill_label: "FILE",
+                                            pill_color: Color32::from_rgb(160, 166, 172),
+                                            format_desc: "FILE",
+                                        });
+                                        let (pill_label, pill_color, format_desc) = (
+                                            meta.pill_label,
+                                            meta.pill_color,
+                                            meta.format_desc,
+                                        );
                                         let tag_ink = palette.ink(pill_color);
                                         let pct_of_archive = if total_bytes > 0 {
                                             ((member.bytes as f64 / total_bytes as f64) * 100.0_f64)
@@ -241,13 +320,6 @@ impl Listing {
                                         };
                                         let rel_frac = (member.bytes as f32 / max_bytes as f32)
                                             .clamp(0.0_f32, 1.0_f32);
-                                        let row_hover = format!(
-                                            "{}\n{} · {} ({} bytes, {pct_of_archive}% of archive)\nClick anywhere on this row to preview",
-                                            member.path,
-                                            format_desc,
-                                            size(member.bytes),
-                                            member.bytes
-                                        );
                                         ui.push_id(("zip-row", member.index), |ui| {
                                             let bg_slot = ui.painter().add(egui::Shape::Noop);
                                             let inner_resp = egui::Frame::NONE
@@ -369,7 +441,7 @@ impl Listing {
                                                             },
                                                         );
                                                     });
-                                                    if !needle.is_empty() && !parent.is_empty() {
+                                                    if searching && !parent.is_empty() {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(format!("{parent}/"))
@@ -391,7 +463,15 @@ impl Listing {
                                                     egui::Sense::click(),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(row_hover);
+                                                .on_hover_ui(|ui| {
+                                                    ui.label(format!(
+                                                        "{}\n{} · {} ({} bytes, {pct_of_archive}% of archive)\nClick anywhere on this row to preview",
+                                                        member.path,
+                                                        format_desc,
+                                                        size(member.bytes),
+                                                        member.bytes
+                                                    ));
+                                                });
                                             row_resp.widget_info(|| {
                                                 egui::WidgetInfo::labeled(
                                                     egui::WidgetType::Button,
@@ -456,10 +536,6 @@ impl Listing {
                                         kind_label,
                                     } => {
                                         let (parent, basename) = library_folders::split(path);
-                                        let hover = format!(
-                                            "{path}\n{kind_label} entry ({} bytes)\nNon-regular archive entries cannot be previewed or exported inline for safety.",
-                                            bytes
-                                        );
                                         ui.push_id(("zip-nonreg", *index), |ui| {
                                             let resp = egui::Frame::new()
                                                 .fill(palette.field)
@@ -522,7 +598,7 @@ impl Listing {
                                                             },
                                                         );
                                                     });
-                                                    if !needle.is_empty() && !parent.is_empty() {
+                                                    if searching && !parent.is_empty() {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(format!("{parent}/"))
@@ -536,7 +612,12 @@ impl Listing {
                                                     }
                                                 })
                                                 .response;
-                                            resp.on_hover_text(hover);
+                                            resp.on_hover_ui(|ui| {
+                                                ui.label(format!(
+                                                    "{path}\n{kind_label} entry ({} bytes)\nNon-regular archive entries cannot be previewed or exported inline for safety.",
+                                                    bytes
+                                                ));
+                                            });
                                         });
                                         ui.add_space(3.0_f32);
                                     }

@@ -96,6 +96,7 @@ impl Default for Layout {
 use dialogs::Dialog;
 enum PollSignal {
     WakeNow,
+    Prioritize(data::BackfillPriority),
     Stop,
 }
 #[derive(PartialEq, Eq)]
@@ -168,8 +169,12 @@ pub struct App {
     pub(super) delta_ledger_worker: super::delta::ledger::LedgerWorker,
     pub(super) delta_ledger: Arc<super::delta::FileRevisionLedger>,
     pub(super) delta_service: super::delta::service::DeltaService,
+    pub(super) flow_worker: crate::desktop::flow::FlowWorker,
+    pub(super) flow_ledger: Arc<crate::desktop::flow::FlowLedger>,
+    pub(super) flow_details: crate::desktop::flow::FlowDetailCache,
+    drop_tx: mpsc::Sender<Box<dyn std::any::Any + Send>>,
     events: Vec<Value>,
-    home_index: home_index::Index,
+    home_index: Arc<home_index::Index>,
     workspace_find: workspace_find::Finder,
     delivery_desk: delivery_desk::Desk,
     file_history: file_history::History,
@@ -292,6 +297,17 @@ impl App {
         let delta_ledger = Arc::new(super::delta::FileRevisionLedger::default());
         let delta_service =
             super::delta::service::DeltaService::new(root.clone(), ctx.clone());
+        let flow_worker = crate::desktop::flow::FlowWorker::spawn(root.clone(), ctx.clone());
+        let flow_ledger = Arc::new(crate::desktop::flow::FlowLedger::default());
+        let flow_details = crate::desktop::flow::FlowDetailCache::new();
+        let (drop_tx, drop_rx) = mpsc::channel::<Box<dyn std::any::Any + Send>>();
+        let _ = std::thread::Builder::new()
+            .name("ui-drop-reaper".into())
+            .spawn(move || {
+                while let Ok(item) = drop_rx.recv() {
+                    drop(item);
+                }
+            });
         Self {
             show_library: false,
             operator,
@@ -301,8 +317,12 @@ impl App {
             delta_ledger_worker,
             delta_ledger,
             delta_service,
+            flow_worker,
+            flow_ledger,
+            flow_details,
+            drop_tx,
             events: vec![],
-            home_index: Default::default(),
+            home_index: Arc::new(Default::default()),
             workspace_find: Default::default(),
             delivery_desk: delivery_desk::Desk::new(gl),
             file_history: Default::default(),
@@ -409,6 +429,8 @@ impl App {
             std::thread::spawn(move || {
                 let mut monitor = data::Monitor::default();
                 let mut stage_builder = stage::Builder::default();
+                let mut home_index_builder = home_index::Builder::default();
+                let mut last_status = Value::Null;
                 let mut after: i64 = 0;
                 let mut known_decisions: BTreeSet<String> = BTreeSet::new();
                 let mut active: Vec<Value> = Vec::new();
@@ -428,9 +450,11 @@ impl App {
                     let sleep_dur = match result {
                         Ok(mut fresh) => {
                             if let Some(snap) = fresh.snapshot.as_ref() {
-                                after = snap.cursor;
-                                active = snap.active.clone();
-                                active_effects = snap.active_effects.clone();
+                                after = after.max(snap.cursor);
+                                if !snap.is_backfill_only {
+                                    active = snap.active.clone();
+                                    active_effects = snap.active_effects.clone();
+                                }
                                 for decision in &snap.character_decisions {
                                     let inv = s(decision, "invocation");
                                     if !inv.is_empty() {
@@ -479,6 +503,7 @@ impl App {
                             let in_burst =
                                 fast_burst_until.is_some_and(|until| Instant::now() < until);
                             let err_cleared = last_error.take().is_some();
+                            let pending_backfill = monitor.has_pending_backfill();
                             let changed = !delivered_once
                                 || err_cleared
                                 || fresh.snapshot.is_some()
@@ -489,13 +514,37 @@ impl App {
                                 delivered_once = true;
                                 last_runner = Some(runner_sig);
                                 last_streams = streams_sig;
-                                fresh.stage = Some(stage_builder.build(fresh.snapshot.as_ref(), &fresh.runner, &fresh.streams));
+                                if let Some(snap) = fresh.snapshot.as_ref() {
+                                    let status_ref = if snap.is_backfill_only {
+                                        &last_status
+                                    } else {
+                                        &snap.status
+                                    };
+                                    fresh.home_index = Some(home_index_builder.build(
+                                        status_ref,
+                                        &snap.older_events,
+                                        &snap.events,
+                                        snap.event_seeds.as_ref().map(|seeds| &seeds.work_agg),
+                                    ));
+                                    if !pending_backfill {
+                                        last_status = Value::Null;
+                                    } else if !snap.is_backfill_only {
+                                        last_status = snap.status.clone();
+                                    }
+                                }
+                                fresh.stage = Some(stage_builder.build(
+                                    fresh.snapshot.as_ref(),
+                                    &fresh.runner,
+                                    &fresh.streams,
+                                ));
                                 if tx.send(Update::Status(Ok(fresh))).is_err() {
                                     break;
                                 }
                                 ctx.request_repaint();
                             }
-                            Duration::from_millis(if is_live || in_burst {
+                            Duration::from_millis(if pending_backfill {
+                                15
+                            } else if is_live || in_burst {
                                 80
                             } else if any_pending {
                                 250
@@ -519,16 +568,34 @@ impl App {
                             Duration::from_millis(450)
                         }
                     };
+                    let handle_signal = |sig: PollSignal,
+                                         monitor: &mut data::Monitor,
+                                         fast_burst_until: &mut Option<Instant>|
+                     -> bool {
+                        match sig {
+                            PollSignal::Stop => return false,
+                            PollSignal::WakeNow => {
+                                *fast_burst_until =
+                                    Some(Instant::now() + Duration::from_millis(400));
+                            }
+                            PollSignal::Prioritize(prio) => {
+                                monitor.prioritize(prio);
+                            }
+                        }
+                        true
+                    };
                     match signal_rx.recv_timeout(sleep_dur) {
-                        Ok(PollSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Ok(PollSignal::WakeNow) => {
-                            fast_burst_until = Some(Instant::now() + Duration::from_millis(400));
-                            while let Ok(sig) = signal_rx.try_recv() {
-                                if matches!(sig, PollSignal::Stop) {
+                        Ok(sig) => {
+                            if !handle_signal(sig, &mut monitor, &mut fast_burst_until) {
+                                break;
+                            }
+                            while let Ok(next) = signal_rx.try_recv() {
+                                if !handle_signal(next, &mut monitor, &mut fast_burst_until) {
                                     return;
                                 }
                             }
                         }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
@@ -536,6 +603,14 @@ impl App {
             return;
         }
         self.nudge_monitor_if_requested();
+    }
+    fn defer_drop<T: Send + 'static>(&self, value: T) {
+        let _ = self.drop_tx.send(Box::new(value));
+    }
+    fn prioritize_backfill(&self, priority: data::BackfillPriority) {
+        if let Some(tx) = &self.poll_tx {
+            let _ = tx.send(PollSignal::Prioritize(priority));
+        }
     }
     fn nudge_monitor(&mut self) {
         self.last_poll = Instant::now();
@@ -636,6 +711,9 @@ impl App {
         }
         self.selected_reference = reference.clone();
         self.reference_input = reference.clone();
+        if !self.snapshot.hydration.is_complete() {
+            self.prioritize_backfill(data::BackfillPriority::Assets);
+        }
         self.tool = Some(Tool::Artifacts);
         self.artifact_mode = ArtifactView::Retained;
         self.preview_generation += 1;
@@ -657,29 +735,88 @@ impl App {
         });
     }
     fn apply_snapshot(&mut self, mut snapshot: data::Snapshot) {
-        self.cursor = snapshot.cursor;
-        self.home_index.refresh(&snapshot.status, &snapshot.events);
-        self.events.append(&mut snapshot.events);
+        self.cursor = self.cursor.max(snapshot.cursor);
+        if !snapshot.older_events.is_empty() {
+            if self.events.is_empty() {
+                self.events = std::mem::take(&mut snapshot.older_events);
+            } else {
+                let mut merged = std::mem::take(&mut snapshot.older_events);
+                merged.append(&mut self.events);
+                self.events = merged;
+            }
+        }
+        if !snapshot.events.is_empty() {
+            if self.events.is_empty() {
+                self.events = std::mem::take(&mut snapshot.events);
+            } else {
+                self.events.append(&mut snapshot.events);
+            }
+        }
         if !snapshot.character_decisions.is_empty() {
+            let mut last_key = self.character_decisions.last().map(|d| {
+                (
+                    d["accepted"].as_i64().unwrap_or(0),
+                    d["order"].as_i64().unwrap_or(0),
+                )
+            });
+            let mut monotonic = true;
+            let known = Arc::make_mut(&mut self.known_decisions);
             for decision in snapshot.character_decisions.drain(..) {
-                Arc::make_mut(&mut self.known_decisions).insert(s(&decision, "invocation").into());
+                let inv = s(&decision, "invocation");
+                if !inv.is_empty() {
+                    known.insert(inv.into());
+                }
+                let key = (
+                    decision["accepted"].as_i64().unwrap_or(0),
+                    decision["order"].as_i64().unwrap_or(0),
+                );
+                if let Some(prev) = last_key {
+                    if key < prev {
+                        monotonic = false;
+                    }
+                }
+                last_key = Some(key);
                 self.character_decisions.push(decision);
             }
-            self.character_decisions.sort_by_key(|d| (d["accepted"].as_i64().unwrap_or(0), d["order"].as_i64().unwrap_or(0)));
+            if !monotonic {
+                self.character_decisions.sort_by_key(|d| {
+                    (
+                        d["accepted"].as_i64().unwrap_or(0),
+                        d["order"].as_i64().unwrap_or(0),
+                    )
+                });
+            }
         }
-        self.snapshot = snapshot;
-        if self.focus != Focus::None {
-            self.align_focus_selection();
+        if snapshot.is_backfill_only {
+            self.snapshot.hydration = std::mem::take(&mut snapshot.hydration);
+            self.snapshot.cursor = self.snapshot.cursor.max(snapshot.cursor);
+            self.defer_drop(snapshot);
+        } else {
+            let prev = std::mem::replace(&mut self.snapshot, snapshot);
+            self.defer_drop(prev);
         }
+    }
+
+    fn finalize_snapshot_selection(&mut self) {
         if self.work.is_empty() {
-            self.work = (self.tool == Some(Tool::Delivery)).then(|| self.selected_home_package()).flatten()
+            self.work = (self.tool == Some(Tool::Delivery))
+                .then(|| self.selected_home_package())
+                .flatten()
                 .and_then(|d| d["body"]["work"].as_str().map(str::to_owned))
-                .or_else(||self.home_index.activities.first().map(|a|a.id.clone()))
+                .or_else(|| self.home_index.activities.first().map(|a| a.id.clone()))
                 .unwrap_or_default();
         }
         if self.persona.is_empty() {
-            self.persona = self.records("participation").iter().find(|r|r["body"]["work"]==self.work)
-                .map(|r|s(&r["body"],"persona").into()).or_else(||self.records("personas").first().map(|r|s(&r["body"],"id").into()))
+            self.persona = self
+                .records("participation")
+                .iter()
+                .find(|r| r["body"]["work"] == self.work)
+                .map(|r| s(&r["body"], "persona").into())
+                .or_else(|| {
+                    self.records("personas")
+                        .first()
+                        .map(|r| s(&r["body"], "id").into())
+                })
                 .unwrap_or_default();
         }
         if self.tool == Some(Tool::Profile) {
@@ -759,132 +896,242 @@ impl App {
         }
     }
 
-    fn drain(&mut self,ctx:&egui::Context) {
+    fn drain(&mut self, ctx: &egui::Context) {
+        let records_gen_before = self.stage.model.records_generation;
+        let mut pending_runner: Option<ai_personas::neural::live::RunnerObservation> = None;
+        let mut pending_stage: Option<Arc<stage::StageModel>> = None;
+        let mut pending_home_index: Option<Arc<home_index::Index>> = None;
+        let mut pending_streams: Option<BTreeMap<String, ai_personas::neural::live::Progress>> =
+            None;
+        let mut pending_error: Option<String> = None;
+        let mut any_snapshot_applied = false;
+        let mut nudge_workers = false;
+
+        let flush_status =
+            |app: &mut Self,
+             pending_runner: &mut Option<ai_personas::neural::live::RunnerObservation>,
+             pending_stage: &mut Option<Arc<stage::StageModel>>,
+             pending_home_index: &mut Option<Arc<home_index::Index>>,
+             pending_streams: &mut Option<BTreeMap<String, ai_personas::neural::live::Progress>>,
+             pending_error: &mut Option<String>,
+             any_snapshot_applied: &mut bool| {
+                if let Some(idx) = pending_home_index.take() {
+                    let prev = std::mem::replace(&mut app.home_index, idx);
+                    app.defer_drop(prev);
+                }
+                if let Some(model) = pending_stage.take() {
+                    let prev = std::mem::replace(&mut app.stage.model, model);
+                    app.defer_drop(prev);
+                }
+                if let Some(e) = pending_error.take() {
+                    app.runner_observation =
+                        ai_personas::neural::live::RunnerObservation::Unavailable {
+                            reason: e.clone(),
+                        };
+                    for call in &mut app.snapshot.active {
+                        if let Some(fields) = call.as_object_mut() {
+                            fields.remove("reply_draft");
+                        }
+                    }
+                    app.error = Some(e);
+                    *pending_runner = None;
+                    *pending_streams = None;
+                } else {
+                    if let Some(runner) = pending_runner.take() {
+                        app.runner_observation = runner;
+                    }
+                    if let Some(streams) = pending_streams.take() {
+                        for call in &mut app.snapshot.active {
+                            if let Some(fields) = call.as_object_mut() {
+                                fields.remove("reply_draft");
+                            }
+                            if let Some(progress) = streams.get(s(call, "id")) {
+                                call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
+                                call["observed_at"] = serde_json::json!(progress.observed_at);
+                                if let Some(draft) = &progress.reply_draft {
+                                    call["reply_draft"] = serde_json::json!(draft);
+                                }
+                            }
+                        }
+                    }
+                }
+                if *any_snapshot_applied {
+                    *any_snapshot_applied = false;
+                    app.finalize_snapshot_selection();
+                }
+            };
+
         while let Ok(update) = self.rx.try_recv() {
             match update {
                 Update::Status(result) => {
                     self.polling = false;
                     match result {
-                        Ok(fresh) => {
-                            self.runner_observation = fresh.runner;
-                            let stage_updated = if let Some(model) = fresh.stage {
-                                self.stage.model = model;
-                                true
-                            } else {
-                                false
-                            };
-                            if let Some(toolchain) = fresh.toolchain {
+                        Ok(mut fresh) => {
+                            pending_error = None;
+                            pending_runner = Some(fresh.runner);
+                            if let Some(model) = fresh.stage.take() {
+                                if let Some(prev) = pending_stage.replace(model) {
+                                    self.defer_drop(prev);
+                                }
+                            }
+                            if let Some(idx) = fresh.home_index.take() {
+                                if let Some(prev) = pending_home_index.replace(idx) {
+                                    self.defer_drop(prev);
+                                }
+                            }
+                            if let Some(toolchain) = fresh.toolchain.take() {
                                 self.toolchain = toolchain;
                             }
-                            if let Some(snapshot) = fresh.snapshot {
+                            if let Some(snapshot) = fresh.snapshot.take() {
+                                if !snapshot.is_backfill_only || !snapshot.events.is_empty() {
+                                    nudge_workers = true;
+                                }
                                 self.apply_snapshot(snapshot);
-                                self.delta_ledger_worker.nudge();
-                            } else if stage_updated && self.focus != Focus::None {
-                                self.align_focus_selection();
+                                any_snapshot_applied = true;
                             }
-                            for call in &mut self.snapshot.active {
-                                if let Some(fields) = call.as_object_mut() {
-                                    fields.remove("reply_draft");
-                                }
-                                if let Some(progress) = fresh.streams.get(s(call, "id")) {
-                                    call["stream_bytes"] = serde_json::json!(progress.stream_bytes);
-                                    call["observed_at"] = serde_json::json!(progress.observed_at);
-                                    if let Some(draft) = &progress.reply_draft {
-                                        call["reply_draft"] = serde_json::json!(draft);
-                                    }
-                                }
-                            }
+                            pending_streams = Some(fresh.streams);
                         }
                         Err(e) => {
-                            self.runner_observation = ai_personas::neural::live::RunnerObservation::Unavailable { reason: e.clone() };
-                            for call in &mut self.snapshot.active {
-                                if let Some(fields) = call.as_object_mut() {
-                                    fields.remove("reply_draft");
+                            pending_error = Some(e);
+                            pending_runner = None;
+                            pending_streams = None;
+                        }
+                    }
+                }
+                other => {
+                    flush_status(
+                        self,
+                        &mut pending_runner,
+                        &mut pending_stage,
+                        &mut pending_home_index,
+                        &mut pending_streams,
+                        &mut pending_error,
+                        &mut any_snapshot_applied,
+                    );
+                    match other {
+                        Update::Status(_) => unreachable!(),
+                        Update::Preview(serial, result) if serial == self.preview_generation => {
+                            self.preview_pending = false;
+                            match result {
+                                Ok(preview) => {
+                                    match self.viewer.open_snapshot(
+                                        preview.directory,
+                                        preview.path,
+                                        preview.digest,
+                                        self.preview_member.take(),
+                                    ) {
+                                        Ok(()) => self.preview_metadata = preview.metadata,
+                                        Err(error) => {
+                                            self.preview_metadata = Value::Null;
+                                            self.error = Some(error);
+                                        }
+                                    }
+                                }
+                                Err(e) => self.error = Some(e),
+                            }
+                        }
+                        Update::Preview(_, _) => {}
+                        Update::Saved(serial, result) => match result {
+                            Ok(note) => {
+                                if let Some(preview) = &mut self.print_preview {
+                                    preview.finish_export(serial, Some(&note));
+                                }
+                                self.notice = note;
+                                if self
+                                    .export_dialog
+                                    .as_ref()
+                                    .is_some_and(|d| d.serial == serial)
+                                {
+                                    self.export_dialog = None;
                                 }
                             }
-                            self.error = Some(e);
-                        }
-                    }
-                }
-                Update::Preview(serial, result) if serial == self.preview_generation => {
-                    self.preview_pending = false;
-                    match result {
-                        Ok(preview) => {
-                            match self.viewer.open_snapshot(preview.directory, preview.path, preview.digest, self.preview_member.take()) {
-                                Ok(()) => self.preview_metadata = preview.metadata,
-                                Err(error) => { self.preview_metadata = Value::Null; self.error = Some(error); }
+                            Err(e) => {
+                                if let Some(dialog) =
+                                    self.export_dialog.as_mut().filter(|d| d.serial == serial)
+                                {
+                                    dialog.failed(e);
+                                } else {
+                                    self.error = Some(e);
+                                }
+                            }
+                        },
+                        Update::LiveMessage(result) => {
+                            if self.live_composer.receive(result) {
+                                self.last_poll = Instant::now() - Duration::from_secs(3);
                             }
                         }
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                Update::Preview(_, _) => {}
-                Update::Saved(serial, result) => match result {
-                    Ok(note) => {
-                        if let Some(preview) = &mut self.print_preview {
-                            preview.finish_export(serial, Some(&note));
+                        Update::BenchDone(result) => {
+                            self.busy = false;
+                            self.command_bench.receive(result);
+                            self.last_poll = Instant::now() - Duration::from_secs(3);
                         }
-                        self.notice = note;
-                        if self
-                            .export_dialog
-                            .as_ref()
-                            .is_some_and(|d| d.serial == serial)
-                        {
-                            self.export_dialog = None;
+                        Update::RoleDone(key, result) => self.role_returned(&key, result),
+                        Update::Done {
+                            result,
+                            start_workspace,
+                        } => {
+                            self.busy = false;
+                            if self.submitting_dialog {
+                                let keep_project = matches!(self.dialog, Some(Dialog::Render(_)))
+                                    && result
+                                        .as_ref()
+                                        .is_ok_and(|v| v["already_installed"].is_boolean());
+                                if result.is_ok() && !keep_project {
+                                    self.dialog = None;
+                                }
+                                self.submitting_dialog = false;
+                            }
+                            if let Ok(value) = &result {
+                                if let Some(receipt) = value["operator_receipt"].as_str() {
+                                    let target = value["mesh"]
+                                        .as_str()
+                                        .filter(|_| value["success"] == true)
+                                        .unwrap_or(receipt);
+                                    self.open_resource(ctx, target.into());
+                                }
+                            }
+                            let invited = result
+                                .as_ref()
+                                .is_ok_and(|v| v["work"].is_string() && v["invited"].is_array());
+                            self.command_finished(result);
+                            if start_workspace && invited && !self.closing {
+                                self.start_follow(ctx, None);
+                            }
+                        }
+                        Update::RunDone(result) => {
+                            self.running = false;
+                            let followed = self.following.take();
+                            match result {
+                                Ok(_) => {
+                                    self.notice = match followed {
+                                        Some((None, _)) => "Workspace run finished".into(),
+                                        Some((Some(_), _)) => "Activity run finished".into(),
+                                        None => "Run finished".into(),
+                                    }
+                                }
+                                Err(error) => self.error = Some(error),
+                            }
+                            self.last_poll = Instant::now() - Duration::from_secs(3);
                         }
                     }
-                    Err(e) => {
-                        if let Some(dialog) =
-                            self.export_dialog.as_mut().filter(|d| d.serial == serial)
-                        {
-                            dialog.failed(e);
-                        } else {
-                            self.error = Some(e);
-                        }
-                    }
-                },
-                Update::LiveMessage(result) => {
-                    if self.live_composer.receive(result) {
-                        self.last_poll = Instant::now() - Duration::from_secs(3);
-                    }
-                }
-                Update::BenchDone(result) => {
-                    self.busy=false;
-                    self.command_bench.receive(result);
-                    self.last_poll=Instant::now()-Duration::from_secs(3);
-                }
-                Update::RoleDone(key, result) => self.role_returned(&key, result),
-                Update::Done { result, start_workspace } => {
-                    self.busy = false;
-                    if self.submitting_dialog {
-                        let keep_project=matches!(self.dialog,Some(Dialog::Render(_))) && result.as_ref().is_ok_and(|v|v["already_installed"].is_boolean());
-                        if result.is_ok() && !keep_project { self.dialog = None; }
-                        self.submitting_dialog = false;
-                    }
-                    if let Ok(value)=&result {
-                        if let Some(receipt)=value["operator_receipt"].as_str() {
-                            let target=value["mesh"].as_str().filter(|_|value["success"]==true).unwrap_or(receipt);
-                            self.open_resource(ctx,target.into());
-                        }
-                    }
-                    let invited = result.as_ref().is_ok_and(|v|v["work"].is_string() && v["invited"].is_array());
-                    self.command_finished(result);
-                    if start_workspace && invited && !self.closing { self.start_follow(ctx, None); }
-                }
-                Update::RunDone(result) => {
-                    self.running = false;
-                    let followed=self.following.take();
-                    match result {
-                        Ok(_) => self.notice=match followed {
-                            Some((None,_)) => "Workspace run finished".into(),
-                            Some((Some(_),_)) => "Activity run finished".into(),
-                            None => "Run finished".into(),
-                        },
-                        Err(error) => self.error=Some(error),
-                    }
-                    self.last_poll=Instant::now()-Duration::from_secs(3);
                 }
             }
+        }
+        flush_status(
+            self,
+            &mut pending_runner,
+            &mut pending_stage,
+            &mut pending_home_index,
+            &mut pending_streams,
+            &mut pending_error,
+            &mut any_snapshot_applied,
+        );
+        if self.stage.model.records_generation != records_gen_before && self.focus != Focus::None {
+            self.align_focus_selection();
+        }
+        if nudge_workers {
+            self.delta_ledger_worker.nudge();
+            self.flow_worker.nudge();
         }
     }
     fn command_finished(&mut self, result: Result<Value, String>) {
@@ -1118,7 +1365,8 @@ impl eframe::App for App {
         self.delta_service.poll_results();
         if let Some(ledger) = self.delta_ledger_worker.poll() {
             let advanced = ledger.generation != self.delta_ledger.generation;
-            self.delta_ledger = ledger;
+            let prev = std::mem::replace(&mut self.delta_ledger, ledger);
+            self.defer_drop(prev);
             if advanced {
                 for rev in self.delta_ledger.latest_revisions(4).into_iter().rev() {
                     self.delta_service.request(
@@ -1127,6 +1375,14 @@ impl eframe::App for App {
                     );
                 }
             }
+        }
+        let (maybe_flow, details) = self.flow_worker.poll();
+        if let Some(ledger) = maybe_flow {
+            let prev = std::mem::replace(&mut self.flow_ledger, ledger);
+            self.defer_drop(prev);
+        }
+        for (key, detail) in details {
+            self.flow_details.insert(key, detail);
         }
         self.find_shortcut(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && (self.running || self.command_bench.executing()) {
@@ -1234,6 +1490,7 @@ impl eframe::App for App {
         self.stop_monitor();
         self.delta_ledger_worker.shutdown();
         self.delta_service.shutdown();
+        self.flow_worker.shutdown();
         self.finish_following();
         self.layout.focus = self.focus.clone();
         self.print_preview = None;

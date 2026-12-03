@@ -1,6 +1,13 @@
 //! Shared visual language for the desktop editors and their controls.
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+};
 
 pub const ACCENT: Color32 = Color32::from_rgb(225, 139, 94);
 pub const BLUE: Color32 = Color32::from_rgb(46, 94, 163);
@@ -17,6 +24,14 @@ pub const MIN_ZOOM: f32 = 0.75;
 pub const MAX_ZOOM: f32 = 3.0;
 
 static ACTIVE_DARK_MODE: AtomicBool = AtomicBool::new(true);
+const INK_CACHE_LIMIT: usize = 4096;
+const WHITE_LUM: f32 = 0.2126_f32 + 0.7152_f32 + 0.0722_f32;
+const BLACK_LUM: f32 = 0.0_f32;
+
+thread_local! {
+    static INK_CACHE: RefCell<[HashMap<u64, Color32>; 2]> =
+        RefCell::new([HashMap::new(), HashMap::new()]);
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -50,10 +65,24 @@ pub struct Palette {
     pub purple: Color32,
     #[allow(dead_code)]
     pub blue: Color32,
+    tighter: Color32,
+    text_lum: f32,
+    alt_text: Color32,
+    alt_text_lum: f32,
 }
 impl Palette {
     pub fn new(dark: bool) -> Self {
+        static DARK: OnceLock<Palette> = OnceLock::new();
+        static LIGHT: OnceLock<Palette> = OnceLock::new();
         if dark {
+            *DARK.get_or_init(|| Self::build(true))
+        } else {
+            *LIGHT.get_or_init(|| Self::build(false))
+        }
+    }
+
+    fn build(dark: bool) -> Self {
+        let mut p = if dark {
             Self {
                 dark: true,
                 canvas: Color32::from_rgb(27, 29, 31),
@@ -75,6 +104,10 @@ impl Palette {
                 green: Color32::from_rgb(120, 191, 153),
                 purple: Color32::from_rgb(184, 162, 230),
                 blue: Color32::from_rgb(130, 174, 236),
+                tighter: Color32::TRANSPARENT,
+                text_lum: 0.0_f32,
+                alt_text: Color32::TRANSPARENT,
+                alt_text_lum: 0.0_f32,
             }
         } else {
             Self {
@@ -98,8 +131,34 @@ impl Palette {
                 green: Color32::from_rgb(34, 110, 68),
                 purple: Color32::from_rgb(96, 70, 158),
                 blue: Color32::from_rgb(42, 86, 152),
+                tighter: Color32::TRANSPARENT,
+                text_lum: 0.0_f32,
+                alt_text: Color32::TRANSPARENT,
+                alt_text_lum: 0.0_f32,
             }
-        }
+        };
+        let text_lum = Self::relative_luminance(egui::Rgba::from(p.text));
+        let header_contrast = Self::contrast_ratio(
+            Self::relative_luminance(egui::Rgba::from(p.header)),
+            text_lum,
+        );
+        let selection_contrast = Self::contrast_ratio(
+            Self::relative_luminance(egui::Rgba::from(p.selection)),
+            text_lum,
+        );
+        p.tighter = if selection_contrast < header_contrast {
+            p.selection
+        } else {
+            p.header
+        };
+        p.text_lum = text_lum;
+        p.alt_text = if text_lum > 0.5_f32 {
+            Color32::from_rgb(34, 35, 32)
+        } else {
+            Color32::from_rgb(243, 240, 232)
+        };
+        p.alt_text_lum = Self::relative_luminance(egui::Rgba::from(p.alt_text));
+        p
     }
 
     fn relative_luminance(rgb: egui::Rgba) -> f32 {
@@ -114,27 +173,32 @@ impl Palette {
     /// across `panel`, `field`, `canvas`, `header`, `hover`, and `selection` surfaces
     /// by targeting whichever of `self.header` and `self.selection` is tighter.
     pub fn ink(self, color: Color32) -> Color32 {
-        let text_lum = Self::relative_luminance(egui::Rgba::from(self.text));
-        let header_contrast = Self::contrast_ratio(
-            Self::relative_luminance(egui::Rgba::from(self.header)),
-            text_lum,
-        );
-        let selection_contrast = Self::contrast_ratio(
-            Self::relative_luminance(egui::Rgba::from(self.selection)),
-            text_lum,
-        );
-        let tighter = if selection_contrast < header_contrast {
-            self.selection
-        } else {
-            self.header
-        };
-        self.ink_on(color, tighter)
+        self.ink_on(color, self.tighter)
     }
 
     /// Preserve a status or persona's hue while guaranteeing WCAG AA (`>= 4.5:1`,
     /// targeting `5.5:1` for anti-aliased glyph headroom) against an arbitrary
     /// background fill `bg` (opaque or semi-transparent tinted chip fill).
     pub fn ink_on(&self, color: Color32, bg: Color32) -> Color32 {
+        let mode = usize::from(self.dark);
+        let key = (u64::from(u32::from_ne_bytes(color.to_array())) << 32)
+            | u64::from(u32::from_ne_bytes(bg.to_array()));
+        if let Some(cached) = INK_CACHE.with(|cache| cache.borrow()[mode].get(&key).copied()) {
+            return cached;
+        }
+        let computed = self.compute_ink_on(color, bg);
+        INK_CACHE.with(|cache| {
+            let mut tables = cache.borrow_mut();
+            let table = &mut tables[mode];
+            if table.len() >= INK_CACHE_LIMIT {
+                table.clear();
+            }
+            table.insert(key, computed);
+        });
+        computed
+    }
+
+    fn compute_ink_on(&self, color: Color32, bg: Color32) -> Color32 {
         // Composite semi-transparent tinted fills over `self.header` (our tightest structural
         // surface in both Graphite Dark and Paper Light) so resolved ink stays legible on
         // `panel`, `field`, `canvas`, and `header` alike without washing out badge hues.
@@ -156,43 +220,37 @@ impl Palette {
             return fg_opaque;
         }
 
-        let text_lum = Self::relative_luminance(egui::Rgba::from(self.text));
-        let alt_text = if text_lum > 0.5_f32 {
-            Color32::from_rgb(34, 35, 32)
+        let ordered: [(Color32, f32); 4] = if self.text_lum > surface {
+            [
+                (self.text, self.text_lum),
+                (Color32::WHITE, WHITE_LUM),
+                (self.alt_text, self.alt_text_lum),
+                (Color32::BLACK, BLACK_LUM),
+            ]
         } else {
-            Color32::from_rgb(243, 240, 232)
+            [
+                (self.text, self.text_lum),
+                (Color32::BLACK, BLACK_LUM),
+                (self.alt_text, self.alt_text_lum),
+                (Color32::WHITE, WHITE_LUM),
+            ]
         };
-        let ordered = if text_lum > surface {
-            [self.text, Color32::WHITE, alt_text, Color32::BLACK]
-        } else {
-            [self.text, Color32::BLACK, alt_text, Color32::WHITE]
-        };
-        let anchor_c32 = ordered
+        let (anchor_c32, anchor_lum) = ordered
             .iter()
             .copied()
-            .find(|&cand| {
-                Self::contrast_ratio(Self::relative_luminance(egui::Rgba::from(cand)), surface)
-                    >= target_contrast
-            })
+            .find(|&(_, lum)| Self::contrast_ratio(lum, surface) >= target_contrast)
             .unwrap_or_else(|| {
                 ordered
                     .into_iter()
-                    .max_by(|&a, &b| {
-                        let ra = Self::contrast_ratio(
-                            Self::relative_luminance(egui::Rgba::from(a)),
-                            surface,
-                        );
-                        let rb = Self::contrast_ratio(
-                            Self::relative_luminance(egui::Rgba::from(b)),
-                            surface,
-                        );
+                    .max_by(|&(_, la), &(_, lb)| {
+                        let ra = Self::contrast_ratio(la, surface);
+                        let rb = Self::contrast_ratio(lb, surface);
                         ra.total_cmp(&rb)
                     })
-                    .unwrap_or(self.text)
+                    .unwrap_or((self.text, self.text_lum))
             });
 
         let anchor = egui::Rgba::from(anchor_c32);
-        let anchor_lum = Self::relative_luminance(anchor);
         let desired_lum = if anchor_lum > surface {
             (target_contrast * (surface + 0.05_f32) - 0.05_f32).min(anchor_lum)
         } else {
@@ -293,6 +351,13 @@ pub fn titled_window_chrome(ctx: &egui::Context) -> egui::Vec2 {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
+    let installed_id = egui::Id::new("studio/fonts-installed");
+    if ctx
+        .data(|d| d.get_temp::<bool>(installed_id))
+        .unwrap_or(false)
+    {
+        return;
+    }
     let mut fonts = egui::FontDefinitions::default();
     for (name, bytes, family) in [
         (
@@ -326,6 +391,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     faces.insert(0, display.into());
     fonts.families.insert(egui::FontFamily::Name("Studio display".into()), faces);
     ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(installed_id, true));
 }
 pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     ACTIVE_DARK_MODE.store(dark, Ordering::Relaxed);
@@ -491,22 +557,20 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
         .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.28_f32)))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(6);
-    let text_size = egui::WidgetText::from(rich.clone())
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::FontSelection::Default,
-        )
-        .size();
-    let desired = text_size + frame.total_margin().sum();
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let desired = galley.size() + frame.total_margin().sum();
     ui.allocate_ui_with_layout(
         desired,
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             frame.show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(rich)
+                    egui::Label::new(galley)
                         .wrap_mode(egui::TextWrapMode::Extend)
                         .selectable(false),
                 );

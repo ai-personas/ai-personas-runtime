@@ -1,7 +1,9 @@
 //! Persistent background worker pool and bounded CPU/GPU LRU caches for visual deltas.
 //!
 //! Two dedicated worker threads own persistent read-only SQLite connections
-//! (`SQLITE_OPEN_READ_ONLY`, `PRAGMA cache_size = -8000`, `PRAGMA mmap_size = 0`)
+//! (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`, `PRAGMA query_only = ON`,
+//! `PRAGMA temp_store = MEMORY`, `PRAGMA cache_size = -16384`,
+//! `PRAGMA mmap_size = 2147418112`)
 //! and never hold locks across UI frames. All CPU result caching and budgeted
 //! GPU texture uploads live strictly on the UI thread.
 
@@ -99,7 +101,7 @@ struct LruNode<K, V> {
 }
 
 /// O(1) slab-backed intrusive doubly-linked LRU bounded by entry count and byte footprint.
-struct ByteLru<K, V> {
+pub(crate) struct ByteLru<K, V> {
     index: HashMap<K, usize>,
     nodes: Vec<Option<LruNode<K, V>>>,
     free: Vec<usize>,
@@ -111,7 +113,7 @@ struct ByteLru<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
-    fn new(max_bytes: usize, max_entries: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             index: HashMap::new(),
             nodes: Vec::new(),
@@ -124,7 +126,7 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         }
     }
 
-    fn contains<Q>(&self, key: &Q) -> bool
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -132,7 +134,7 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         self.index.contains_key(key)
     }
 
-    fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -142,7 +144,7 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
         if let Some(&idx) = self.index.get(&key) {
             if let Some(node) = self.nodes[idx].as_mut() {
                 self.total_bytes = self
@@ -177,6 +179,27 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
         self.index.insert(key, idx);
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.evict_if_needed();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+        self.total_bytes = 0;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.total_bytes
     }
 
     fn move_to_front(&mut self, idx: usize) {
@@ -398,7 +421,7 @@ impl DeltaService {
 
     /// Enqueues a delta computation at `priority` unless already cached or in-flight.
     pub fn request(&mut self, key: DeltaKey, priority: Priority) {
-        if self.cache.contains(&key) {
+        if self.cache.contains_key(&key) {
             return;
         }
         if self.shared.shutdown.load(Ordering::Acquire) {
@@ -534,7 +557,12 @@ fn open_readonly_db(root: &Path) -> Result<Connection, rusqlite::Error> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let _ = conn.busy_timeout(Duration::from_millis(2500));
-    let _ = conn.execute_batch("PRAGMA cache_size = -8000;\nPRAGMA mmap_size = 0;");
+    let _ = conn.execute_batch(
+        "PRAGMA query_only = ON;\n\
+         PRAGMA temp_store = MEMORY;\n\
+         PRAGMA cache_size = -16384;\n\
+         PRAGMA mmap_size = 2147418112;",
+    );
     Ok(conn)
 }
 

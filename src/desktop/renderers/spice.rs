@@ -17,12 +17,14 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Shape,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 const MAX_SPICE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SPICE_GALLEYS: usize = 1024;
 const MIN_ZOOM: f32 = 0.20;
 const MAX_ZOOM: f32 = 4.50;
 const FIT_SAFE_TOP_INSET: f32 = 62.0_f32;
@@ -222,6 +224,7 @@ struct SpiceCoupling {
     inductors: Vec<String>,
     comp_indices: Vec<usize>,
     k_value: String,
+    badge_label: String,
     raw_line: String,
 }
 
@@ -229,6 +232,7 @@ struct SpiceCoupling {
 struct SpiceNet {
     key: String,
     name: String,
+    rail_label: String,
     kind: NetKind,
     pins: Vec<(usize, usize)>,
 }
@@ -280,6 +284,7 @@ struct SpiceScope {
     components: Vec<SpiceComponent>,
     couplings: Vec<SpiceCoupling>,
     nets: Vec<SpiceNet>,
+    sorted_net_indices: Vec<usize>,
     layout: CircuitLayout,
 }
 
@@ -325,6 +330,7 @@ struct PlacedComponent {
     rect: Rect,
     orientation: CompOrientation,
     pins: Vec<PlacedPin>,
+    subckt_header: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +354,7 @@ struct RoutedNet {
     stubs: Vec<RailStub>,
     rail_bar: Option<[Pos2; 2]>,
     label_pos: Option<Pos2>,
+    bounds: Option<Rect>,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +365,7 @@ struct PlacedCoupling {
     control_pos: Pos2,
     badge_pos: Pos2,
     dot_positions: Vec<Pos2>,
+    bounds: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -401,11 +409,17 @@ impl ScopeBuilder {
             return idx;
         }
         let kind = classify_net(&key);
+        let rail_label = if kind == NetKind::Ground {
+            format!("⏚ {display}")
+        } else {
+            display.to_owned()
+        };
         let idx = self.nets.len();
         self.net_map.insert(key.clone(), idx);
         self.nets.push(SpiceNet {
             key,
             name: display.to_owned(),
+            rail_label,
             kind,
             pins: Vec::new(),
         });
@@ -482,12 +496,27 @@ impl ScopeBuilder {
                 .collect();
         }
 
+        let mut sorted_net_indices: Vec<usize> = (0..self.nets.len()).collect();
+        sorted_net_indices.sort_by(|&a, &b| {
+            let rank = |k: NetKind| match k {
+                NetKind::Supply => 0u8,
+                NetKind::Ground => 1u8,
+                NetKind::InputRail => 2u8,
+                NetKind::OutputRail => 3u8,
+                NetKind::Signal => 4u8,
+            };
+            rank(self.nets[a].kind)
+                .cmp(&rank(self.nets[b].kind))
+                .then_with(|| self.nets[a].name.cmp(&self.nets[b].name))
+        });
+
         let mut scope = SpiceScope {
             name: self.name,
             ports: self.ports,
             components: self.components,
             couplings: self.couplings,
             nets: self.nets,
+            sorted_net_indices,
             layout: CircuitLayout {
                 components: Vec::new(),
                 nets: Vec::new(),
@@ -969,11 +998,13 @@ fn parse_element_line(line: &str, scope: &mut ScopeBuilder) {
             if tokens.len() >= 4 {
                 let k_val = tokens.last().cloned().unwrap_or_default();
                 let inductors: Vec<String> = tokens[1..tokens.len().saturating_sub(1)].to_vec();
+                let badge_label = format!("{refdes} · k={k_val}");
                 scope.couplings.push(SpiceCoupling {
                     refdes,
                     inductors,
                     comp_indices: Vec::new(),
                     k_value: k_val,
+                    badge_label,
                     raw_line: line.to_owned(),
                 });
             }
@@ -1734,13 +1765,20 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
             let sz = sizes[u];
             let x = col_x[ci] + (col_w[ci] - sz.x) * 0.5_f32;
             let rect = Rect::from_min_size(Pos2::new(x, cursor_y), sz);
-            let pins = compute_component_pins(&scope.components[u], rect, orientations[u], &scope.nets);
+            let comp = &scope.components[u];
+            let pins = compute_component_pins(comp, rect, orientations[u], &scope.nets);
+            let subckt_header = if comp.kind == ComponentKind::Subcircuit {
+                format!("{} · {}", comp.refdes, truncate_chars_cow(&comp.value, 12))
+            } else {
+                String::new()
+            };
             max_bottom_y = max_bottom_y.max(rect.bottom());
             placed_by_idx[u] = Some(PlacedComponent {
                 comp_idx: u,
                 rect,
                 orientation: orientations[u],
                 pins,
+                subckt_header,
             });
             cursor_y += sz.y + row_gap;
         }
@@ -1755,6 +1793,7 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
                 rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 60.0)),
                 orientation: CompOrientation::Horizontal,
                 pins: Vec::new(),
+                subckt_header: String::new(),
             })
         })
         .collect();
@@ -1790,6 +1829,7 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
                 stubs: Vec::new(),
                 rail_bar: None,
                 label_pos: None,
+                bounds: None,
             });
             continue;
         }
@@ -1855,6 +1895,7 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
                     stubs,
                     rail_bar: Some([Pos2::new(rail_left, rail_y), Pos2::new(rail_right, rail_y)]),
                     label_pos: Some(Pos2::new(rail_left + 12.0_f32, rail_y)),
+                    bounds: None,
                 });
             }
             NetKind::Supply => {
@@ -1906,6 +1947,7 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
                     stubs,
                     rail_bar: Some([Pos2::new(rail_left, rail_y), Pos2::new(rail_right, rail_y)]),
                     label_pos: Some(Pos2::new(rail_left + 12.0_f32, rail_y)),
+                    bounds: None,
                 });
             }
             NetKind::Signal | NetKind::InputRail | NetKind::OutputRail => {
@@ -1949,6 +1991,17 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
             if let Some(p0) = pb.pins.first() {
                 dot_positions.push(p0.pos + Vec2::new(6.0_f32, -8.0_f32));
             }
+            let mut k_bounds = Rect::from_two_pos(from_pos, to_pos);
+            k_bounds.min.x = k_bounds.min.x.min(control_pos.x).min(badge_pos.x);
+            k_bounds.min.y = k_bounds.min.y.min(control_pos.y).min(badge_pos.y);
+            k_bounds.max.x = k_bounds.max.x.max(control_pos.x).max(badge_pos.x);
+            k_bounds.max.y = k_bounds.max.y.max(control_pos.y).max(badge_pos.y);
+            for &dp in &dot_positions {
+                k_bounds.min.x = k_bounds.min.x.min(dp.x);
+                k_bounds.min.y = k_bounds.min.y.min(dp.y);
+                k_bounds.max.x = k_bounds.max.x.max(dp.x);
+                k_bounds.max.y = k_bounds.max.y.max(dp.y);
+            }
             placed_couplings.push(PlacedCoupling {
                 coupling_idx: ki,
                 from_pos,
@@ -1956,6 +2009,7 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
                 control_pos,
                 badge_pos,
                 dot_positions,
+                bounds: k_bounds,
             });
         }
     }
@@ -1968,6 +2022,30 @@ fn compute_circuit_layout(scope: &SpiceScope) -> CircuitLayout {
         &placed_couplings,
         &mut routed_nets,
     );
+
+    // 7c. Precompute tight world-space bounding boxes for per-frame frustum culling & hit testing.
+    for rn in &mut routed_nets {
+        let mut b: Option<Rect> = None;
+        if let Some([a, c]) = rn.rail_bar {
+            extend_bounds(&mut b, a);
+            extend_bounds(&mut b, c);
+        }
+        for &[a, c] in &rn.segments {
+            extend_bounds(&mut b, a);
+            extend_bounds(&mut b, c);
+        }
+        for stub in &rn.stubs {
+            extend_bounds(&mut b, stub.pin_pos);
+            extend_bounds(&mut b, stub.end_pos);
+        }
+        for &j in &rn.junctions {
+            extend_bounds(&mut b, j);
+        }
+        if let Some(lp) = rn.label_pos {
+            extend_bounds(&mut b, lp);
+        }
+        rn.bounds = b;
+    }
 
     // 8. Compute enclosing world bounds.
     let mut min_x = rail_left - 24.0_f32;
@@ -2327,6 +2405,7 @@ fn route_signal_net(
             stubs: Vec::new(),
             rail_bar: None,
             label_pos: None,
+            bounds: None,
         };
     }
     if pins.len() == 1 {
@@ -2339,6 +2418,7 @@ fn route_signal_net(
             stubs: Vec::new(),
             rail_bar: None,
             label_pos: Some(tip),
+            bounds: None,
         };
     }
 
@@ -2362,6 +2442,7 @@ fn route_signal_net(
                 stubs: Vec::new(),
                 rail_bar: None,
                 label_pos: Some(label),
+                bounds: None,
             };
         }
 
@@ -2379,6 +2460,7 @@ fn route_signal_net(
             stubs: Vec::new(),
             rail_bar: None,
             label_pos: Some(label),
+            bounds: None,
         };
     }
 
@@ -2415,6 +2497,7 @@ fn route_signal_net(
             stubs: Vec::new(),
             rail_bar: None,
             label_pos: Some(Pos2::new((min_x + max_x) * 0.5_f32, y - 9.0_f32)),
+            bounds: None,
         };
     }
 
@@ -2445,6 +2528,7 @@ fn route_signal_net(
         stubs: Vec::new(),
         rail_bar: None,
         label_pos: Some(Pos2::new(trunk_x, (min_y + max_y) * 0.5_f32)),
+        bounds: None,
     }
 }
 
@@ -2509,10 +2593,7 @@ fn resolve_signal_net_label_positions(
         let badge_sz = scope
             .couplings
             .get(kc.coupling_idx)
-            .map(|k| {
-                let text = format!("{} · k={}", k.refdes, k.k_value);
-                estimated_net_pill_world_size(&text)
-            })
+            .map(|k| estimated_net_pill_world_size(&k.badge_label))
             .unwrap_or(Vec2::new(92.0_f32, 26.0_f32));
         obstacles.push(Rect::from_center_size(kc.badge_pos, badge_sz));
     }
@@ -2739,6 +2820,157 @@ enum Selection {
     Coupling(usize),
 }
 
+#[derive(Default)]
+struct SpiceGalleyCache {
+    ppp_bits: u32,
+    frame_seq: u64,
+    by_font: HashMap<u32, (u64, HashMap<String, Arc<egui::Galley>>)>,
+    total_entries: usize,
+}
+
+impl SpiceGalleyCache {
+    fn begin_frame(&mut self, ppp_bits: u32) {
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        if self.ppp_bits != ppp_bits {
+            self.by_font.clear();
+            self.total_entries = 0;
+            self.ppp_bits = ppp_bits;
+            return;
+        }
+        if self.total_entries > MAX_SPICE_GALLEYS {
+            let prev_frame = self.frame_seq.wrapping_sub(1);
+            let mut kept = 0usize;
+            self.by_font.retain(|_, (last_used, map)| {
+                if *last_used == prev_frame {
+                    kept += map.len();
+                    true
+                } else {
+                    false
+                }
+            });
+            self.total_entries = kept;
+            if self.total_entries > MAX_SPICE_GALLEYS {
+                self.by_font.clear();
+                self.total_entries = 0;
+            }
+        }
+    }
+
+    fn layout_mono(
+        &mut self,
+        painter: &egui::Painter,
+        text: &str,
+        font_px: f32,
+    ) -> Arc<egui::Galley> {
+        let font_key = font_px.to_bits();
+        let frame_seq = self.frame_seq;
+        if let Some((last_used, map)) = self.by_font.get_mut(&font_key) {
+            *last_used = frame_seq;
+            if let Some(cached) = map.get(text) {
+                return Arc::clone(cached);
+            }
+        }
+        if self.total_entries >= MAX_SPICE_GALLEYS * 2 {
+            self.by_font
+                .retain(|_, (last_used, _)| *last_used == frame_seq);
+            self.total_entries = self.by_font.values().map(|(_, m)| m.len()).sum();
+            if self.total_entries >= MAX_SPICE_GALLEYS * 2 {
+                self.by_font.clear();
+                self.total_entries = 0;
+            }
+        }
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            FontId::monospace(font_px),
+            Color32::PLACEHOLDER,
+        );
+        let (last_used, map) = self
+            .by_font
+            .entry(font_key)
+            .or_insert_with(|| (frame_seq, HashMap::new()));
+        *last_used = frame_seq;
+        map.insert(text.to_owned(), Arc::clone(&galley));
+        self.total_entries += 1;
+        galley
+    }
+}
+
+enum HighlightedNets {
+    None,
+    Single(usize),
+    Small { len: usize, items: [usize; 8] },
+    Many(HashSet<usize>),
+}
+
+impl HighlightedNets {
+    fn contains(&self, net_idx: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(ni) => *ni == net_idx,
+            Self::Small { len, items } => items[..*len].contains(&net_idx),
+            Self::Many(set) => set.contains(&net_idx),
+        }
+    }
+
+    fn insert(&mut self, net_idx: usize) {
+        match self {
+            Self::None => *self = Self::Single(net_idx),
+            Self::Single(existing) => {
+                if *existing != net_idx {
+                    let mut items = [0usize; 8];
+                    items[0] = *existing;
+                    items[1] = net_idx;
+                    *self = Self::Small { len: 2, items };
+                }
+            }
+            Self::Small { len, items } => {
+                if !items[..*len].contains(&net_idx) {
+                    if *len < items.len() {
+                        items[*len] = net_idx;
+                        *len += 1;
+                    } else {
+                        let mut set: HashSet<usize> = items.iter().copied().collect();
+                        set.insert(net_idx);
+                        *self = Self::Many(set);
+                    }
+                }
+            }
+            Self::Many(set) => {
+                set.insert(net_idx);
+            }
+        }
+    }
+}
+
+fn compute_highlighted_nets(scope: &SpiceScope, selection: Option<Selection>) -> HighlightedNets {
+    let mut set = HighlightedNets::None;
+    match selection {
+        Some(Selection::Net(ni)) => {
+            set.insert(ni);
+        }
+        Some(Selection::Component(ci)) => {
+            if let Some(comp) = scope.components.get(ci) {
+                for p in &comp.pins {
+                    set.insert(p.net_idx);
+                }
+            }
+        }
+        Some(Selection::Coupling(ki)) => {
+            if let Some(k) = scope.couplings.get(ki) {
+                for &ci in &k.comp_indices {
+                    if let Some(comp) = scope.components.get(ci) {
+                        for p in &comp.pins {
+                            set.insert(p.net_idx);
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    set
+}
+
 struct SpiceCircuitView {
     netlist: SpiceNetlist,
     zoom: f32,
@@ -2747,6 +2979,14 @@ struct SpiceCircuitView {
     selection: Option<Selection>,
     show_nets_drawer: bool,
     find_query: String,
+    find_comp_matches: Vec<bool>,
+    find_net_matches: Vec<bool>,
+    find_coupling_matches: Vec<bool>,
+    find_total_matches: usize,
+    hud_sim_badges: Vec<(SimKind, String)>,
+    hud_param_label: String,
+    hud_param_tip: String,
+    galley_cache: SpiceGalleyCache,
     last_hud_rect: Option<Rect>,
     last_inspector_rect: Option<Rect>,
     last_title_rect: Option<Rect>,
@@ -2754,6 +2994,39 @@ struct SpiceCircuitView {
 
 impl SpiceCircuitView {
     fn new(netlist: SpiceNetlist) -> Self {
+        let param_tip_raw: String = if netlist.params.is_empty() {
+            String::new()
+        } else {
+            let pairs: Vec<String> = netlist
+                .params
+                .iter()
+                .take(10)
+                .map(|pr| format!("{}={}", pr.name, pr.value))
+                .collect();
+            format!("\n.param {}", pairs.join("  "))
+        };
+        let mut seen_sim: Vec<(SimKind, String)> = Vec::new();
+        for sim in &netlist.sim_directives {
+            if let Some(existing) = seen_sim.iter_mut().find(|(k, _)| *k == sim.kind) {
+                existing.1.push('\n');
+                existing.1.push_str(&sim.raw_line);
+            } else {
+                seen_sim.push((sim.kind, sim.raw_line.clone()));
+            }
+        }
+        seen_sim.truncate(3);
+        if !param_tip_raw.is_empty() {
+            for (_, tip) in &mut seen_sim {
+                tip.push_str(&param_tip_raw);
+            }
+        }
+        let hud_param_label = if netlist.params.is_empty() {
+            String::new()
+        } else {
+            format!(".param ({})", netlist.params.len())
+        };
+        let hud_param_tip = param_tip_raw.trim().to_owned();
+
         Self {
             netlist,
             zoom: 1.0,
@@ -2762,6 +3035,14 @@ impl SpiceCircuitView {
             selection: None,
             show_nets_drawer: false,
             find_query: String::new(),
+            find_comp_matches: Vec::new(),
+            find_net_matches: Vec::new(),
+            find_coupling_matches: Vec::new(),
+            find_total_matches: 0,
+            hud_sim_badges: seen_sim,
+            hud_param_label,
+            hud_param_tip,
+            galley_cache: SpiceGalleyCache::default(),
             last_hud_rect: None,
             last_inspector_rect: None,
             last_title_rect: None,
@@ -2781,6 +3062,7 @@ impl SpiceCircuitView {
             self.netlist.active_scope = idx;
             self.selection = None;
             self.fit_pending = true;
+            self.rebuild_find_cache();
         }
     }
 
@@ -2790,69 +3072,61 @@ impl SpiceCircuitView {
         self.pan = pan;
     }
 
-    fn highlighted_nets(&self) -> HashSet<usize> {
-        let mut set = HashSet::new();
-        let scope = self.active_scope();
-        match self.selection {
-            Some(Selection::Net(ni)) => {
-                set.insert(ni);
-            }
-            Some(Selection::Component(ci)) => {
-                if let Some(comp) = scope.components.get(ci) {
-                    for p in &comp.pins {
-                        set.insert(p.net_idx);
-                    }
-                }
-            }
-            Some(Selection::Coupling(ki)) => {
-                if let Some(k) = scope.couplings.get(ki) {
-                    for &ci in &k.comp_indices {
-                        if let Some(comp) = scope.components.get(ci) {
-                            for p in &comp.pins {
-                                set.insert(p.net_idx);
-                            }
-                        }
-                    }
-                }
-            }
-            None => {}
-        }
-        set
-    }
-
-    fn component_matches_find(&self, ci: usize) -> bool {
+    fn rebuild_find_cache(&mut self) {
         let needle = self.find_query.trim().to_ascii_lowercase();
         if needle.is_empty() {
-            return false;
+            self.find_comp_matches.clear();
+            self.find_net_matches.clear();
+            self.find_coupling_matches.clear();
+            self.find_total_matches = 0;
+            return;
         }
-        let scope = self.active_scope();
-        let Some(comp) = scope.components.get(ci) else {
-            return false;
-        };
-        comp.refdes.to_ascii_lowercase().contains(&needle)
-            || comp.value.to_ascii_lowercase().contains(&needle)
-            || comp.kind.display_type().to_ascii_lowercase().contains(&needle)
-            || comp
-                .model_ref
-                .as_deref()
-                .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
-            || comp.pins.iter().any(|p| {
-                scope
-                    .nets
-                    .get(p.net_idx)
-                    .is_some_and(|n| n.name.to_ascii_lowercase().contains(&needle))
-            })
-    }
+        let scope_idx = self
+            .netlist
+            .active_scope
+            .min(self.netlist.scopes.len().saturating_sub(1));
+        let scope = &self.netlist.scopes[scope_idx];
 
-    fn net_matches_find(&self, ni: usize) -> bool {
-        let needle = self.find_query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            return false;
+        let mut net_matches = Vec::with_capacity(scope.nets.len());
+        let mut net_hits = 0usize;
+        for net in &scope.nets {
+            let matched = net.name.to_ascii_lowercase().contains(&needle);
+            if matched {
+                net_hits += 1;
+            }
+            net_matches.push(matched);
         }
-        self.active_scope()
-            .nets
-            .get(ni)
-            .is_some_and(|n| n.name.to_ascii_lowercase().contains(&needle))
+
+        let mut comp_matches = Vec::with_capacity(scope.components.len());
+        let mut comp_hits = 0usize;
+        for comp in &scope.components {
+            let matched = comp.refdes.to_ascii_lowercase().contains(&needle)
+                || comp.value.to_ascii_lowercase().contains(&needle)
+                || comp.kind.display_type().to_ascii_lowercase().contains(&needle)
+                || comp
+                    .model_ref
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(&needle))
+                || comp
+                    .pins
+                    .iter()
+                    .any(|p| net_matches.get(p.net_idx).copied().unwrap_or(false));
+            if matched {
+                comp_hits += 1;
+            }
+            comp_matches.push(matched);
+        }
+
+        let coupling_matches: Vec<bool> = scope
+            .couplings
+            .iter()
+            .map(|k| k.refdes.to_ascii_lowercase().contains(&needle))
+            .collect();
+
+        self.find_net_matches = net_matches;
+        self.find_comp_matches = comp_matches;
+        self.find_coupling_matches = coupling_matches;
+        self.find_total_matches = comp_hits + net_hits;
     }
 
     fn format_copy_summary(&self) -> String {
@@ -2931,7 +3205,10 @@ impl RenderedView for SpiceCircuitView {
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
             ViewCommand::Find(q) => {
-                self.find_query = q;
+                if self.find_query != q {
+                    self.find_query = q;
+                    self.rebuild_find_cache();
+                }
             }
             ViewCommand::Copy => {
                 ctx.copy_text(self.format_copy_summary());
@@ -2960,13 +3237,7 @@ impl RenderedView for SpiceCircuitView {
             chips.push(MetadataChip::tinted(sim.kind.badge(), theme::BLUE));
         }
         if !self.find_query.trim().is_empty() {
-            let comp_hits = (0..scope.components.len())
-                .filter(|&i| self.component_matches_find(i))
-                .count();
-            let net_hits = (0..scope.nets.len())
-                .filter(|&i| self.net_matches_find(i))
-                .count();
-            let total = comp_hits + net_hits;
+            let total = self.find_total_matches;
             chips.push(MetadataChip::tinted(
                 format!("{total} match{}", if total == 1 { "" } else { "es" }),
                 if total > 0 { theme::GREEN } else { theme::ACCENT },
@@ -3094,6 +3365,8 @@ impl RenderedView for SpiceCircuitView {
         let grid_step = (28.0_f32 * scale).clamp(14.0_f32, 56.0_f32);
         paint_dot_grid(&painter, canvas_rect, screen_origin, grid_step, p);
 
+        self.galley_cache
+            .begin_frame(ui.ctx().pixels_per_point().to_bits());
         self.paint_schematic(&painter, canvas_rect, &to_screen, scale, hovered_item, p, dark);
 
         // Subtle border around canvas viewport.
@@ -3114,7 +3387,7 @@ impl RenderedView for SpiceCircuitView {
 impl SpiceCircuitView {
     #[allow(clippy::too_many_arguments)]
     fn paint_schematic(
-        &self,
+        &mut self,
         painter: &egui::Painter,
         canvas_rect: Rect,
         to_screen: &impl Fn(Pos2) -> Pos2,
@@ -3123,22 +3396,42 @@ impl SpiceCircuitView {
         p: theme::Palette,
         dark: bool,
     ) {
-        let scope = self.active_scope();
-        let highlighted_nets = self.highlighted_nets();
-        let has_net_focus = matches!(self.selection, Some(Selection::Net(_)));
-        let has_any_selection = self.selection.is_some();
+        let scope_idx = self
+            .netlist
+            .active_scope
+            .min(self.netlist.scopes.len().saturating_sub(1));
+        let scope = &self.netlist.scopes[scope_idx];
+        let selection = self.selection;
+        let highlighted_nets = compute_highlighted_nets(scope, selection);
+        let find_comp = &self.find_comp_matches;
+        let find_net = &self.find_net_matches;
+        let find_coupling = &self.find_coupling_matches;
+        let galleys = &mut self.galley_cache;
+        let has_net_focus = matches!(selection, Some(Selection::Net(_)));
+        let has_any_selection = selection.is_some();
+        let scale_sqrt = scale.sqrt();
+        let dot_r = (3.2_f32 * scale_sqrt).clamp(2.2_f32, 4.8_f32);
+        let dot_cull_rect = canvas_rect.expand(12.0_f32);
+        let pill_cull_rect = canvas_rect.expand(84.0_f32);
 
         // 1. Paint nets (bus rails, wires, rail stubs, junction dots), deferring pills
         //    so no wire segment ever strikes across a net tag.
-        let mut pending_net_pills: Vec<(Pos2, String, Color32, bool)> = Vec::new();
+        let mut pending_net_pills: Vec<(Pos2, &str, Color32, bool)> = Vec::new();
         for rn in &scope.layout.nets {
+            let Some(net_bounds) = rn.bounds else {
+                continue;
+            };
+            let net_sr = Rect::from_min_max(to_screen(net_bounds.min), to_screen(net_bounds.max));
+            if !net_sr.expand(120.0_f32).intersects(canvas_rect) {
+                continue;
+            }
             let Some(net) = scope.nets.get(rn.net_idx) else {
                 continue;
             };
-            let is_selected_net = self.selection == Some(Selection::Net(rn.net_idx));
-            let is_highlighted = highlighted_nets.contains(&rn.net_idx);
+            let is_selected_net = selection == Some(Selection::Net(rn.net_idx));
+            let is_highlighted = highlighted_nets.contains(rn.net_idx);
             let is_hovered = hovered == Some(Selection::Net(rn.net_idx));
-            let is_found = self.net_matches_find(rn.net_idx);
+            let is_found = find_net.get(rn.net_idx).copied().unwrap_or(false);
 
             let base_color = net_base_color(net.kind, p);
             let active_color = if is_found {
@@ -3156,11 +3449,11 @@ impl SpiceCircuitView {
             };
 
             let wire_w = if is_selected_net || is_found {
-                (2.6_f32 * scale.sqrt()).clamp(2.0_f32, 4.0_f32)
+                (2.6_f32 * scale_sqrt).clamp(2.0_f32, 4.0_f32)
             } else if is_highlighted || is_hovered {
-                (2.1_f32 * scale.sqrt()).clamp(1.6_f32, 3.2_f32)
+                (2.1_f32 * scale_sqrt).clamp(1.6_f32, 3.2_f32)
             } else {
-                (1.4_f32 * scale.sqrt()).clamp(1.0_f32, 2.2_f32)
+                (1.4_f32 * scale_sqrt).clamp(1.0_f32, 2.2_f32)
             };
 
             let draw_glow = is_selected_net || is_found || is_highlighted;
@@ -3174,19 +3467,16 @@ impl SpiceCircuitView {
             if let Some([a, b]) = rn.rail_bar {
                 let sa = to_screen(a);
                 let sb = to_screen(b);
-                if draw_glow {
-                    painter.line_segment([sa, sb], Stroke::new(wire_w + 4.5_f32, glow_color));
+                if segment_near_rect(sa, sb, canvas_rect) {
+                    if draw_glow {
+                        painter.line_segment([sa, sb], Stroke::new(wire_w + 4.5_f32, glow_color));
+                    }
+                    painter.line_segment([sa, sb], Stroke::new(wire_w + 0.8_f32, active_color));
                 }
-                painter.line_segment([sa, sb], Stroke::new(wire_w + 0.8_f32, active_color));
                 if let Some(lbl_pos) = rn.label_pos {
                     let sp = to_screen(lbl_pos);
-                    if canvas_rect.expand(48.0_f32).contains(sp) {
-                        let tag_text = if net.kind == NetKind::Ground {
-                            format!("⏚ {}", net.name)
-                        } else {
-                            net.name.clone()
-                        };
-                        pending_net_pills.push((sp, tag_text, active_color, true));
+                    if pill_cull_rect.contains(sp) {
+                        pending_net_pills.push((sp, net.rail_label.as_str(), active_color, true));
                     }
                 }
             }
@@ -3204,10 +3494,19 @@ impl SpiceCircuitView {
                 painter.line_segment([sa, sb], Stroke::new(wire_w, active_color));
             }
 
-            // Local ground / supply stubs.
+            // Local ground / supply stubs (culled against canvas viewport).
             for stub in &rn.stubs {
                 let sa = to_screen(stub.pin_pos);
                 let sb = to_screen(stub.end_pos);
+                let stub_cull = match stub.kind {
+                    RailStubKind::GroundSymbol => Rect::from_two_pos(sa, sb).expand(24.0_f32),
+                    RailStubKind::SupplyTag => {
+                        Rect::from_two_pos(sa, sb).expand2(Vec2::new(96.0_f32, 36.0_f32))
+                    }
+                };
+                if !stub_cull.intersects(canvas_rect) {
+                    continue;
+                }
                 if draw_glow {
                     painter.line_segment([sa, sb], Stroke::new(wire_w + 4.0_f32, glow_color));
                 }
@@ -3217,16 +3516,25 @@ impl SpiceCircuitView {
                         paint_gnd_symbol(painter, sb, scale, active_color, wire_w);
                     }
                     RailStubKind::SupplyTag => {
-                        paint_supply_symbol(painter, sb, &net.name, scale, active_color, p, dark);
+                        paint_supply_symbol(
+                            painter,
+                            galleys,
+                            sb,
+                            &net.name,
+                            scale,
+                            scale_sqrt,
+                            active_color,
+                            p,
+                            dark,
+                        );
                     }
                 }
             }
 
             // Junction dots.
-            let dot_r = (3.2_f32 * scale.sqrt()).clamp(2.2_f32, 4.8_f32);
             for &j in &rn.junctions {
                 let sj = to_screen(j);
-                if canvas_rect.expand(12.0_f32).contains(sj) {
+                if dot_cull_rect.contains(sj) {
                     painter.circle_filled(sj, dot_r, active_color);
                 }
             }
@@ -3241,10 +3549,10 @@ impl SpiceCircuitView {
                 if show_label {
                     if let Some(lp) = rn.label_pos {
                         let sp = to_screen(lp);
-                        if canvas_rect.expand(40.0_f32).contains(sp) {
+                        if pill_cull_rect.contains(sp) {
                             pending_net_pills.push((
                                 sp,
-                                net.name.clone(),
+                                net.name.as_str(),
                                 active_color,
                                 is_selected_net || is_found,
                             ));
@@ -3254,24 +3562,29 @@ impl SpiceCircuitView {
             }
         }
 
-        for (sp, text, color, emphasized) in pending_net_pills.iter().filter(|(_, _, _, em)| !em) {
-            paint_net_pill(painter, *sp, text, *color, p, dark, scale, *emphasized);
+        for &(sp, text, color, emphasized) in pending_net_pills.iter().filter(|(_, _, _, em)| !em) {
+            paint_net_pill(painter, galleys, sp, text, color, p, dark, scale_sqrt, emphasized);
         }
-        for (sp, text, color, emphasized) in pending_net_pills.iter().filter(|(_, _, _, em)| *em) {
-            paint_net_pill(painter, *sp, text, *color, p, dark, scale, *emphasized);
+        for &(sp, text, color, emphasized) in pending_net_pills.iter().filter(|(_, _, _, em)| *em) {
+            paint_net_pill(painter, galleys, sp, text, color, p, dark, scale_sqrt, emphasized);
         }
 
         // 2. Paint K-transformer dashed magnetic coupling arcs.
+        let coupling_arr_len = (7.5_f32 * scale_sqrt).clamp(5.0_f32, 10.0_f32);
+        let coupling_dot_r = (3.0_f32 * scale_sqrt).clamp(2.0_f32, 4.5_f32);
+        let coupling_dash = (6.0_f32 * scale).clamp(3.5_f32, 11.0_f32);
+        let coupling_gap = (4.0_f32 * scale).clamp(2.5_f32, 8.0_f32);
         for kc in &scope.layout.couplings {
+            let k_sr = Rect::from_min_max(to_screen(kc.bounds.min), to_screen(kc.bounds.max));
+            if !k_sr.expand(100.0_f32).intersects(canvas_rect) {
+                continue;
+            }
             let Some(k) = scope.couplings.get(kc.coupling_idx) else {
                 continue;
             };
-            let is_sel = self.selection == Some(Selection::Coupling(kc.coupling_idx));
+            let is_sel = selection == Some(Selection::Coupling(kc.coupling_idx));
             let is_hov = hovered == Some(Selection::Coupling(kc.coupling_idx));
-            let is_found = !self.find_query.trim().is_empty()
-                && k.refdes
-                    .to_ascii_lowercase()
-                    .contains(&self.find_query.trim().to_ascii_lowercase());
+            let is_found = find_coupling.get(kc.coupling_idx).copied().unwrap_or(false);
             let col = if is_found {
                 p.amber
             } else if is_sel {
@@ -3284,58 +3597,63 @@ impl SpiceCircuitView {
             let p0 = to_screen(kc.from_pos);
             let pc = to_screen(kc.control_pos);
             let p1 = to_screen(kc.to_pos);
-            let arc_pts = sample_quadratic_bezier(p0, pc, p1, 18);
+            let arc_pts = sample_quadratic_bezier_array::<19>(p0, pc, p1);
             let stroke = Stroke::new(if is_sel || is_found { 2.2_f32 } else { 1.5_f32 }, col);
-            let dash = (6.0_f32 * scale).clamp(3.5_f32, 11.0_f32);
-            let gap = (4.0_f32 * scale).clamp(2.5_f32, 8.0_f32);
-            painter.extend(Shape::dashed_line(&arc_pts, stroke, dash, gap));
+            painter.extend(Shape::dashed_line(&arc_pts, stroke, coupling_dash, coupling_gap));
 
             // Double arrowheads on both ends of the magnetic coupling arc.
-            let arr_len = (7.5_f32 * scale.sqrt()).clamp(5.0_f32, 10.0_f32);
-            if arc_pts.len() >= 2 {
-                let d0 = arc_pts[0] - arc_pts[1];
-                paint_arrowhead(painter, arc_pts[0], d0, arr_len, col);
-                let last = arc_pts.len().saturating_sub(1);
-                let d1 = arc_pts[last] - arc_pts[last.saturating_sub(1)];
-                paint_arrowhead(painter, arc_pts[last], d1, arr_len, col);
-            }
+            let d0 = arc_pts[0] - arc_pts[1];
+            paint_arrowhead(painter, arc_pts[0], d0, coupling_arr_len, col);
+            let last = arc_pts.len() - 1;
+            let d1 = arc_pts[last] - arc_pts[last - 1];
+            paint_arrowhead(painter, arc_pts[last], d1, coupling_arr_len, col);
 
             // Phase polarity dots on coupled inductors.
-            let dot_r = (3.0_f32 * scale.sqrt()).clamp(2.0_f32, 4.5_f32);
             for &dp in &kc.dot_positions {
-                painter.circle_filled(to_screen(dp), dot_r, col);
+                let sdp = to_screen(dp);
+                if dot_cull_rect.contains(sdp) {
+                    painter.circle_filled(sdp, coupling_dot_r, col);
+                }
             }
 
             // Coupling label pill (`K1 · k=0.99`).
-            let badge = format!("{} · k={}", k.refdes, k.k_value);
-            paint_net_pill(
-                painter,
-                to_screen(kc.badge_pos),
-                &badge,
-                col,
-                p,
-                dark,
-                scale,
-                is_sel || is_found,
-            );
+            let badge_sp = to_screen(kc.badge_pos);
+            if canvas_rect.expand(96.0_f32).contains(badge_sp) {
+                paint_net_pill(
+                    painter,
+                    galleys,
+                    badge_sp,
+                    &k.badge_label,
+                    col,
+                    p,
+                    dark,
+                    scale_sqrt,
+                    is_sel || is_found,
+                );
+            }
         }
 
         // 3. Paint electrical schematic symbols & component labels.
+        let pin_cull_rect = canvas_rect.expand(16.0_f32);
+        let pin_focus_r = (4.2_f32 * scale_sqrt).clamp(3.0_f32, 6.0_f32);
+        let pin_base_r = (2.5_f32 * scale_sqrt).clamp(1.8_f32, 3.6_f32);
+        let ref_sz = (11.5_f32 * scale).clamp(7.5_f32, 16.0_f32);
+        let val_sz = (10.0_f32 * scale).clamp(6.8_f32, 14.0_f32);
         for pc in &scope.layout.components {
-            let Some(comp) = scope.components.get(pc.comp_idx) else {
-                continue;
-            };
             let sr = Rect::from_min_max(to_screen(pc.rect.min), to_screen(pc.rect.max));
             if !sr.expand(48.0_f32).intersects(canvas_rect) {
                 continue;
             }
-            let is_sel = self.selection == Some(Selection::Component(pc.comp_idx));
+            let Some(comp) = scope.components.get(pc.comp_idx) else {
+                continue;
+            };
+            let is_sel = selection == Some(Selection::Component(pc.comp_idx));
             let is_hov = hovered == Some(Selection::Component(pc.comp_idx));
-            let is_found = self.component_matches_find(pc.comp_idx);
+            let is_found = find_comp.get(pc.comp_idx).copied().unwrap_or(false);
             let touches_highlighted_net = comp
                 .pins
                 .iter()
-                .any(|pin| highlighted_nets.contains(&pin.net_idx));
+                .any(|pin| highlighted_nets.contains(pin.net_idx));
             let dimmed = has_any_selection && !is_sel && !touches_highlighted_net && !is_found;
 
             let symbol_col = if is_found {
@@ -3413,11 +3731,13 @@ impl SpiceCircuitView {
             // Draw the custom electrical schematic symbol inside `sr`.
             paint_component_symbol(
                 painter,
+                galleys,
                 comp,
                 pc,
                 sr,
                 to_screen,
                 scale,
+                scale_sqrt,
                 symbol_col,
                 p,
                 dark,
@@ -3427,12 +3747,15 @@ impl SpiceCircuitView {
             // Draw pin terminal dots (highlighting pins belonging to active/found nets).
             for pp in &pc.pins {
                 let sp = to_screen(pp.pos);
-                let pin_on_focus = highlighted_nets.contains(&pp.net_idx);
-                let pin_on_find = self.net_matches_find(pp.net_idx);
+                if !pin_cull_rect.contains(sp) {
+                    continue;
+                }
+                let pin_on_focus = highlighted_nets.contains(pp.net_idx);
+                let pin_on_find = find_net.get(pp.net_idx).copied().unwrap_or(false);
                 let pin_r = if pin_on_focus || pin_on_find {
-                    (4.2_f32 * scale.sqrt()).clamp(3.0_f32, 6.0_f32)
+                    pin_focus_r
                 } else {
-                    (2.5_f32 * scale.sqrt()).clamp(1.8_f32, 3.6_f32)
+                    pin_base_r
                 };
                 let pin_col = if pin_on_find {
                     p.amber
@@ -3452,49 +3775,44 @@ impl SpiceCircuitView {
             }
 
             // Refdes & Value labels (outside or neatly positioned around the symbol).
-            if scale >= 0.34_f32 {
-                let ref_sz = (11.5_f32 * scale).clamp(7.5_f32, 16.0_f32);
-                let val_sz = (10.0_f32 * scale).clamp(6.8_f32, 14.0_f32);
-                let ref_col = if is_found {
-                    p.ink_on(p.amber, p.canvas)
-                } else if is_sel {
-                    p.ink_on(p.accent, p.canvas)
-                } else if dimmed {
-                    p.muted.gamma_multiply(0.45_f32)
-                } else {
-                    p.ink_on(p.text, p.canvas)
-                };
-                let val_col = if dimmed {
-                    p.muted.gamma_multiply(0.38_f32)
-                } else {
-                    p.muted
-                };
-
-                if comp.kind != ComponentKind::Subcircuit {
-                    let ref_galley = painter.layout_no_wrap(
-                        comp.refdes.clone(),
-                        FontId::monospace(ref_sz),
-                        ref_col,
-                    );
+            if scale >= 0.34_f32 && comp.kind != ComponentKind::Subcircuit {
+                let ref_visible =
+                    sr.top() - 3.0_f32 >= canvas_rect.top() && sr.top() - 32.0_f32 <= canvas_rect.bottom();
+                if ref_visible {
+                    let ref_col = if is_found {
+                        p.ink_on(p.amber, p.canvas)
+                    } else if is_sel {
+                        p.ink_on(p.accent, p.canvas)
+                    } else if dimmed {
+                        p.muted.gamma_multiply(0.45_f32)
+                    } else {
+                        p.ink_on(p.text, p.canvas)
+                    };
+                    let ref_galley = galleys.layout_mono(painter, &comp.refdes, ref_sz);
                     let ref_pos = Pos2::new(
                         sr.center().x - ref_galley.size().x * 0.5_f32,
                         sr.top() - ref_galley.size().y - 3.0_f32,
                     );
                     painter.galley(ref_pos, ref_galley, ref_col);
+                }
 
-                    if !comp.value.is_empty() && scale >= 0.44_f32 {
-                        let val_text = truncate_chars(&comp.value, 18);
-                        let val_galley = painter.layout_no_wrap(
-                            val_text,
-                            FontId::monospace(val_sz),
-                            val_col,
-                        );
-                        let val_pos = Pos2::new(
-                            sr.center().x - val_galley.size().x * 0.5_f32,
-                            sr.bottom() + 3.0_f32,
-                        );
-                        painter.galley(val_pos, val_galley, val_col);
-                    }
+                if !comp.value.is_empty()
+                    && scale >= 0.44_f32
+                    && sr.bottom() + 3.0_f32 <= canvas_rect.bottom()
+                    && sr.bottom() + 32.0_f32 >= canvas_rect.top()
+                {
+                    let val_col = if dimmed {
+                        p.muted.gamma_multiply(0.38_f32)
+                    } else {
+                        p.muted
+                    };
+                    let val_text = truncate_chars_cow(&comp.value, 18);
+                    let val_galley = galleys.layout_mono(painter, &val_text, val_sz);
+                    let val_pos = Pos2::new(
+                        sr.center().x - val_galley.size().x * 0.5_f32,
+                        sr.bottom() + 3.0_f32,
+                    );
+                    painter.galley(val_pos, val_galley, val_col);
                 }
             }
         }
@@ -3529,14 +3847,8 @@ impl SpiceCircuitView {
                 .floor()
                 .clamp(16.0_f32, 46.0_f32) as usize
         };
-        let title_display = truncate_chars(&self.netlist.title, title_max_chars);
-        let title_truncated = title_display != self.netlist.title;
-        let scope_names: Vec<String> = self
-            .netlist
-            .scopes
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
+        let title_display = truncate_chars_cow(&self.netlist.title, title_max_chars);
+        let title_truncated = matches!(title_display, Cow::Owned(_));
 
         let inner_resp = ui.scope_builder(
             UiBuilder::new()
@@ -3553,7 +3865,7 @@ impl SpiceCircuitView {
                         let draw_title = |ui: &mut Ui| {
                             let resp = ui.add(
                                 egui::Label::new(
-                                    RichText::new(&title_display)
+                                    RichText::new(title_display.as_ref())
                                         .size(12.0_f32)
                                         .strong()
                                         .color(p.ink_on(p.text, bg)),
@@ -3575,12 +3887,13 @@ impl SpiceCircuitView {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0_f32, 2.0_f32);
                                 draw_title(ui);
                                 ui.separator();
-                                for (si, sname) in scope_names.iter().enumerate() {
+                                for (si, scope) in self.netlist.scopes.iter().enumerate() {
                                     let active = si == next_scope;
+                                    let sname = truncate_chars_cow(&scope.name, 16);
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(truncate_chars(sname, 16))
+                                                RichText::new(sname.as_ref())
                                                     .monospace()
                                                     .size(10.5_f32)
                                                     .color(if active {
@@ -3952,24 +4265,11 @@ impl SpiceCircuitView {
                                         },
                                     );
                                     ui.separator();
-                                    let mut sorted: Vec<usize> = (0..scope.nets.len()).collect();
-                                    sorted.sort_by(|&a, &b| {
-                                        let rank = |k: NetKind| match k {
-                                            NetKind::Supply => 0u8,
-                                            NetKind::Ground => 1u8,
-                                            NetKind::InputRail => 2u8,
-                                            NetKind::OutputRail => 3u8,
-                                            NetKind::Signal => 4u8,
-                                        };
-                                        rank(scope.nets[a].kind)
-                                            .cmp(&rank(scope.nets[b].kind))
-                                            .then_with(|| scope.nets[a].name.cmp(&scope.nets[b].name))
-                                    });
                                     egui::ScrollArea::vertical()
                                         .id_salt("spice-nets-drawer-scroll")
                                         .max_height((card_max_h - 68.0_f32).max(80.0_f32))
                                         .show(ui, |ui| {
-                                            for ni in sorted {
+                                            for &ni in &scope.sorted_net_indices {
                                                 let net = &scope.nets[ni];
                                                 let n_col = net_base_color(net.kind, p);
                                                 let row = format!(
@@ -4042,29 +4342,13 @@ impl SpiceCircuitView {
         let bg = floating_glass_bg(p, dark);
         let zoom_pct = (self.zoom * 100.0_f32).round() as i32;
         let net_count = self.active_scope().nets.len();
-
-        // Collect unique simulation badges (`.tran`, `.ac`, `.dc`, `.op`, `.meas`).
-        let mut seen_sim: Vec<(SimKind, String)> = Vec::new();
-        for sim in &self.netlist.sim_directives {
-            if let Some(existing) = seen_sim.iter_mut().find(|(k, _)| *k == sim.kind) {
-                existing.1.push('\n');
-                existing.1.push_str(&sim.raw_line);
-            } else {
-                seen_sim.push((sim.kind, sim.raw_line.clone()));
-            }
-        }
-        let param_tip: String = if self.netlist.params.is_empty() {
-            String::new()
-        } else {
-            let pairs: Vec<String> = self
-                .netlist
-                .params
-                .iter()
-                .take(10)
-                .map(|pr| format!("{}={}", pr.name, pr.value))
-                .collect();
-            format!("\n.param {}", pairs.join("  "))
-        };
+        let hud_sim_badges = &self.hud_sim_badges;
+        let hud_param_label = &self.hud_param_label;
+        let hud_param_tip = &self.hud_param_tip;
+        let zoom = &mut self.zoom;
+        let pan = &mut self.pan;
+        let show_nets_drawer = &mut self.show_nets_drawer;
+        let selection = &mut self.selection;
 
         let hud_rect = ui
             .scope_builder(
@@ -4086,7 +4370,7 @@ impl SpiceCircuitView {
                                     .on_hover_text("Zoom out (-)")
                                     .clicked()
                                 {
-                                    self.zoom = (self.zoom / 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    *zoom = (*zoom / 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
                                 }
                                 if ui
                                     .add(
@@ -4101,8 +4385,8 @@ impl SpiceCircuitView {
                                     .on_hover_text("Reset zoom to 100%")
                                     .clicked()
                                 {
-                                    self.zoom = 1.0_f32;
-                                    self.pan = fit_safe_viewport(canvas_rect).center()
+                                    *zoom = 1.0_f32;
+                                    *pan = fit_safe_viewport(canvas_rect).center()
                                         - canvas_rect.center();
                                 }
                                 if ui
@@ -4110,20 +4394,22 @@ impl SpiceCircuitView {
                                     .on_hover_text("Zoom in (+)")
                                     .clicked()
                                 {
-                                    self.zoom = (self.zoom * 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
+                                    *zoom = (*zoom * 1.2_f32).clamp(MIN_ZOOM, MAX_ZOOM);
                                 }
                                 if ui
                                     .small_button("Fit")
                                     .on_hover_text("Fit entire circuit to canvas (0)")
                                     .clicked()
                                 {
-                                    self.apply_fit(canvas_rect, bounds);
+                                    let (fit_zoom, fit_pan) = compute_fit_view(canvas_rect, bounds);
+                                    *zoom = fit_zoom;
+                                    *pan = fit_pan;
                                 }
 
                                 ui.separator();
 
-                                let nets_active = self.show_nets_drawer
-                                    || matches!(self.selection, Some(Selection::Net(_)));
+                                let nets_active = *show_nets_drawer
+                                    || matches!(*selection, Some(Selection::Net(_)));
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -4141,17 +4427,17 @@ impl SpiceCircuitView {
                                     .on_hover_text("Toggle electrical nets directory")
                                     .clicked()
                                 {
-                                    if self.show_nets_drawer && self.selection.is_none() {
-                                        self.show_nets_drawer = false;
+                                    if *show_nets_drawer && selection.is_none() {
+                                        *show_nets_drawer = false;
                                     } else {
-                                        self.selection = None;
-                                        self.show_nets_drawer = true;
+                                        *selection = None;
+                                        *show_nets_drawer = true;
                                     }
                                 }
 
-                                if !seen_sim.is_empty() {
+                                if !hud_sim_badges.is_empty() {
                                     ui.separator();
-                                    for (kind, tip) in seen_sim.iter().take(3) {
+                                    for (kind, tip) in hud_sim_badges {
                                         let tone = match kind {
                                             SimKind::Tran => p.teal,
                                             SimKind::Ac => p.purple,
@@ -4160,17 +4446,13 @@ impl SpiceCircuitView {
                                             SimKind::Meas => p.amber,
                                         };
                                         let badge_resp = spice_pill_resp(ui, kind.badge(), tone, p);
-                                        badge_resp.on_hover_text(format!("{tip}{param_tip}"));
+                                        badge_resp.on_hover_text(tip.as_str());
                                     }
-                                } else if !self.netlist.params.is_empty() {
+                                } else if !hud_param_label.is_empty() {
                                     ui.separator();
-                                    let resp = spice_pill_resp(
-                                        ui,
-                                        &format!(".param ({})", self.netlist.params.len()),
-                                        p.amber,
-                                        p,
-                                    );
-                                    resp.on_hover_text(param_tip.trim());
+                                    let resp =
+                                        spice_pill_resp(ui, hud_param_label.as_str(), p.amber, p);
+                                    resp.on_hover_text(hud_param_tip.as_str());
                                 }
                             });
                         })
@@ -4191,17 +4473,19 @@ impl SpiceCircuitView {
 #[allow(clippy::too_many_arguments)]
 fn paint_component_symbol(
     painter: &egui::Painter,
+    galleys: &mut SpiceGalleyCache,
     comp: &SpiceComponent,
     placed: &PlacedComponent,
     sr: Rect,
     to_screen: &impl Fn(Pos2) -> Pos2,
     scale: f32,
+    scale_sqrt: f32,
     color: Color32,
     p: theme::Palette,
     dark: bool,
     dimmed: bool,
 ) {
-    let w = (1.7_f32 * scale.sqrt()).clamp(1.1_f32, 2.8_f32);
+    let w = (1.7_f32 * scale_sqrt).clamp(1.1_f32, 2.8_f32);
     let stroke = Stroke::new(w, color);
     let cx = sr.center().x;
     let cy = sr.center().y;
@@ -4287,12 +4571,12 @@ fn paint_component_symbol(
                 painter.line_segment([Pos2::new(sr.left(), cy), Pos2::new(lx0, cy)], stroke);
                 painter.line_segment([Pos2::new(lx1, cy), Pos2::new(sr.right(), cy)], stroke);
                 let r = (lx1 - lx0) / (2.0_f32 * coils as f32);
-                let mut pts = Vec::with_capacity(coils * 9 + 1);
+                let arc_unit = inductor_horiz_arc_unit();
+                let mut pts = Vec::with_capacity(coils * arc_unit.len() + 1);
                 for c in 0..coils {
                     let acx = lx0 + r * (2.0_f32 * c as f32 + 1.0_f32);
-                    for step in 0..=8 {
-                        let ang = PI - (step as f32 / 8.0_f32) * PI;
-                        pts.push(Pos2::new(acx + r * ang.cos(), cy - r * 1.15_f32 * ang.sin()));
+                    for &(cos_a, sin_a) in arc_unit {
+                        pts.push(Pos2::new(acx + r * cos_a, cy - r * 1.15_f32 * sin_a));
                     }
                 }
                 painter.add(Shape::line(pts, stroke));
@@ -4302,12 +4586,12 @@ fn paint_component_symbol(
                 painter.line_segment([Pos2::new(cx, sr.top()), Pos2::new(cx, ly0)], stroke);
                 painter.line_segment([Pos2::new(cx, ly1), Pos2::new(cx, sr.bottom())], stroke);
                 let r = (ly1 - ly0) / (2.0_f32 * coils as f32);
-                let mut pts = Vec::with_capacity(coils * 9 + 1);
+                let arc_unit = inductor_vert_arc_unit();
+                let mut pts = Vec::with_capacity(coils * arc_unit.len() + 1);
                 for c in 0..coils {
                     let acy = ly0 + r * (2.0_f32 * c as f32 + 1.0_f32);
-                    for step in 0..=8 {
-                        let ang = -PI * 0.5_f32 + (step as f32 / 8.0_f32) * PI;
-                        pts.push(Pos2::new(cx + r * 1.15_f32 * ang.cos(), acy + r * ang.sin()));
+                    for &(cos_a, sin_a) in arc_unit {
+                        pts.push(Pos2::new(cx + r * 1.15_f32 * cos_a, acy + r * sin_a));
                     }
                 }
                 painter.add(Shape::line(pts, stroke));
@@ -4366,12 +4650,10 @@ fn paint_component_symbol(
             painter.circle_stroke(Pos2::new(cx, cy), r, stroke);
             match wf {
                 SourceWaveform::Sin | SourceWaveform::Ac => {
-                    let mut wave = Vec::with_capacity(17);
-                    for i in 0..=16 {
-                        let t = (i as f32 / 16.0_f32) * 2.0_f32 * PI;
-                        let px = cx - r * 0.55_f32 + (i as f32 / 16.0_f32) * r * 1.1_f32;
-                        let py = cy - (t.sin()) * r * 0.34_f32;
-                        wave.push(Pos2::new(px, py));
+                    let unit = sine_source_unit();
+                    let mut wave = Vec::with_capacity(unit.len());
+                    for &(ux, uy) in unit {
+                        wave.push(Pos2::new(cx + r * ux, cy - r * uy));
                     }
                     painter.add(Shape::line(wave, Stroke::new(w * 0.9_f32, color)));
                 }
@@ -4603,7 +4885,7 @@ fn paint_component_symbol(
         ComponentKind::Switch { .. } => {
             let left_contact = Pos2::new(cx - sr.width() * 0.16_f32, cy);
             let right_contact = Pos2::new(cx + sr.width() * 0.16_f32, cy);
-            let cr = (3.5_f32 * scale.sqrt()).clamp(2.4_f32, 5.0_f32);
+            let cr = (3.5_f32 * scale_sqrt).clamp(2.4_f32, 5.0_f32);
             painter.circle_stroke(left_contact, cr, stroke);
             painter.circle_stroke(right_contact, cr, stroke);
             // Open switch lever.
@@ -4660,15 +4942,14 @@ fn paint_component_symbol(
             painter.circle_stroke(Pos2::new(cx, sr.top()), nr, Stroke::new(1.0_f32, color));
 
             if scale >= 0.40_f32 {
-                let hdr_fg = p.ink_on(color, hdr_fill);
-                let title = format!("{} · {}", comp.refdes, truncate_chars(&comp.value, 12));
-                let g = painter.layout_no_wrap(
-                    title,
-                    FontId::monospace((10.5_f32 * scale).clamp(7.0_f32, 14.0_f32)),
-                    hdr_fg,
-                );
                 let clip = hdr_rect.shrink(3.0_f32).intersect(painter.clip_rect());
                 if clip.is_positive() {
+                    let hdr_fg = p.ink_on(color, hdr_fill);
+                    let g = galleys.layout_mono(
+                        painter,
+                        &placed.subckt_header,
+                        (10.5_f32 * scale).clamp(7.0_f32, 14.0_f32),
+                    );
                     painter.with_clip_rect(clip).galley(
                         Pos2::new(
                             hdr_rect.center().x - g.size().x * 0.5_f32,
@@ -4686,16 +4967,17 @@ fn paint_component_symbol(
                 } else {
                     p.muted
                 };
+                let pin_label_cull = painter.clip_rect().expand(72.0_f32);
                 for pp in &placed.pins {
                     let Some(pin) = comp.pins.get(pp.pin_idx) else {
                         continue;
                     };
                     let sp = to_screen(pp.pos);
-                    let g = painter.layout_no_wrap(
-                        truncate_chars(&pin.pin_label, 8),
-                        FontId::monospace(pin_sz),
-                        pin_fg,
-                    );
+                    if !pin_label_cull.contains(sp) {
+                        continue;
+                    }
+                    let label = truncate_chars_cow(&pin.pin_label, 8);
+                    let g = galleys.layout_mono(painter, &label, pin_sz);
                     let pos = match pp.side {
                         PinSide::Left => {
                             Pos2::new(sp.x + 5.0_f32, sp.y - g.size().y * 0.5_f32)
@@ -4743,11 +5025,14 @@ fn paint_gnd_symbol(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_supply_symbol(
     painter: &egui::Painter,
+    galleys: &mut SpiceGalleyCache,
     tip: Pos2,
     name: &str,
     scale: f32,
+    scale_sqrt: f32,
     color: Color32,
     p: theme::Palette,
     dark: bool,
@@ -4755,17 +5040,18 @@ fn paint_supply_symbol(
     let w = (8.0_f32 * scale).clamp(4.5_f32, 14.0_f32);
     painter.line_segment(
         [Pos2::new(tip.x - w, tip.y), Pos2::new(tip.x + w, tip.y)],
-        Stroke::new((2.0_f32 * scale.sqrt()).clamp(1.4_f32, 3.0_f32), color),
+        Stroke::new((2.0_f32 * scale_sqrt).clamp(1.4_f32, 3.0_f32), color),
     );
     if scale >= 0.45_f32 {
         paint_net_pill(
             painter,
+            galleys,
             Pos2::new(tip.x, tip.y - (10.0_f32 * scale).clamp(7.0_f32, 14.0_f32)),
             name,
             color,
             p,
             dark,
-            scale,
+            scale_sqrt,
             false,
         );
     }
@@ -4774,24 +5060,29 @@ fn paint_supply_symbol(
 #[allow(clippy::too_many_arguments)]
 fn paint_net_pill(
     painter: &egui::Painter,
+    galleys: &mut SpiceGalleyCache,
     center: Pos2,
     text: &str,
     color: Color32,
     p: theme::Palette,
     dark: bool,
-    scale: f32,
+    scale_sqrt: f32,
     emphasized: bool,
 ) {
-    let font_sz = (9.5_f32 * scale.sqrt()).clamp(7.5_f32, 12.5_f32);
+    let font_sz = (9.5_f32 * scale_sqrt).clamp(7.5_f32, 12.5_f32);
+    let label = truncate_chars_cow(text, 18);
+    let galley = galleys.layout_mono(painter, &label, font_sz);
+    let pad = Vec2::new(8.0_f32, 3.0_f32);
+    let pill = Rect::from_center_size(center, galley.size() + pad);
+    if !pill.intersects(painter.clip_rect()) {
+        return;
+    }
     let bg = if emphasized {
         p.panel.lerp_to_gamma(color, if dark { 0.30 } else { 0.20 })
     } else {
         floating_glass_bg(p, dark)
     };
     let fg = p.ink_on(color, bg);
-    let galley = painter.layout_no_wrap(truncate_chars(text, 18), FontId::monospace(font_sz), fg);
-    let pad = Vec2::new(8.0_f32, 3.0_f32);
-    let pill = Rect::from_center_size(center, galley.size() + pad);
     painter.rect_filled(pill, 4, bg);
     painter.rect_stroke(
         pill,
@@ -4813,73 +5104,138 @@ fn paint_net_pill(
 // Hit Testing & Geometry Utilities
 // ============================================================================
 
+fn extend_bounds(bounds: &mut Option<Rect>, pt: Pos2) {
+    if let Some(r) = bounds {
+        r.min.x = r.min.x.min(pt.x);
+        r.min.y = r.min.y.min(pt.y);
+        r.max.x = r.max.x.max(pt.x);
+        r.max.y = r.max.y.max(pt.y);
+    } else {
+        *bounds = Some(Rect::from_min_max(pt, pt));
+    }
+}
+
+fn inductor_horiz_arc_unit() -> &'static [(f32, f32); 9] {
+    static TABLE: OnceLock<[(f32, f32); 9]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|step| {
+            let ang = PI - (step as f32 / 8.0_f32) * PI;
+            (ang.cos(), ang.sin())
+        })
+    })
+}
+
+fn inductor_vert_arc_unit() -> &'static [(f32, f32); 9] {
+    static TABLE: OnceLock<[(f32, f32); 9]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|step| {
+            let ang = -PI * 0.5_f32 + (step as f32 / 8.0_f32) * PI;
+            (ang.cos(), ang.sin())
+        })
+    })
+}
+
+fn sine_source_unit() -> &'static [(f32, f32); 17] {
+    static TABLE: OnceLock<[(f32, f32); 17]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let frac = i as f32 / 16.0_f32;
+            let t = frac * 2.0_f32 * PI;
+            (-0.55_f32 + frac * 1.1_f32, t.sin() * 0.34_f32)
+        })
+    })
+}
+
 fn hit_test_schematic(scope: &SpiceScope, world_pos: Pos2, scale: f32) -> Option<Selection> {
     let pad = (6.0_f32 / scale.max(0.2_f32)).clamp(3.0_f32, 16.0_f32);
 
     // 1. Components first (direct box hit).
+    let comp_pad = pad * 0.5_f32;
     for pc in &scope.layout.components {
-        if pc.rect.expand(pad * 0.5_f32).contains(world_pos) {
+        if pc.rect.expand(comp_pad).contains(world_pos) {
             return Some(Selection::Component(pc.comp_idx));
         }
     }
 
     // 2. Transformer coupling arcs & badges.
     let wire_tol = (8.0_f32 / scale.max(0.2_f32)).clamp(5.0_f32, 22.0_f32);
+    let wire_tol_sq = wire_tol * wire_tol;
+    let badge_tol_sq = (wire_tol * 2.4_f32) * (wire_tol * 2.4_f32);
+    let coupling_bbox_pad = wire_tol * 2.5_f32;
     for kc in &scope.layout.couplings {
-        if kc.badge_pos.distance(world_pos) <= wire_tol * 2.4_f32 {
+        if !kc.bounds.expand(coupling_bbox_pad).contains(world_pos) {
+            continue;
+        }
+        if kc.badge_pos.distance_sq(world_pos) <= badge_tol_sq {
             return Some(Selection::Coupling(kc.coupling_idx));
         }
-        let pts = sample_quadratic_bezier(kc.from_pos, kc.control_pos, kc.to_pos, 14);
+        let pts = sample_quadratic_bezier_array::<15>(kc.from_pos, kc.control_pos, kc.to_pos);
         for seg in pts.windows(2) {
-            if dist_point_to_segment(world_pos, seg[0], seg[1]) <= wire_tol {
+            if dist_sq_point_to_segment(world_pos, seg[0], seg[1]) <= wire_tol_sq {
                 return Some(Selection::Coupling(kc.coupling_idx));
             }
         }
     }
 
     // 3. Electrical nets (wires, bus bars, rail stubs, label badges).
+    let net_bbox_pad = wire_tol * 2.0_f32;
     let mut best_net: Option<(usize, f32)> = None;
     for rn in &scope.layout.nets {
-        let mut min_d = f32::INFINITY;
+        let Some(rn_bounds) = rn.bounds else {
+            continue;
+        };
+        if !rn_bounds.expand(net_bbox_pad).contains(world_pos) {
+            continue;
+        }
+        let mut min_d_sq = f32::INFINITY;
         if let Some([a, b]) = rn.rail_bar {
-            min_d = min_d.min(dist_point_to_segment(world_pos, a, b));
+            min_d_sq = min_d_sq.min(dist_sq_point_to_segment(world_pos, a, b));
         }
         for &[a, b] in &rn.segments {
-            min_d = min_d.min(dist_point_to_segment(world_pos, a, b));
+            min_d_sq = min_d_sq.min(dist_sq_point_to_segment(world_pos, a, b));
         }
         for stub in &rn.stubs {
-            min_d = min_d.min(dist_point_to_segment(world_pos, stub.pin_pos, stub.end_pos));
-            min_d = min_d.min(stub.end_pos.distance(world_pos));
+            min_d_sq = min_d_sq.min(dist_sq_point_to_segment(
+                world_pos,
+                stub.pin_pos,
+                stub.end_pos,
+            ));
         }
         if let Some(lp) = rn.label_pos {
-            min_d = min_d.min(lp.distance(world_pos) * 0.6_f32);
+            min_d_sq = min_d_sq.min(lp.distance_sq(world_pos) * 0.36_f32);
         }
-        if min_d <= wire_tol && best_net.is_none_or(|(_, d)| min_d < d) {
-            best_net = Some((rn.net_idx, min_d));
+        if min_d_sq <= wire_tol_sq && best_net.is_none_or(|(_, d_sq)| min_d_sq < d_sq) {
+            best_net = Some((rn.net_idx, min_d_sq));
         }
     }
     best_net.map(|(ni, _)| Selection::Net(ni))
 }
 
-fn dist_point_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+fn dist_sq_point_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let len_sq = ab.length_sq();
     if len_sq < 1e-6_f32 {
-        return p.distance(a);
+        return p.distance_sq(a);
     }
     let t = ((p - a).dot(ab) / len_sq).clamp(0.0_f32, 1.0_f32);
     let proj = a + ab * t;
-    p.distance(proj)
+    p.distance_sq(proj)
 }
 
-fn sample_quadratic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, steps: usize) -> Vec<Pos2> {
-    let mut out = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
+fn dist_point_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    dist_sq_point_to_segment(p, a, b).sqrt()
+}
+
+fn sample_quadratic_bezier_array<const N: usize>(p0: Pos2, p1: Pos2, p2: Pos2) -> [Pos2; N] {
+    let mut out = [Pos2::ZERO; N];
+    let denom = N.saturating_sub(1).max(1) as f32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let t = i as f32 / denom;
         let omt = 1.0_f32 - t;
-        let x = omt * omt * p0.x + 2.0_f32 * omt * t * p1.x + t * t * p2.x;
-        let y = omt * omt * p0.y + 2.0_f32 * omt * t * p1.y + t * t * p2.y;
-        out.push(Pos2::new(x, y));
+        *slot = Pos2::new(
+            omt * omt * p0.x + 2.0_f32 * omt * t * p1.x + t * t * p2.x,
+            omt * omt * p0.y + 2.0_f32 * omt * t * p1.y + t * t * p2.y,
+        );
     }
     out
 }
@@ -4920,6 +5276,11 @@ fn paint_dot_grid(
     if i64::from((x1 - x0).abs()).saturating_mul(i64::from((y1 - y0).abs())) > 3600 {
         return;
     }
+    let cap = usize::try_from((x1 - x0 + 1).max(0))
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from((y1 - y0 + 1).max(0)).unwrap_or(0))
+        .min(4096);
+    let mut shapes = Vec::with_capacity(cap);
     for iy in y0..=y1 {
         let y = origin.y + iy as f32 * spacing;
         if y < rect.top() || y > rect.bottom() {
@@ -4930,8 +5291,11 @@ fn paint_dot_grid(
             if x < rect.left() || x > rect.right() {
                 continue;
             }
-            painter.circle_filled(Pos2::new(x, y), 1.0_f32, dot_col);
+            shapes.push(Shape::circle_filled(Pos2::new(x, y), 1.0_f32, dot_col));
         }
+    }
+    if !shapes.is_empty() {
+        painter.extend(shapes);
     }
 }
 
@@ -4986,11 +5350,14 @@ fn floating_glass_bg(p: theme::Palette, dark: bool) -> Color32 {
 }
 
 fn looks_anonymous_net(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    if up.starts_with('N') && up.len() >= 3 && up[1..].bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].eq_ignore_ascii_case(&b'N')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+    {
         return true;
     }
-    if up.starts_with("NET") && up.len() >= 5 {
+    if bytes.len() >= 5 && bytes[..3].eq_ignore_ascii_case(b"NET") {
         return true;
     }
     false
@@ -5022,16 +5389,23 @@ fn spice_pill_resp(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) -
         .response
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        let trimmed: String = prefix
-            .chars()
-            .take(max_chars.saturating_sub(1))
-            .collect();
-        format!("{trimmed}…")
-    } else {
-        prefix
+fn truncate_chars_cow(text: &str, max_chars: usize) -> Cow<'_, str> {
+    let mut indices = text.char_indices();
+    if indices.nth(max_chars).is_none() {
+        return Cow::Borrowed(text);
     }
+    let keep = max_chars.saturating_sub(1);
+    let end = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&text[..end]);
+    out.push('…');
+    Cow::Owned(out)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    truncate_chars_cow(text, max_chars).into_owned()
 }

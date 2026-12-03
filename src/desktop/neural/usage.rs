@@ -1,43 +1,2416 @@
 use super::*;
-use ai_personas::neural::{accounting, footprint};
+use rusqlite::{types::ValueRef, Connection, OptionalExtension, Row};
+use serde_json::json;
 use std::{
+    collections::HashMap,
+    fs, io,
     path::Path,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::mpsc::{Receiver, Sender, TryRecvError},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
+const MAX_CACHED_REPORTS: usize = 16;
+const DEFAULT_VISIBLE_CALLS: usize = 80;
+const CALL_PAGE_STEP: usize = 100;
+const CALL_PAGE_BIG_STEP: usize = 500;
+const MAX_UNRANGED_READ_BYTES: u64 = 32_768;
+const MAX_MODE_PROBES_PER_ACTOR: usize = 16;
+
+enum UsageProgress {
+    Phase1(Value),
+    Complete(Value),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CacheStamp {
+    status_hash: u64,
+    sqlite_len: u64,
+    sqlite_mtime: u64,
+    wal_len: u64,
+    wal_mtime: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    storage: bool,
+    scope: String,
+    stamp: CacheStamp,
+}
+
+struct CachedReport {
+    report: Arc<Value>,
+    stats: Option<Arc<ActivityStats>>,
+    last_used: u64,
+}
+
 #[derive(Default)]
+struct CallFilterCache {
+    report_ptr: usize,
+    gaps_only: bool,
+    query_lower: String,
+    indices: Vec<usize>,
+}
+
+struct SparklineSummary {
+    bins: Vec<f32>,
+    count: usize,
+    first: f32,
+    recent_avg: f32,
+    peak: f32,
+}
+
+impl SparklineSummary {
+    fn from_samples(samples: &[f32]) -> Option<Self> {
+        if samples.len() < 2 {
+            return None;
+        }
+        let bins_n = samples.len().min(42);
+        let mut bins = Vec::with_capacity(bins_n);
+        for b in 0..bins_n {
+            let lo = (b * samples.len()) / bins_n;
+            let hi = (((b + 1) * samples.len()) / bins_n)
+                .max(lo + 1)
+                .min(samples.len());
+            let sum: f32 = samples[lo..hi].iter().copied().sum();
+            bins.push((sum / ((hi - lo) as f32)).clamp(0.0_f32, 1.0_f32));
+        }
+        let tail_len = (samples.len() / 5).clamp(1, 50);
+        let recent_avg: f32 =
+            samples[samples.len() - tail_len..].iter().copied().sum::<f32>() / (tail_len as f32);
+        let peak = samples
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .clamp(0.0_f32, 1.0_f32);
+        let first = samples[0].clamp(0.0_f32, 1.0_f32);
+        Some(Self {
+            bins,
+            count: samples.len(),
+            first,
+            recent_avg,
+            peak,
+        })
+    }
+}
+
+struct ActivityStats {
+    call_count: u64,
+    by_actor: BTreeMap<String, ActorStats>,
+    max_actor_tokens: u64,
+    max_actor_calls: f32,
+    any_actor_cache_reported: bool,
+    overall_cache: CacheStats,
+    decisions: KindStats,
+    appraisals: KindStats,
+    comparisons: KindStats,
+    init_calls: u64,
+    sparkline: Option<SparklineSummary>,
+    gaps: usize,
+    gap_indices: Vec<usize>,
+    max_tokens: u64,
+    any_chartable_all: bool,
+    any_chartable_gaps: bool,
+}
+
+impl ActivityStats {
+    fn compute(report: &Value) -> Self {
+        let totals = &report["totals"];
+        let calls = report["calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let call_count = report["call_count"].as_u64().unwrap_or(calls.len() as u64);
+        let mut by_actor: BTreeMap<String, ActorStats> = BTreeMap::new();
+        let mut overall_cache = CacheStats::default();
+        let mut decisions = KindStats::default();
+        let mut appraisals = KindStats::default();
+        let mut comparisons = KindStats::default();
+        let mut init_calls = 0_u64;
+        let mut cache_samples: Vec<f32> = Vec::new();
+        let mut gap_indices: Vec<usize> = Vec::new();
+        let mut max_tokens = 1_u64;
+        let mut any_chartable_all = false;
+        let mut any_chartable_gaps = false;
+
+        for (idx, c) in calls.iter().enumerate() {
+            let actor = s(c, "actor");
+            let entry = if let Some(existing) = by_actor.get_mut(actor) {
+                existing
+            } else {
+                by_actor.entry(actor.to_owned()).or_default()
+            };
+            entry.calls += 1;
+            let usage = &c["usage"];
+            if let Some(tok) = usage["total_tokens"].as_u64() {
+                entry.total_tokens += tok;
+                entry.reported_tokens += 1;
+            }
+            entry.output_tokens += usage["output_tokens"].as_u64().unwrap_or(0);
+            entry.cache.observe(usage);
+            overall_cache.observe(usage);
+
+            let inp = usage["input_tokens"].as_u64();
+            let out = usage["output_tokens"].as_u64();
+            let chartable = inp.is_some() && out.is_some();
+            if let (Some(i), Some(o)) = (inp, out) {
+                if let Some(sum) = i.checked_add(o) {
+                    max_tokens = max_tokens.max(sum);
+                }
+            }
+            if chartable {
+                any_chartable_all = true;
+            }
+
+            if let (Some(i), Some(cac)) = (inp.filter(|&n| n > 0), usage["cached_input_tokens"].as_u64()) {
+                cache_samples.push(
+                    (cac.min(i) as f64 / i as f64).clamp(0.0_f64, 1.0_f64) as f32,
+                );
+            }
+
+            if s(c, "mode") == "initialization" {
+                init_calls += 1;
+            }
+            let bucket = match call_kind(c) {
+                CallKind::Decision => &mut decisions,
+                CallKind::Appraisal => &mut appraisals,
+                CallKind::Comparison => &mut comparisons,
+            };
+            bucket.count += 1;
+            if let Some(tok) = usage["total_tokens"].as_u64() {
+                bucket.tokens += tok;
+                bucket.reported_tokens += 1;
+            }
+
+            if reporting_gap(c) {
+                gap_indices.push(idx);
+                if chartable {
+                    any_chartable_gaps = true;
+                }
+            }
+        }
+        if overall_cache.reported_calls == 0 {
+            overall_cache = CacheStats::from_totals(totals, call_count);
+        }
+        let max_actor_tokens = by_actor
+            .values()
+            .map(|v| v.total_tokens)
+            .max()
+            .unwrap_or(0);
+        let max_actor_calls = by_actor
+            .values()
+            .map(|v| v.calls)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let any_actor_cache_reported = by_actor.values().any(|v| v.cache.ratio().is_some());
+        let gaps = gap_indices.len();
+        let sparkline = SparklineSummary::from_samples(&cache_samples);
+
+        Self {
+            call_count,
+            by_actor,
+            max_actor_tokens,
+            max_actor_calls,
+            any_actor_cache_reported,
+            overall_cache,
+            decisions,
+            appraisals,
+            comparisons,
+            init_calls,
+            sparkline,
+            gaps,
+            gap_indices,
+            max_tokens,
+            any_chartable_all,
+            any_chartable_gaps,
+        }
+    }
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+        self.bytes(&[0xff]);
+    }
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.bytes(&v.to_le_bytes());
+    }
+}
+
+fn status_fingerprint(root: &Path, status: &Value, workspace_assessments: usize) -> u64 {
+    let mut h = Fnv64::new();
+    h.str(&root.to_string_lossy());
+    h.u64(workspace_assessments as u64);
+    if let Some(inv) = status["invocations"].as_object() {
+        h.u64(inv.len() as u64);
+        for (k, v) in inv {
+            h.str(k);
+            h.i64(v.as_i64().unwrap_or(0));
+        }
+    }
+    if let Some(ops) = status["operations"].as_object() {
+        h.u64(ops.len() as u64);
+        for (k, v) in ops {
+            h.str(k);
+            h.i64(v.as_i64().unwrap_or(0));
+        }
+    }
+    if let Some(works) = status["work"].as_array() {
+        h.u64(works.len() as u64);
+        for w in works {
+            h.str(s(&w["reference"], "id"));
+            h.i64(w["reference"]["revision"].as_i64().unwrap_or(0));
+        }
+    }
+    if let Some(parts) = status["participation"].as_array() {
+        h.u64(parts.len() as u64);
+        for pt in parts {
+            h.str(s(&pt["reference"], "id"));
+            h.i64(pt["reference"]["revision"].as_i64().unwrap_or(0));
+            h.i64(pt["body"]["cursor"].as_i64().unwrap_or(0));
+        }
+    }
+    h.u64(status["deliveries"].as_array().map_or(0, Vec::len) as u64);
+    h.u64(status["outcomes"].as_array().map_or(0, Vec::len) as u64);
+    h.0
+}
+
+fn file_len_mtime(path: &Path) -> (u64, u64) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let len = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| {
+                    d.as_secs()
+                        .wrapping_mul(1_000_000_000)
+                        .wrapping_add(u64::from(d.subsec_nanos()))
+                })
+                .unwrap_or(0);
+            (len, mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn tune_read_connection(db: &Connection) {
+    // data::open starts a deferred read transaction; end it so PRAGMAs like
+    // temp_store and mmap_size apply cleanly, then re-pin a snapshot.
+    let _ = db.execute_batch("COMMIT");
+    for pragma in [
+        "PRAGMA query_only = ON;",
+        "PRAGMA temp_store = MEMORY;",
+        "PRAGMA mmap_size = 2147418112;",
+        "PRAGMA cache_size = -16384;",
+    ] {
+        let _ = db.execute_batch(pragma);
+    }
+    let _ = db.execute_batch("BEGIN DEFERRED");
+}
+
+fn text_col<'a>(row: &'a Row<'_>, idx: usize) -> Option<&'a str> {
+    match row.get_ref_unwrap(idx) {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn blob_col<'a>(row: &'a Row<'_>, idx: usize) -> Option<&'a [u8]> {
+    match row.get_ref_unwrap(idx) {
+        ValueRef::Blob(bytes) | ValueRef::Text(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// --- Fast 2-Phase Workspace Storage Loader ---
+
+fn measured_file(path: &Path) -> Value {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => json!({"path": path, "state": "present", "bytes": meta.len()}),
+        Ok(_) => json!({"path": path, "state": "not_regular_file", "bytes": null}),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            json!({"path": path, "state": "absent", "bytes": 0})
+        }
+        Err(e) => {
+            json!({"path": path, "state": "unavailable", "bytes": null, "reason": e.to_string()})
+        }
+    }
+}
+
+fn staging_files(path: &Path, found: &mut Vec<Value>) {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            found.push(json!({
+                "path": path,
+                "state": "unavailable",
+                "bytes": null,
+                "reason": e.to_string()
+            }));
+            return;
+        }
+    };
+    for entry in entries {
+        match entry {
+            Ok(entry) => match entry.file_type() {
+                Ok(t) if t.is_dir() => staging_files(&entry.path(), found),
+                Ok(t) if t.is_file() => found.push(measured_file(&entry.path())),
+                Ok(_) => found.push(json!({
+                    "path": entry.path(),
+                    "state": "other_file_type",
+                    "bytes": null
+                })),
+                Err(e) => found.push(json!({
+                    "path": entry.path(),
+                    "state": "unavailable",
+                    "bytes": null,
+                    "reason": e.to_string()
+                })),
+            },
+            Err(e) => found.push(json!({
+                "path": path,
+                "state": "unavailable",
+                "bytes": null,
+                "reason": e.to_string()
+            })),
+        }
+    }
+}
+
+fn collect_workspace_files(root: &Path) -> Result<(Vec<Value>, u64, usize), String> {
+    let mut files: Vec<Value> = [
+        "neural.sqlite",
+        "neural.sqlite-wal",
+        "neural.sqlite-shm",
+        "neural.sqlite-journal",
+        "runner.lock",
+        ".runner-session.json",
+        ".runner-workers.json",
+    ]
+    .iter()
+    .map(|name| measured_file(&root.join(name)))
+    .collect();
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if name
+            .strip_prefix(".stream-")
+            .is_some_and(|suffix| suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            files.push(measured_file(&entry.path()));
+        }
+        if (name.starts_with(".personas-init-") || name.starts_with(".personas-restore-"))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            staging_files(&entry.path(), &mut files);
+        }
+    }
+    let known_bytes: u64 = files.iter().filter_map(|f| f["bytes"].as_u64()).sum();
+    let unknown_files = files.iter().filter(|f| f["bytes"].is_null()).count();
+    Ok((files, known_bytes, unknown_files))
+}
+
+fn query_private_provider_output(db: &Connection) -> Result<Value, String> {
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_outputs')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let (receipts, payload_bytes): (i64, i64) = if exists {
+        db.query_row(
+            "SELECT count(*), coalesce(sum(length(bytes)), 0) FROM provider_outputs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        (0, 0)
+    };
+    Ok(json!({
+        "receipts": receipts,
+        "payload_bytes": payload_bytes
+    }))
+}
+
+fn mark_role(masks: &mut HashMap<String, u8>, digest: &str, bit: u8) {
+    if let Some(existing) = masks.get_mut(digest) {
+        *existing |= bit;
+    } else {
+        masks.insert(digest.to_owned(), bit);
+    }
+}
+
+fn load_storage_2phase(
+    db: &Connection,
+    root: &Path,
+    sender: &Sender<UsageProgress>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    // Phase 1 (< 10 ms): disk file stats + private_provider_output + SQLite header pragmas
+    let (files, known_bytes, unknown_files) = collect_workspace_files(root)?;
+    let private_output = query_private_provider_output(db)?;
+    let page_size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(0);
+    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+    let free_pages: i64 = db
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let observed_at = now_unix_secs();
+
+    let mut report = json!({
+        "observed_at_unix": observed_at,
+        "workspace": root,
+        "database_files_and_observed_staging": files,
+        "known_workspace_file_bytes": known_bytes,
+        "workspace_files_with_unknown_size": unknown_files,
+        "sqlite_page_size": page_size,
+        "sqlite_pages": page_count,
+        "sqlite_free_pages": free_pages,
+        "sqlite_object_page_bytes": Value::Null,
+        "distinct_object_payload": Value::Null,
+        "private_provider_output": private_output,
+        "overlapping_payload_roles": Value::Null,
+        "selected_external_files": [],
+        "unmeasured": [
+            "unlisted backups, exports and other copies",
+            "previous peak temporary storage",
+            "external working directory and caches",
+            "provider-side storage"
+        ]
+    });
+
+    if sender.send(UsageProgress::Phase1(report.clone())).is_err() {
+        return Ok(());
+    }
+    ctx.request_repaint();
+
+    // Phase 2: ZERO dbstat, SINGLE pass over `objects` using a 7-role bitmask.
+    const ROLE_HEAD_ASSET: u8 = 1 << 0;
+    const ROLE_ALL_ASSET: u8 = 1 << 1;
+    const ROLE_ASSET_META: u8 = 1 << 2;
+    const ROLE_SNAPSHOTS: u8 = 1 << 3;
+    const ROLE_RESPONSES: u8 = 1 << 4;
+    const ROLE_RECEIPTS: u8 = 1 << 5;
+    const ROLE_EVENTS: u8 = 1 << 6;
+
+    let mut role_masks: HashMap<String, u8> = HashMap::new();
+
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.blob') END \
+                 FROM heads h JOIN objects o ON o.digest = h.digest WHERE h.kind = 'asset'",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Some(blob) = text_col(row, 0) {
+                mark_role(&mut role_masks, blob, ROLE_HEAD_ASSET);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT v.digest, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.blob') END \
+                 FROM versions v JOIN objects o ON o.digest = v.digest WHERE v.kind = 'asset'",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Some(meta_digest) = text_col(row, 0) {
+                mark_role(&mut role_masks, meta_digest, ROLE_ASSET_META);
+            }
+            if let Some(blob) = text_col(row, 1) {
+                mark_role(&mut role_masks, blob, ROLE_ALL_ASSET);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db
+            .prepare("SELECT snapshot, response, receipt FROM invocations")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Some(snap) = text_col(row, 0) {
+                mark_role(&mut role_masks, snap, ROLE_SNAPSHOTS);
+            }
+            if let Some(resp) = text_col(row, 1) {
+                mark_role(&mut role_masks, resp, ROLE_RESPONSES);
+            }
+            if let Some(rcpt) = text_col(row, 2) {
+                mark_role(&mut role_masks, rcpt, ROLE_RECEIPTS);
+            }
+        }
+    }
+
+    {
+        let mut stmt = db
+            .prepare("SELECT digest FROM events WHERE digest IS NOT NULL")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Some(digest) = text_col(row, 0) {
+                mark_role(&mut role_masks, digest, ROLE_EVENTS);
+            }
+        }
+    }
+
+    let mut all_objects = 0_u64;
+    let mut all_bytes = 0_u64;
+    let mut role_counts = [0_u64; 7];
+    let mut role_bytes = [0_u64; 7];
+    {
+        let mut stmt = db
+            .prepare("SELECT digest, length(bytes) FROM objects")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let len = row.get::<_, i64>(1).map_err(|e| e.to_string())?.max(0) as u64;
+            all_objects += 1;
+            all_bytes = all_bytes.saturating_add(len);
+            if let Some(digest) = text_col(row, 0) {
+                if let Some(&mask) = role_masks.get(digest) {
+                    let mut m = mask;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        role_counts[bit] += 1;
+                        role_bytes[bit] = role_bytes[bit].saturating_add(len);
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let role_names = [
+        "head_asset_content",
+        "all_retained_asset_content",
+        "asset_revision_metadata",
+        "request_snapshots",
+        "provider_responses",
+        "provider_receipts",
+        "event_records",
+    ];
+    let mut roles = serde_json::Map::new();
+    for (idx, name) in role_names.iter().enumerate() {
+        roles.insert(
+            (*name).to_owned(),
+            json!({
+                "distinct_objects": role_counts[idx],
+                "payload_bytes": role_bytes[idx]
+            }),
+        );
+    }
+
+    report["distinct_object_payload"] = json!({
+        "distinct_objects": all_objects,
+        "payload_bytes": all_bytes
+    });
+    report["overlapping_payload_roles"] = Value::Object(roles);
+
+    if sender.send(UsageProgress::Complete(report)).is_ok() {
+        ctx.request_repaint();
+    }
+    Ok(())
+}
+
+// --- Fast 2-Phase Selected Activity Loader ---
+
+#[derive(Default)]
+struct Measure {
+    sum: u64,
+    reported: usize,
+    missing: usize,
+}
+
+impl Measure {
+    fn observe(&mut self, amount: Option<u64>) {
+        if let Some(n) = amount {
+            self.sum = self.sum.saturating_add(n);
+            self.reported += 1;
+        } else {
+            self.missing += 1;
+        }
+    }
+
+    fn report(&self) -> Value {
+        json!({
+            "sum": (self.reported > 0).then_some(self.sum),
+            "reported": self.reported,
+            "missing": self.missing,
+            "complete": self.reported > 0 && self.missing == 0
+        })
+    }
+}
+
+#[derive(Default)]
+struct Coverage {
+    path: Option<String>,
+    supplied: u64,
+    appearances: usize,
+    whole: usize,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Coverage {
+    fn add_many(&mut self, start: u64, end: u64, whole: bool, count: usize) {
+        if count == 0 || end < start {
+            return;
+        }
+        let span = end - start;
+        self.supplied = self.supplied.saturating_add(span.saturating_mul(count as u64));
+        self.appearances = self.appearances.saturating_add(count);
+        if whole {
+            self.whole = self.whole.saturating_add(count);
+        }
+        self.ranges.push((start, end));
+    }
+
+    fn report(mut self, reference: String) -> Value {
+        self.ranges.sort_unstable();
+        self.ranges.dedup();
+        let mut unique_bytes = 0_u64;
+        let mut covered_to = 0_u64;
+        for &(start, end) in &self.ranges {
+            unique_bytes = unique_bytes.saturating_add(end.saturating_sub(start.max(covered_to)));
+            covered_to = covered_to.max(end);
+        }
+        json!({
+            "reference": reference,
+            "path": self.path,
+            "appearances": self.appearances,
+            "whole": self.whole,
+            "distinct_ranges": self.ranges.len(),
+            "text_bytes_with_repeats": self.supplied,
+            "unique_covered_bytes": unique_bytes
+        })
+    }
+}
+
+#[derive(Default)]
+struct IsJsonString(bool);
+
+impl<'de> serde::Deserialize<'de> for IsJsonString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsJsonString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsJsonString(true))
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+                Ok(IsJsonString(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonString(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsJsonString(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsJsonString(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct CompactUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_30m_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_write_12h_input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    #[serde(default)]
+    actual_cost_microusd: Option<u64>,
+}
+
+impl CompactUsage {
+    fn to_json(&self) -> Value {
+        json!({
+            "input_tokens": self.input_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "cache_write_input_tokens": self.cache_write_input_tokens,
+            "cache_write_30m_input_tokens": self.cache_write_30m_input_tokens,
+            "cache_write_12h_input_tokens": self.cache_write_12h_input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "actual_cost_microusd": self.actual_cost_microusd,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CompactAudit {
+    #[serde(default)]
+    invocation_id: Option<String>,
+    #[serde(default)]
+    prompt_sha256: Option<String>,
+    #[serde(default)]
+    prompt_bytes: Option<u64>,
+    #[serde(default)]
+    request_bytes: Option<u64>,
+    #[serde(default)]
+    schema_bytes: Option<u64>,
+    #[serde(default)]
+    transport_profile: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactReceipt {
+    #[serde(default)]
+    audit: Option<CompactAudit>,
+    #[serde(default)]
+    invocation_id: Option<String>,
+    #[serde(default)]
+    prompt_sha256: Option<String>,
+    #[serde(default)]
+    request_sha256: Option<String>,
+    #[serde(default)]
+    prompt_bytes: Option<u64>,
+    #[serde(default)]
+    request_bytes: Option<u64>,
+    #[serde(default)]
+    schema_bytes: Option<u64>,
+    #[serde(default)]
+    transport_profile: Option<String>,
+    #[serde(default)]
+    dispatch_observation: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    http_status: Option<u16>,
+    #[serde(default)]
+    stream_bytes_observed: Option<u64>,
+    #[serde(default)]
+    response_completed: Option<bool>,
+    #[serde(default)]
+    reported_model: Option<String>,
+    #[serde(default)]
+    reported_effort: Option<String>,
+    #[serde(default)]
+    usage: Option<CompactUsage>,
+    #[serde(default)]
+    elapsed_ms: Option<u64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    private_output_items: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stream_progress: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    web_search: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactCompletion {
+    #[serde(default)]
+    invocation: Option<String>,
+    #[serde(default)]
+    work: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    snapshot: Option<String>,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    receipt: Option<String>,
+    #[serde(default)]
+    disposition: Option<String>,
+    #[serde(default)]
+    prompt_sha256: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactMeta {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactTextEntry {
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    range: Option<[u64; 2]>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    text: IsJsonString,
+    #[serde(default)]
+    metadata: Option<CompactMeta>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactCommandStreams {
+    #[serde(default)]
+    stdout: Option<CompactTextEntry>,
+    #[serde(default)]
+    stderr: Option<CompactTextEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct CompactToolObj {
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    range: Option<[u64; 2]>,
+    #[serde(default)]
+    bytes: Option<u64>,
+    #[serde(default)]
+    text: IsJsonString,
+    #[serde(default)]
+    metadata: Option<CompactMeta>,
+    #[serde(default)]
+    scanned_text_bytes: Option<u64>,
+    #[serde(default)]
+    scanned_revisions: Option<u64>,
+    #[serde(default)]
+    supplied_excerpts: Vec<CompactTextEntry>,
+    #[serde(default)]
+    result: Option<CompactCommandStreams>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompactContextResource {
+    Full(String),
+    Excerpt {
+        reference: String,
+        start: u64,
+        end: u64,
+    },
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct CompactOpenedFile {
+    path: String,
+    reference: String,
+    bytes: u64,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone)]
+struct ResolvedTextAsset {
+    path: Option<String>,
+    bytes: u64,
+}
+
+struct CallData {
+    id: String,
+    actor: String,
+    state: String,
+    mode: &'static str,
+    snapshot_digest: String,
+    response_digest: Option<String>,
+    receipt_digest: Option<String>,
+    created: i64,
+    updated: i64,
+    transport_profile: Option<String>,
+    reported_model: Option<String>,
+    reported_effort: Option<String>,
+    usage: Option<CompactUsage>,
+    prompt_bytes: Option<u64>,
+    request_bytes: Option<u64>,
+    schema_bytes: Option<u64>,
+    elapsed_ms: Option<u64>,
+    prompt_sha256: Option<String>,
+    response_completed: bool,
+    is_failed_connect: bool,
+    receipt_problem: Option<String>,
+    input_evidence: &'static str,
+    images: Vec<Value>,
+}
+
+impl CallData {
+    fn mark_receipt_problem(&mut self, reason: impl Into<String>) {
+        self.receipt_problem = Some(reason.into());
+        self.transport_profile = None;
+        self.reported_model = None;
+        self.reported_effort = None;
+        self.usage = None;
+        self.prompt_bytes = None;
+        self.request_bytes = None;
+        self.schema_bytes = None;
+        self.elapsed_ms = None;
+        self.response_completed = false;
+        self.input_evidence = "receipt_unavailable";
+    }
+
+    fn to_json(&self) -> Value {
+        let receipt = self
+            .receipt_digest
+            .as_ref()
+            .filter(|_| self.receipt_problem.is_none())
+            .map(|d| format!("object:{d}"));
+        let usage = self
+            .usage
+            .as_ref()
+            .map(CompactUsage::to_json)
+            .unwrap_or(Value::Null);
+        let mut row = json!({
+            "id": self.id,
+            "actor": self.actor,
+            "state": self.state,
+            "mode": self.mode,
+            "snapshot": format!("object:{}", self.snapshot_digest),
+            "receipt": receipt,
+            "created": self.created,
+            "updated": self.updated,
+            "transport_profile": self.transport_profile,
+            "reported_model": self.reported_model,
+            "reported_effort": self.reported_effort,
+            "usage": usage,
+            "prompt_bytes": self.prompt_bytes,
+            "request_bytes": self.request_bytes,
+            "elapsed_ms": self.elapsed_ms,
+            "input_evidence": self.input_evidence,
+            "sources": [],
+            "images": self.images,
+        });
+        if let Some(reason) = &self.receipt_problem {
+            row["receipt_problem"] = json!(reason);
+        }
+        row
+    }
+}
+
+fn initial_call_mode(id: &str, state: &str) -> &'static str {
+    if id.starts_with("appr-") {
+        "pre_decision_appraisal"
+    } else if id.starts_with("probe-") || state.starts_with("probe_") {
+        "assessment"
+    } else {
+        "decision"
+    }
+}
+
+fn expected_disposition(state: &str) -> Option<&str> {
+    match state {
+        "accepted" | "rejected" | "responded" | "interrupted" => Some("responded"),
+        "probe_invalid" => Some("probe_complete"),
+        "probe_complete" | "probe_canceled" | "canceled_response" | "unverified_response" => {
+            Some(state)
+        }
+        _ => None,
+    }
+}
+
+fn build_totals(calls: &[CallData]) -> BTreeMap<&'static str, Value> {
+    let mut prompt_bytes = Measure::default();
+    let mut request_bytes = Measure::default();
+    let mut response_schema_bytes = Measure::default();
+    let mut elapsed_ms = Measure::default();
+    let mut input_tokens = Measure::default();
+    let mut cached_input_tokens = Measure::default();
+    let mut cache_write_input_tokens = Measure::default();
+    let mut cache_write_30m_input_tokens = Measure::default();
+    let mut cache_write_12h_input_tokens = Measure::default();
+    let mut output_tokens = Measure::default();
+    let mut reasoning_tokens = Measure::default();
+    let mut total_tokens = Measure::default();
+    let mut actual_cost_microusd = Measure::default();
+
+    for c in calls {
+        if !c.is_failed_connect {
+            prompt_bytes.observe(c.prompt_bytes);
+            request_bytes.observe(c.request_bytes);
+            response_schema_bytes.observe(c.schema_bytes);
+        }
+        elapsed_ms.observe(c.elapsed_ms);
+        if let Some(u) = &c.usage {
+            input_tokens.observe(u.input_tokens);
+            cached_input_tokens.observe(u.cached_input_tokens);
+            cache_write_input_tokens.observe(u.cache_write_input_tokens);
+            cache_write_30m_input_tokens.observe(u.cache_write_30m_input_tokens);
+            cache_write_12h_input_tokens.observe(u.cache_write_12h_input_tokens);
+            output_tokens.observe(u.output_tokens);
+            reasoning_tokens.observe(u.reasoning_tokens);
+            total_tokens.observe(u.total_tokens);
+            actual_cost_microusd.observe(u.actual_cost_microusd);
+        } else {
+            input_tokens.observe(None);
+            cached_input_tokens.observe(None);
+            cache_write_input_tokens.observe(None);
+            cache_write_30m_input_tokens.observe(None);
+            cache_write_12h_input_tokens.observe(None);
+            output_tokens.observe(None);
+            reasoning_tokens.observe(None);
+            total_tokens.observe(None);
+            actual_cost_microusd.observe(None);
+        }
+    }
+
+    let mut totals = BTreeMap::new();
+    totals.insert("prompt_bytes", prompt_bytes.report());
+    totals.insert("request_bytes", request_bytes.report());
+    totals.insert("response_schema_bytes", response_schema_bytes.report());
+    totals.insert("elapsed_ms", elapsed_ms.report());
+    totals.insert("input_tokens", input_tokens.report());
+    totals.insert("cached_input_tokens", cached_input_tokens.report());
+    totals.insert("cache_write_input_tokens", cache_write_input_tokens.report());
+    totals.insert(
+        "cache_write_30m_input_tokens",
+        cache_write_30m_input_tokens.report(),
+    );
+    totals.insert(
+        "cache_write_12h_input_tokens",
+        cache_write_12h_input_tokens.report(),
+    );
+    totals.insert("output_tokens", output_tokens.report());
+    totals.insert("reasoning_tokens", reasoning_tokens.report());
+    totals.insert("total_tokens", total_tokens.report());
+    totals.insert("actual_cost_microusd", actual_cost_microusd.report());
+    totals
+}
+
+fn build_reasoning_receipts(calls: &[CallData], include_pending: bool) -> Vec<Value> {
+    let mut groups: BTreeMap<
+        (&str, Option<&str>, Option<&str>, Option<&str>),
+        (usize, &CallData),
+    > = BTreeMap::new();
+    for call in calls.iter().filter(|c| {
+        c.state == "accepted"
+            && c.receipt_problem.is_none()
+            && (c.input_evidence == "verified_completed_input"
+                || (include_pending && c.input_evidence == "pending_verification"))
+    }) {
+        let key = (
+            call.actor.as_str(),
+            call.transport_profile.as_deref(),
+            call.reported_model.as_deref(),
+            call.reported_effort.as_deref(),
+        );
+        let entry = groups.entry(key).or_insert((0, call));
+        entry.0 += 1;
+        entry.1 = call;
+    }
+    groups
+        .into_iter()
+        .map(|((actor, transport, model, effort), (count, last))| {
+            let last_receipt = last
+                .receipt_digest
+                .as_ref()
+                .filter(|_| last.receipt_problem.is_none())
+                .map(|d| format!("object:{d}"));
+            json!({
+                "actor": actor,
+                "transport_profile": transport,
+                "reported_model": model,
+                "reported_effort": effort,
+                "calls": count,
+                "last_invocation": last.id,
+                "last_receipt": last_receipt,
+            })
+        })
+        .collect()
+}
+
+fn is_binary_magic(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(&[0xff, 0xd8, 0xff])
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP"))
+        || head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"%PDF-")
+        || head.contains(&0)
+}
+
+fn resolve_text_asset(
+    db: &Connection,
+    reference: &str,
+    cache: &mut HashMap<String, Option<ResolvedTextAsset>>,
+) -> Option<ResolvedTextAsset> {
+    if let Some(cached) = cache.get(reference) {
+        return cached.clone();
+    }
+    let resolved = (|| -> Option<ResolvedTextAsset> {
+        let (blob, path) = if let Some(digest) = reference.strip_prefix("object:") {
+            (digest.to_owned(), None)
+        } else if let Some(rest) = reference.strip_prefix("asset:") {
+            let (id, rev_str) = rest.rsplit_once('@')?;
+            let rev: i64 = rev_str.parse().ok()?;
+            let row: Option<(Option<String>, Option<String>)> = db
+                .query_row(
+                    "SELECT CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.blob') END, \
+                     CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.path') END \
+                     FROM versions v JOIN objects o ON o.digest = v.digest \
+                     WHERE v.kind = 'asset' AND v.id = ?1 AND v.revision = ?2",
+                    rusqlite::params![id, rev],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let (blob_opt, path_opt) = row?;
+            (blob_opt?, path_opt)
+        } else {
+            return None;
+        };
+        let meta: Option<(String, i64, Vec<u8>)> = db
+            .query_row(
+                "SELECT media, length(bytes), substr(bytes, 1, 16) FROM objects WHERE digest = ?1",
+                [&blob],
+                |r| {
+                    let media: String = r.get(0)?;
+                    let len: i64 = r.get(1)?;
+                    let head = blob_col(r, 2).map(|b| b.to_vec()).unwrap_or_default();
+                    Ok((media, len, head))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (media, len, head) = meta?;
+        if media.starts_with("image/")
+            || media == "application/zip"
+            || media == "application/pdf"
+            || is_binary_magic(&head)
+        {
+            return None;
+        }
+        Some(ResolvedTextAsset {
+            path,
+            bytes: len.max(0) as u64,
+        })
+    })();
+    cache.insert(reference.to_owned(), resolved.clone());
+    resolved
+}
+
+fn observe_text_entry(
+    entry: &CompactTextEntry,
+    fallback_path: Option<&str>,
+    coverage: &mut BTreeMap<String, Coverage>,
+) {
+    if !entry.text.0 {
+        return;
+    }
+    let (Some(reference), Some([start, end])) = (entry.reference.as_deref(), entry.range) else {
+        return;
+    };
+    if end < start {
+        return;
+    }
+    let whole = start == 0 && entry.bytes == Some(end);
+    let cov = coverage.entry(reference.to_owned()).or_default();
+    if cov.path.is_none() {
+        cov.path = fallback_path
+            .map(str::to_owned)
+            .or_else(|| entry.metadata.as_ref().and_then(|m| m.path.clone()));
+    }
+    cov.add_many(start, end, whole, 1);
+}
+
+fn load_activity_2phase(
+    db: &Connection,
+    work: &str,
+    sender: &Sender<UsageProgress>,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    // Phase 1 (< 100 ms): ZERO snapshot reads, ZERO prompt re-render, ZERO Base64/SHA-256.
+    let work_rev: i64 = db
+        .query_row(
+            "SELECT revision FROM heads WHERE kind = 'work' AND id = ?1",
+            [work],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("missing work:{work}"))?;
+    let work_reference = format!("work:{work}@{work_rev}");
+
+    let mut calls: Vec<CallData> = Vec::new();
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut actors: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT i.id, i.actor, i.state, i.snapshot, i.response, i.receipt, \
+                 i.created, i.updated, r.bytes \
+                 FROM invocations i \
+                 LEFT JOIN objects r ON r.digest = i.receipt \
+                 WHERE i.work = ?1 \
+                 ORDER BY i.created, i.rowid",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let id: String = row.get(0).map_err(|e| e.to_string())?;
+            let actor: String = row.get(1).map_err(|e| e.to_string())?;
+            let state: String = row.get(2).map_err(|e| e.to_string())?;
+            let snapshot_digest: String = row.get(3).map_err(|e| e.to_string())?;
+            let response_digest: Option<String> = row.get(4).map_err(|e| e.to_string())?;
+            let receipt_digest: Option<String> = row.get(5).map_err(|e| e.to_string())?;
+            let created: i64 = row.get(6).map_err(|e| e.to_string())?;
+            let updated: i64 = row.get(7).map_err(|e| e.to_string())?;
+            let receipt_bytes = blob_col(row, 8);
+
+            first.get_or_insert(created);
+            last = Some(last.map_or(updated, |n| n.max(updated)));
+            *states.entry(state.clone()).or_default() += 1;
+            *actors.entry(actor.clone()).or_default() += 1;
+
+            let mode = initial_call_mode(&id, &state);
+            let mut call = CallData {
+                id,
+                actor,
+                state,
+                mode,
+                snapshot_digest,
+                response_digest,
+                receipt_digest,
+                created,
+                updated,
+                transport_profile: None,
+                reported_model: None,
+                reported_effort: None,
+                usage: None,
+                prompt_bytes: None,
+                request_bytes: None,
+                schema_bytes: None,
+                elapsed_ms: None,
+                prompt_sha256: None,
+                response_completed: false,
+                is_failed_connect: false,
+                receipt_problem: None,
+                input_evidence: "completion_unconfirmed",
+                images: Vec::new(),
+            };
+
+            match (call.receipt_digest.as_deref(), receipt_bytes) {
+                (None, _) => {
+                    if matches!(
+                        call.state.as_str(),
+                        "prepared" | "probe_prepared" | "abandoned_preparation" | "interrupted"
+                    ) && call.response_digest.is_none()
+                    {
+                        call.input_evidence = "completion_unconfirmed";
+                    } else {
+                        call.mark_receipt_problem("Missing receipt for this call");
+                    }
+                }
+                (Some(digest), None) => {
+                    let msg = format!("Missing retained object: object:{digest}");
+                    call.mark_receipt_problem(msg);
+                }
+                (Some(_), Some(bytes)) => match serde_json::from_slice::<CompactReceipt>(bytes) {
+                    Err(e) => {
+                        call.mark_receipt_problem(e.to_string());
+                    }
+                    Ok(parsed) => match (call.state.as_str(), call.response_digest.as_deref()) {
+                        ("provider_failed", None) => {
+                            if parsed.audit.is_none()
+                                && parsed.dispatch_observation.is_some()
+                                && parsed.error.is_some()
+                            {
+                                call.input_evidence = "completion_unconfirmed";
+                            } else if parsed
+                                .audit
+                                .as_ref()
+                                .and_then(|a| a.invocation_id.as_deref())
+                                != Some(call.id.as_str())
+                            {
+                                call.mark_receipt_problem(
+                                    "The receipt does not identify this invocation",
+                                );
+                            } else {
+                                call.is_failed_connect = parsed.http_status.is_none()
+                                    && parsed.stream_bytes_observed.unwrap_or(0) == 0;
+                                if let Some(a) = parsed.audit {
+                                    call.transport_profile = a.transport_profile;
+                                    call.prompt_bytes = a.prompt_bytes;
+                                    call.request_bytes = a.request_bytes;
+                                    call.schema_bytes = a.schema_bytes;
+                                    call.prompt_sha256 = a.prompt_sha256;
+                                }
+                                call.reported_model = parsed.reported_model;
+                                call.reported_effort = parsed.reported_effort;
+                                call.usage = parsed.usage;
+                                call.elapsed_ms = parsed.elapsed_ms;
+                                call.response_completed = parsed.response_completed == Some(true);
+                                call.input_evidence = if call.response_completed {
+                                    "pending_verification"
+                                } else {
+                                    "completion_unconfirmed"
+                                };
+                            }
+                        }
+                        ("dispatched" | "probe_dispatched" | "uncertain" | "interrupted", None) => {
+                            if parsed.request_sha256.is_none()
+                                || parsed.prompt_sha256.is_none()
+                                || parsed.audit.is_some()
+                            {
+                                call.mark_receipt_problem(
+                                    "Expected the request audit, not a provider response",
+                                );
+                            } else if parsed.invocation_id.as_deref() != Some(call.id.as_str()) {
+                                call.mark_receipt_problem(
+                                    "The receipt does not identify this invocation",
+                                );
+                            } else {
+                                call.transport_profile = parsed.transport_profile;
+                                call.prompt_bytes = parsed.prompt_bytes;
+                                call.request_bytes = parsed.request_bytes;
+                                call.schema_bytes = parsed.schema_bytes;
+                                call.prompt_sha256 = parsed.prompt_sha256;
+                                call.input_evidence = "completion_unconfirmed";
+                            }
+                        }
+                        (state, Some(_)) => {
+                            if expected_disposition(state).is_none() {
+                                call.mark_receipt_problem(
+                                    "Call state does not identify a provider completion",
+                                );
+                            } else if parsed.response_completed != Some(true) {
+                                call.mark_receipt_problem("Missing completed provider receipt");
+                            } else if parsed
+                                .audit
+                                .as_ref()
+                                .and_then(|a| a.invocation_id.as_deref())
+                                != Some(call.id.as_str())
+                            {
+                                call.mark_receipt_problem(
+                                    "The receipt does not identify this invocation",
+                                );
+                            } else {
+                                if let Some(a) = parsed.audit {
+                                    call.transport_profile = a.transport_profile;
+                                    call.prompt_bytes = a.prompt_bytes;
+                                    call.request_bytes = a.request_bytes;
+                                    call.schema_bytes = a.schema_bytes;
+                                    call.prompt_sha256 = a.prompt_sha256;
+                                }
+                                call.reported_model = parsed.reported_model;
+                                call.reported_effort = parsed.reported_effort;
+                                call.usage = parsed.usage;
+                                call.elapsed_ms = parsed.elapsed_ms;
+                                call.response_completed = true;
+                                call.input_evidence = "pending_verification";
+                            }
+                        }
+                        _ => {
+                            call.mark_receipt_problem(
+                                "Receipt does not match the recorded call state",
+                            );
+                        }
+                    },
+                },
+            }
+
+            calls.push(call);
+        }
+    }
+
+    let phase1_totals = build_totals(&calls);
+    let phase1_receipts = build_reasoning_receipts(&calls, true);
+    let phase1_calls: Vec<Value> = calls.iter().map(CallData::to_json).collect();
+    let span = last.zip(first).map(|(b, a)| b - a);
+
+    let phase1_report = json!({
+        "work": work,
+        "work_reference": work_reference,
+        "call_count": calls.len(),
+        "states": states,
+        "actors": actors,
+        "verified_completed_inputs": Value::Null,
+        "calls_without_verified_input": 0,
+        "first_call_created": first,
+        "last_call_updated": last,
+        "recorded_call_span_seconds": span,
+        "events_by_kind": {},
+        "effects_by_state": {},
+        "decision_revisions_by_kind": {},
+        "totals": phase1_totals,
+        "tool_results": {},
+        "verified_component_json_bytes": {},
+        "verified_image_bytes_with_repeats": 0,
+        "text_sources": [],
+        "reasoning_receipts": phase1_receipts,
+        "calls": phase1_calls,
+    });
+
+    if sender.send(UsageProgress::Phase1(phase1_report)).is_err() {
+        return Ok(());
+    }
+    ctx.request_repaint();
+
+    // Phase 2: Fast indexed enrichment — ZERO snapshot prompt re-render, ZERO Base64/SHA-256.
+    let mut call_index: HashMap<String, usize> = HashMap::with_capacity(calls.len());
+    for (idx, c) in calls.iter().enumerate() {
+        call_index.insert(c.id.clone(), idx);
+    }
+
+    let mut totals_dirty = false;
+
+    // 2a. Verify provider_completion records in one indexed join.
+    let mut completion_ok: Vec<Option<Option<String>>> = vec![None; calls.len()];
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT i.id, v.invocation, o.bytes \
+                 FROM invocations i \
+                 JOIN versions v ON v.kind = 'provider_completion' AND v.id = i.id AND v.revision = 1 \
+                 JOIN objects o ON o.digest = v.digest \
+                 WHERE i.work = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let Some(id) = text_col(row, 0) else {
+                continue;
+            };
+            let Some(&idx) = call_index.get(id) else {
+                continue;
+            };
+            let writer = text_col(row, 1);
+            let Some(bytes) = blob_col(row, 2) else {
+                continue;
+            };
+            let c = &calls[idx];
+            if writer != Some(c.id.as_str()) {
+                completion_ok[idx] = Some(Some(
+                    "Missing original completion record written for this invocation".to_owned(),
+                ));
+                continue;
+            }
+            let Ok(pc) = serde_json::from_slice::<CompactCompletion>(bytes) else {
+                completion_ok[idx] = Some(Some(
+                    "The retained decision, input or receipt differs from the observed provider completion".to_owned(),
+                ));
+                continue;
+            };
+            let expected_disp = expected_disposition(&c.state);
+            let snap_ref = format!("object:{}", c.snapshot_digest);
+            let resp_ref = c.response_digest.as_deref().map(|d| format!("object:{d}"));
+            let rcpt_ref = c.receipt_digest.as_deref().map(|d| format!("object:{d}"));
+            let matches_binding = pc.invocation.as_deref() == Some(c.id.as_str())
+                && pc.work.as_deref() == Some(work)
+                && pc.actor.as_deref() == Some(c.actor.as_str())
+                && pc.snapshot.as_deref() == Some(snap_ref.as_str())
+                && pc.response.as_deref() == resp_ref.as_deref()
+                && pc.receipt.as_deref() == rcpt_ref.as_deref()
+                && pc.disposition.as_deref() == expected_disp;
+            if !matches_binding {
+                completion_ok[idx] = Some(Some(
+                    "The retained decision, input or receipt differs from the observed provider completion".to_owned(),
+                ));
+            } else if pc.prompt_sha256.is_some()
+                && c.prompt_sha256.is_some()
+                && pc.prompt_sha256 != c.prompt_sha256
+            {
+                completion_ok[idx] = Some(Some("prompt_mismatch".to_owned()));
+            } else {
+                completion_ok[idx] = Some(None);
+            }
+        }
+    }
+
+    for (idx, c) in calls.iter_mut().enumerate() {
+        if c.receipt_problem.is_some() {
+            c.input_evidence = "receipt_unavailable";
+            continue;
+        }
+        if c.response_digest.is_some() && c.response_completed {
+            match completion_ok[idx].as_ref() {
+                Some(None) => {
+                    c.input_evidence = "verified_completed_input";
+                }
+                Some(Some(tag)) if tag == "prompt_mismatch" => {
+                    c.input_evidence = "prompt_mismatch";
+                }
+                Some(Some(reason)) => {
+                    c.mark_receipt_problem(reason.clone());
+                    totals_dirty = true;
+                }
+                None => {
+                    c.mark_receipt_problem(
+                        "Missing original completion record written for this invocation",
+                    );
+                    totals_dirty = true;
+                }
+            }
+        } else if c.input_evidence == "pending_verification" {
+            c.input_evidence = "completion_unconfirmed";
+        }
+    }
+
+    // 2b. Verify provider_failure notices only when provider_failed calls exist.
+    let has_provider_failed = calls.iter().any(|c| {
+        c.state == "provider_failed"
+            && c.response_digest.is_none()
+            && c.receipt_digest.is_some()
+            && c.receipt_problem.is_none()
+    });
+    if has_provider_failed {
+        let mut notices: HashMap<usize, Vec<(Option<String>, Option<String>, Option<String>)>> =
+            HashMap::new();
+        let mut stmt = db
+            .prepare(
+                "SELECT e.invocation, e.target, \
+                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.invocation') END, \
+                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.receipt') END \
+                 FROM events e JOIN objects o ON o.digest = e.digest \
+                 WHERE e.work = ?1 AND e.actor = 'runtime' AND e.kind = 'provider_failure' \
+                 AND e.invocation IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if let Some(inv_id) = text_col(row, 0) {
+                if let Some(&idx) = call_index.get(inv_id) {
+                    notices.entry(idx).or_default().push((
+                        text_col(row, 1).map(str::to_owned),
+                        text_col(row, 2).map(str::to_owned),
+                        text_col(row, 3).map(str::to_owned),
+                    ));
+                }
+            }
+        }
+        for (idx, c) in calls.iter_mut().enumerate() {
+            if c.state != "provider_failed"
+                || c.response_digest.is_some()
+                || c.receipt_problem.is_some()
+            {
+                continue;
+            }
+            let Some(digest) = c.receipt_digest.as_deref() else {
+                continue;
+            };
+            let matching: Vec<_> = notices
+                .get(&idx)
+                .map(|v| {
+                    v.iter()
+                        .filter(|(target, _, _)| target.as_deref() == Some(c.actor.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if matching.is_empty() {
+                c.mark_receipt_problem("Missing failure notice for this call");
+                totals_dirty = true;
+            } else if matching.len() > 1 {
+                c.mark_receipt_problem("More than one failure notice names this call");
+                totals_dirty = true;
+            } else {
+                let (_, notice_inv, notice_rcpt) = matching[0];
+                let expected_rcpt = format!("object:{digest}");
+                if notice_inv.as_deref() != Some(c.id.as_str())
+                    || notice_rcpt.as_deref() != Some(expected_rcpt.as_str())
+                {
+                    c.mark_receipt_problem(
+                        "The receipt in the call index differs from the recorded failure notice",
+                    );
+                    totals_dirty = true;
+                }
+            }
+        }
+    }
+
+    // 2c. Lightweight `character_use` scan for active-decision identification + image byte lengths.
+    let mut has_char_use = vec![false; calls.len()];
+    let mut first_char_use_idx: HashMap<String, usize> = HashMap::new();
+    let mut pending_images: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+    {
+        let mut stmt = db
+            .prepare(
+                "SELECT i.id, CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.image_inputs') END \
+                 FROM invocations i \
+                 JOIN versions v ON v.kind = 'character_use' AND v.id = i.id AND v.revision = 1 \
+                 JOIN objects o ON o.digest = v.digest \
+                 WHERE i.work = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let Some(id) = text_col(row, 0) else {
+                continue;
+            };
+            let Some(&idx) = call_index.get(id) else {
+                continue;
+            };
+            has_char_use[idx] = true;
+            let actor = &calls[idx].actor;
+            first_char_use_idx
+                .entry(actor.clone())
+                .and_modify(|e| *e = (*e).min(idx))
+                .or_insert(idx);
+            if let Some(imgs_json) = text_col(row, 1) {
+                if imgs_json.len() > 2 {
+                    if let Ok(list) = serde_json::from_str::<Vec<(String, String)>>(imgs_json) {
+                        if !list.is_empty() {
+                            pending_images.push((idx, list));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also inspect image_blobs on verified assessment calls (if any).
+    let assessment_indices: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.mode == "assessment" && c.input_evidence == "verified_completed_input")
+        .map(|(idx, _)| idx)
+        .collect();
+    if !assessment_indices.is_empty() {
+        let mut stmt = db
+            .prepare(
+                "SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.image_blobs') END \
+                 FROM objects WHERE digest = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        for idx in assessment_indices {
+            if let Ok(Some(imgs_json)) = stmt
+                .query_row([&calls[idx].snapshot_digest], |r| r.get::<_, Option<String>>(0))
+                .optional()
+                .map(Option::flatten)
+            {
+                if imgs_json.len() > 2 {
+                    if let Ok(list) = serde_json::from_str::<Vec<(String, String)>>(&imgs_json) {
+                        if !list.is_empty() {
+                            pending_images.push((idx, list));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve image blob lengths once per unique digest using length(bytes) (zero Base64!).
+    let mut verified_image_bytes_with_repeats = 0_u64;
+    if !pending_images.is_empty() {
+        let mut img_len_cache: HashMap<String, u64> = HashMap::new();
+        let mut len_stmt = db
+            .prepare("SELECT length(bytes) FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        for (idx, list) in pending_images {
+            if calls[idx].input_evidence != "verified_completed_input" {
+                continue;
+            }
+            for (digest, mime) in list {
+                let bytes = if let Some(&cached) = img_len_cache.get(&digest) {
+                    cached
+                } else {
+                    let measured = len_stmt
+                        .query_row([&digest], |r| r.get::<_, i64>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    img_len_cache.insert(digest.clone(), measured);
+                    measured
+                };
+                verified_image_bytes_with_repeats =
+                    verified_image_bytes_with_repeats.saturating_add(bytes);
+                calls[idx].images.push(json!({
+                    "reference": format!("object:{digest}"),
+                    "mime": mime,
+                    "bytes": bytes
+                }));
+            }
+        }
+    }
+
+    // 2d. Refine `mode` ONLY for ordinary calls before each actor's first `character_use`.
+    {
+        let mut probe_stmt = db
+            .prepare(
+                "SELECT CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_extract(CAST(bytes AS TEXT), '$.purpose') END, \
+                 CASE WHEN json_valid(CAST(bytes AS TEXT)) \
+                 THEN json_type(CAST(bytes AS TEXT), '$.model') END \
+                 FROM objects WHERE digest = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut probes_per_actor: HashMap<String, usize> = HashMap::new();
+        for (idx, c) in calls.iter_mut().enumerate() {
+            if c.mode != "decision" || has_char_use[idx] {
+                continue;
+            }
+            if first_char_use_idx
+                .get(&c.actor)
+                .is_some_and(|&first_idx| idx > first_idx)
+            {
+                continue;
+            }
+            let count = probes_per_actor.entry(c.actor.clone()).or_default();
+            if *count >= MAX_MODE_PROBES_PER_ACTOR {
+                continue;
+            }
+            *count += 1;
+            if let Ok(Some((purpose, model_type))) = probe_stmt
+                .query_row([&c.snapshot_digest], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()
+            {
+                if purpose.as_deref() == Some("isolated_character_assessment") {
+                    c.mode = "assessment";
+                } else if purpose.as_deref() == Some("pre_decision_appraisal") {
+                    c.mode = "pre_decision_appraisal";
+                } else if matches!(model_type.as_deref(), None | Some("null")) {
+                    c.mode = "initialization";
+                }
+            }
+        }
+    }
+
+    // Compute verified counts and per-actor verified-decision prefix positions.
+    let mut verified_count = 0usize;
+    let mut max_verified_time_by_actor: HashMap<&str, i64> = HashMap::new();
+    let mut actor_call_pos: HashMap<&str, usize> = HashMap::with_capacity(calls.len());
+    let mut actor_call_times: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
+    let mut actor_total_verified_decisions: HashMap<&str, usize> = HashMap::new();
+    for c in &calls {
+        let is_verified = c.input_evidence == "verified_completed_input";
+        if is_verified {
+            verified_count += 1;
+            max_verified_time_by_actor
+                .entry(c.actor.as_str())
+                .and_modify(|t| *t = (*t).max(c.created))
+                .or_insert(c.created);
+        }
+        let running = actor_total_verified_decisions
+            .entry(c.actor.as_str())
+            .or_default();
+        actor_call_times
+            .entry(c.actor.as_str())
+            .or_default()
+            .push((c.created, *running));
+        if is_verified && c.mode == "decision" {
+            *running += 1;
+        }
+        actor_call_pos.insert(c.id.as_str(), *running);
+    }
+
+    // 2e. Fast `tool_results` + text source coverage from tool_result events.
+    let mut tool_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut find_scans = Measure::default();
+    let mut search_revisions = Measure::default();
+    let mut coverage: BTreeMap<String, Coverage> = BTreeMap::new();
+    {
+        let mut obj_cache: HashMap<String, Option<CompactToolObj>> = HashMap::new();
+        let mut obj_stmt = db
+            .prepare("SELECT bytes FROM objects WHERE digest = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .prepare(
+                "SELECT e.actor, e.created, \
+                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.tool') END, \
+                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.context') END, \
+                 CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                 THEN json_extract(CAST(o.bytes AS TEXT), '$.result') END \
+                 FROM events e JOIN objects o ON o.digest = e.digest \
+                 WHERE e.work = ?1 AND e.kind = 'tool_result' \
+                 ORDER BY e.seq",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([work]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let Some(tool) = text_col(row, 2) else {
+                continue;
+            };
+            if let Some(count) = tool_counts.get_mut(tool) {
+                *count += 1;
+            } else {
+                tool_counts.insert(tool.to_owned(), 1);
+            }
+
+            let need_obj = matches!(
+                tool,
+                "asset.find" | "asset.search" | "asset.read" | "command.local"
+            );
+            if !need_obj {
+                continue;
+            }
+            let event_actor = text_col(row, 0).unwrap_or("");
+            let event_created: i64 = row.get(1).unwrap_or(0);
+            let ctx_mode = text_col(row, 3).unwrap_or("");
+            let result_digest = text_col(row, 4).and_then(|r| r.strip_prefix("object:"));
+
+            let should_collect_text = verified_count > 0
+                && ctx_mode != "reference"
+                && max_verified_time_by_actor
+                    .get(event_actor)
+                    .is_some_and(|&max_t| max_t >= event_created);
+
+            if !matches!(tool, "asset.find" | "asset.search") && !should_collect_text {
+                continue;
+            }
+
+            let parsed_obj: Option<&CompactToolObj> = if let Some(digest) = result_digest {
+                if !obj_cache.contains_key(digest) {
+                    let loaded = obj_stmt
+                        .query_row([digest], |r| {
+                            Ok(blob_col(r, 0)
+                                .and_then(|b| serde_json::from_slice::<CompactToolObj>(b).ok()))
+                        })
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten();
+                    obj_cache.insert(digest.to_owned(), loaded);
+                }
+                obj_cache.get(digest).and_then(Option::as_ref)
+            } else {
+                None
+            };
+
+            if tool == "asset.find" {
+                find_scans.observe(parsed_obj.and_then(|o| o.scanned_text_bytes));
+                if should_collect_text {
+                    if let Some(obj) = parsed_obj {
+                        let shared_path = obj.metadata.as_ref().and_then(|m| m.path.as_deref());
+                        for ex in &obj.supplied_excerpts {
+                            observe_text_entry(ex, shared_path, &mut coverage);
+                        }
+                    }
+                }
+            } else if tool == "asset.search" {
+                search_revisions.observe(parsed_obj.and_then(|o| o.scanned_revisions));
+            } else if tool == "asset.read" && should_collect_text {
+                if let Some(obj) = parsed_obj {
+                    if obj.text.0 {
+                        if let (Some(reference), Some([start, end])) =
+                            (obj.reference.as_deref(), obj.range)
+                        {
+                            if end >= start {
+                                let whole = start == 0 && obj.bytes == Some(end);
+                                let cov = coverage.entry(reference.to_owned()).or_default();
+                                if cov.path.is_none() {
+                                    cov.path = obj.metadata.as_ref().and_then(|m| m.path.clone());
+                                }
+                                cov.add_many(start, end, whole, 1);
+                            }
+                        }
+                    }
+                }
+            } else if tool == "command.local" && should_collect_text {
+                if let Some(streams) = parsed_obj.and_then(|o| o.result.as_ref()) {
+                    if let Some(out) = &streams.stdout {
+                        observe_text_entry(out, None, &mut coverage);
+                    }
+                    if let Some(err) = &streams.stderr {
+                        observe_text_entry(err, None, &mut coverage);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2f. Lightweight `participation` & `project_view` PK range scans for selected/opened text sources.
+    if verified_count > 0 {
+        let range_lo = format!("{work}/");
+        let range_hi = format!("{work}0");
+        let mut asset_cache: HashMap<String, Option<ResolvedTextAsset>> = HashMap::new();
+
+        let resolve_pos = |actor: &str, inv: Option<&str>, created: i64| -> usize {
+            if let Some(inv_id) = inv {
+                if let Some(&pos) = actor_call_pos.get(inv_id) {
+                    return pos;
+                }
+            }
+            if let Some(times) = actor_call_times.get(actor) {
+                let idx = times.partition_point(|&(t, _)| t < created);
+                if idx < times.len() {
+                    times[idx].1
+                } else {
+                    actor_total_verified_decisions.get(actor).copied().unwrap_or(0)
+                }
+            } else {
+                0
+            }
+        };
+
+        // Selected resources from `versions(kind = 'participation')`
+        {
+            let mut per_actor: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+            let mut stmt = db
+                .prepare(
+                    "SELECT v.id, v.invocation, v.created, \
+                     CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.context') END \
+                     FROM versions v JOIN objects o ON o.digest = v.digest \
+                     WHERE v.kind = 'participation' AND v.id >= ?1 AND v.id < ?2 \
+                     ORDER BY v.id, v.revision",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(rusqlite::params![&range_lo, &range_hi])
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let Some(vid) = text_col(row, 0) else {
+                    continue;
+                };
+                let Some(actor) = vid.strip_prefix(&range_lo) else {
+                    continue;
+                };
+                let inv = text_col(row, 1);
+                let created: i64 = row.get(2).unwrap_or(0);
+                let ctx_json = text_col(row, 3).unwrap_or("[]").to_owned();
+                let pos = resolve_pos(actor, inv, created);
+                let entry = per_actor.entry(actor.to_owned()).or_default();
+                let clamped = entry.last().map_or(pos, |&(prev, _)| pos.max(prev));
+                entry.push((clamped, ctx_json));
+            }
+            for (actor, revisions) in per_actor {
+                let total = actor_total_verified_decisions
+                    .get(actor.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                for (i, (start_pos, ctx_json)) in revisions.iter().enumerate() {
+                    if ctx_json.len() <= 2 {
+                        continue;
+                    }
+                    let end_pos = revisions.get(i + 1).map_or(total, |&(next, _)| next);
+                    let count = end_pos.saturating_sub(*start_pos);
+                    if count == 0 {
+                        continue;
+                    }
+                    let Ok(items) = serde_json::from_str::<Vec<CompactContextResource>>(ctx_json)
+                    else {
+                        continue;
+                    };
+                    for item in items {
+                        let (reference, range) = match item {
+                            CompactContextResource::Full(r) => (r, None),
+                            CompactContextResource::Excerpt {
+                                reference,
+                                start,
+                                end,
+                            } => (reference, Some((start, end))),
+                            CompactContextResource::Other(_) => continue,
+                        };
+                        if !reference.starts_with("asset:") && !reference.starts_with("object:") {
+                            continue;
+                        }
+                        let Some(asset) = resolve_text_asset(db, &reference, &mut asset_cache)
+                        else {
+                            continue;
+                        };
+                        let (start, end) = match range {
+                            Some((s, e)) => (s.min(asset.bytes), e.min(asset.bytes)),
+                            None => (0, asset.bytes.min(MAX_UNRANGED_READ_BYTES)),
+                        };
+                        if end < start {
+                            continue;
+                        }
+                        let whole = start == 0 && end == asset.bytes;
+                        let cov = coverage.entry(reference).or_default();
+                        if cov.path.is_none() {
+                            cov.path = asset.path;
+                        }
+                        cov.add_many(start, end, whole, count);
+                    }
+                }
+            }
+        }
+
+        // Open workspace files from `versions(kind = 'project_view')`
+        {
+            let mut per_actor: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+            let mut stmt = db
+                .prepare(
+                    "SELECT v.id, v.invocation, v.created, \
+                     CASE WHEN json_valid(CAST(o.bytes AS TEXT)) \
+                     THEN json_extract(CAST(o.bytes AS TEXT), '$.files') END \
+                     FROM versions v JOIN objects o ON o.digest = v.digest \
+                     WHERE v.kind = 'project_view' AND v.id >= ?1 AND v.id < ?2 \
+                     ORDER BY v.id, v.revision",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(rusqlite::params![&range_lo, &range_hi])
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let Some(vid) = text_col(row, 0) else {
+                    continue;
+                };
+                let Some(actor) = vid.strip_prefix(&range_lo) else {
+                    continue;
+                };
+                let inv = text_col(row, 1);
+                let created: i64 = row.get(2).unwrap_or(0);
+                let files_json = text_col(row, 3).unwrap_or("[]").to_owned();
+                let pos = resolve_pos(actor, inv, created);
+                let entry = per_actor.entry(actor.to_owned()).or_default();
+                let clamped = entry.last().map_or(pos, |&(prev, _)| pos.max(prev));
+                entry.push((clamped, files_json));
+            }
+            for (actor, revisions) in per_actor {
+                let total = actor_total_verified_decisions
+                    .get(actor.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                for (i, (start_pos, files_json)) in revisions.iter().enumerate() {
+                    if files_json.len() <= 2 {
+                        continue;
+                    }
+                    let end_pos = revisions.get(i + 1).map_or(total, |&(next, _)| next);
+                    let count = end_pos.saturating_sub(*start_pos);
+                    if count == 0 {
+                        continue;
+                    }
+                    let Ok(files) = serde_json::from_str::<Vec<CompactOpenedFile>>(files_json)
+                    else {
+                        continue;
+                    };
+                    for f in files {
+                        if f.end < f.start {
+                            continue;
+                        }
+                        let whole = f.start == 0 && f.end == f.bytes;
+                        let cov = coverage.entry(f.reference).or_default();
+                        if cov.path.is_none() {
+                            cov.path = Some(f.path);
+                        }
+                        cov.add_many(f.start, f.end, whole, count);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tool_results_map = serde_json::Map::new();
+    for (tool, count) in tool_counts {
+        let mut entry = json!({ "results": count });
+        if tool == "asset.find" {
+            entry["scanned_text_bytes"] = find_scans.report();
+        } else if tool == "asset.search" {
+            entry["scanned_revisions"] = search_revisions.report();
+        }
+        tool_results_map.insert(tool, entry);
+    }
+
+    let final_totals = if totals_dirty {
+        build_totals(&calls)
+    } else {
+        phase1_totals
+    };
+    let final_receipts = build_reasoning_receipts(&calls, false);
+    let final_calls: Vec<Value> = calls.iter().map(CallData::to_json).collect();
+    let sources: Vec<Value> = coverage
+        .into_iter()
+        .map(|(reference, ranges)| ranges.report(reference))
+        .collect();
+
+    let complete_report = json!({
+        "work": work,
+        "work_reference": work_reference,
+        "call_count": calls.len(),
+        "states": states,
+        "actors": actors,
+        "verified_completed_inputs": verified_count,
+        "calls_without_verified_input": calls.len().saturating_sub(verified_count),
+        "first_call_created": first,
+        "last_call_updated": last,
+        "recorded_call_span_seconds": span,
+        "events_by_kind": {},
+        "effects_by_state": {},
+        "decision_revisions_by_kind": {},
+        "totals": final_totals,
+        "tool_results": Value::Object(tool_results_map),
+        "verified_component_json_bytes": {},
+        "verified_image_bytes_with_repeats": verified_image_bytes_with_repeats,
+        "text_sources": sources,
+        "reasoning_receipts": final_receipts,
+        "calls": final_calls,
+    });
+
+    if sender.send(UsageProgress::Complete(complete_report)).is_ok() {
+        ctx.request_repaint();
+    }
+    Ok(())
+}
+
 pub(super) struct Panel {
     storage: bool,
     gaps_only: bool,
     selected_call: Option<String>,
     scope: Option<String>,
-    pending: Option<Receiver<Result<Value, String>>>,
-    report: Option<Value>,
+    active_key: Option<CacheKey>,
+    pending: Option<Receiver<UsageProgress>>,
+    verifying: bool,
+    report: Option<Arc<Value>>,
+    stats: Option<Arc<ActivityStats>>,
     error: Option<String>,
+    cache: HashMap<CacheKey, CachedReport>,
+    cache_tick: u64,
+    last_status_hash: u64,
+    last_disk_stamp: Option<(Instant, u64, u64, u64, u64)>,
+    visible_calls: usize,
+    call_filter: String,
+    filter_cache: CallFilterCache,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            storage: false,
+            gaps_only: false,
+            selected_call: None,
+            scope: None,
+            active_key: None,
+            pending: None,
+            verifying: false,
+            report: None,
+            stats: None,
+            error: None,
+            cache: HashMap::new(),
+            cache_tick: 0,
+            last_status_hash: 0,
+            last_disk_stamp: None,
+            visible_calls: DEFAULT_VISIBLE_CALLS,
+            call_filter: String::new(),
+            filter_cache: CallFilterCache::default(),
+        }
+    }
 }
 
 impl Panel {
-    fn load(&mut self, ctx: &egui::Context, root: &Path, work: &str) {
+    fn current_stamp(
+        &mut self,
+        root: &Path,
+        status: &Value,
+        workspace_assessments: usize,
+        force_stat: bool,
+    ) -> CacheStamp {
+        let status_hash = status_fingerprint(root, status, workspace_assessments);
+        let now = Instant::now();
+        let need_stat = force_stat
+            || status_hash != self.last_status_hash
+            || self
+                .last_disk_stamp
+                .is_none_or(|(at, ..)| now.duration_since(at) >= Duration::from_millis(500));
+        self.last_status_hash = status_hash;
+        let (sqlite_len, sqlite_mtime, wal_len, wal_mtime) = if need_stat {
+            let (sl, sm) = file_len_mtime(&root.join("neural.sqlite"));
+            let (wl, wm) = file_len_mtime(&root.join("neural.sqlite-wal"));
+            self.last_disk_stamp = Some((now, sl, sm, wl, wm));
+            (sl, sm, wl, wm)
+        } else {
+            let (_, sl, sm, wl, wm) = self.last_disk_stamp.unwrap();
+            (sl, sm, wl, wm)
+        };
+        CacheStamp {
+            status_hash,
+            sqlite_len,
+            sqlite_mtime,
+            wal_len,
+            wal_mtime,
+        }
+    }
+
+    fn insert_cache(&mut self, key: CacheKey, report: Arc<Value>, stats: Option<Arc<ActivityStats>>) {
+        if !self.cache.contains_key(&key) && self.cache.len() >= MAX_CACHED_REPORTS {
+            if let Some(evict_key) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&evict_key);
+            }
+        }
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.cache.insert(
+            key,
+            CachedReport {
+                report,
+                stats,
+                last_used: self.cache_tick,
+            },
+        );
+    }
+
+    fn drain_pending(&mut self) {
+        let Some(receiver) = self.pending.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut latest_phase1: Option<Value> = None;
+        let mut latest_complete: Option<Value> = None;
+        let mut latest_error: Option<String> = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(UsageProgress::Phase1(value)) => {
+                    latest_phase1 = Some(value);
+                }
+                Ok(UsageProgress::Complete(value)) => {
+                    latest_complete = Some(value);
+                    keep_open = false;
+                    break;
+                }
+                Ok(UsageProgress::Error(reason)) => {
+                    latest_error = Some(reason);
+                    keep_open = false;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if latest_phase1.is_none()
+                        && latest_complete.is_none()
+                        && self.report.is_none()
+                        && self.error.is_none()
+                    {
+                        latest_error = Some("Measurement worker closed".to_owned());
+                    }
+                    self.verifying = false;
+                    keep_open = false;
+                    break;
+                }
+            }
+        }
+        if let Some(value) = latest_complete {
+            let report = Arc::new(value);
+            let stats = (!self.storage).then(|| Arc::new(ActivityStats::compute(&report)));
+            self.report = Some(Arc::clone(&report));
+            self.stats = stats.clone();
+            self.error = None;
+            self.verifying = false;
+            if let Some(active_key) = self.active_key.clone() {
+                self.insert_cache(active_key, report, stats);
+            }
+        } else if let Some(value) = latest_phase1 {
+            let report = Arc::new(value);
+            let stats = (!self.storage).then(|| Arc::new(ActivityStats::compute(&report)));
+            self.report = Some(report);
+            self.stats = stats;
+            self.error = None;
+            self.verifying = keep_open;
+        } else if let Some(reason) = latest_error {
+            self.error = Some(reason);
+            self.verifying = false;
+        }
+        if keep_open {
+            self.pending = Some(receiver);
+        }
+    }
+
+    fn load(&mut self, ctx: &egui::Context, root: &Path, work: &str, preserve_report: bool) {
         let root = root.to_owned();
         let work = work.to_owned();
         let storage = self.storage;
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.pending = Some(receiver);
-        self.report = None;
+        if !preserve_report {
+            self.report = None;
+            self.stats = None;
+        }
+        self.verifying = true;
         self.error = None;
         std::thread::spawn(move || {
-            let report = data::open(&root)
-                .and_then(|db| {
+            let outcome = match data::open(&root) {
+                Ok(db) => {
+                    tune_read_connection(&db);
                     if storage {
-                        footprint::observe(&db, &root, &[])
+                        load_storage_2phase(&db, &root, &sender, &ctx)
                     } else {
-                        accounting::activity(&db, &work)
+                        load_activity_2phase(&db, &work, &sender, &ctx)
                     }
-                })
-                .map_err(|e| e.to_string());
-            let _ = sender.send(report);
-            ctx.request_repaint();
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(reason) = outcome {
+                if sender.send(UsageProgress::Error(reason)).is_ok() {
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 
@@ -51,6 +2424,7 @@ impl Panel {
         sigils: &BTreeMap<String, design::PersonaSigilSpec>,
         workspace_assessments: usize,
     ) -> Option<String> {
+        self.drain_pending();
         eyebrow(ui, "Telemetry & storage");
         ui.label(design::display("Usage", 26.0_f32).color(theme::palette(ui).text));
         ui.add_space(4.0_f32);
@@ -81,6 +2455,12 @@ impl Panel {
                 {
                     refresh = true;
                 }
+                if self.verifying && self.report.is_some() {
+                    ui.add_space(4.0_f32);
+                    pill(ui, "Verifying details…", p.muted, 0.0_f32).on_hover_text(
+                        "Primary telemetry is live; background verification is completing.",
+                    );
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     design::segmented_tabs(
                         ui,
@@ -107,8 +2487,12 @@ impl Panel {
         design::divider_h(ui);
         if !self.storage && work.is_empty() {
             self.scope = None;
+            self.active_key = None;
             self.pending = None;
+            self.verifying = false;
             self.report = None;
+            self.stats = None;
+            self.error = None;
             let p = theme::palette(ui);
             ui.add_space(10.0_f32);
             card(ui)
@@ -173,65 +2557,102 @@ impl Panel {
         } else {
             work.clone()
         };
-        if self.scope.as_ref() != Some(&scope) || refresh {
-            if self.scope.as_ref() != Some(&scope) {
+        let same_scope = self.scope.as_ref() == Some(&scope)
+            && self
+                .active_key
+                .as_ref()
+                .is_some_and(|k| k.storage == self.storage);
+        let stamp = self.current_stamp(root, status, workspace_assessments, !same_scope || refresh);
+        let key = CacheKey {
+            storage: self.storage,
+            scope: scope.clone(),
+            stamp,
+        };
+        if self.active_key.as_ref() != Some(&key) || refresh {
+            if !same_scope {
                 self.selected_call = None;
                 self.gaps_only = false;
+                self.visible_calls = DEFAULT_VISIBLE_CALLS;
+                self.call_filter.clear();
             }
             self.scope = Some(scope);
-            self.load(ui.ctx(), root, work);
-        }
-        if let Some(receiver) = &self.pending {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => {
-                    ui.add_space(10.0_f32);
-                    design::state_card(
-                        ui,
-                        design::StateKind::Loading,
-                        if self.storage {
-                            "Measuring workspace storage…"
-                        } else {
-                            "Computing usage telemetry…"
-                        },
-                        if self.storage {
-                            "Scanning database size, artifact files, and retained workspace bytes."
-                        } else {
-                            "Aggregating verified provider calls, token counts, and prompt cache hits."
-                        },
-                        |_| {},
-                    );
-                    return None;
-                }
-                Err(TryRecvError::Disconnected) => Err("Measurement worker closed".to_owned()),
+            self.active_key = Some(key.clone());
+            let cached = if !refresh {
+                self.cache.get_mut(&key).map(|entry| {
+                    self.cache_tick = self.cache_tick.wrapping_add(1);
+                    entry.last_used = self.cache_tick;
+                    (Arc::clone(&entry.report), entry.stats.clone())
+                })
+            } else {
+                None
             };
-            self.pending = None;
-            match result {
-                Ok(value) => self.report = Some(value),
-                Err(reason) => self.error = Some(reason),
+            if let Some((report, stats)) = cached {
+                self.pending = None;
+                self.verifying = false;
+                self.error = None;
+                self.report = Some(report);
+                self.stats = stats;
+            } else {
+                let preserve_report = same_scope && self.report.is_some();
+                self.load(ui.ctx(), root, work, preserve_report);
             }
+        }
+        if self.report.is_none() && self.pending.is_some() {
+            ui.add_space(10.0_f32);
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                if self.storage {
+                    "Measuring workspace storage…"
+                } else {
+                    "Computing usage telemetry…"
+                },
+                if self.storage {
+                    "Scanning database size, artifact files, and retained workspace bytes."
+                } else {
+                    "Aggregating verified provider calls, token counts, and prompt cache hits."
+                },
+                |_| {},
+            );
+            return None;
         }
         if let Some(reason) = &self.error {
             ui.colored_label(theme::palette(ui).ink(theme::ACCENT), reason);
         }
-        let report = self.report.as_ref()?;
+        let report = self.report.as_ref().map(Arc::clone)?;
+        let stats = if !self.storage {
+            if self.stats.is_none() {
+                self.stats = Some(Arc::new(ActivityStats::compute(&report)));
+            }
+            self.stats.as_ref().map(Arc::clone)
+        } else {
+            None
+        };
+        let verifying = self.verifying;
+        let report_ptr = Arc::as_ptr(&report) as usize;
         let mut open = None;
         egui::ScrollArea::vertical()
             .id_salt(("neural-usage", &self.scope))
             .show(ui, |ui| {
                 ui.add_space(7.0_f32);
                 if self.storage {
-                    storage_view(ui, report)
-                } else {
+                    storage_view(ui, &report, verifying)
+                } else if let Some(stats) = stats.as_deref() {
                     open = activity_view(
                         ui,
                         work.as_str(),
-                        report,
+                        &report,
+                        report_ptr,
+                        stats,
+                        verifying,
                         status,
                         sigils,
                         workspace_assessments,
                         &mut self.selected_call,
                         &mut self.gaps_only,
+                        &mut self.visible_calls,
+                        &mut self.call_filter,
+                        &mut self.filter_cache,
                     );
                 }
             });
@@ -998,32 +3419,18 @@ fn paint_token_flow_strip(
     });
 }
 
-fn paint_cache_trajectory_sparkline(ui: &mut Ui, samples: &[f32], tone: Color32) {
-    if samples.len() < 2 {
+fn paint_cache_trajectory_sparkline(ui: &mut Ui, summary: &SparklineSummary, tone: Color32) {
+    let bins = &summary.bins;
+    if bins.len() < 2 {
         return;
     }
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let ink = p.ink(tone);
 
-    let bins_n = samples.len().min(42);
-    let mut bins = Vec::with_capacity(bins_n);
-    for b in 0..bins_n {
-        let lo = (b * samples.len()) / bins_n;
-        let hi = (((b + 1) * samples.len()) / bins_n).max(lo + 1).min(samples.len());
-        let sum: f32 = samples[lo..hi].iter().copied().sum();
-        bins.push((sum / ((hi - lo) as f32)).clamp(0.0_f32, 1.0_f32));
-    }
-
-    let tail_len = (samples.len() / 5).clamp(1, 50);
-    let recent_avg: f32 =
-        samples[samples.len() - tail_len..].iter().copied().sum::<f32>() / (tail_len as f32);
-    let peak = samples
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .clamp(0.0_f32, 1.0_f32);
-    let first = samples[0].clamp(0.0_f32, 1.0_f32);
+    let recent_avg = summary.recent_avg;
+    let peak = summary.peak;
+    let first = summary.first;
 
     ui.horizontal(|ui| {
         ui.label(
@@ -1038,7 +3445,7 @@ fn paint_cache_trajectory_sparkline(ui: &mut Ui, samples: &[f32], tone: Color32)
                 RichText::new(format!(
                     "recent {} · {} calls",
                     cache_percent_label(f64::from(recent_avg)),
-                    number(samples.len() as u64),
+                    number(summary.count as u64),
                 ))
                 .monospace()
                 .size(9.5_f32)
@@ -1111,7 +3518,7 @@ fn paint_cache_trajectory_sparkline(ui: &mut Ui, samples: &[f32], tone: Color32)
 
     resp.on_hover_text(format!(
         "Chronological prompt cache hit rate across {}\nFirst call: {:.1}% · Recent window: {:.1}% · Peak call: {:.1}%\nHorizontal centerline marks 50%.",
-        counted(samples.len() as u64, "reported call", "reported calls"),
+        counted(summary.count as u64, "reported call", "reported calls"),
         first * 100.0_f32,
         recent_avg * 100.0_f32,
         peak * 100.0_f32,
@@ -1178,65 +3585,34 @@ fn call_mode_label(call: &Value) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activity_view(
     ui: &mut Ui,
     work: &str,
     report: &Value,
+    report_ptr: usize,
+    stats: &ActivityStats,
+    verifying: bool,
     status: &Value,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     workspace_assessments: usize,
     selected_call: &mut Option<String>,
     gaps_only: &mut bool,
+    visible_calls: &mut usize,
+    call_filter: &mut String,
+    filter_cache: &mut CallFilterCache,
 ) -> Option<String> {
     let totals = &report["totals"];
     let p = theme::palette(ui);
     let calls = report["calls"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let call_count = report["call_count"].as_u64().unwrap_or(calls.len() as u64);
+    let call_count = stats.call_count;
     let no_calls = call_count == 0;
-    let mut by_actor: BTreeMap<&str, ActorStats> = BTreeMap::new();
-    let mut overall_cache = CacheStats::default();
-    let mut decisions = KindStats::default();
-    let mut appraisals = KindStats::default();
-    let mut comparisons = KindStats::default();
-    let mut init_calls = 0_u64;
-    let mut cache_samples: Vec<f32> = Vec::new();
-    for c in calls {
-        let actor = s(c, "actor");
-        let entry = by_actor.entry(actor).or_default();
-        entry.calls += 1;
-        if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
-            entry.total_tokens += tok;
-            entry.reported_tokens += 1;
-        }
-        entry.output_tokens += c["usage"]["output_tokens"].as_u64().unwrap_or(0);
-        entry.cache.observe(&c["usage"]);
-        overall_cache.observe(&c["usage"]);
-        if let (Some(inp), Some(cac)) = (
-            c["usage"]["input_tokens"].as_u64().filter(|&n| n > 0),
-            c["usage"]["cached_input_tokens"].as_u64(),
-        ) {
-            cache_samples.push(
-                (cac.min(inp) as f64 / inp as f64).clamp(0.0_f64, 1.0_f64) as f32,
-            );
-        }
-
-        if s(c, "mode") == "initialization" {
-            init_calls += 1;
-        }
-        let bucket = match call_kind(c) {
-            CallKind::Decision => &mut decisions,
-            CallKind::Appraisal => &mut appraisals,
-            CallKind::Comparison => &mut comparisons,
-        };
-        bucket.count += 1;
-        if let Some(tok) = c["usage"]["total_tokens"].as_u64() {
-            bucket.tokens += tok;
-            bucket.reported_tokens += 1;
-        }
-    }
-    if overall_cache.reported_calls == 0 {
-        overall_cache = CacheStats::from_totals(totals, call_count);
-    }
+    let by_actor = &stats.by_actor;
+    let overall_cache = stats.overall_cache;
+    let decisions = stats.decisions;
+    let appraisals = stats.appraisals;
+    let comparisons = stats.comparisons;
+    let init_calls = stats.init_calls;
 
     let missing_label = if no_calls { "—" } else { "Unreported" };
     let output_sub = reasoning_note(&totals["reasoning_tokens"]["sum"]);
@@ -1414,16 +3790,24 @@ fn activity_view(
             let ledger_text = if no_calls {
                 "No model calls have run for this activity yet. Token usage, cache efficiency, and receipts will appear once calls are recorded.".to_owned()
             } else {
-                let verified_part = format!(
-                    "Tokens reported: {}/{} · {} verified",
-                    number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
-                    counted(call_count, "call", "calls"),
-                    counted(
-                        report["verified_completed_inputs"].as_u64().unwrap_or(0),
-                        "input",
-                        "inputs",
-                    ),
-                );
+                let verified_part = if verifying && report["verified_completed_inputs"].is_null() {
+                    format!(
+                        "Tokens reported: {}/{} · Verifying details…",
+                        number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
+                        counted(call_count, "call", "calls"),
+                    )
+                } else {
+                    format!(
+                        "Tokens reported: {}/{} · {} verified",
+                        number(totals["total_tokens"]["reported"].as_u64().unwrap_or(0)),
+                        counted(call_count, "call", "calls"),
+                        counted(
+                            report["verified_completed_inputs"].as_u64().unwrap_or(0),
+                            "input",
+                            "inputs",
+                        ),
+                    )
+                };
                 let charge_part = if let Some(amount) = cost["sum"].as_u64() {
                     let cost_reported = cost["reported"].as_u64().unwrap_or(0);
                     let cost_missing = cost["missing"].as_u64().unwrap_or(0);
@@ -1489,45 +3873,57 @@ fn activity_view(
                     });
                 }
 
-                let show_sparkline = cache_samples.len() >= 2;
-                if show_sparkline && ui.available_width() >= 520.0_f32 {
-                    let avail_w = ui.available_width();
-                    let gap = 12.0_f32;
-                    let left_w = ((avail_w - gap) * 0.54_f32).max(160.0_f32);
-                    let right_w = (avail_w - gap - left_w).max(140.0_f32);
-                    let prev_x = ui.spacing().item_spacing.x;
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0_f32;
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.x = prev_x;
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            ui.set_width(left_w);
-                            ui.set_max_width(left_w);
-                            ui.label(
-                                RichText::new("TOKEN FLOW COMPOSITION")
-                                    .monospace()
-                                    .size(9.5_f32)
-                                    .color(p.muted)
-                                    .extra_letter_spacing(0.7_f32),
-                            );
-                            paint_token_flow_strip(
-                                ui,
-                                cached_sum,
-                                fresh_input,
-                                direct_output,
-                                reasoning_sum,
-                                cache_writes,
-                            );
+                if let Some(sparkline) = stats.sparkline.as_ref() {
+                    if ui.available_width() >= 520.0_f32 {
+                        let avail_w = ui.available_width();
+                        let gap = 12.0_f32;
+                        let left_w = ((avail_w - gap) * 0.54_f32).max(160.0_f32);
+                        let right_w = (avail_w - gap - left_w).max(140.0_f32);
+                        let prev_x = ui.spacing().item_spacing.x;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0_f32;
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                ui.set_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.label(
+                                    RichText::new("TOKEN FLOW COMPOSITION")
+                                        .monospace()
+                                        .size(9.5_f32)
+                                        .color(p.muted)
+                                        .extra_letter_spacing(0.7_f32),
+                                );
+                                paint_token_flow_strip(
+                                    ui,
+                                    cached_sum,
+                                    fresh_input,
+                                    direct_output,
+                                    reasoning_sum,
+                                    cache_writes,
+                                );
+                            });
+                            ui.add_space(gap);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                                ui.set_width(right_w);
+                                ui.set_max_width(right_w);
+                                paint_cache_trajectory_sparkline(ui, sparkline, tone);
+                            });
                         });
-                        ui.add_space(gap);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.x = prev_x;
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            ui.set_width(right_w);
-                            ui.set_max_width(right_w);
-                            paint_cache_trajectory_sparkline(ui, &cache_samples, tone);
-                        });
-                    });
+                    } else {
+                        paint_token_flow_strip(
+                            ui,
+                            cached_sum,
+                            fresh_input,
+                            direct_output,
+                            reasoning_sum,
+                            cache_writes,
+                        );
+                        ui.add_space(2.0_f32);
+                        paint_cache_trajectory_sparkline(ui, sparkline, tone);
+                    }
                 } else {
                     paint_token_flow_strip(
                         ui,
@@ -1537,10 +3933,6 @@ fn activity_view(
                         reasoning_sum,
                         cache_writes,
                     );
-                    if show_sparkline {
-                        ui.add_space(2.0_f32);
-                        paint_cache_trajectory_sparkline(ui, &cache_samples, tone);
-                    }
                 }
 
                 // Compact hairline + honest verification & charge ledger line.
@@ -1625,19 +4017,11 @@ fn activity_view(
                         "Per-persona breakdown",
                         &counted(by_actor.len() as u64, "participant", "participants"),
                     );
-                    let max_tok = by_actor
-                        .values()
-                        .map(|v| v.total_tokens)
-                        .max()
-                        .unwrap_or(0);
-                    let max_calls = by_actor
-                        .values()
-                        .map(|v| v.calls)
-                        .max()
-                        .unwrap_or(1)
-                        .max(1) as f32;
-                    let any_cache_reported = by_actor.values().any(|v| v.cache.ratio().is_some());
-                    for (idx, (&actor, stats)) in by_actor.iter().enumerate() {
+                    let max_tok = stats.max_actor_tokens;
+                    let max_calls = stats.max_actor_calls;
+                    let any_cache_reported = stats.any_actor_cache_reported;
+                    for (idx, (actor_str, actor_stats)) in by_actor.iter().enumerate() {
+                        let actor = actor_str.as_str();
                         if idx > 0 {
                             ui.add_space(7.0_f32);
                         }
@@ -1658,25 +4042,25 @@ fn activity_view(
                             if let Some(ep) = epoch {
                                 epoch_pill(ui, ep, raw_color);
                             }
-                            let detail = if stats.reported_tokens > 0 {
+                            let detail = if actor_stats.reported_tokens > 0 {
                                 format!(
                                     "{} · {} tok ({} out)",
-                                    counted(stats.calls, "call", "calls"),
-                                    number(stats.total_tokens),
-                                    number(stats.output_tokens),
+                                    counted(actor_stats.calls, "call", "calls"),
+                                    number(actor_stats.total_tokens),
+                                    number(actor_stats.output_tokens),
                                 )
                             } else {
                                 format!(
                                     "{} · tokens unreported",
-                                    counted(stats.calls, "call", "calls"),
+                                    counted(actor_stats.calls, "call", "calls"),
                                 )
                             };
                             ui.small(RichText::new(detail).color(p.muted));
                         });
                         let frac = if max_tok > 0 {
-                            (stats.total_tokens as f32 / max_tok as f32).clamp(0.02_f32, 1.0_f32)
+                            (actor_stats.total_tokens as f32 / max_tok as f32).clamp(0.02_f32, 1.0_f32)
                         } else {
-                            (stats.calls as f32 / max_calls).clamp(0.02_f32, 1.0_f32)
+                            (actor_stats.calls as f32 / max_calls).clamp(0.02_f32, 1.0_f32)
                         };
                         let (bar, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 6.0_f32),
@@ -1698,14 +4082,14 @@ fn activity_view(
 
                         if any_cache_reported {
                             ui.add_space(3.0_f32);
-                            let p_ratio = stats.cache.ratio();
+                            let p_ratio = actor_stats.cache.ratio();
                             let p_tone = p_ratio.map_or(p.muted, |r| cache_tone(r, p.muted));
                             let p_pill = p_ratio
                                 .map(cache_percent_label)
                                 .unwrap_or_else(|| "Unreported".to_owned());
                             let p_hover = cache_hover_text(
                                 &format!("{name} prompt cache efficiency"),
-                                stats.cache,
+                                actor_stats.cache,
                             );
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Cache").size(11.5_f32).color(p.muted));
@@ -1722,8 +4106,8 @@ fn activity_view(
                                                 egui::Label::new(
                                                     RichText::new(format!(
                                                         "{} / {} in",
-                                                        number(stats.cache.cached_tokens),
-                                                        number(stats.cache.input_tokens),
+                                                        number(actor_stats.cache.cached_tokens),
+                                                        number(actor_stats.cache.input_tokens),
                                                     ))
                                                     .size(11.5_f32)
                                                     .color(p.muted),
@@ -1992,7 +4376,7 @@ fn activity_view(
         }
         ui.add_space(4.0_f32);
     }
-    let gaps = calls.iter().filter(|c| reporting_gap(c)).count();
+    let gaps = stats.gaps;
     if gaps == 0 {
         *gaps_only = false;
     }
@@ -2030,10 +4414,12 @@ fn activity_view(
             .clicked()
         {
             *gaps_only = !*gaps_only;
+            *visible_calls = DEFAULT_VISIBLE_CALLS;
             *selected_call = if *gaps_only && gaps == 1 {
-                calls
-                    .iter()
-                    .find(|c| reporting_gap(c))
+                stats
+                    .gap_indices
+                    .first()
+                    .and_then(|&idx| calls.get(idx))
                     .and_then(|c| c["id"].as_str())
                     .map(str::to_owned)
             } else {
@@ -2048,7 +4434,19 @@ fn activity_view(
         ui.strong("Reporting gaps");
         ui.small("Calls missing token counts or verified inputs. The figures above still cover the whole activity.");
         ui.add_space(6.0_f32);
-        return call_list(ui, calls, status, sigils, selected_call, true);
+        return call_list(
+            ui,
+            calls,
+            report_ptr,
+            stats,
+            status,
+            sigils,
+            selected_call,
+            true,
+            visible_calls,
+            call_filter,
+            filter_cache,
+        );
     }
     let mut open = reasoning_receipts(ui, report, status, sigils);
     ui.add_space(10.0_f32);
@@ -2073,9 +4471,13 @@ fn activity_view(
             );
             if sources.is_empty() {
                 ui.label(
-                    RichText::new("No text resource bodies in the verified inputs.")
-                        .size(theme::SMALL_TEXT)
-                        .color(p.muted),
+                    RichText::new(if verifying {
+                        "Scanning verified sources…"
+                    } else {
+                        "No text resource bodies in the verified inputs."
+                    })
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
                 );
             } else {
                 for (idx, source) in sources.iter().enumerate() {
@@ -2277,13 +4679,34 @@ fn activity_view(
             });
         open
     } else {
-        call_list(ui, calls, status, sigils, selected_call, false).or(open)
+        call_list(
+            ui,
+            calls,
+            report_ptr,
+            stats,
+            status,
+            sigils,
+            selected_call,
+            false,
+            visible_calls,
+            call_filter,
+            filter_cache,
+        )
+        .or(open)
     }
 }
 
 fn reporting_gap(c: &Value) -> bool {
-    c["input_evidence"] != "verified_completed_input" ||
-        ["total_tokens", "input_tokens", "output_tokens", "cached_input_tokens"].iter().any(|k| !c["usage"][*k].is_u64())
+    let evidence = c["input_evidence"].as_str().unwrap_or("");
+    (evidence != "verified_completed_input" && evidence != "pending_verification")
+        || [
+            "total_tokens",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+        ]
+        .iter()
+        .any(|k| !c["usage"][*k].is_u64())
 }
 
 fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
@@ -2329,28 +4752,35 @@ fn call_row_tooltip(id: &str, usage: &Value, chartable: bool) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_list(
     ui: &mut Ui,
     calls: &[Value],
+    report_ptr: usize,
+    stats: &ActivityStats,
     status: &Value,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     selected_call: &mut Option<String>,
     gaps_only: bool,
+    visible_calls: &mut usize,
+    call_filter: &mut String,
+    filter_cache: &mut CallFilterCache,
 ) -> Option<String> {
     let mut open = None;
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let max = calls
-        .iter()
-        .filter_map(|c| {
-            c["usage"]["input_tokens"]
-                .as_u64()?
-                .checked_add(c["usage"]["output_tokens"].as_u64()?)
-        })
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let max = stats.max_tokens;
     let chartable = |c: &Value| c["usage"]["input_tokens"].is_u64() && c["usage"]["output_tokens"].is_u64();
+    let any_chartable = if gaps_only {
+        stats.any_chartable_gaps
+    } else {
+        stats.any_chartable_all
+    };
+    let base_total = if gaps_only {
+        stats.gap_indices.len()
+    } else {
+        calls.len()
+    };
 
     let list_card = card(ui)
         .corner_radius(8)
@@ -2359,31 +4789,122 @@ fn call_list(
         .shadow(p.shadow())
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
-            if calls.iter().any(|c| chartable(c) && (!gaps_only || reporting_gap(c))) {
+            let show_filter = base_total > 20 || !call_filter.is_empty();
+            if any_chartable || show_filter {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0_f32;
-                    for (label, color) in [
-                        ("Fresh input", TEAL),
-                        ("Cached input", CACHED),
-                        ("Output", PURPLE),
-                    ] {
-                        ui.horizontal(|ui| {
+                    if any_chartable {
+                        for (label, color) in [
+                            ("Fresh input", TEAL),
+                            ("Cached input", CACHED),
+                            ("Output", PURPLE),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(7.0_f32, 13.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 3.0_f32, p.ink(color));
+                                ui.label(
+                                    RichText::new(label)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                );
+                            });
+                        }
+                    }
+                    if show_filter {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            let (dot_r, _) = ui.allocate_exact_size(
-                                egui::vec2(7.0_f32, 13.0_f32),
-                                egui::Sense::hover(),
+                            if !call_filter.is_empty()
+                                && quiet_chip(ui, "×", "Clear call filter")
+                            {
+                                call_filter.clear();
+                                *visible_calls = DEFAULT_VISIBLE_CALLS;
+                            }
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(call_filter)
+                                    .desired_width(180.0_f32)
+                                    .hint_text("Filter persona, status, #…"),
                             );
-                            ui.painter().circle_filled(dot_r.center(), 3.0_f32, p.ink(color));
-                            ui.label(
-                                RichText::new(label)
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(p.muted),
-                            );
+                            if resp.changed() {
+                                *visible_calls = DEFAULT_VISIBLE_CALLS;
+                            }
                         });
                     }
                 });
                 ui.add_space(6.0_f32);
+            }
+
+            let filter_trimmed = call_filter.trim();
+            let filtered_indices: Option<&[usize]> = if filter_trimmed.is_empty() {
+                None
+            } else {
+                let query_lower = filter_trimmed.to_lowercase();
+                if filter_cache.report_ptr != report_ptr
+                    || filter_cache.gaps_only != gaps_only
+                    || filter_cache.query_lower != query_lower
+                {
+                    filter_cache.report_ptr = report_ptr;
+                    filter_cache.gaps_only = gaps_only;
+                    filter_cache.query_lower = query_lower.clone();
+                    filter_cache.indices.clear();
+                    let num_query = query_lower
+                        .strip_prefix('#')
+                        .unwrap_or(&query_lower)
+                        .parse::<usize>()
+                        .ok();
+                    let mut check = |idx: usize| {
+                        let call = &calls[idx];
+                        if num_query.is_some_and(|n| n == idx + 1) {
+                            filter_cache.indices.push(idx);
+                            return;
+                        }
+                        let actor = s(call, "actor");
+                        let name = persona_label(status, actor);
+                        let id = s(call, "id");
+                        let state_raw = s(call, "state");
+                        let mode_raw = s(call, "mode");
+                        if name.to_lowercase().contains(&query_lower)
+                            || actor.to_lowercase().contains(&query_lower)
+                            || id.to_lowercase().contains(&query_lower)
+                            || state_raw.to_lowercase().contains(&query_lower)
+                            || mode_raw.to_lowercase().contains(&query_lower)
+                        {
+                            filter_cache.indices.push(idx);
+                        }
+                    };
+                    if gaps_only {
+                        for &idx in &stats.gap_indices {
+                            check(idx);
+                        }
+                    } else {
+                        for idx in 0..calls.len() {
+                            check(idx);
+                        }
+                    }
+                }
+                Some(filter_cache.indices.as_slice())
+            };
+
+            let total_matching = match filtered_indices {
+                Some(slice) => slice.len(),
+                None => base_total,
+            };
+            let limit = (*visible_calls).max(1);
+            let mut render_indices: Vec<usize> = Vec::with_capacity(limit.min(total_matching));
+            match filtered_indices {
+                Some(slice) => {
+                    render_indices.extend(slice.iter().copied().rev().take(limit));
+                }
+                None if gaps_only => {
+                    render_indices.extend(stats.gap_indices.iter().copied().rev().take(limit));
+                }
+                None => {
+                    render_indices.extend((0..calls.len()).rev().take(limit));
+                }
             }
 
             let inner_w = ui.available_width();
@@ -2397,7 +4918,7 @@ fn call_list(
             let bar_w = (inner_w - num_w - persona_w - total_w - status_w - actions_w - col_gap * 5.0_f32 - 8.0_f32)
                 .max(80.0_f32);
 
-            if wide_table {
+            if wide_table && !render_indices.is_empty() {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(4, 2))
                     .show(ui, |ui| {
@@ -2452,11 +4973,16 @@ fn call_list(
                 ui.add_space(2.0_f32);
             }
 
+            if render_indices.is_empty() {
+                ui.label(
+                    RichText::new("No calls match the current filter.")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                );
+            }
             let mut shown_rows = 0usize;
-            for (i, call) in calls.iter().enumerate().rev() {
-                if gaps_only && !reporting_gap(call) {
-                    continue;
-                }
+            for i in render_indices {
+                let call = &calls[i];
                 if shown_rows > 0 {
                     ui.add_space(2.0_f32);
                     design::divider_h(ui);
@@ -2883,12 +5409,13 @@ fn call_list(
                             });
                     }
 
-                    if call["input_evidence"] != "verified_completed_input" {
+                    let evidence = s(call, "input_evidence");
+                    if evidence != "verified_completed_input" && evidence != "pending_verification" {
                         ui.add_space(3.0_f32);
                         ui.horizontal_wrapped(|ui| {
                             design::pill_tag(
                                 ui,
-                                &title(s(call, "input_evidence")),
+                                &title(evidence),
                                 theme::ACCENT,
                                 false,
                                 true,
@@ -2921,6 +5448,57 @@ fn call_list(
                                 });
                         }
                     }
+                });
+            }
+            if total_matching > shown_rows
+                || (limit > DEFAULT_VISIBLE_CALLS && total_matching > DEFAULT_VISIBLE_CALLS)
+            {
+                let remaining = total_matching.saturating_sub(shown_rows);
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Showing {} of {} (newest first)",
+                            number(shown_rows as u64),
+                            counted(total_matching as u64, "call", "calls"),
+                        ))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        if limit > DEFAULT_VISIBLE_CALLS
+                            && quiet_chip(
+                                ui,
+                                &format!("Latest {DEFAULT_VISIBLE_CALLS}"),
+                                "Collapse back to the most recent calls",
+                            )
+                        {
+                            *visible_calls = DEFAULT_VISIBLE_CALLS;
+                        }
+                        if remaining > CALL_PAGE_STEP {
+                            let big = remaining.min(CALL_PAGE_BIG_STEP);
+                            if quiet_chip(
+                                ui,
+                                &format!("Show {} more", number(big as u64)),
+                                "Expand the visible call window",
+                            ) {
+                                *visible_calls = visible_calls.saturating_add(big);
+                            }
+                        }
+                        if remaining > 0 {
+                            let step = remaining.min(CALL_PAGE_STEP);
+                            if quiet_chip(
+                                ui,
+                                &format!("Show {} more", number(step as u64)),
+                                "Load additional calls into view",
+                            ) {
+                                *visible_calls = visible_calls.saturating_add(step);
+                            }
+                        }
+                    });
                 });
             }
         });
@@ -3034,7 +5612,7 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-fn storage_view(ui: &mut Ui, report: &Value) {
+fn storage_view(ui: &mut Ui, report: &Value, verifying: bool) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let all = &report["distinct_object_payload"];
@@ -3047,7 +5625,13 @@ fn storage_view(ui: &mut Ui, report: &Value) {
 
     let known_display = known_bytes.map(human_bytes).unwrap_or_else(|| "Unreported".into());
     let known_sub = known_bytes.map(|b| format!("{} bytes on disk", number(b)));
-    let payload_display = payload_bytes.map(human_bytes).unwrap_or_else(|| "Unreported".into());
+    let payload_display = payload_bytes.map(human_bytes).unwrap_or_else(|| {
+        if verifying {
+            "Measuring…".into()
+        } else {
+            "Unreported".into()
+        }
+    });
     let payload_sub = match (payload_bytes, distinct_objects) {
         (Some(b), Some(o)) => Some(format!(
             "{} B · {}",
@@ -3055,6 +5639,7 @@ fn storage_view(ui: &mut Ui, report: &Value) {
             counted(o, "distinct object", "distinct objects")
         )),
         (Some(b), None) => Some(format!("{} bytes", number(b))),
+        _ if verifying => Some("Scanning retained objects…".to_owned()),
         _ => None,
     };
 
@@ -3081,6 +5666,13 @@ fn storage_view(ui: &mut Ui, report: &Value) {
             human_bytes(overhead),
             p.amber,
             Some(format!("{pct:.0}% object payload density")),
+        )
+    } else if verifying {
+        (
+            "Distinct objects",
+            "Measuring…".to_owned(),
+            theme::BLUE,
+            Some("Scanning object store…".to_owned()),
         )
     } else {
         (
@@ -3157,7 +5749,11 @@ fn storage_view(ui: &mut Ui, report: &Value) {
             section(
                 ui,
                 "Retained payload allocation",
-                "Roles can share deduplicated content-addressed bytes",
+                if verifying && payload_bytes.is_none() {
+                    "Verifying details…"
+                } else {
+                    "Roles can share deduplicated content-addressed bytes"
+                },
             );
 
             // Segmented proportion strip across non-zero roles
@@ -3306,6 +5902,7 @@ fn storage_view(ui: &mut Ui, report: &Value) {
                         counted(o, "object", "objects")
                     ),
                     (Some(b), None) => format!("{} bytes", number(b)),
+                    _ if verifying => "Measuring…".to_owned(),
                     _ => "Unreported".to_owned(),
                 };
                 bar_resp.on_hover_text(format!("{label}\n{meta_str}"));

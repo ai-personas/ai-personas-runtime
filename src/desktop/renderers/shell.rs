@@ -79,6 +79,7 @@ pub struct ViewerShell {
     pub show_diagnostics: bool,
     pub provenance: Option<ProvenanceBadge>,
     id_salt: egui::Id,
+    defer_renderer_switch: bool,
 }
 
 impl Default for ViewerShell {
@@ -109,11 +110,17 @@ impl ViewerShell {
             show_diagnostics: false,
             provenance: None,
             id_salt: egui::Id::new("viewer-shell"),
+            defer_renderer_switch: false,
         }
     }
 
     pub fn with_id_salt(mut self, salt: impl std::hash::Hash) -> Self {
         self.id_salt = egui::Id::new(salt);
+        self
+    }
+
+    pub fn with_deferred_switch(mut self, defer: bool) -> Self {
+        self.defer_renderer_switch = defer;
         self
     }
 
@@ -186,6 +193,63 @@ impl ViewerShell {
             }
         }
         self.input = Some(input);
+    }
+
+    /// Install a pre-rendered `RenderOutcome` prepared off the UI thread in O(1)
+    /// without running any synchronous parser or renderer.
+    pub fn open_prepared(
+        &mut self,
+        input: RenderInput,
+        rendered: Result<RenderOutcome, String>,
+        profile: RenderProfile,
+    ) {
+        self.profile = profile;
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_just_opened = false;
+        self.pending_find_sync = false;
+        self.wrap_enabled = false;
+        self.show_diagnostics = false;
+        self.copied_until = None;
+
+        match rendered {
+            Ok(outcome) => {
+                self.outcome = Some(outcome);
+                self.error = None;
+            }
+            Err(err) => {
+                self.outcome = None;
+                self.error = Some(err);
+            }
+        }
+        self.input = Some(input);
+    }
+
+    /// Extract the currently installed prepared view and provenance for LRU caching
+    /// without dropping the rendered view.
+    pub fn take_prepared(
+        &mut self,
+    ) -> Option<(RenderInput, RenderOutcome, Option<ProvenanceBadge>)> {
+        if self.input.is_none() || self.outcome.is_none() {
+            return None;
+        }
+        let input = self.input.take()?;
+        let outcome = self.outcome.take()?;
+        let provenance = self.provenance.take();
+        self.error = None;
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_just_opened = false;
+        self.pending_find_sync = false;
+        self.wrap_enabled = false;
+        self.breadcrumbs.clear();
+        self.copied_until = None;
+        self.show_diagnostics = false;
+        Some((input, outcome, provenance))
+    }
+
+    pub fn input(&self) -> Option<&RenderInput> {
+        self.input.as_ref()
     }
 
     /// Switch the active renderer using the cached `RenderInput`.
@@ -796,13 +860,15 @@ impl ViewerShell {
             self.copied_until = Some(now + COPIED_FEEDBACK_SECS);
         }
         if let Some(target_id) = switch_to {
-            self.switch_renderer(&target_id, self.profile);
+            if !self.defer_renderer_switch {
+                self.switch_renderer(&target_id, self.profile);
+                caps = self
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.view.capabilities())
+                    .unwrap_or_default();
+            }
             actions.push(ShellAction::SwitchRenderer(target_id));
-            caps = self
-                .outcome
-                .as_ref()
-                .map(|o| o.view.capabilities())
-                .unwrap_or_default();
         }
         if toggled_find {
             self.find_open = !self.find_open;
@@ -910,7 +976,9 @@ impl ViewerShell {
             actions.push(action);
         }
         if let Some(target_id) = deferred_switch {
-            self.switch_renderer(&target_id, self.profile);
+            if !self.defer_renderer_switch {
+                self.switch_renderer(&target_id, self.profile);
+            }
         }
 
         // 3. Floating Top-Right Ctrl+F Find Overlay (0px reserved vertical height)

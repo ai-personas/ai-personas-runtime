@@ -1,15 +1,128 @@
 use crate::desktop::renderers::kicad::diff::{compute_kicad_diff, KicadDiff};
 use crate::desktop::renderers::probe_path;
 use ai_personas::neural::{self, store};
+use eframe::egui;
 use rusqlite::Connection;
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 // Display budgets only. The inline Preview tab or full viewer can inspect either whole revision.
 const INLINE_BYTES: u64 = 1024 * 1024;
 const KICAD_DIFF_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const ALIGNMENT_CELLS: usize = 2_000_000;
 const LINE_DISPLAY: usize = 360;
+const COMPARE_LRU_CAP: usize = 4;
+
+type CompareResult = Result<Arc<Comparison>, String>;
+
+#[derive(Default)]
+pub(super) struct ComparisonSlot {
+    pub comparing: Option<(String, String)>,
+    serial: u64,
+    pending: Option<(u64, mpsc::Receiver<(u64, Result<Comparison, String>)>)>,
+    pub result: Option<CompareResult>,
+    lru: VecDeque<((String, String), CompareResult)>,
+}
+
+impl ComparisonSlot {
+    pub(super) fn matches(&self, left_ref: &str, right_ref: &str) -> bool {
+        self.comparing
+            .as_ref()
+            .is_some_and(|(l, r)| l == left_ref && r == right_ref)
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        let Some((expected_serial, rx)) = self.pending.as_ref() else {
+            return false;
+        };
+        let expected_serial = *expected_serial;
+        let received = match rx.try_recv() {
+            Ok((serial, res)) => {
+                self.pending = None;
+                if serial != expected_serial {
+                    return false;
+                }
+                res
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                Err("The file comparison reader stopped.".into())
+            }
+        };
+        let wrapped = received.map(Arc::new);
+        if let Some(key) = self.comparing.clone() {
+            self.cache_insert(key, wrapped.clone());
+        }
+        self.result = Some(wrapped);
+        true
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        pair: Option<(String, String)>,
+        verified_change: Option<String>,
+    ) {
+        if self.comparing == pair {
+            return;
+        }
+        self.comparing = pair.clone();
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = None;
+        self.result = None;
+
+        let Some((left_ref, right_ref)) = pair else {
+            return;
+        };
+        if let Some(cached) = self.cache_get(&left_ref, &right_ref) {
+            self.result = Some(cached);
+            return;
+        }
+        let change = verified_change.unwrap_or_default();
+        let serial = self.serial;
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some((serial, rx));
+        let root_owned = root.to_owned();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = super::open_readonly(&root_owned)
+                .and_then(|db| read(&db, &left_ref, &right_ref, &change).map_err(|e| e.to_string()));
+            let _ = tx.send((serial, res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub(super) fn retry(&mut self) {
+        if let Some(key) = self.comparing.take() {
+            self.lru.retain(|(k, _)| k != &key);
+        }
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = None;
+        self.result = None;
+    }
+
+    fn cache_get(&mut self, left_ref: &str, right_ref: &str) -> Option<CompareResult> {
+        let pos = self
+            .lru
+            .iter()
+            .position(|((l, r), _)| l == left_ref && r == right_ref)?;
+        let entry = self.lru.remove(pos)?;
+        let res = entry.1.clone();
+        self.lru.push_back(entry);
+        Some(res)
+    }
+
+    fn cache_insert(&mut self, key: (String, String), value: CompareResult) {
+        self.lru.retain(|(k, _)| k != &key);
+        while self.lru.len() >= COMPARE_LRU_CAP {
+            self.lru.pop_front();
+        }
+        self.lru.push_back((key, value));
+    }
+}
 
 pub(super) struct File {
     pub reference: String,

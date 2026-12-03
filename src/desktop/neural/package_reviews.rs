@@ -8,11 +8,506 @@ use ai_personas::neural::{
 };
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde_json::Value;
-use std::{path::Path, sync::mpsc};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::mpsc};
 
 const PAGE: usize = 6;
 
-#[derive(Clone, Default, PartialEq)]
+fn lazy_hover_text(resp: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
+}
+
+struct Fnv64(u64);
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn str(&mut self, text: &str) {
+        self.bytes(text.as_bytes());
+        self.bytes(&[0xff]);
+    }
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+    fn i64(&mut self, value: i64) {
+        self.bytes(&value.to_le_bytes());
+    }
+}
+
+fn status_content_hash(status: &Value) -> u64 {
+    let mut h = Fnv64::new();
+    for key in ["deliveries", "work", "human_task_roles"] {
+        let slice = status[key].as_array().map(Vec::as_slice).unwrap_or_default();
+        h.u64(slice.len() as u64);
+        for rec in slice {
+            let r = &rec["reference"];
+            h.str(s(r, "id"));
+            h.i64(r["revision"].as_i64().unwrap_or(0));
+        }
+    }
+    h.0
+}
+
+struct CachedDelivery {
+    handle: String,
+    title_42: String,
+    title_66: String,
+}
+
+struct CachedWork {
+    id: String,
+    title: String,
+    title_46: String,
+    title_52: String,
+    title_65: String,
+    reporting_banner: String,
+}
+
+struct CachedRole {
+    operator: String,
+    reference: String,
+    note: String,
+}
+
+#[derive(Default)]
+struct StatusIndex {
+    populated: bool,
+    hash: u64,
+    deliveries: Vec<CachedDelivery>,
+    delivery_by_handle: HashMap<String, usize>,
+    works: Vec<CachedWork>,
+    work_by_id: HashMap<String, usize>,
+    roles_by_work: HashMap<String, Vec<CachedRole>>,
+}
+
+impl StatusIndex {
+    fn sync(&mut self, status: &Value) {
+        let hash = status_content_hash(status);
+        if self.populated && self.hash == hash {
+            return;
+        }
+        self.populated = true;
+        self.hash = hash;
+
+        let raw_deliveries = status["deliveries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.deliveries.clear();
+        self.deliveries.reserve(raw_deliveries.len());
+        self.delivery_by_handle.clear();
+        self.delivery_by_handle.reserve(raw_deliveries.len());
+        for d in raw_deliveries {
+            let r = &d["reference"];
+            let handle = format!("delivery:{}@{}", s(r, "id"), r["revision"]);
+            let title_str = s(&d["body"], "title");
+            let idx = self.deliveries.len();
+            self.delivery_by_handle.entry(handle.clone()).or_insert(idx);
+            self.deliveries.push(CachedDelivery {
+                handle,
+                title_42: excerpt(title_str, 42),
+                title_66: excerpt(title_str, 66),
+            });
+        }
+
+        let raw_works = status["work"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.works.clear();
+        self.works.reserve(raw_works.len());
+        self.work_by_id.clear();
+        self.work_by_id.reserve(raw_works.len());
+        for w in raw_works {
+            let b = &w["body"];
+            let id = s(b, "id").to_owned();
+            let full_title = activity_title(b);
+            let idx = self.works.len();
+            self.work_by_id.entry(id.clone()).or_insert(idx);
+            self.works.push(CachedWork {
+                id,
+                title: full_title.to_owned(),
+                title_46: excerpt(full_title, 46),
+                title_52: excerpt(full_title, 52),
+                title_65: excerpt(full_title, 65),
+                reporting_banner: format!("Reporting activity · {}", excerpt(full_title, 82)),
+            });
+        }
+
+        let raw_roles = status["human_task_roles"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.roles_by_work.clear();
+        for role in raw_roles {
+            let b = &role["body"];
+            if b["state"] != "active" {
+                continue;
+            }
+            let work = s(b, "work");
+            let entry = CachedRole {
+                operator: s(b, "operator").to_owned(),
+                reference: super::inbox::handle(role),
+                note: s(b, "note").to_owned(),
+            };
+            self.roles_by_work
+                .entry(work.to_owned())
+                .or_default()
+                .push(entry);
+        }
+    }
+
+    fn delivery_by_handle(&self, handle: &str) -> Option<&CachedDelivery> {
+        self.delivery_by_handle
+            .get(handle)
+            .and_then(|&idx| self.deliveries.get(idx))
+    }
+
+    fn work_by_id(&self, id: &str) -> Option<&CachedWork> {
+        self.work_by_id
+            .get(id)
+            .and_then(|&idx| self.works.get(idx))
+    }
+
+    fn active_role(&self, operator: &str, work: &str) -> Option<&CachedRole> {
+        self.roles_by_work
+            .get(work)
+            .and_then(|list| list.iter().find(|r| r.operator == operator))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VerdictTone {
+    Supported,
+    Concern,
+    Muted,
+}
+
+struct PreparedAttachment {
+    name: String,
+    reference: String,
+    bytes: u64,
+}
+
+struct PreparedFileDiff {
+    path: String,
+    path_excerpt: String,
+    is_same: bool,
+    reviewed: Option<(String, String)>,
+    selected: Option<(String, String)>,
+}
+
+struct PreparedReview {
+    reference: String,
+    verdict_tone: VerdictTone,
+    verdict_title: String,
+    criterion: String,
+    author_label: String,
+    author_hover: String,
+    work_id: String,
+    reporting_mandate: Option<(String, String)>,
+    reporting_label: String,
+    same_basis: bool,
+    changed_summary: Option<String>,
+    brief_unrecorded: bool,
+    available_at_delivery_false: bool,
+    listed_in_reviews: bool,
+    cited_as_evidence: bool,
+    finding: String,
+    attachments: Vec<PreparedAttachment>,
+    default_open_files: bool,
+    files: Vec<PreparedFileDiff>,
+    same_inputs_false: bool,
+    reviewed_inputs: Vec<String>,
+    selected_inputs: Vec<String>,
+    reviewed_mandate: Option<(String, String)>,
+    decision_ref: Option<String>,
+    evidence: Vec<String>,
+}
+
+enum PreparedEntry {
+    Unavailable(String),
+    Review(Box<PreparedReview>),
+}
+
+struct PreparedHistory {
+    raw: Value,
+    reference: String,
+    reason: String,
+    reviewed_brief: Option<(String, String)>,
+    brief_at_review: Option<(String, String)>,
+}
+
+struct PreparedPage {
+    mandate: Option<String>,
+    title: String,
+    file_count_label: String,
+    brief_button: Option<(String, String)>,
+    delivery_ref: Option<String>,
+    default_open_files: bool,
+    members: Vec<(String, String)>,
+    inputs: Vec<String>,
+    operator_history_heading: String,
+    operator_history: Vec<PreparedHistory>,
+    total: usize,
+    verified_summary: String,
+    entries: Vec<PreparedEntry>,
+    synced_status_hash: Option<u64>,
+}
+
+impl PreparedPage {
+    fn from_value(page: Value) -> Self {
+        let package = &page["subject"];
+        let mandate = package["mandate"].as_str().map(str::to_owned);
+        let title_str = package["title"]
+            .as_str()
+            .unwrap_or("Proposed package")
+            .to_owned();
+        let member_map = package["members"].as_object();
+        let count = member_map.map_or(0, |m| m.len());
+        let file_count_label = format!("{count} {}", if count == 1 { "file" } else { "files" });
+        let brief_button = mandate
+            .as_deref()
+            .map(|b| (b.to_owned(), format!("Brief · {}", version(b))));
+        let delivery_ref = package["delivery"].as_str().map(str::to_owned);
+        let members = member_map
+            .into_iter()
+            .flatten()
+            .map(|(path, m)| {
+                let r = s(m, "reference");
+                (r.to_owned(), format!("{path} · {}", version(r)))
+            })
+            .collect();
+        let inputs: Vec<String> = package["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let raw_history = page["operator_review_history"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let default_open_files = page["total"] == 0 && raw_history.is_empty();
+        let operator_history_heading = if raw_history.is_empty() {
+            String::new()
+        } else {
+            format!("Operator decisions · {}", raw_history.len())
+        };
+        let operator_history = raw_history
+            .iter()
+            .rev()
+            .map(|review| {
+                let reviewed_brief = review["reviewed_brief"]
+                    .as_str()
+                    .map(|basis| (basis.to_owned(), format!("Reviewed brief · {}", version(basis))));
+                let brief_at_review = review["brief_at_review"]
+                    .as_str()
+                    .filter(|h| review["reviewed_brief"].as_str() != Some(*h))
+                    .map(|head| {
+                        (
+                            head.to_owned(),
+                            format!("Current when recorded · {}", version(head)),
+                        )
+                    });
+                PreparedHistory {
+                    reference: s(review, "reference").to_owned(),
+                    reason: s(review, "reason").to_owned(),
+                    reviewed_brief,
+                    brief_at_review,
+                    raw: review.clone(),
+                }
+            })
+            .collect();
+        let total = page["total"].as_u64().unwrap_or(0) as usize;
+        let rows = page["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let verified = rows.iter().filter(|r| r["review"].is_object()).count();
+        let verified_summary = if total == 0 {
+            String::new()
+        } else {
+            format!("Verified on this page: {verified} · Total candidates: {total}")
+        };
+        let entries = rows
+            .iter()
+            .map(|entry| {
+                if let Some(reason) = entry["unavailable"].as_str() {
+                    return PreparedEntry::Unavailable(reason.to_owned());
+                }
+                let review = &entry["review"];
+                let reviewed = &review["subject"];
+                let reference = s(review, "reference").to_owned();
+                let verdict_str = s(review, "verdict");
+                let verdict_tone = match verdict_str {
+                    "supported" => VerdictTone::Supported,
+                    "concern" => VerdictTone::Concern,
+                    _ => VerdictTone::Muted,
+                };
+                let id = s(review, "author");
+                let author_label = entry["author_label_at_review"]
+                    .as_str()
+                    .unwrap_or(id)
+                    .to_owned();
+                let author_hover = format!("{} · {id}", s(review, "author_kind"));
+                let work_id = s(review, "work").to_owned();
+                let reporting_mandate = review["reporting_mandate"]
+                    .as_str()
+                    .map(|b| (b.to_owned(), version(b)));
+                let same_basis = entry["same_basis"] == true;
+                let changed_summary = if same_basis {
+                    None
+                } else {
+                    let mut differences = Vec::with_capacity(3);
+                    if entry["same_files"] != true {
+                        differences.push("files");
+                    }
+                    if entry["same_inputs"] == false {
+                        differences.push("governing inputs");
+                    }
+                    if entry["same_mandate"] == false {
+                        differences.push("brief");
+                    }
+                    (!differences.is_empty()).then(|| format!("Changed {}", differences.join(" · ")))
+                };
+                let attachments = review["attachments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| PreparedAttachment {
+                        name: s(f, "name").to_owned(),
+                        reference: s(f, "reference").to_owned(),
+                        bytes: f["bytes"].as_u64().unwrap_or(0),
+                    })
+                    .collect();
+                let files = entry["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|file| {
+                        let path = s(file, "path");
+                        PreparedFileDiff {
+                            path: path.to_owned(),
+                            path_excerpt: excerpt(path, 53),
+                            is_same: file["change"] == "same",
+                            reviewed: file["reviewed"]["reference"]
+                                .as_str()
+                                .map(|r| (r.to_owned(), version(r))),
+                            selected: file["selected"]["reference"]
+                                .as_str()
+                                .map(|r| (r.to_owned(), version(r))),
+                        }
+                    })
+                    .collect();
+                let same_inputs_false = entry["same_inputs"] == false;
+                let reviewed_inputs = if same_inputs_false {
+                    reviewed["inputs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let selected_inputs = if same_inputs_false {
+                    inputs.clone()
+                } else {
+                    Vec::new()
+                };
+                let reviewed_mandate = reviewed["mandate"]
+                    .as_str()
+                    .map(|b| (b.to_owned(), format!("Reviewed brief · {}", version(b))));
+                let decision_ref = review["decision"]
+                    .as_str()
+                    .map(|call| format!("experience:{call}@1"));
+                let evidence = review["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                PreparedEntry::Review(Box::new(PreparedReview {
+                    reference,
+                    verdict_tone,
+                    verdict_title: title(verdict_str),
+                    criterion: s(review, "criterion").to_owned(),
+                    author_label,
+                    author_hover,
+                    work_id,
+                    reporting_mandate,
+                    reporting_label: String::new(),
+                    same_basis,
+                    changed_summary,
+                    brief_unrecorded: !same_basis && entry["same_mandate"].is_null(),
+                    available_at_delivery_false: entry["available_at_delivery"] == false,
+                    listed_in_reviews: entry["listed_in_reviews"] == true,
+                    cited_as_evidence: entry["listed_in_reviews"] != true
+                        && entry["cited_as_evidence"] == true,
+                    finding: s(review, "finding").to_owned(),
+                    attachments,
+                    default_open_files: entry["same_files"] == false
+                        || entry["same_inputs"] == false,
+                    files,
+                    same_inputs_false,
+                    reviewed_inputs,
+                    selected_inputs,
+                    reviewed_mandate,
+                    decision_ref,
+                    evidence,
+                }))
+            })
+            .collect();
+
+        Self {
+            mandate,
+            title: title_str,
+            file_count_label,
+            brief_button,
+            delivery_ref,
+            default_open_files,
+            members,
+            inputs,
+            operator_history_heading,
+            operator_history,
+            total,
+            verified_summary,
+            entries,
+            synced_status_hash: None,
+        }
+    }
+
+    fn sync_work_labels(&mut self, status_index: &StatusIndex) {
+        if self.synced_status_hash == Some(status_index.hash) {
+            return;
+        }
+        self.synced_status_hash = Some(status_index.hash);
+        for entry in &mut self.entries {
+            if let PreparedEntry::Review(review) = entry {
+                if let Some((_, ver)) = &review.reporting_mandate {
+                    let activity = status_index
+                        .work_by_id(&review.work_id)
+                        .map_or("Reporting activity", |w| w.title_52.as_str());
+                    review.reporting_label = format!("{activity} · {ver}");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Selection {
     work: String,
     delivery: String,
@@ -63,7 +558,7 @@ pub(super) enum Action {
 }
 
 enum Reply {
-    Page(Value),
+    Page(Box<PreparedPage>),
     Published(String),
 }
 
@@ -72,7 +567,8 @@ pub(super) struct Desk {
     visible: bool,
     selection: Selection,
     offset: usize,
-    page: Option<Value>,
+    page: Option<Box<PreparedPage>>,
+    status_index: StatusIndex,
     pending: Option<mpsc::Receiver<Result<Reply, String>>>,
     draft: Option<Draft>,
     publishing: bool,
@@ -141,7 +637,7 @@ impl Desk {
                 .and_then(|db| {
                     package_review::lookup(&db, (!work.is_empty()).then_some(work.as_str()), &query)
                 })
-                .map(Reply::Page)
+                .map(|page| Reply::Page(Box::new(PreparedPage::from_value(page))))
                 .map_err(|e| e.to_string())
         });
     }
@@ -155,11 +651,7 @@ impl Desk {
             files: draft.files.clone().into(),
             review: Review {
                 subject: self.selection.subject(),
-                expected_mandate: self
-                    .page
-                    .as_ref()
-                    .and_then(|p| p["subject"]["mandate"].as_str())
-                    .map(str::to_owned),
+                expected_mandate: self.page.as_ref().and_then(|p| p.mandate.clone()),
                 criterion: draft.criterion.trim().into(),
                 finding: draft.finding.trim().into(),
                 verdict: draft
@@ -225,6 +717,10 @@ impl Desk {
         if !self.visible {
             return None;
         }
+        self.status_index.sync(status);
+        if let Some(page) = self.page.as_deref_mut() {
+            page.sync_work_labels(&self.status_index);
+        }
         let mut visible = true;
         let mut inspect = None;
         let mut save = None;
@@ -265,9 +761,9 @@ impl Desk {
             .resizable(true)
             .show(ctx, |ui| {
                 if self.draft.is_none() {
-                    let previous = self.selection.clone();
-                    let compare = choose_subject(ui, &mut self.selection, status);
-                    if previous != self.selection {
+                    let (changed, compare) =
+                        choose_subject(ui, &mut self.selection, &self.status_index);
+                    if changed {
                         self.reset();
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -320,28 +816,17 @@ impl Desk {
                         }
                     });
                 }
-                let Some(page) = &self.page else {
+                let Some(page) = self.page.as_deref() else {
                     return;
                 };
-                let package = &page["subject"];
                 ui.separator();
-                let title = package["title"].as_str().unwrap_or("Proposed package");
-                ui.heading(title);
+                ui.heading(&page.title);
                 ui.horizontal_wrapped(|ui| {
-                    let count = package["members"].as_object().map_or(0, |m| m.len());
-                    ui.small(format!(
-                        "{count} {}",
-                        if count == 1 { "file" } else { "files" }
-                    ));
-                    if let Some(brief) = package["mandate"].as_str() {
-                        ref_button(
-                            ui,
-                            brief,
-                            format!("Brief · {}", version(brief)),
-                            &mut inspect,
-                        );
+                    ui.small(&page.file_count_label);
+                    if let Some((brief, label)) = &page.brief_button {
+                        ref_button(ui, brief, label, &mut inspect);
                     }
-                    if let Some(delivery) = package["delivery"].as_str() {
+                    if let Some(delivery) = &page.delivery_ref {
                         ref_button(ui, delivery, "Delivery record", &mut inspect);
                     }
                 });
@@ -353,16 +838,10 @@ impl Desk {
                             ui.add_enabled_ui(!self.publishing, |ui| {
                                 ui.strong(format!("Finding by {operator}"));
                                 ui.weak("Publish what you checked. This does not accept the edition or complete an outside step.");
-                                let activity = status["work"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .find(|w| w["body"]["id"] == self.selection.work);
-                                if let Some(activity) = activity {
-                                    ui.weak(format!(
-                                        "Reporting activity · {}",
-                                        excerpt(activity_title(&activity["body"]), 82)
-                                    ));
+                                if let Some(activity) =
+                                    self.status_index.work_by_id(&self.selection.work)
+                                {
+                                    ui.weak(&activity.reporting_banner);
                                 }
                                 ui.label("Criterion");
                                 ui.add(
@@ -403,15 +882,23 @@ impl Desk {
                                             "Exact resources or receipts, separated by whitespace",
                                         ),
                                 );
-                                if let Some(role) = status["human_task_roles"].as_array().into_iter().flatten().find(|r| {
-                                    let b = &r["body"];
-                                    b["state"] == "active" && b["operator"] == operator && b["work"] == self.selection.work
-                                }) {
-                                    let reference = super::inbox::handle(role);
-                                    if !draft.evidence.split_whitespace().any(|r| r == reference)
-                                        && ui.small_button("Cite my role declaration").on_hover_text(s(&role["body"], "note")).clicked() {
-                                        if !draft.evidence.is_empty() { draft.evidence.push('\n'); }
-                                        draft.evidence.push_str(&reference);
+                                if let Some(role) = self
+                                    .status_index
+                                    .active_role(operator, &self.selection.work)
+                                {
+                                    if !draft
+                                        .evidence
+                                        .split_whitespace()
+                                        .any(|r| r == role.reference)
+                                        && ui
+                                            .small_button("Cite my role declaration")
+                                            .on_hover_text(&role.note)
+                                            .clicked()
+                                    {
+                                        if !draft.evidence.is_empty() {
+                                            draft.evidence.push('\n');
+                                        }
+                                        draft.evidence.push_str(&role.reference);
                                     }
                                 }
                                 ui.add_space(5.0_f32);
@@ -443,75 +930,60 @@ impl Desk {
                     .show(ui, |ui| {
                         egui::CollapsingHeader::new("Selected files and inputs")
                             .id_salt("selected-review-files")
-                            .default_open(page["total"] == 0 && page["operator_review_history"].as_array().is_none_or(Vec::is_empty))
+                            .default_open(page.default_open_files)
                             .show(ui, |ui| {
-                                for (path, m) in
-                                    package["members"].as_object().into_iter().flatten()
-                                {
-                                    let r = s(m, "reference");
-                                    ref_button(
-                                        ui,
-                                        r,
-                                        format!("{path} · {}", version(r)),
-                                        &mut inspect,
-                                    );
+                                for (reference, label) in &page.members {
+                                    ref_button(ui, reference, label, &mut inspect);
                                 }
-                                for r in package["inputs"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(Value::as_str)
-                                {
+                                for r in &page.inputs {
                                     ref_button(ui, r, r, &mut inspect);
                                 }
                             });
-                        if let Some(history) = page["operator_review_history"]
-                            .as_array()
-                            .filter(|h| !h.is_empty())
-                        {
-                            egui::CollapsingHeader::new(format!(
-                                "Operator decisions · {}",
-                                history.len()
-                            ))
-                            .id_salt(("package-disposition", &self.selection.delivery))
-                            .default_open(history.len() > 1)
-                            .show(ui, |ui| {
-                                for review in history.iter().rev() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        super::edition_review::summary(ui, review);
-                                        ref_button(
-                                            ui,
-                                            s(review, "reference"),
-                                            "Decision record",
-                                            &mut inspect,
-                                        );
-                                    });
-                                    ui.label(s(review, "reason"));
-                                    if let Some(basis) = review["reviewed_brief"].as_str() {
-                                        ref_button(ui, basis, format!("Reviewed brief · {}", version(basis)), &mut inspect);
+                        if !page.operator_history.is_empty() {
+                            egui::CollapsingHeader::new(&page.operator_history_heading)
+                                .id_salt(("package-disposition", &self.selection.delivery))
+                                .default_open(page.operator_history.len() > 1)
+                                .show(ui, |ui| {
+                                    for review in &page.operator_history {
+                                        ui.horizontal_wrapped(|ui| {
+                                            super::edition_review::summary(ui, &review.raw);
+                                            ref_button(
+                                                ui,
+                                                &review.reference,
+                                                "Decision record",
+                                                &mut inspect,
+                                            );
+                                        });
+                                        ui.label(&review.reason);
+                                        if let Some((basis, label)) = &review.reviewed_brief {
+                                            ref_button(ui, basis, label, &mut inspect);
+                                        }
+                                        if let Some((head, label)) = &review.brief_at_review {
+                                            ref_button(ui, head, label, &mut inspect);
+                                        }
                                     }
-                                    if let Some(head) = review["brief_at_review"].as_str().filter(|h| review["reviewed_brief"].as_str() != Some(*h)) {
-                                        ref_button(ui, head, format!("Current when recorded · {}", version(head)), &mut inspect);
-                                    }
-                                }
-                            });
+                                });
                         }
-                        let total = page["total"].as_u64().unwrap_or(0) as usize;
+                        let total = page.total;
                         if total == 0 {
                             ui.weak("No published findings for this selection.");
                         } else {
-                            let rows = page["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-                            let verified = rows.iter().filter(|r| r["review"].is_object()).count();
-                            ui.small(format!("Verified on this page: {verified} · Total candidates: {total}"));
+                            ui.small(&page.verified_summary);
                         }
-                        for entry in page["items"].as_array().into_iter().flatten() {
-                            if let Some(reason) = entry["unavailable"].as_str() {
-                                card(ui).show(ui, |ui| {
-                                    ui.strong("Finding unavailable"); ui.label(reason);
-                                    if ui.small_button("Check again").clicked() { load = Some(self.offset); }
-                                });
-                            } else {
-                                review_card(ui, entry, package, status, &mut inspect, &mut save);
+                        for entry in &page.entries {
+                            match entry {
+                                PreparedEntry::Unavailable(reason) => {
+                                    card(ui).show(ui, |ui| {
+                                        ui.strong("Finding unavailable");
+                                        ui.label(reason);
+                                        if ui.small_button("Check again").clicked() {
+                                            load = Some(self.offset);
+                                        }
+                                    });
+                                }
+                                PreparedEntry::Review(review) => {
+                                    review_card(ui, review, &mut inspect, &mut save);
+                                }
                             }
                         }
                         if self.offset > 0 || self.offset + PAGE < total {
@@ -567,117 +1039,153 @@ impl Desk {
 
 /// Save one explicitly selected attachment. The worker rechecks publication,
 /// filename and bytes; this button does not open or execute a submitted file.
-pub(super) fn file_button(ui: &mut Ui, finding: &str, name: &str, object: &str, bytes: u64) -> Option<EvidenceFile> {
+pub(super) fn file_button(
+    ui: &mut Ui,
+    finding: &str,
+    name: &str,
+    object: &str,
+    bytes: u64,
+) -> Option<EvidenceFile> {
     ui.push_id((finding, name, object), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(excerpt(name, 54)).on_hover_text(name);
-            ui.small(super::size(bytes)).on_hover_text(format!("{bytes} bytes"));
+            let name_label = if name.len() <= 54 || name.chars().nth(54).is_none() {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(excerpt(name, 54))
+            };
+            ui.label(name_label.as_ref()).on_hover_text(name);
+            lazy_hover_text(ui.small(super::size(bytes)), || format!("{bytes} bytes"));
             // Two publications, or even two rows of one report, may use the
             // same filename and length for different observations.
             if let Some(digest) = object.strip_prefix("object:") {
-                ui.small(digest.chars().take(12).collect::<String>()).on_hover_text(object);
+                let short = digest
+                    .char_indices()
+                    .nth(12)
+                    .map_or(digest, |(idx, _)| &digest[..idx]);
+                ui.small(short).on_hover_text(object);
             }
-            ui.small_button("Save original…").on_hover_text(format!("Save {name}\n{object}"))
-                .clicked().then(|| EvidenceFile {
-                    finding: finding.into(), object: object.into(), name: name.into(),
-                })
-        }).inner
-    }).inner
+            lazy_hover_text(ui.small_button("Save original…"), || {
+                format!("Save {name}\n{object}")
+            })
+            .clicked()
+            .then(|| EvidenceFile {
+                finding: finding.into(),
+                object: object.into(),
+                name: name.into(),
+            })
+        })
+        .inner
+    })
+    .inner
 }
 
-fn choose_subject(ui: &mut Ui, selection: &mut Selection, status: &Value) -> bool {
+fn choose_subject(
+    ui: &mut Ui,
+    selection: &mut Selection,
+    status_index: &StatusIndex,
+) -> (bool, bool) {
+    let mut changed = false;
     let mut compare = false;
+    let prev_proposed = selection.proposed;
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut selection.proposed, false, "Issued delivery");
         ui.selectable_value(&mut selection.proposed, true, "Proposed files");
     });
+    if selection.proposed != prev_proposed {
+        changed = true;
+    }
     if selection.proposed {
-        ui.add(
-            egui::TextEdit::multiline(&mut selection.files)
-                .desired_width(f32::INFINITY)
-                .desired_rows(2)
-                .hint_text("Exact asset references forming the proposed package"),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut selection.inputs)
-                .desired_width(f32::INFINITY)
-                .hint_text("Additional governing input references, if any"),
-        );
+        if ui
+            .add(
+                egui::TextEdit::multiline(&mut selection.files)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2)
+                    .hint_text("Exact asset references forming the proposed package"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut selection.inputs)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Additional governing input references, if any"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
     } else {
-        let deliveries = status["deliveries"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let selected_delivery_label = deliveries
-            .iter()
-            .find(|d| {
-                let r = &d["reference"];
-                format!("delivery:{}@{}", s(r, "id"), r["revision"]) == selection.delivery
-            })
-            .map(|d| excerpt(s(&d["body"], "title"), 42))
-            .unwrap_or_else(|| "Choose a delivery…".to_owned());
+        let selected_delivery_label = status_index
+            .delivery_by_handle(&selection.delivery)
+            .map_or("Choose a delivery…", |d| d.title_42.as_str());
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("review-delivery-list")
                 .width(210.0_f32)
                 .truncate()
                 .selected_text(selected_delivery_label)
                 .show_ui(ui, |ui| {
-                    for d in deliveries {
-                        let r = &d["reference"];
-                        let handle = format!("delivery:{}@{}", s(r, "id"), r["revision"]);
+                    for d in &status_index.deliveries {
                         if ui
-                            .selectable_label(
-                                selection.delivery == handle,
-                                excerpt(s(&d["body"], "title"), 66),
-                            )
-                            .on_hover_text(&handle)
+                            .selectable_label(selection.delivery == d.handle, &d.title_66)
+                            .on_hover_text(&d.handle)
                             .clicked()
                         {
-                            selection.delivery = handle;
+                            if selection.delivery != d.handle {
+                                selection.delivery.clone_from(&d.handle);
+                                changed = true;
+                            }
                             compare = true;
                         }
                     }
                 });
-            ui.add(
-                egui::TextEdit::singleline(&mut selection.delivery)
-                    .desired_width(280.0_f32)
-                    .hint_text("Exact delivery reference"),
-            );
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut selection.delivery)
+                        .desired_width(280.0_f32)
+                        .hint_text("Exact delivery reference"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
         });
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("Reporting activity");
-        let works = status["work"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let selected = works
-            .iter()
-            .find(|w| w["body"]["id"] == selection.work)
-            .map(|w| activity_title(&w["body"]))
-            .unwrap_or("Choose an activity");
+        let selected_label = status_index
+            .work_by_id(&selection.work)
+            .map_or("Choose an activity", |w| w.title_46.as_str());
         egui::ComboBox::from_id_salt("package-review-work")
-            .selected_text(excerpt(selected, 46))
+            .selected_text(selected_label)
             .show_ui(ui, |ui| {
-                for w in works {
-                    let b = &w["body"];
-                    ui.selectable_value(
-                        &mut selection.work,
-                        s(b, "id").to_owned(),
-                        excerpt(activity_title(b), 65),
-                    )
-                    .on_hover_text(activity_title(b));
+                for w in &status_index.works {
+                    if ui
+                        .selectable_label(selection.work == w.id, &w.title_65)
+                        .on_hover_text(&w.title)
+                        .clicked()
+                        && selection.work != w.id
+                    {
+                        selection.work.clone_from(&w.id);
+                        changed = true;
+                    }
                 }
             });
     });
     ui.collapsing("Compare a specific review", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut selection.specific)
-                .desired_width(f32::INFINITY)
-                .hint_text("Exact package_review reference"),
-        );
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut selection.specific)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Exact package_review reference"),
+            )
+            .changed()
+        {
+            changed = true;
+        }
     });
-    compare
+    (changed, compare)
 }
 
 fn version(reference: &str) -> String {
@@ -696,73 +1204,67 @@ fn ref_button(
         *open = Some(reference.to_owned());
     }
 }
-fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open: &mut Option<String>, save: &mut Option<EvidenceFile>) {
-    let review = &item["review"];
-    let reviewed = &review["subject"];
-    let reference = s(review, "reference");
+fn review_card(
+    ui: &mut Ui,
+    review: &PreparedReview,
+    open: &mut Option<String>,
+    save: &mut Option<EvidenceFile>,
+) {
+    let reference = review.reference.as_str();
     card(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            let color = match s(review, "verdict") {
-                "supported" => theme::GREEN,
-                "concern" => widgets::PEER_CONCERN_COLOR,
-                _ => theme::palette(ui).muted,
+            let color = match review.verdict_tone {
+                VerdictTone::Supported => theme::GREEN,
+                VerdictTone::Concern => widgets::PEER_CONCERN_COLOR,
+                VerdictTone::Muted => theme::palette(ui).muted,
             };
-            theme::badge(ui, &title(s(review, "verdict")), color);
-            ui.strong(s(review, "criterion"));
+            theme::badge(ui, &review.verdict_title, color);
+            ui.strong(&review.criterion);
         });
-        let id = s(review, "author");
-        let label = item["author_label_at_review"].as_str().unwrap_or(id);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(label).on_hover_text(format!("{} · {id}", s(review, "author_kind")));
-            if let Some(brief) = review["reporting_mandate"].as_str() {
+            ui.strong(&review.author_label)
+                .on_hover_text(&review.author_hover);
+            if let Some((brief, _)) = &review.reporting_mandate {
                 ui.weak("published in");
-                let activity = status["work"].as_array().into_iter().flatten()
-                    .find(|w| w["body"]["id"] == review["work"])
-                    .map(|w| activity_title(&w["body"])).unwrap_or("Reporting activity");
-                ref_button(ui, brief, format!("{} · {}", excerpt(activity, 52), version(brief)), open);
+                ref_button(ui, brief, &review.reporting_label, open);
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if item["same_basis"] == true {
-                ui.colored_label(theme::palette(ui).ink(TEAL), "Exact files, inputs and brief");
+            if review.same_basis {
+                ui.colored_label(
+                    theme::palette(ui).ink(TEAL),
+                    "Exact files, inputs and brief",
+                );
             } else {
-                let mut differences = Vec::new();
-                if item["same_files"] != true {
-                    differences.push("files");
+                if let Some(summary) = &review.changed_summary {
+                    ui.strong(summary);
                 }
-                if item["same_inputs"] == false {
-                    differences.push("governing inputs");
-                }
-                if item["same_mandate"] == false {
-                    differences.push("brief");
-                }
-                if !differences.is_empty() {
-                    ui.strong(format!("Changed {}", differences.join(" · ")));
-                }
-                if item["same_mandate"].is_null() {
+                if review.brief_unrecorded {
                     ui.weak("Brief unrecorded");
                 }
             }
-            if item["available_at_delivery"] == false {
+            if review.available_at_delivery_false {
                 ui.weak("Reviewed after delivery");
             }
-            if item["listed_in_reviews"] == true {
+            if review.listed_in_reviews {
                 ui.weak("Named in the delivery");
-            } else if item["cited_as_evidence"] == true {
+            } else if review.cited_as_evidence {
                 ui.weak("Cited as evidence");
             }
         });
-        ui.label(s(review, "finding"));
-        if let Some(files) = review["attachments"].as_array().filter(|v| !v.is_empty()) {
+        ui.label(&review.finding);
+        if !review.attachments.is_empty() {
             ui.strong("Reviewer’s files · not part of the issued package");
-            for f in files {
-                if let Some(file) = file_button(ui, reference, s(f,"name"), s(f,"reference"), f["bytes"].as_u64().unwrap_or(0)) { *save = Some(file); }
+            for f in &review.attachments {
+                if let Some(file) = file_button(ui, reference, &f.name, &f.reference, f.bytes) {
+                    *save = Some(file);
+                }
             }
         }
         egui::CollapsingHeader::new("Compare constituent versions")
             .id_salt(("review-files", reference))
-            .default_open(item["same_files"] == false || item["same_inputs"] == false)
+            .default_open(review.default_open_files)
             .show(ui, |ui| {
                 egui::Grid::new(("review-file-grid", reference))
                     .striped(true)
@@ -772,40 +1274,36 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
                         ui.strong("Selected");
                         ui.end_row();
                         let p = theme::palette(ui);
-                        for file in item["files"].as_array().into_iter().flatten() {
-                            ui.label(RichText::new(excerpt(s(file, "path"), 53)).color(
-                                if file["change"] == "same" {
-                                    p.text
-                                } else {
-                                    p.ink(theme::ACCENT)
-                                },
-                            ))
-                            .on_hover_text(s(file, "path"));
-                            for field in ["reviewed", "selected"] {
-                                if let Some(r) = file[field]["reference"].as_str() {
-                                    ref_button(ui, r, version(r), open);
-                                } else {
-                                    ui.weak("—");
-                                }
+                        for file in &review.files {
+                            ui.label(RichText::new(&file.path_excerpt).color(if file.is_same {
+                                p.text
+                            } else {
+                                p.ink(theme::ACCENT)
+                            }))
+                            .on_hover_text(&file.path);
+                            if let Some((r, ver)) = &file.reviewed {
+                                ref_button(ui, r, ver, open);
+                            } else {
+                                ui.weak("—");
+                            }
+                            if let Some((r, ver)) = &file.selected {
+                                ref_button(ui, r, ver, open);
+                            } else {
+                                ui.weak("—");
                             }
                             ui.end_row();
                         }
                     });
-                if item["same_inputs"] == false {
+                if review.same_inputs_false {
                     for (label, inputs) in [
-                        ("Reviewed inputs", &reviewed["inputs"]),
-                        ("Selected inputs", &selected["inputs"]),
+                        ("Reviewed inputs", review.reviewed_inputs.as_slice()),
+                        ("Selected inputs", review.selected_inputs.as_slice()),
                     ] {
                         ui.strong(label);
-                        if inputs.as_array().is_none_or(Vec::is_empty) {
+                        if inputs.is_empty() {
                             ui.weak("None declared");
                         }
-                        for r in inputs
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                        {
+                        for r in inputs {
                             ref_button(ui, r, r, open);
                         }
                     }
@@ -813,28 +1311,18 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
             });
         ui.horizontal_wrapped(|ui| {
             ref_button(ui, reference, "Review record", open);
-            if let Some(b) = reviewed["mandate"].as_str() {
-                ref_button(ui, b, format!("Reviewed brief · {}", version(b)), open);
+            if let Some((b, label)) = &review.reviewed_mandate {
+                ref_button(ui, b, label, open);
             }
-            if let Some(call) = review["decision"].as_str() {
-                ref_button(
-                    ui,
-                    &format!("experience:{call}@1"),
-                    "Reviewer’s decision",
-                    open,
-                );
+            if let Some(decision_ref) = &review.decision_ref {
+                ref_button(ui, decision_ref, "Reviewer’s decision", open);
             }
         });
-        if review["evidence"].as_array().is_some_and(|a| !a.is_empty()) {
+        if !review.evidence.is_empty() {
             egui::CollapsingHeader::new("Supporting evidence")
                 .id_salt(("review-evidence", reference))
                 .show(ui, |ui| {
-                    for r in review["evidence"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                    {
+                    for r in &review.evidence {
                         ref_button(ui, r, r, open);
                     }
                 });

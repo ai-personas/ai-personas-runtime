@@ -19,14 +19,15 @@ impl Hold {
     /// our place / newly arrived. The counts are events, not decisions or runs.
     fn ends(self, matches: &[usize], events: &[Value]) -> (usize, usize) {
         let end =
-            |seq| matches.partition_point(|&i| events[i]["event"].as_i64().unwrap_or(0) <= seq);
+            |seq| matches.partition_point(|&i| event_seq(&events[i]).unwrap_or(0) <= seq);
         (end(self.at), end(self.through))
     }
 }
 
 impl Board {
     pub(super) fn follow_control(&mut self, ui: &mut Ui, events: &[Value], cursor: i64) -> usize {
-        if self.indexed != events.len() {
+        let first_seq = events.first().and_then(event_seq);
+        if self.indexed != events.len() || self.first_seq != first_seq {
             self.index(events);
         }
         let latest = self.matches.len();
@@ -83,7 +84,7 @@ impl Board {
                 .on_hover_text("Read the next event in this filter. Keep the feed held.")
                 .clicked()
             {
-                if let Some(next) = events[i]["event"].as_i64() {
+                if let Some(next) = event_seq(&events[i]) {
                     self.hold = Some(Hold::new(next, hold.through));
                     self.expanded = Some(next);
                     self.jump_to_latest = true;

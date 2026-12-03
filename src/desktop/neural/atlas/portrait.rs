@@ -1,7 +1,6 @@
 use super::*;
 use ai_personas::persona_model::ModelPackage;
 use model::{Entry, Epoch, Profile, Reading};
-use std::sync::OnceLock;
 
 const REVERSAL_GOLD: Color32 = Color32::from_rgb(238, 178, 88);
 const VAD_ROSE: Color32 = Color32::from_rgb(219, 134, 158);
@@ -9,7 +8,7 @@ const VAD_ROSE: Color32 = Color32::from_rgb(219, 134, 158);
 const RADAR_ZERO_RATIO: f32 = 0.57_f32;
 
 #[derive(Clone)]
-struct ArchSummary {
+pub(super) struct ArchSummary {
     hidden_units: usize,
     params: usize,
     bias_params: usize,
@@ -20,7 +19,7 @@ struct ArchSummary {
 }
 
 impl ArchSummary {
-    fn from_package(pkg: &ModelPackage, contract: &FeatureContract) -> Self {
+    pub(super) fn from_package(pkg: &ModelPackage, contract: &FeatureContract) -> Self {
         let mut params = 0usize;
         let mut bias_params = 0usize;
         let mut direct_params = 0usize;
@@ -91,49 +90,6 @@ impl ArchSummary {
     }
 }
 
-type ArchSlot = Arc<OnceLock<Option<ArchSummary>>>;
-
-fn load_arch_summary(
-    root: &Path,
-    package: &str,
-    owner: &str,
-    contract: &FeatureContract,
-) -> Option<ArchSummary> {
-    let digest = package.strip_prefix("object:")?;
-    let db = data::open(root).ok()?;
-    let pkg: ModelPackage = ai_personas::neural::store::object(&db, digest).ok()?;
-    (pkg.persona == owner).then(|| ArchSummary::from_package(&pkg, contract))
-}
-
-fn cached_arch(
-    ui: &Ui,
-    root: &Path,
-    package: &str,
-    owner: &str,
-    contract: &FeatureContract,
-) -> Option<ArchSummary> {
-    let cache_id = egui::Id::new(("portrait-arch-summary", root, package, owner));
-    let slot: ArchSlot = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(cache_id, || {
-            let slot = Arc::new(OnceLock::new());
-            let writer = Arc::clone(&slot);
-            let root = root.to_owned();
-            let package = package.to_owned();
-            let owner = owner.to_owned();
-            let contract = contract.clone();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let summary = load_arch_summary(&root, &package, &owner, &contract);
-                let _ = writer.set(summary);
-                ctx.request_repaint();
-            });
-            slot
-        })
-        .clone()
-    });
-    slot.get().cloned().flatten()
-}
-
 fn has_distinct_e1_baseline(epochs: &[Epoch], first: &Epoch, chosen: &Epoch) -> bool {
     epochs.len() > 1
         && chosen.epoch > first.epoch
@@ -157,10 +113,10 @@ fn sigil_axes(inclinations: &Values) -> Option<[f32; 12]> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
-    root: &Path,
     entry: &Entry,
     hue: Color32,
     contract: &FeatureContract,
+    arch_by_package: &BTreeMap<String, ArchSummary>,
     focus: &mut usize,
     mut pinned: Option<u64>,
     source: Option<&model::Recorded>,
@@ -346,7 +302,7 @@ pub(super) fn show(
 
         let focus_max = contract.outputs.len().saturating_sub(1);
         *focus = (*focus).min(focus_max);
-        let arch = cached_arch(ui, root, &chosen.package, &entry.owner, contract);
+        let arch = arch_by_package.get(&chosen.package);
 
         // 2. Horizontal Dual-Stage Specimen Centerpiece (>= 380px fits 2-up inside tool_sheet)
         ui.add_space(4.0_f32);
@@ -425,7 +381,7 @@ pub(super) fn show(
         }
 
         // 3. Unified Recessed Neural Anatomy Strip
-        if let Some(arch) = arch.as_ref() {
+        if let Some(arch) = arch {
             ui.add_space(4.0_f32);
             neural_anatomy_strip(ui, chosen.epoch, arch, hue);
         }

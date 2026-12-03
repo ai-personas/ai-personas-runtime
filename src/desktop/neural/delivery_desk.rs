@@ -41,10 +41,34 @@ struct CitedReviewCache {
     index_by_ref: BTreeMap<String, usize>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DeliveryModelStamp {
+    delivery_ref: String,
+    delivery_rev: Option<i64>,
+    deliveries_count: usize,
+    assets_len: usize,
+    receiving_checks_len: usize,
+    human_requests_len: usize,
+    active_requests_len: usize,
+    work_count: usize,
+    issued_seq: Option<i64>,
+}
+
+#[derive(Default)]
+struct CheckTallyCache {
+    delivery: String,
+    checks_len: usize,
+    last_check_seq: Option<i64>,
+    events_len: usize,
+    tally: Option<ReceivingCheckTally>,
+    badge: Option<(String, Color32, String)>,
+}
+
 pub(super) struct Desk {
     package: String,
-    generation: Option<u64>,
+    model_stamp: Option<DeliveryModelStamp>,
     model: Option<Arc<Package>>,
+    check_tally_cache: CheckTallyCache,
     selected: usize,
     pending_file: Option<String>,
     detail_tab: DetailTab,
@@ -68,8 +92,6 @@ pub(super) struct Desk {
     compare: Option<compare::Window>,
     lookup_return: Option<compare::Return>,
     cam: Option<cam::Window>,
-    cam_probe_root: PathBuf,
-    cam_probes: BTreeMap<(String, String, String), Arc<std::sync::OnceLock<bool>>>,
     explorer_search: String,
     explorer_category: Option<ArtifactGroup>,
     file_search: String,
@@ -80,8 +102,9 @@ impl Default for Desk {
     fn default() -> Self {
         Self {
             package: String::new(),
-            generation: None,
+            model_stamp: None,
             model: None,
+            check_tally_cache: CheckTallyCache::default(),
             selected: 0,
             pending_file: None,
             detail_tab: DetailTab::default(),
@@ -105,8 +128,6 @@ impl Default for Desk {
             compare: None,
             lookup_return: None,
             cam: None,
-            cam_probe_root: PathBuf::new(),
-            cam_probes: BTreeMap::new(),
             explorer_search: String::new(),
             explorer_category: None,
             file_search: String::new(),
@@ -122,71 +143,6 @@ pub(super) struct ReturnTo {
     pub file: String,
 }
 
-fn is_cam_member_path(path: &str) -> bool {
-    let Some(ext) = std::path::Path::new(path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-    else {
-        return false;
-    };
-    matches!(
-        ext.as_str(),
-        "drl"
-            | "xln"
-            | "exc"
-            | "gbr"
-            | "ger"
-            | "gerber"
-            | "gtl"
-            | "gbl"
-            | "gts"
-            | "gbs"
-            | "gto"
-            | "gbo"
-            | "gtp"
-            | "gbp"
-            | "gko"
-            | "gml"
-            | "gm1"
-    ) || widgets::is_numbered_gerber_ext(&ext)
-}
-
-fn probe_archive_has_cam(
-    root: &std::path::Path,
-    edition: &str,
-    file: &str,
-    expected_digest: &str,
-) -> bool {
-    let Ok(db) = data::open(root) else {
-        return false;
-    };
-    let Ok((source, bytes)) = ai_personas::neural::issued_files::Edition::open(&db, edition)
-        .and_then(|opened| opened.read(file, None))
-    else {
-        return false;
-    };
-    drop(db);
-    if source.sha256 != expected_digest {
-        return false;
-    }
-    let Ok(mut zip) = ai_personas::neural::issued_zip::directory(&bytes) else {
-        return false;
-    };
-    for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index_raw(i) else {
-            return false;
-        };
-        if entry.is_file()
-            && matches!(entry.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000)
-            && is_cam_member_path(entry.name())
-        {
-            return true;
-        }
-    }
-    false
-}
-
 impl Desk {
     pub(super) fn new(gl: Option<&Arc<eframe::glow::Context>>) -> Self {
         Self { inline: Inline::new(gl), ..Self::default() }
@@ -195,51 +151,9 @@ impl Desk {
     pub(super) fn release(&mut self) {
         self.close_overlay();
         self.inline.release();
-        self.cam_probes.clear();
-        self.cam_probe_root = PathBuf::new();
-    }
-
-    fn archive_has_cam(
-        &mut self,
-        ctx: &egui::Context,
-        root: &std::path::Path,
-        edition: &str,
-        file: &File,
-    ) -> bool {
-        if !file.format.archive() {
-            return false;
-        }
-        let Some(digest) = file.digest.as_deref() else {
-            return false;
-        };
-        if self.cam_probe_root.as_path() != root {
-            self.cam_probe_root = root.to_path_buf();
-            self.cam_probes.clear();
-        }
-        if self.cam_probes.len() > 256 {
-            self.cam_probes.clear();
-        }
-        let key = (
-            edition.to_owned(),
-            file.reference.clone(),
-            digest.to_owned(),
-        );
-        let slot = self.cam_probes.entry(key).or_insert_with(|| {
-            let slot = Arc::new(std::sync::OnceLock::new());
-            let writer = Arc::clone(&slot);
-            let root = root.to_path_buf();
-            let edition = edition.to_owned();
-            let file_ref = file.reference.clone();
-            let expected = digest.to_owned();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let has_cam = probe_archive_has_cam(&root, &edition, &file_ref, &expected);
-                let _ = writer.set(has_cam);
-                ctx.request_repaint();
-            });
-            slot
-        });
-        slot.get().copied().unwrap_or(false)
+        self.model_stamp = None;
+        self.check_tally_cache = CheckTallyCache::default();
+        self.updates = updates::Updates::default();
     }
 
     pub(super) fn selected_file(&self) -> Option<&str> {
@@ -279,12 +193,15 @@ impl Desk {
 struct File {
     reference: String,
     path: String,
+    lower_path: String,
+    lower_reference: String,
     media: String,
     digest: Option<String>,
     bytes: Option<u64>,
     author: Option<String>,
     qualifications: Vec<String>,
     format: Format,
+    tag: FileTag,
 }
 
 struct Package {
@@ -292,6 +209,8 @@ struct Package {
     reference: String,
     files: Vec<File>,
     by_reference: BTreeMap<String, usize>,
+    paths: Arc<BTreeMap<PathBuf, String>>,
+    group_counts: Vec<(ArtifactGroup, usize)>,
     issued: Option<String>,
     requests: Vec<usize>,
     briefs: Vec<usize>,
@@ -316,9 +235,12 @@ impl Package {
                     .filter(|p| !p.is_empty())
                     .unwrap_or(reference);
                 let media = s(asset, "media");
+                let tag = classify_artifact(path);
                 File {
                     reference: reference.into(),
                     path: path.into(),
+                    lower_path: path.to_lowercase(),
+                    lower_reference: reference.to_lowercase(),
                     media: media.into(),
                     digest: metadata["blob"].as_str().map(str::to_owned),
                     bytes: asset["size"].as_u64(),
@@ -330,9 +252,18 @@ impl Package {
                         .map(str::to_owned)
                         .collect(),
                     format: Format::identify(path, media),
+                    tag,
                 }
             })
             .collect();
+        let paths: Arc<BTreeMap<PathBuf, String>> = Arc::new(
+            files
+                .iter()
+                .filter(|f| !f.path.is_empty() && f.path != f.reference)
+                .map(|f| (PathBuf::from(&f.path), f.reference.clone()))
+                .collect(),
+        );
+        let group_counts = package_group_counts(&files);
         let issued = app.indexed_issue(&reference, body)
             .and_then(|e| e["created_utc"].as_str())
             .map(str::to_owned);
@@ -343,6 +274,8 @@ impl Package {
                 .filter_map(|(i, w)| (w["body"]["from_edition"] == reference).then_some(i)).collect(),
             reference,
             by_reference: files.iter().enumerate().map(|(i, f)| (f.reference.clone(), i)).collect(),
+            paths,
+            group_counts,
             files,
             issued,
         }
@@ -600,15 +533,26 @@ fn classify_artifact(path: &str) -> FileTag {
 }
 
 fn package_group_counts(files: &[File]) -> Vec<(ArtifactGroup, usize)> {
+    let mut counts = [0usize; 9];
+    for f in files {
+        let idx = match f.tag.group {
+            ArtifactGroup::Schematic => 0,
+            ArtifactGroup::Pcb => 1,
+            ArtifactGroup::Cam => 2,
+            ArtifactGroup::Bom => 3,
+            ArtifactGroup::Visual => 4,
+            ArtifactGroup::Cad => 5,
+            ArtifactGroup::Docs => 6,
+            ArtifactGroup::Archive => 7,
+            ArtifactGroup::DataCode => 8,
+        };
+        counts[idx] += 1;
+    }
     ArtifactGroup::ALL
         .iter()
-        .filter_map(|&group| {
-            let n = files
-                .iter()
-                .filter(|f| classify_artifact(&f.path).group == group)
-                .count();
-            (n > 0).then_some((group, n))
-        })
+        .copied()
+        .zip(counts)
+        .filter(|&(_, n)| n > 0)
         .collect()
 }
 
@@ -926,6 +870,7 @@ fn detail_tab_button(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ReceivingCheckTally {
     pub(super) total: usize,
     pub(super) passed: usize,
@@ -941,7 +886,187 @@ impl ReceivingCheckTally {
     }
 }
 
+fn format_receiving_check_summary_badge(
+    tally: &ReceivingCheckTally,
+    dispatch_filter: Option<u64>,
+    include_click_hint: bool,
+) -> Option<(String, Color32, String)> {
+    if tally.total == 0 {
+        return None;
+    }
+    let noun = if dispatch_filter.is_some() {
+        "slip check"
+    } else {
+        "check"
+    };
+    let plural = if dispatch_filter.is_some() {
+        "slip checks"
+    } else {
+        "checks"
+    };
+    let (label, color) = if tally.all_passed() {
+        (
+            if tally.total == 1 {
+                if dispatch_filter.is_some() {
+                    "✓ Slip check passed".to_owned()
+                } else {
+                    "✓ Check passed".to_owned()
+                }
+            } else {
+                format!("✓ {} {plural} passed", tally.total)
+            },
+            theme::GREEN,
+        )
+    } else if tally.issues > 0 && tally.passed > 0 {
+        (
+            format!("! {}/{} {plural} passed", tally.passed, tally.total),
+            theme::ACCENT,
+        )
+    } else if tally.issues > 0 {
+        let text = if tally.total == 1 {
+            match &tally.latest_status {
+                Some(st) => {
+                    if dispatch_filter.is_some() {
+                        format!("! Slip check · {st}")
+                    } else {
+                        format!("! Check · {st}")
+                    }
+                }
+                None => format!("! {noun} issue"),
+            }
+        } else {
+            format!("! {}/{} {noun} issues", tally.issues, tally.total)
+        };
+        (text, theme::ACCENT)
+    } else if tally.passed > 0 {
+        (
+            format!("{}/{} {plural} passed", tally.passed, tally.total),
+            theme::ACCENT,
+        )
+    } else {
+        (
+            format!("{} recorded", counted(tally.total as u64, noun, plural)),
+            Color32::from_rgb(142, 148, 154),
+        )
+    };
+    let mut hover = if let Some(slip_num) = dispatch_filter {
+        format!(
+            "Receiving verification for dispatch #{slip_num}: {}",
+            counted(tally.total as u64, "run", "runs")
+        )
+    } else {
+        format!(
+            "Receiving verification: {}",
+            counted(tally.total as u64, "run", "runs")
+        )
+    };
+    if tally.passed > 0 || tally.issues > 0 || tally.unresolved > 0 {
+        let mut summary = Vec::new();
+        if tally.passed > 0 {
+            summary.push(format!("{} passed", tally.passed));
+        }
+        if tally.issues > 0 {
+            summary.push(format!("{} with issues", tally.issues));
+        }
+        if tally.unresolved > 0 {
+            summary.push(format!("{} unresolved", tally.unresolved));
+        }
+        hover.push_str(&format!(" ({})", summary.join(", ")));
+    }
+    if let Some(detail) = &tally.latest_detail {
+        hover.push_str(&format!("\nLatest: {detail}"));
+    }
+    if include_click_hint {
+        hover.push_str("\nClick to open Checks & reviews.");
+    }
+    Some((label, color, hover))
+}
+
 impl App {
+    fn ensure_active_check_tally(&mut self, delivery: &str) {
+        let seqs = self.home_index.receiving_checks(delivery);
+        let checks_len = seqs.len();
+        let last_check_seq = seqs.last().copied();
+        let events_len = self.events.len();
+        let cache = &self.delivery_desk.check_tally_cache;
+        if cache.tally.is_some()
+            && cache.delivery == delivery
+            && cache.checks_len == checks_len
+            && cache.last_check_seq == last_check_seq
+            && cache.events_len == events_len
+        {
+            return;
+        }
+        let tally = self.receiving_check_tally(delivery, None);
+        let badge = format_receiving_check_summary_badge(&tally, None, true);
+        self.delivery_desk.check_tally_cache = CheckTallyCache {
+            delivery: delivery.to_owned(),
+            checks_len,
+            last_check_seq,
+            events_len,
+            tally: Some(tally),
+            badge,
+        };
+    }
+
+    fn cached_active_check_tally(
+        &self,
+        delivery: &str,
+    ) -> std::borrow::Cow<'_, ReceivingCheckTally> {
+        let seqs = self.home_index.receiving_checks(delivery);
+        let cache = &self.delivery_desk.check_tally_cache;
+        if cache.delivery == delivery
+            && cache.checks_len == seqs.len()
+            && cache.last_check_seq == seqs.last().copied()
+            && cache.events_len == self.events.len()
+        {
+            if let Some(tally) = &cache.tally {
+                return std::borrow::Cow::Borrowed(tally);
+            }
+        }
+        std::borrow::Cow::Owned(self.receiving_check_tally(delivery, None))
+    }
+
+    fn cached_active_check_badge(&self, delivery: &str) -> Option<&(String, Color32, String)> {
+        let seqs = self.home_index.receiving_checks(delivery);
+        let cache = &self.delivery_desk.check_tally_cache;
+        if cache.delivery == delivery
+            && cache.checks_len == seqs.len()
+            && cache.last_check_seq == seqs.last().copied()
+            && cache.events_len == self.events.len()
+        {
+            return cache.badge.as_ref();
+        }
+        None
+    }
+
+    fn updates_stamp(&self) -> updates::UpdatesStamp {
+        let deliveries = self.records("deliveries");
+        let deliveries_count = deliveries.len();
+        let deliveries_rev_sum: u64 = deliveries
+            .iter()
+            .map(|d| d["reference"]["revision"].as_u64().unwrap_or(0))
+            .sum();
+        let mut package_reviews_count = 0u64;
+        let mut supported = 0u64;
+        let mut concern = 0u64;
+        let mut inconclusive = 0u64;
+        if let Some(map) = self.snapshot.status["delivery_package_reviews"].as_object() {
+            for v in map.values() {
+                package_reviews_count += v["total"].as_u64().unwrap_or(0);
+                supported += v["supported"].as_u64().unwrap_or(0);
+                concern += v["concern"].as_u64().unwrap_or(0);
+                inconclusive += v["inconclusive"].as_u64().unwrap_or(0);
+            }
+        }
+        updates::UpdatesStamp {
+            deliveries_count,
+            deliveries_rev_sum,
+            package_reviews_count,
+            package_reviews_verdicts: (supported, concern, inconclusive),
+        }
+    }
+
     pub(super) fn receiving_check_tally(
         &self,
         delivery: &str,
@@ -1003,96 +1128,24 @@ impl App {
         dispatch_filter: Option<u64>,
         include_click_hint: bool,
     ) -> Option<(String, Color32, String)> {
-        let tally = self.receiving_check_tally(delivery, dispatch_filter);
-        if tally.total == 0 {
-            return None;
-        }
-        let noun = if dispatch_filter.is_some() {
-            "slip check"
-        } else {
-            "check"
-        };
-        let plural = if dispatch_filter.is_some() {
-            "slip checks"
-        } else {
-            "checks"
-        };
-        let (label, color) = if tally.all_passed() {
-            (
-                if tally.total == 1 {
-                    if dispatch_filter.is_some() {
-                        "✓ Slip check passed".to_owned()
-                    } else {
-                        "✓ Check passed".to_owned()
-                    }
-                } else {
-                    format!("✓ {} {plural} passed", tally.total)
-                },
-                theme::GREEN,
-            )
-        } else if tally.issues > 0 && tally.passed > 0 {
-            (
-                format!("! {}/{} {plural} passed", tally.passed, tally.total),
-                theme::ACCENT,
-            )
-        } else if tally.issues > 0 {
-            let text = if tally.total == 1 {
-                match &tally.latest_status {
-                    Some(st) => {
-                        if dispatch_filter.is_some() {
-                            format!("! Slip check · {st}")
-                        } else {
-                            format!("! Check · {st}")
-                        }
-                    }
-                    None => format!("! {noun} issue"),
+        if dispatch_filter.is_none() {
+            let seqs = self.home_index.receiving_checks(delivery);
+            let cache = &self.delivery_desk.check_tally_cache;
+            if cache.delivery == delivery
+                && cache.checks_len == seqs.len()
+                && cache.last_check_seq == seqs.last().copied()
+                && cache.events_len == self.events.len()
+            {
+                if include_click_hint {
+                    return cache.badge.clone();
                 }
-            } else {
-                format!("! {}/{} {noun} issues", tally.issues, tally.total)
-            };
-            (text, theme::ACCENT)
-        } else if tally.passed > 0 {
-            (
-                format!("{}/{} {plural} passed", tally.passed, tally.total),
-                theme::ACCENT,
-            )
-        } else {
-            (
-                format!("{} recorded", counted(tally.total as u64, noun, plural)),
-                Color32::from_rgb(142, 148, 154),
-            )
-        };
-        let mut hover = if let Some(slip_num) = dispatch_filter {
-            format!(
-                "Receiving verification for dispatch #{slip_num}: {}",
-                counted(tally.total as u64, "run", "runs")
-            )
-        } else {
-            format!(
-                "Receiving verification: {}",
-                counted(tally.total as u64, "run", "runs")
-            )
-        };
-        if tally.passed > 0 || tally.issues > 0 || tally.unresolved > 0 {
-            let mut summary = Vec::new();
-            if tally.passed > 0 {
-                summary.push(format!("{} passed", tally.passed));
+                if let Some(tally) = &cache.tally {
+                    return format_receiving_check_summary_badge(tally, None, false);
+                }
             }
-            if tally.issues > 0 {
-                summary.push(format!("{} with issues", tally.issues));
-            }
-            if tally.unresolved > 0 {
-                summary.push(format!("{} unresolved", tally.unresolved));
-            }
-            hover.push_str(&format!(" ({})", summary.join(", ")));
         }
-        if let Some(detail) = tally.latest_detail {
-            hover.push_str(&format!("\nLatest: {detail}"));
-        }
-        if include_click_hint {
-            hover.push_str("\nClick to open Checks & reviews.");
-        }
-        Some((label, color, hover))
+        let tally = self.receiving_check_tally(delivery, dispatch_filter);
+        format_receiving_check_summary_badge(&tally, dispatch_filter, include_click_hint)
     }
 
     pub(super) fn check_summary_badge(
@@ -1198,8 +1251,22 @@ impl App {
     }
 
     fn refresh_delivery_model(&mut self) {
+        let delivery_rev = self
+            .selected_home_package()
+            .and_then(|d| d["reference"]["revision"].as_i64());
+        let stamp = DeliveryModelStamp {
+            delivery_ref: self.layout.delivery.clone(),
+            delivery_rev,
+            deliveries_count: self.records("deliveries").len(),
+            assets_len: self.snapshot.assets.len(),
+            receiving_checks_len: self.home_index.receiving_checks(&self.layout.delivery).len(),
+            human_requests_len: self.records("human_requests").len(),
+            active_requests_len: self.home_index.requests.len(),
+            work_count: self.records("work").len(),
+            issued_seq: self.home_index.delivery_issue(&self.layout.delivery),
+        };
         if self.delivery_desk.package != self.layout.delivery
-            || self.delivery_desk.generation != Some(self.home_index.generation)
+            || self.delivery_desk.model_stamp.as_ref() != Some(&stamp)
         {
             let model = self
                 .selected_home_package()
@@ -1235,8 +1302,18 @@ impl App {
                 }
             }
             desk.package.clone_from(&self.layout.delivery);
-            desk.generation = Some(self.home_index.generation);
+            desk.model_stamp = Some(stamp);
             desk.model = model;
+        } else if let Some(wanted) = self.delivery_desk.pending_file.take() {
+            if let Some(idx) = self
+                .delivery_desk
+                .model
+                .as_ref()
+                .and_then(|p| p.by_reference.get(&wanted).copied())
+            {
+                self.delivery_desk.selected = idx;
+                self.delivery_desk.focus_preview = true;
+            }
         }
     }
 
@@ -1306,8 +1383,8 @@ impl App {
             .unwrap_or_default();
 
         // Compute ONE canonical honest status badge for the slim command bar.
-        let check_tally = self.receiving_check_tally(&p.reference, None);
-        let check_badge = self.check_summary_badge(&p.reference, None);
+        let check_tally = self.cached_active_check_tally(&p.reference);
+        let check_badge = self.cached_active_check_badge(&p.reference);
         let review_badge = self.review_summary_badge(&p.reference);
         let operator_accepted =
             self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
@@ -1325,7 +1402,6 @@ impl App {
                 "! Check issue".to_owned()
             };
             let hover = check_badge
-                .as_ref()
                 .map(|(_, _, h)| h.clone())
                 .unwrap_or_else(|| "Receiving check recorded an issue.\nClick to inspect Checks & reviews.".to_owned());
             (lbl, col, hover)
@@ -1336,7 +1412,6 @@ impl App {
                 "✓ Verified".to_owned()
             };
             let mut hover = check_badge
-                .as_ref()
                 .map(|(_, _, h)| h.clone())
                 .unwrap_or_else(|| "All recorded receiving checks passed.".to_owned());
             if open_n > 0 {
@@ -1730,8 +1805,8 @@ impl App {
         let b = &p.body;
         let colors = theme::palette(ui);
         let (scope_label, scope_tint) = scope(b);
-        let check_tally = self.receiving_check_tally(&p.reference, None);
-        let check_badge = self.check_summary_badge(&p.reference, None);
+        let check_tally = self.cached_active_check_tally(&p.reference);
+        let check_badge = self.cached_active_check_badge(&p.reference);
         let review_badge = self.review_summary_badge(&p.reference);
         let operator_accepted =
             self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
@@ -1746,7 +1821,7 @@ impl App {
         let updates_summary = self
             .delivery_desk
             .updates
-            .summary(self.home_index.generation);
+            .summary(&p.reference, self.updates_stamp());
         let open_items: Vec<&str> = strings(&p.body["remaining"]).collect();
 
         ui.horizontal_wrapped(|ui| {
@@ -1794,13 +1869,11 @@ impl App {
                     "! CHECK ISSUE".to_owned()
                 };
                 let hover = check_badge
-                    .as_ref()
                     .map(|(_, _, h)| h.as_str())
                     .unwrap_or("Receiving check recorded an issue");
                 widgets::verification_seal_stamp(ui, &stamp_lbl, issue_col, true, hover);
             } else if check_tally.all_passed() {
                 let mut hover = check_badge
-                    .as_ref()
                     .map(|(_, _, h)| h.clone())
                     .unwrap_or_else(|| "All recorded receiving checks passed".to_owned());
                 if s(b, "scope") == "partial" || !open_items.is_empty() {
@@ -1831,7 +1904,7 @@ impl App {
                 ) {
                     *jump = Some(Jump::Updates);
                 }
-            } else if let Some((label, col, hover)) = &check_badge {
+            } else if let Some((label, col, hover)) = check_badge {
                 if status_pill_button(ui, label, *col, false, hover) {
                     *jump = Some(Jump::Updates);
                 }
@@ -1945,7 +2018,7 @@ impl App {
         let slips_count = p.body["dispatches"].as_array().map_or(0, Vec::len);
         let total_bytes: u64 = p.files.iter().filter_map(|f| f.bytes).sum();
         let has_any_bytes = p.files.iter().any(|f| f.bytes.is_some());
-        let group_counts = package_group_counts(&p.files);
+        let group_counts = &p.group_counts;
         let active_category = self.delivery_desk.explorer_category;
 
         let margin = if compact_pane {
@@ -2138,7 +2211,7 @@ impl App {
                         }
                         if !compact && group_counts.len() >= 2 {
                             ui.weak("·");
-                            for &(group, count) in &group_counts {
+                            for &(group, count) in group_counts {
                                 let active = active_category == Some(group);
                                 let tip = format!(
                                     "{}: {}\nClick to filter package files below",
@@ -2350,7 +2423,7 @@ impl App {
                 theme::ACCENT,
             )),
         };
-        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let check_tally = self.cached_active_check_tally(&p.reference);
         let checks_n = check_tally.total;
         let review_n = self.snapshot.status["delivery_reviews"][&p.reference]["decision_count"]
             .as_u64()
@@ -2367,7 +2440,7 @@ impl App {
         let updates_summary = self
             .delivery_desk
             .updates
-            .summary(self.home_index.generation);
+            .summary(&p.reference, self.updates_stamp());
         let total_concerns = updates_summary.concerns + cited_concerns;
         let checks_total = checks_n + review_n + cited_n + updates_summary.total;
         let checks_badge = if total_concerns > 0 {
@@ -2506,7 +2579,7 @@ impl App {
     }
 
     fn drawer_tab_dots(&self, p: &Package) -> (Option<Color32>, Option<Color32>, Option<Color32>) {
-        let check_tally = self.receiving_check_tally(&p.reference, None);
+        let check_tally = self.cached_active_check_tally(&p.reference);
         let operator_accepted =
             self.snapshot.status["delivery_reviews"][&p.reference]["accepted"].as_bool();
         let cited_concerns = cited_reviews(&p.body)
@@ -2519,7 +2592,7 @@ impl App {
         let updates_summary = self
             .delivery_desk
             .updates
-            .summary(self.home_index.generation);
+            .summary(&p.reference, self.updates_stamp());
         let checks_dot = if updates_summary.concerns + cited_concerns > 0
             || (check_tally.issues > 0 && check_tally.passed == 0)
             || operator_accepted == Some(false)
@@ -2571,11 +2644,13 @@ impl App {
             }
             return;
         };
+        self.ensure_active_check_tally(&p.reference);
+        let updates_stamp = self.updates_stamp();
         self.delivery_desk.updates.load(
             ui.ctx(),
             &self.root,
             &p.reference,
-            self.home_index.generation,
+            updates_stamp,
         );
         self.ensure_cited_review_index();
 
@@ -2891,7 +2966,7 @@ impl App {
         if compact_pane && p.files.len() == 1 {
             let file = &p.files[0];
             let (_, basename) = ai_personas::library_folders::split(&file.path);
-            let tag = classify_artifact(&file.path);
+            let tag = file.tag;
             let mut hover = format!("{}\n{}\n{}", file.path, file.reference, file.format.label);
             if let Some(n) = file.bytes {
                 hover.push_str(&format!(" · {}", size(n)));
@@ -2955,7 +3030,7 @@ impl App {
             return;
         }
 
-        let group_counts = package_group_counts(&p.files);
+        let group_counts = &p.group_counts;
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2978,7 +3053,7 @@ impl App {
                     ) {
                         self.delivery_desk.explorer_category = None;
                     }
-                    for &(group, count) in &group_counts {
+                    for &(group, count) in group_counts {
                         let active = self.delivery_desk.explorer_category == Some(group);
                         let tip = format!(
                             "{}: {} (click to filter)",
@@ -3054,15 +3129,11 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter(|(_, f)| {
-                        let matches_cat =
-                            active_cat.is_none_or(|c| classify_artifact(&f.path).group == c);
+                        let matches_cat = active_cat.is_none_or(|c| f.tag.group == c);
                         let matches_query = query.is_empty()
-                            || f.path.to_lowercase().contains(&query)
-                            || f.reference.to_lowercase().contains(&query)
-                            || classify_artifact(&f.path)
-                                .label
-                                .to_ascii_lowercase()
-                                .contains(&query);
+                            || f.lower_path.contains(&query)
+                            || f.lower_reference.contains(&query)
+                            || f.tag.label.to_ascii_lowercase().contains(&query);
                         matches_cat && matches_query
                     })
                     .map(|(i, f)| (i, f.path.as_str())),
@@ -3093,7 +3164,7 @@ impl App {
                         let file = &p.files[index];
                         let selected = self.delivery_desk.selected == index;
                         let (dir, basename) = library_folders::split(&file.path);
-                        let tag = classify_artifact(&file.path);
+                        let tag = file.tag;
                         let mut hover = format!("{}\n{}", file.path, file.reference);
                         hover.push_str(&format!("\n{}", file.format.label));
                         if let Some(n) = file.bytes {
@@ -3283,13 +3354,15 @@ impl App {
                     ui.set_min_height((h - 2.0_f32).max(240.0_f32));
                 }
                 desk.selected = desk.selected.min(p.files.len().saturating_sub(1));
-                let has_cam = {
-                    let cur = &p.files[desk.selected];
-                    desk.archive_has_cam(ui.ctx(), &self.root, &p.reference, cur)
-                };
-                // Sync preview worker before drawing header so verified provenance & PDF detection are live.
-                desk.inline
-                    .sync_and_poll(ui, &self.root, &p.reference, &p.files[desk.selected]);
+                // Sync preview worker before drawing header so verified provenance, PDF detection & CAM probe are live.
+                desk.inline.sync_and_poll(
+                    ui,
+                    &self.root,
+                    &p.reference,
+                    &p.files[desk.selected],
+                    Some(Arc::clone(&p.paths)),
+                );
+                let has_cam = desk.inline.archive_has_cam(&p.files[desk.selected]);
 
                 let back_index = match desk.document_trail.last() {
                     Some((from, to)) if *to == p.files[desk.selected].reference => {
@@ -3313,7 +3386,7 @@ impl App {
                 let selected_idx = desk.selected;
                 let file_count = p.files.len();
                 let cur = &p.files[selected_idx];
-                let tag = classify_artifact(&cur.path);
+                let tag = cur.tag;
                 let detected_pdf = desk.inline.detected_pdf(&cur.reference);
                 let format_label = if detected_pdf {
                     "PDF document"
@@ -3766,10 +3839,14 @@ impl App {
                 let file = &p.files[desk.selected];
                 let header_used = (ui.cursor().top() - inner_top).max(0.0_f32);
                 let stage_height = pane_height.map(|h| (h - header_used - 2.0_f32).max(220.0_f32));
-                if let Some((path, reference)) =
-                    desk.inline
-                        .show(ui, &self.root, &p.reference, file, stage_height)
-                {
+                if let Some((path, reference)) = desk.inline.show(
+                    ui,
+                    &self.root,
+                    &p.reference,
+                    file,
+                    stage_height,
+                    Some(Arc::clone(&p.paths)),
+                ) {
                     action = Some(Action::FollowDocumentPath(path, reference));
                 }
             })
@@ -3885,7 +3962,7 @@ impl App {
             }
             let matching = library_folders::entries(query.is_empty().then_some(&folders.directory),
                 p.files.iter().enumerate().filter(|(_, f)| query.is_empty()
-                    || f.path.to_lowercase().contains(&query) || f.reference.to_lowercase().contains(&query))
+                    || f.lower_path.contains(&query) || f.lower_reference.contains(&query))
                     .map(|(i, f)| (i, f.path.as_str())));
             let last = matching.len().saturating_sub(1) / PAGE;
             self.delivery_desk.file_page = self.delivery_desk.file_page.min(last);
@@ -3902,7 +3979,7 @@ impl App {
                     Entry::File(i) => *i,
                 };
                 let file = &p.files[index];
-                let tag = classify_artifact(&file.path);
+                let tag = file.tag;
                 let name = if query.is_empty() { library_folders::split(&file.path).1 } else { &file.path };
                 ui.add_space(4.0_f32);
                 ui.separator();

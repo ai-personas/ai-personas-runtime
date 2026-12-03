@@ -810,6 +810,11 @@ pub fn paint_delta_card(
 ) -> egui::Response {
     let w = card_w.max(160.0_f32);
     let h = card_h.max(112.0_f32);
+    let (alloc_id, slot_rect) = ui.allocate_space(vec2(w, h));
+    if !ui.is_rect_visible(slot_rect) {
+        return ui.interact(slot_rect, alloc_id, Sense::hover());
+    }
+
     let corner = CornerRadius::same(9);
     let margin = Margin::symmetric(9, 7);
     let inner_w = (w - f32::from(margin.left + margin.right)).max(120.0_f32);
@@ -821,8 +826,7 @@ pub fn paint_delta_card(
     let fixed_h = row1_h + row3_h + row4_h + gap_y * 3.0_f32;
     let thumb_h = (inner_h - fixed_h).clamp(32.0_f32, 96.0_f32);
 
-    let predicted_rect = Rect::from_min_size(ui.cursor().min, vec2(w, h));
-    let hovered = ui.is_enabled() && ui.rect_contains_pointer(predicted_rect);
+    let hovered = ui.is_enabled() && ui.rect_contains_pointer(slot_rect);
 
     let fill = if selected {
         p.panel
@@ -850,10 +854,11 @@ pub fn paint_delta_card(
     let key_chip = card_key_chip(rev, delta, p);
 
     // Explicitly switch from any parent horizontal gallery layout to top-down
-    // BEFORE `egui::Frame::show`, because `Frame` inherits its parent's layout.
-    let outer = ui.allocate_ui_with_layout(
-        vec2(w, h),
-        egui::Layout::top_down(Align::Min),
+    // inside the pre-allocated card slot BEFORE `egui::Frame::show`.
+    let outer = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(slot_rect)
+            .layout(egui::Layout::top_down(Align::Min)),
         |ui| {
             ui.set_width(w);
             ui.set_min_height(h);
@@ -1002,26 +1007,28 @@ pub fn paint_delta_card(
         .interact(card_rect, card_id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
 
-    let mut tip = format!("{} ({})", rev.current.path, rev_badge);
-    let who = if persona_name.trim().is_empty() {
-        rev.persona_id.as_str()
-    } else {
-        persona_name
-    };
-    if !who.is_empty() {
-        tip.push_str(&format!("\nBy {who} · {ts_label}"));
-    }
-    if !headline.is_empty() {
-        tip.push_str(&format!("\n{headline}"));
-    }
-    let desc_trimmed = rev.description.trim();
-    if !desc_trimmed.is_empty() && desc_trimmed != headline {
-        tip.push_str(&format!("\n\n{desc_trimmed}"));
-    }
-    if let Some(bd) = rev.byte_delta() {
-        tip.push_str(&format!("\nSize delta: {}", format_byte_delta(bd)));
-    }
-    resp = resp.on_hover_text(tip);
+    resp = resp.on_hover_ui(|ui| {
+        let mut tip = format!("{} ({})", rev.current.path, rev_badge);
+        let who = if persona_name.trim().is_empty() {
+            rev.persona_id.as_str()
+        } else {
+            persona_name
+        };
+        if !who.is_empty() {
+            tip.push_str(&format!("\nBy {who} · {ts_label}"));
+        }
+        if !headline.is_empty() {
+            tip.push_str(&format!("\n{headline}"));
+        }
+        let desc_trimmed = rev.description.trim();
+        if !desc_trimmed.is_empty() && desc_trimmed != headline {
+            tip.push_str(&format!("\n\n{desc_trimmed}"));
+        }
+        if let Some(bd) = rev.byte_delta() {
+            tip.push_str(&format!("\nSize delta: {}", format_byte_delta(bd)));
+        }
+        ui.label(tip);
+    });
     resp
 }
 

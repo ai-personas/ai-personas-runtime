@@ -151,25 +151,90 @@ fn paint_badge_in_row(
     w
 }
 
-fn highlighted_job(
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let end = hb.len() - nb.len();
+    let mut i = 0_usize;
+    while i <= end {
+        if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        contains_ascii_ignore_case(haystack, needle_lower)
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn lazy_hover_text(
+    resp: egui::Response,
+    make_text: impl FnOnce() -> String,
+) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(make_text()));
+    })
+}
+
+fn append_highlighted(
+    job: &mut egui::text::LayoutJob,
     text: &str,
     needle: &str,
-    font_id: FontId,
-    color: Color32,
+    base: egui::TextFormat,
     hl_bg: Color32,
-    max_width: f32,
-) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_width.max(8.0_f32);
-    job.wrap.max_rows = 1;
-    let base = egui::TextFormat {
-        font_id,
-        color,
-        ..Default::default()
-    };
+) {
     if needle.is_empty() {
         job.append(text, 0.0_f32, base);
-        return job;
+        return;
+    }
+    if text.is_ascii() && needle.is_ascii() {
+        let tb = text.as_bytes();
+        let nb = needle.as_bytes();
+        let nlen = nb.len();
+        let mut cursor = 0_usize;
+        let mut i = 0_usize;
+        while i + nlen <= tb.len() {
+            if tb[i].to_ascii_lowercase() == nb[0]
+                && tb[i..i + nlen].eq_ignore_ascii_case(nb)
+            {
+                if i > cursor {
+                    job.append(&text[cursor..i], 0.0_f32, base.clone());
+                }
+                job.append(
+                    &text[i..i + nlen],
+                    0.0_f32,
+                    egui::TextFormat {
+                        background: hl_bg,
+                        ..base.clone()
+                    },
+                );
+                i += nlen;
+                cursor = i;
+            } else {
+                i += 1;
+            }
+        }
+        if cursor < text.len() {
+            job.append(&text[cursor..], 0.0_f32, base);
+        }
+        return;
     }
     let lower = text.to_lowercase();
     if lower.len() != text.len() {
@@ -185,7 +250,7 @@ fn highlighted_job(
         } else {
             job.append(text, 0.0_f32, base);
         }
-        return job;
+        return;
     }
     let mut cursor = 0_usize;
     while let Some(pos) = lower[cursor..].find(needle) {
@@ -213,6 +278,25 @@ fn highlighted_job(
             job.append(tail, 0.0_f32, base);
         }
     }
+}
+
+fn highlighted_job(
+    text: &str,
+    needle: &str,
+    font_id: FontId,
+    color: Color32,
+    hl_bg: Color32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(8.0_f32);
+    job.wrap.max_rows = 1;
+    let base = egui::TextFormat {
+        font_id,
+        color,
+        ..Default::default()
+    };
+    append_highlighted(&mut job, text, needle, base, hl_bg);
     job
 }
 
@@ -316,7 +400,7 @@ fn clickable_path_pill(
     fg: Color32,
     p: theme::Palette,
     max_w: f32,
-    hover_tip: &str,
+    hover_suffix: &str,
 ) -> egui::Response {
     let pad_x = 6.0_f32;
     let avail = max_w.max(28.0_f32);
@@ -349,8 +433,10 @@ fn clickable_path_pill(
         );
         ui.painter().galley(text_pos, galley, fg);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hover_tip)
+    lazy_hover_text(
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+        || format!("{text}\n{hover_suffix}"),
+    )
 }
 
 fn hairline_bar_28(
@@ -455,52 +541,7 @@ fn jsonl_record_entry(
                     color: val_color,
                     ..Default::default()
                 };
-                if needle.is_empty() {
-                    val_job.append(val_text, 0.0_f32, base);
-                } else {
-                    let lower = val_text.to_lowercase();
-                    if lower.len() != val_text.len() {
-                        if lower.contains(needle) {
-                            val_job.append(
-                                val_text,
-                                0.0_f32,
-                                egui::TextFormat {
-                                    background: p.selection,
-                                    ..base
-                                },
-                            );
-                        } else {
-                            val_job.append(val_text, 0.0_f32, base);
-                        }
-                    } else {
-                        let mut cur = 0_usize;
-                        while let Some(pos) = lower[cur..].find(needle) {
-                            let start = cur + pos;
-                            let end = start + needle.len();
-                            if start > cur {
-                                if let Some(before) = val_text.get(cur..start) {
-                                    val_job.append(before, 0.0_f32, base.clone());
-                                }
-                            }
-                            if let Some(hit) = val_text.get(start..end) {
-                                val_job.append(
-                                    hit,
-                                    0.0_f32,
-                                    egui::TextFormat {
-                                        background: p.selection,
-                                        ..base.clone()
-                                    },
-                                );
-                            }
-                            cur = end;
-                        }
-                        if cur < val_text.len() {
-                            if let Some(tail) = val_text.get(cur..) {
-                                val_job.append(tail, 0.0_f32, base);
-                            }
-                        }
-                    }
-                }
+                append_highlighted(&mut val_job, val_text, needle, base, p.selection);
                 ui.add(egui::Label::new(val_job).selectable(true).wrap());
             }
         });
@@ -666,17 +707,25 @@ impl FileRenderer for JsonTreeRenderer {
             serde_json::Value::Bool(_) => "Boolean".into(),
             serde_json::Value::Null => "Null".into(),
         };
+        let mut cached_chips = vec![
+            MetadataChip::plain(root_summary),
+            MetadataChip::plain(counted(nodes.len(), "node", "nodes")),
+            MetadataChip::plain(format!("depth {max_depth}")),
+        ];
+        if capped {
+            cached_chips.push(MetadataChip::tinted("tree capped at 250k nodes", theme::ACCENT));
+        }
         let mut view = JsonTreeView {
             nodes,
             visible: Vec::new(),
             matched: Vec::new(),
+            match_indices: Vec::new(),
             match_count: 0,
             search: String::new(),
+            needle_lower: String::new(),
             dirty: true,
             selected: None,
-            max_depth,
-            root_summary,
-            capped,
+            cached_chips,
         };
         view.rebuild_visible();
         Ok(Box::new(view))
@@ -873,13 +922,13 @@ struct JsonTreeView {
     nodes: Vec<JsonNode>,
     visible: Vec<usize>,
     matched: Vec<bool>,
+    match_indices: Vec<usize>,
     match_count: usize,
     search: String,
+    needle_lower: String,
     dirty: bool,
     selected: Option<usize>,
-    max_depth: u16,
-    root_summary: String,
-    capped: bool,
+    cached_chips: Vec<MetadataChip>,
 }
 
 impl JsonTreeView {
@@ -913,9 +962,10 @@ impl JsonTreeView {
     fn rebuild_visible(&mut self) {
         self.visible.clear();
         self.matched.clear();
+        self.match_indices.clear();
         self.match_count = 0;
-        let needle = self.search.trim().to_lowercase();
-        if needle.is_empty() {
+        self.needle_lower = self.search.trim().to_lowercase();
+        if self.needle_lower.is_empty() {
             let mut i = 0_usize;
             while i < self.nodes.len() {
                 self.visible.push(i);
@@ -930,9 +980,9 @@ impl JsonTreeView {
             self.matched.resize(self.nodes.len(), false);
             let mut show = vec![false; self.nodes.len()];
             for (i, node) in self.nodes.iter().enumerate() {
-                if node.search_haystack.contains(&needle) {
+                if node.search_haystack.contains(&self.needle_lower) {
                     self.matched[i] = true;
-                    self.match_count += 1;
+                    self.match_indices.push(i);
                     show[i] = true;
                     let mut cur = node.parent;
                     while let Some(p_idx) = cur {
@@ -944,6 +994,7 @@ impl JsonTreeView {
                     }
                 }
             }
+            self.match_count = self.match_indices.len();
             for (i, &vis) in show.iter().enumerate() {
                 if vis {
                     self.visible.push(i);
@@ -957,28 +1008,20 @@ impl JsonTreeView {
         if self.dirty {
             self.rebuild_visible();
         }
-        if self.match_count == 0 {
+        if self.match_indices.is_empty() {
             return;
         }
-        let hits: Vec<usize> = self
-            .matched
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| m.then_some(i))
-            .collect();
-        if hits.is_empty() {
-            return;
-        }
+        let len = self.match_indices.len();
         let next_pos = match self
             .selected
-            .and_then(|sel| hits.iter().position(|&i| i == sel))
+            .and_then(|sel| self.match_indices.binary_search(&sel).ok())
         {
-            Some(pos) if forward => (pos + 1) % hits.len(),
-            Some(0) => hits.len().saturating_sub(1),
+            Some(pos) if forward => (pos + 1) % len,
+            Some(0) => len.saturating_sub(1),
             Some(pos) => pos.saturating_sub(1),
             None => 0,
         };
-        self.selected = Some(hits[next_pos]);
+        self.selected = Some(self.match_indices[next_pos]);
     }
 }
 
@@ -1006,13 +1049,13 @@ impl RenderedView for JsonTreeView {
                 if self.search != q {
                     self.search = q;
                     self.rebuild_visible();
-                    if self.match_count > 0 {
+                    if !self.match_indices.is_empty() {
                         let cur_matched = self
                             .selected
                             .and_then(|i| self.matched.get(i).copied())
                             .unwrap_or(false);
                         if !cur_matched {
-                            self.selected = self.matched.iter().position(|&m| m);
+                            self.selected = self.match_indices.first().copied();
                         }
                     }
                 }
@@ -1040,33 +1083,18 @@ impl RenderedView for JsonTreeView {
         if self.search.trim().is_empty() {
             return None;
         }
-        if self.match_count == 0 {
+        if self.match_indices.is_empty() {
             return Some((0, 0));
         }
         let cur = self
             .selected
-            .and_then(|sel| {
-                self.matched
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &m)| m)
-                    .position(|(i, _)| i == sel)
-                    .map(|p| p + 1)
-            })
+            .and_then(|sel| self.match_indices.binary_search(&sel).ok().map(|p| p + 1))
             .unwrap_or(1);
-        Some((cur, self.match_count))
+        Some((cur, self.match_indices.len()))
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![
-            MetadataChip::plain(self.root_summary.clone()),
-            MetadataChip::plain(counted(self.nodes.len(), "node", "nodes")),
-            MetadataChip::plain(format!("depth {}", self.max_depth)),
-        ];
-        if self.capped {
-            chips.push(MetadataChip::tinted("tree capped at 250k nodes", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
@@ -1078,21 +1106,16 @@ impl RenderedView for JsonTreeView {
         }
 
         // ONE frameless 28px hairline top bar: tree actions left + live click-to-copy pointer right
-        let filtering = !self.search.trim().is_empty();
+        let filtering = !self.needle_lower.is_empty();
         let bar_w = ui.available_width().max(1.0_f32);
         let left_reserve = if filtering { 285.0_f32 } else { 200.0_f32 };
         let right_max_w = (bar_w - left_reserve).max(48.0_f32);
-        let focus_ptr: Option<String> = self
+        let focus_ptr: Option<&str> = self
             .nodes
             .get(self.selected.unwrap_or(0))
-            .map(|n| {
-                if n.pointer.is_empty() {
-                    "/".to_owned()
-                } else {
-                    n.pointer.clone()
-                }
-            });
+            .map(|n| if n.pointer.is_empty() { "/" } else { n.pointer.as_str() });
         let mut copy_req: Option<(String, String)> = None;
+        let mut action_cmd: Option<u8> = None;
 
         hairline_bar_28(
             ui,
@@ -1101,21 +1124,25 @@ impl RenderedView for JsonTreeView {
                     .on_hover_text("Expand all objects and arrays")
                     .clicked()
                 {
-                    self.expand_all();
+                    action_cmd = Some(10);
                 }
                 if compact_action_button(ui, "−All", p)
                     .on_hover_text("Collapse back to top level")
                     .clicked()
                 {
-                    self.collapse_all();
+                    action_cmd = Some(11);
                 }
                 design::divider_v(ui, 14.0_f32);
-                for d in 1_u16..=3 {
-                    if compact_action_button(ui, &format!("D{d}"), p)
-                        .on_hover_text(format!("Expand nodes up to depth {d}"))
+                for (d, lbl, tip) in [
+                    (1_u8, "D1", "Expand nodes up to depth 1"),
+                    (2_u8, "D2", "Expand nodes up to depth 2"),
+                    (3_u8, "D3", "Expand nodes up to depth 3"),
+                ] {
+                    if compact_action_button(ui, lbl, p)
+                        .on_hover_text(tip)
                         .clicked()
                     {
-                        self.set_depth(d);
+                        action_cmd = Some(d);
                     }
                 }
                 if filtering {
@@ -1129,21 +1156,35 @@ impl RenderedView for JsonTreeView {
                 }
             },
             |ui| {
-                if let Some(ref ptr) = focus_ptr {
-                    let tip = format!("{ptr}\nClick to copy JSON Pointer");
-                    if clickable_path_pill(ui, ptr, p.ink(p.accent), p, right_max_w, &tip).clicked()
+                if let Some(ptr) = focus_ptr {
+                    if clickable_path_pill(
+                        ui,
+                        ptr,
+                        p.ink(p.accent),
+                        p,
+                        right_max_w,
+                        "Click to copy JSON Pointer",
+                    )
+                    .clicked()
                     {
-                        copy_req = Some((ptr.clone(), format!("Copied JSON Pointer {ptr}")));
+                        copy_req = Some((ptr.to_owned(), format!("Copied JSON Pointer {ptr}")));
                     }
                 }
             },
         );
 
+        match action_cmd {
+            Some(10) => self.expand_all(),
+            Some(11) => self.collapse_all(),
+            Some(d @ 1..=3) => self.set_depth(u16::from(d)),
+            _ => {}
+        }
+
         if self.dirty {
             self.rebuild_visible();
         }
 
-        let needle = self.search.trim().to_lowercase();
+        let needle = self.needle_lower.as_str();
         let row_h = 25.0_f32;
         let tree_h = (ui.available_height() - 10.0_f32).max(100.0_f32);
         let mut toggle_idx: Option<usize> = None;
@@ -1362,12 +1403,12 @@ impl RenderedView for JsonTreeView {
                                 }
 
                                 // Quick inline Copy Value / Copy Pointer pills on hovered or selected row
+                                let ptr_display = if node.pointer.is_empty() {
+                                    "/"
+                                } else {
+                                    node.pointer.as_str()
+                                };
                                 if hovered || is_sel {
-                                    let ptr_str = if node.pointer.is_empty() {
-                                        "/".to_owned()
-                                    } else {
-                                        node.pointer.clone()
-                                    };
                                     let btn_h = 18.0_f32;
                                     let ptr_rect = Rect::from_min_size(
                                         Pos2::new(rect.right() - 42.0_f32, cy - btn_h * 0.5_f32),
@@ -1385,14 +1426,15 @@ impl RenderedView for JsonTreeView {
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Copy value");
-                                    let ptr_resp = ui
-                                        .interact(
+                                    let ptr_resp = lazy_hover_text(
+                                        ui.interact(
                                             ptr_rect,
                                             ui.id().with(("json-copy-ptr", node_idx)),
                                             egui::Sense::click(),
                                         )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Copy JSON Pointer: {ptr_str}"));
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                        || format!("Copy JSON Pointer: {ptr_display}"),
+                                    );
                                     for (r, lbl, active) in [
                                         (val_rect, "Val", val_resp.hovered()),
                                         (ptr_rect, "Ptr", ptr_resp.hovered()),
@@ -1426,32 +1468,29 @@ impl RenderedView for JsonTreeView {
                                         ));
                                     } else if ptr_resp.clicked() {
                                         copy_req = Some((
-                                            ptr_str.clone(),
-                                            format!("Copied JSON Pointer {ptr_str}"),
+                                            ptr_display.to_owned(),
+                                            format!("Copied JSON Pointer {ptr_display}"),
                                         ));
                                     }
                                 }
 
-                                let ptr_display = if node.pointer.is_empty() {
-                                    "/"
-                                } else {
-                                    node.pointer.as_str()
-                                };
-                                let tip = if node.kind.is_container() {
-                                    format!(
-                                        "{ptr_display}\n{} · {}\nClick to select · Double-click to toggle",
-                                        node.kind.tag(),
-                                        node.preview
-                                    )
-                                } else {
-                                    format!(
-                                        "{ptr_display}\n{}\nClick to select · Double-click to copy value",
-                                        single_line_excerpt(&node.copy_value, 400)
-                                    )
-                                };
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tip);
+                                let resp = lazy_hover_text(
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+                                    || {
+                                        if node.kind.is_container() {
+                                            format!(
+                                                "{ptr_display}\n{} · {}\nClick to select · Double-click to toggle",
+                                                node.kind.tag(),
+                                                node.preview
+                                            )
+                                        } else {
+                                            format!(
+                                                "{ptr_display}\n{}\nClick to select · Double-click to copy value",
+                                                single_line_excerpt(&node.copy_value, 400)
+                                            )
+                                        }
+                                    },
+                                );
                                 if resp.double_clicked() {
                                     if node.child_count > 0 && !filtering {
                                         toggle_idx = Some(node_idx);
@@ -1637,9 +1676,37 @@ impl FileRenderer for JsonTableRenderer {
         if datasets.is_empty() {
             return Err("JSON document contains no array of objects or tabular dataset.".into());
         }
+        let dataset_count = datasets.len();
+        let mut dataset_chips: Vec<Vec<MetadataChip>> = Vec::with_capacity(dataset_count);
+        let mut dataset_combo_labels: Vec<String> = Vec::with_capacity(dataset_count);
+        for ds in &datasets {
+            let hdr = usize::from(ds.header.unwrap_or(true)).min(ds.rows.len());
+            let data_rows = ds.rows.len().saturating_sub(hdr);
+            let cols = ds.rows.iter().map(Vec::len).max().unwrap_or(0);
+            let mut chips = vec![
+                MetadataChip::plain(counted(data_rows, "row", "rows")),
+                MetadataChip::plain(counted(cols, "col", "cols")),
+            ];
+            if dataset_count > 1 {
+                chips.push(MetadataChip::plain(counted(
+                    dataset_count,
+                    "dataset",
+                    "datasets",
+                )));
+            }
+            dataset_chips.push(chips);
+            let name = if ds.pointer.is_empty() {
+                "Root"
+            } else {
+                ds.pointer.as_str()
+            };
+            dataset_combo_labels.push(format!("{name} ({})", format_count(data_rows)));
+        }
         let table = data_view::TableView::with_header(datasets[0].header);
         Ok(Box::new(JsonTableView {
             datasets,
+            dataset_chips,
+            dataset_combo_labels,
             active: 0,
             table,
             search: String::new(),
@@ -1657,6 +1724,8 @@ fn json_scalar_cell(v: &serde_json::Value) -> String {
 
 struct JsonTableView {
     datasets: Vec<data_view::Dataset>,
+    dataset_chips: Vec<Vec<MetadataChip>>,
+    dataset_combo_labels: Vec<String>,
     active: usize,
     table: data_view::TableView,
     search: String,
@@ -1688,22 +1757,7 @@ impl RenderedView for JsonTableView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let ds = &self.datasets[self.active];
-        let hdr = usize::from(ds.header.unwrap_or(true)).min(ds.rows.len());
-        let data_rows = ds.rows.len().saturating_sub(hdr);
-        let cols = ds.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut chips = vec![
-            MetadataChip::plain(counted(data_rows, "row", "rows")),
-            MetadataChip::plain(counted(cols, "col", "cols")),
-        ];
-        if self.datasets.len() > 1 {
-            chips.push(MetadataChip::plain(counted(
-                self.datasets.len(),
-                "dataset",
-                "datasets",
-            )));
-        }
-        chips
+        self.dataset_chips[self.active].clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -1720,37 +1774,15 @@ impl RenderedView for JsonTableView {
                             .size(11.5_f32)
                             .color(p.muted),
                     );
-                    let cur = &self.datasets[self.active];
-                    let cur_ptr = if cur.pointer.is_empty() {
-                        "Root"
-                    } else {
-                        cur.pointer.as_str()
-                    };
-                    let cur_rows = cur
-                        .rows
-                        .len()
-                        .saturating_sub(usize::from(cur.header.unwrap_or(true)));
-                    let sel_text = format!("{cur_ptr} ({})", format_count(cur_rows));
                     egui::ComboBox::from_id_salt("json-table-dataset")
                         .width(combo_w)
                         .truncate()
-                        .selected_text(RichText::new(sel_text).size(11.5_f32))
+                        .selected_text(
+                            RichText::new(&self.dataset_combo_labels[self.active]).size(11.5_f32),
+                        )
                         .show_ui(ui, |ui| {
-                            for (i, ds) in self.datasets.iter().enumerate() {
-                                let name = if ds.pointer.is_empty() {
-                                    "Root"
-                                } else {
-                                    ds.pointer.as_str()
-                                };
-                                let rows_n = ds
-                                    .rows
-                                    .len()
-                                    .saturating_sub(usize::from(ds.header.unwrap_or(true)));
-                                ui.selectable_value(
-                                    &mut next,
-                                    i,
-                                    format!("{name} ({})", format_count(rows_n)),
-                                );
+                            for (i, label) in self.dataset_combo_labels.iter().enumerate() {
+                                ui.selectable_value(&mut next, i, label.as_str());
                             }
                         });
                 },
@@ -1904,15 +1936,32 @@ impl FileRenderer for JsonlRenderer {
             rows.push(row);
         }
 
+        let mut cached_chips = vec![
+            MetadataChip::plain(counted(records.len(), "record", "records")),
+            MetadataChip::plain(counted(key_order.len(), "key", "keys")),
+        ];
+        if !parse_errors.is_empty() {
+            cached_chips.push(MetadataChip::tinted(
+                counted(parse_errors.len(), "malformed line", "malformed lines"),
+                theme::ACCENT,
+            ));
+        }
+        if truncated {
+            cached_chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
+        }
+
         Ok(Box::new(JsonlView {
             rows,
             records,
             parse_errors,
-            key_count: key_order.len(),
-            truncated,
+            cached_chips,
             mode: JsonlMode::Table,
             inspector_index: 0,
             inspector_filter: String::new(),
+            inspector_needle_lower: String::new(),
+            inspector_filtered_indices: Vec::new(),
+            inspector_filter_dirty: false,
+            record_haystacks: None,
             show_errors: false,
             table: data_view::TableView::with_header(Some(true)),
         }))
@@ -1929,31 +1978,53 @@ struct JsonlView {
     rows: Vec<Vec<String>>,
     records: Vec<(usize, serde_json::Value)>,
     parse_errors: Vec<(usize, String, String)>,
-    key_count: usize,
-    truncated: bool,
+    cached_chips: Vec<MetadataChip>,
     mode: JsonlMode,
     inspector_index: usize,
     inspector_filter: String,
+    inspector_needle_lower: String,
+    inspector_filtered_indices: Vec<usize>,
+    inspector_filter_dirty: bool,
+    record_haystacks: Option<Vec<String>>,
     show_errors: bool,
     table: data_view::TableView,
 }
 
 impl JsonlView {
-    fn filtered_record_indices(&self) -> Vec<usize> {
-        let needle = self.inspector_filter.trim().to_lowercase();
-        if needle.is_empty() {
-            (0..self.records.len()).collect()
+    fn ensure_inspector_filter(&mut self) {
+        if !self.inspector_filter_dirty {
+            return;
+        }
+        self.inspector_filtered_indices.clear();
+        if !self.inspector_needle_lower.is_empty() {
+            let haystacks = self.record_haystacks.get_or_insert_with(|| {
+                self.records
+                    .iter()
+                    .map(|(_, val)| val.to_string().to_lowercase())
+                    .collect()
+            });
+            for (i, hay) in haystacks.iter().enumerate() {
+                if hay.contains(&self.inspector_needle_lower) {
+                    self.inspector_filtered_indices.push(i);
+                }
+            }
+        }
+        self.inspector_filter_dirty = false;
+    }
+
+    fn filtered_record_count(&self) -> usize {
+        if self.inspector_needle_lower.is_empty() {
+            self.records.len()
         } else {
-            self.records
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (_, val))| {
-                    val.to_string()
-                        .to_lowercase()
-                        .contains(&needle)
-                        .then_some(i)
-                })
-                .collect()
+            self.inspector_filtered_indices.len()
+        }
+    }
+
+    fn filtered_record_at(&self, pos: usize) -> Option<usize> {
+        if self.inspector_needle_lower.is_empty() {
+            (pos < self.records.len()).then_some(pos)
+        } else {
+            self.inspector_filtered_indices.get(pos).copied()
         }
     }
 }
@@ -1982,14 +2053,18 @@ impl RenderedView for JsonlView {
                 self.table.set_filter(q.clone());
                 if self.inspector_filter != q {
                     self.inspector_filter = q;
+                    self.inspector_needle_lower = self.inspector_filter.trim().to_lowercase();
                     self.inspector_index = 0;
+                    self.inspector_filter_dirty = true;
+                    if self.mode == JsonlMode::Inspect {
+                        self.ensure_inspector_filter();
+                    }
                 }
             }
             ViewCommand::Copy => {
-                let filtered = self.filtered_record_indices();
-                let rec_idx = filtered
-                    .get(self.inspector_index.min(filtered.len().saturating_sub(1)))
-                    .copied();
+                self.ensure_inspector_filter();
+                let total = self.filtered_record_count();
+                let rec_idx = self.filtered_record_at(self.inspector_index.min(total.saturating_sub(1)));
                 if let Some((_, val)) = rec_idx.and_then(|i| self.records.get(i)) {
                     if let Ok(pretty) = serde_json::to_string_pretty(val) {
                         ctx.copy_text(pretty);
@@ -2001,8 +2076,9 @@ impl RenderedView for JsonlView {
     }
 
     fn find_next(&mut self) {
-        if self.mode == JsonlMode::Inspect && !self.inspector_filter.trim().is_empty() {
-            let total = self.filtered_record_indices().len();
+        if self.mode == JsonlMode::Inspect && !self.inspector_needle_lower.is_empty() {
+            self.ensure_inspector_filter();
+            let total = self.filtered_record_count();
             if total > 0 {
                 self.inspector_index = (self.inspector_index + 1) % total;
             }
@@ -2010,8 +2086,9 @@ impl RenderedView for JsonlView {
     }
 
     fn find_prev(&mut self) {
-        if self.mode == JsonlMode::Inspect && !self.inspector_filter.trim().is_empty() {
-            let total = self.filtered_record_indices().len();
+        if self.mode == JsonlMode::Inspect && !self.inspector_needle_lower.is_empty() {
+            self.ensure_inspector_filter();
+            let total = self.filtered_record_count();
             if total > 0 {
                 self.inspector_index = if self.inspector_index == 0 {
                     total.saturating_sub(1)
@@ -2023,10 +2100,10 @@ impl RenderedView for JsonlView {
     }
 
     fn find_status(&self) -> Option<(usize, usize)> {
-        if self.mode != JsonlMode::Inspect || self.inspector_filter.trim().is_empty() {
+        if self.mode != JsonlMode::Inspect || self.inspector_needle_lower.is_empty() {
             return None;
         }
-        let total = self.filtered_record_indices().len();
+        let total = self.filtered_record_count();
         if total == 0 {
             Some((0, 0))
         } else {
@@ -2036,20 +2113,7 @@ impl RenderedView for JsonlView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![
-            MetadataChip::plain(counted(self.records.len(), "record", "records")),
-            MetadataChip::plain(counted(self.key_count, "key", "keys")),
-        ];
-        if !self.parse_errors.is_empty() {
-            chips.push(MetadataChip::tinted(
-                counted(self.parse_errors.len(), "malformed line", "malformed lines"),
-                theme::ACCENT,
-            ));
-        }
-        if self.truncated {
-            chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
@@ -2150,9 +2214,8 @@ impl RenderedView for JsonlView {
                 self.table.ui(ui, &self.rows);
             }
             JsonlMode::Inspect => {
-                let needle = self.inspector_filter.trim().to_lowercase();
-                let filtered_indices = self.filtered_record_indices();
-                let total = filtered_indices.len();
+                self.ensure_inspector_filter();
+                let total = self.filtered_record_count();
 
                 if total == 0 {
                     ui.add_space(12.0_f32);
@@ -2165,8 +2228,11 @@ impl RenderedView for JsonlView {
                 }
 
                 self.inspector_index = self.inspector_index.min(total.saturating_sub(1));
-                let rec_idx = filtered_indices[self.inspector_index];
+                let rec_idx = self.filtered_record_at(self.inspector_index).unwrap_or(0);
                 let (line_no, val) = &self.records[rec_idx];
+                let line_no = *line_no;
+                let filtering_inspector = !self.inspector_needle_lower.is_empty();
+                let total_records = self.records.len();
                 let mut copy_req: Option<(String, String)> = None;
 
                 // ONE clean 28px record navigation strip collapsing filter + record header + parameters bar
@@ -2209,18 +2275,18 @@ impl RenderedView for JsonlView {
                         }
                         design::divider_v(ui, 14.0_f32);
                         ui.label(
-                            RichText::new(format!("L{}", format_count(*line_no)))
+                            RichText::new(format!("L{}", format_count(line_no)))
                                 .monospace()
                                 .size(11.0_f32)
                                 .color(p.muted),
                         );
-                        if !needle.is_empty() {
+                        if filtering_inspector {
                             chip_pill(
                                 ui,
                                 &format!(
                                     "{} / {}",
                                     format_count(total),
-                                    format_count(self.records.len())
+                                    format_count(total_records)
                                 ),
                                 p.plinth,
                                 p.hairline,
@@ -2254,8 +2320,11 @@ impl RenderedView for JsonlView {
                     copy_with_toast(ui.ctx(), actions, txt, toast);
                 }
 
-                let active_idx = filtered_indices[self.inspector_index.min(total.saturating_sub(1))];
+                let active_idx = self
+                    .filtered_record_at(self.inspector_index.min(total.saturating_sub(1)))
+                    .unwrap_or(rec_idx);
                 let (_, active_val) = &self.records[active_idx];
+                let needle = self.inspector_needle_lower.as_str();
                 egui::ScrollArea::vertical()
                     .id_salt(("jsonl-inspector-body", active_idx))
                     .auto_shrink([false, false])
@@ -2266,7 +2335,7 @@ impl RenderedView for JsonlView {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width().max(1.0_f32));
                                 ui.push_id(("jsonl-record-body", active_idx), |ui| {
-                                    render_jsonl_record_body(ui, active_val, &needle);
+                                    render_jsonl_record_body(ui, active_val, needle);
                                 });
                             });
                     });
@@ -2364,10 +2433,18 @@ impl FileRenderer for CsvTableRenderer {
         if rows.is_empty() {
             return Err("Tabular file contains no rows.".into());
         }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut cached_chips = vec![
+            MetadataChip::plain(delimiter_label),
+            MetadataChip::plain(counted(rows.len(), "row", "rows")),
+            MetadataChip::plain(counted(cols, "col", "cols")),
+        ];
+        if truncated {
+            cached_chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
+        }
         Ok(Box::new(CsvTableView {
             rows,
-            delimiter_label,
-            truncated,
+            cached_chips,
             table: data_view::TableView::default(),
         }))
     }
@@ -2427,8 +2504,7 @@ fn is_consistent_table(rows: &[Vec<String>]) -> bool {
 
 struct CsvTableView {
     rows: Vec<Vec<String>>,
-    delimiter_label: &'static str,
-    truncated: bool,
+    cached_chips: Vec<MetadataChip>,
     table: data_view::TableView,
 }
 
@@ -2457,16 +2533,7 @@ impl RenderedView for CsvTableView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let cols = self.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut chips = vec![
-            MetadataChip::plain(self.delimiter_label),
-            MetadataChip::plain(counted(self.rows.len(), "row", "rows")),
-            MetadataChip::plain(counted(cols, "col", "cols")),
-        ];
-        if self.truncated {
-            chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -2556,20 +2623,27 @@ impl FileRenderer for XmlTreeRenderer {
         .map_err(|e| format!("Invalid XML: {e}"))?;
         let (nodes, element_count, attr_count, max_depth, capped) = flatten_xml_doc(&doc);
         let root_tag = doc.root_element().tag_name().name().to_owned();
+        let mut cached_chips = vec![
+            MetadataChip::plain(format!("<{root_tag}>")),
+            MetadataChip::plain(counted(element_count, "element", "elements")),
+            MetadataChip::plain(counted(attr_count, "attr", "attrs")),
+            MetadataChip::plain(format!("depth {max_depth}")),
+        ];
+        if capped {
+            cached_chips.push(MetadataChip::tinted("tree capped at 250k nodes", theme::ACCENT));
+        }
         let mut view = XmlTreeView {
             nodes,
             visible: Vec::new(),
             matched: Vec::new(),
+            match_indices: Vec::new(),
             match_count: 0,
             search: String::new(),
+            needle_lower: String::new(),
             show_comments: false,
             dirty: true,
             selected: None,
-            root_tag,
-            element_count,
-            attr_count,
-            max_depth,
-            capped,
+            cached_chips,
         };
         view.rebuild_visible();
         Ok(Box::new(view))
@@ -2838,16 +2912,14 @@ struct XmlTreeView {
     nodes: Vec<XmlNode>,
     visible: Vec<usize>,
     matched: Vec<bool>,
+    match_indices: Vec<usize>,
     match_count: usize,
     search: String,
+    needle_lower: String,
     show_comments: bool,
     dirty: bool,
     selected: Option<usize>,
-    root_tag: String,
-    element_count: usize,
-    attr_count: usize,
-    max_depth: u16,
-    capped: bool,
+    cached_chips: Vec<MetadataChip>,
 }
 
 impl XmlTreeView {
@@ -2881,9 +2953,10 @@ impl XmlTreeView {
     fn rebuild_visible(&mut self) {
         self.visible.clear();
         self.matched.clear();
+        self.match_indices.clear();
         self.match_count = 0;
-        let needle = self.search.trim().to_lowercase();
-        if needle.is_empty() {
+        self.needle_lower = self.search.trim().to_lowercase();
+        if self.needle_lower.is_empty() {
             let mut i = 0_usize;
             while i < self.nodes.len() {
                 let node = &self.nodes[i];
@@ -2904,9 +2977,9 @@ impl XmlTreeView {
                 if !self.show_comments && node.kind == XmlKind::Comment {
                     continue;
                 }
-                if node.search_haystack.contains(&needle) {
+                if node.search_haystack.contains(&self.needle_lower) {
                     self.matched[i] = true;
-                    self.match_count += 1;
+                    self.match_indices.push(i);
                     show[i] = true;
                     let mut cur = node.parent;
                     while let Some(p_idx) = cur {
@@ -2918,6 +2991,7 @@ impl XmlTreeView {
                     }
                 }
             }
+            self.match_count = self.match_indices.len();
             for (i, &vis) in show.iter().enumerate() {
                 if vis {
                     self.visible.push(i);
@@ -2931,28 +3005,20 @@ impl XmlTreeView {
         if self.dirty {
             self.rebuild_visible();
         }
-        if self.match_count == 0 {
+        if self.match_indices.is_empty() {
             return;
         }
-        let hits: Vec<usize> = self
-            .matched
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| m.then_some(i))
-            .collect();
-        if hits.is_empty() {
-            return;
-        }
+        let len = self.match_indices.len();
         let next_pos = match self
             .selected
-            .and_then(|sel| hits.iter().position(|&i| i == sel))
+            .and_then(|sel| self.match_indices.binary_search(&sel).ok())
         {
-            Some(pos) if forward => (pos + 1) % hits.len(),
-            Some(0) => hits.len().saturating_sub(1),
+            Some(pos) if forward => (pos + 1) % len,
+            Some(0) => len.saturating_sub(1),
             Some(pos) => pos.saturating_sub(1),
             None => 0,
         };
-        self.selected = Some(hits[next_pos]);
+        self.selected = Some(self.match_indices[next_pos]);
     }
 }
 
@@ -2980,13 +3046,13 @@ impl RenderedView for XmlTreeView {
                 if self.search != q {
                     self.search = q;
                     self.rebuild_visible();
-                    if self.match_count > 0 {
+                    if !self.match_indices.is_empty() {
                         let cur_matched = self
                             .selected
                             .and_then(|i| self.matched.get(i).copied())
                             .unwrap_or(false);
                         if !cur_matched {
-                            self.selected = self.matched.iter().position(|&m| m);
+                            self.selected = self.match_indices.first().copied();
                         }
                     }
                 }
@@ -3012,34 +3078,18 @@ impl RenderedView for XmlTreeView {
         if self.search.trim().is_empty() {
             return None;
         }
-        if self.match_count == 0 {
+        if self.match_indices.is_empty() {
             return Some((0, 0));
         }
         let cur = self
             .selected
-            .and_then(|sel| {
-                self.matched
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &m)| m)
-                    .position(|(i, _)| i == sel)
-                    .map(|p| p + 1)
-            })
+            .and_then(|sel| self.match_indices.binary_search(&sel).ok().map(|p| p + 1))
             .unwrap_or(1);
-        Some((cur, self.match_count))
+        Some((cur, self.match_indices.len()))
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![
-            MetadataChip::plain(format!("<{}>", self.root_tag)),
-            MetadataChip::plain(counted(self.element_count, "element", "elements")),
-            MetadataChip::plain(counted(self.attr_count, "attr", "attrs")),
-            MetadataChip::plain(format!("depth {}", self.max_depth)),
-        ];
-        if self.capped {
-            chips.push(MetadataChip::tinted("tree capped at 250k nodes", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
@@ -3051,15 +3101,16 @@ impl RenderedView for XmlTreeView {
         }
 
         // ONE frameless 28px hairline top bar: tree actions + Comments left, live XPath right
-        let filtering = !self.search.trim().is_empty();
+        let filtering = !self.needle_lower.is_empty();
         let bar_w = ui.available_width().max(1.0_f32);
         let left_reserve = if filtering { 365.0_f32 } else { 285.0_f32 };
         let right_max_w = (bar_w - left_reserve).max(48.0_f32);
-        let focus_xpath: Option<String> = self
+        let focus_xpath: Option<&str> = self
             .nodes
             .get(self.selected.unwrap_or(0))
-            .map(|n| n.xpath.clone());
+            .map(|n| n.xpath.as_str());
         let mut copy_req: Option<(String, String)> = None;
+        let mut action_cmd: Option<u8> = None;
 
         hairline_bar_28(
             ui,
@@ -3068,21 +3119,25 @@ impl RenderedView for XmlTreeView {
                     .on_hover_text("Expand all XML elements")
                     .clicked()
                 {
-                    self.expand_all();
+                    action_cmd = Some(10);
                 }
                 if compact_action_button(ui, "−All", p)
                     .on_hover_text("Collapse back to root element")
                     .clicked()
                 {
-                    self.collapse_all();
+                    action_cmd = Some(11);
                 }
                 design::divider_v(ui, 14.0_f32);
-                for d in 1_u16..=3 {
-                    if compact_action_button(ui, &format!("D{d}"), p)
-                        .on_hover_text(format!("Expand elements up to depth {d}"))
+                for (d, lbl, tip) in [
+                    (1_u8, "D1", "Expand elements up to depth 1"),
+                    (2_u8, "D2", "Expand elements up to depth 2"),
+                    (3_u8, "D3", "Expand elements up to depth 3"),
+                ] {
+                    if compact_action_button(ui, lbl, p)
+                        .on_hover_text(tip)
                         .clicked()
                     {
-                        self.set_depth(d);
+                        action_cmd = Some(d);
                     }
                 }
                 design::divider_v(ui, 14.0_f32);
@@ -3090,8 +3145,7 @@ impl RenderedView for XmlTreeView {
                     .on_hover_text("Show or hide XML comment nodes")
                     .clicked()
                 {
-                    self.show_comments = !self.show_comments;
-                    self.dirty = true;
+                    action_cmd = Some(12);
                 }
                 if filtering {
                     let stat = counted(self.match_count, "match", "matches");
@@ -3104,22 +3158,39 @@ impl RenderedView for XmlTreeView {
                 }
             },
             |ui| {
-                if let Some(ref xpath) = focus_xpath {
-                    let tip = format!("{xpath}\nClick to copy XPath");
-                    if clickable_path_pill(ui, xpath, p.ink(theme::BLUE), p, right_max_w, &tip)
-                        .clicked()
+                if let Some(xpath) = focus_xpath {
+                    if clickable_path_pill(
+                        ui,
+                        xpath,
+                        p.ink(theme::BLUE),
+                        p,
+                        right_max_w,
+                        "Click to copy XPath",
+                    )
+                    .clicked()
                     {
-                        copy_req = Some((xpath.clone(), format!("Copied XPath {xpath}")));
+                        copy_req = Some((xpath.to_owned(), format!("Copied XPath {xpath}")));
                     }
                 }
             },
         );
 
+        match action_cmd {
+            Some(10) => self.expand_all(),
+            Some(11) => self.collapse_all(),
+            Some(12) => {
+                self.show_comments = !self.show_comments;
+                self.dirty = true;
+            }
+            Some(d @ 1..=3) => self.set_depth(u16::from(d)),
+            _ => {}
+        }
+
         if self.dirty {
             self.rebuild_visible();
         }
 
-        let needle = self.search.trim().to_lowercase();
+        let needle = self.needle_lower.as_str();
         let row_h = 26.0_f32;
         let tree_h = (ui.available_height() - 10.0_f32).max(100.0_f32);
         let mut toggle_idx: Option<usize> = None;
@@ -3453,14 +3524,15 @@ impl RenderedView for XmlTreeView {
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Copy element text/value");
-                                    let xp_resp = ui
-                                        .interact(
+                                    let xp_resp = lazy_hover_text(
+                                        ui.interact(
                                             xp_rect,
                                             ui.id().with(("xml-copy-xp", node_idx)),
                                             egui::Sense::click(),
                                         )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Copy XPath: {}", node.xpath));
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                        || format!("Copy XPath: {}", node.xpath),
+                                    );
                                     for (r, lbl, active) in [
                                         (val_rect, "Val", val_resp.hovered()),
                                         (xp_rect, "XPath", xp_resp.hovered()),
@@ -3500,32 +3572,34 @@ impl RenderedView for XmlTreeView {
                                     }
                                 }
 
-                                let mut tip = node.xpath.clone();
-                                if !node.attrs.is_empty() {
-                                    tip.push('\n');
-                                    for (ak, av) in node.attrs.iter().take(12) {
-                                        tip.push_str(&format!(
-                                            "@{ak}=\"{}\"\n",
-                                            single_line_excerpt(av, 120)
-                                        ));
-                                    }
-                                    if node.attrs.len() > 12 {
-                                        tip.push_str(&format!(
-                                            "… +{} more attributes\n",
-                                            node.attrs.len().saturating_sub(12)
-                                        ));
-                                    }
-                                }
-                                if let Some(ref txt) = node.inline_text {
-                                    tip.push_str(&format!(
-                                        "\n{}",
-                                        single_line_excerpt(txt, 320)
-                                    ));
-                                }
-
-                                let resp = resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(tip);
+                                let resp = lazy_hover_text(
+                                    resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+                                    || {
+                                        let mut tip = node.xpath.clone();
+                                        if !node.attrs.is_empty() {
+                                            tip.push('\n');
+                                            for (ak, av) in node.attrs.iter().take(12) {
+                                                tip.push_str(&format!(
+                                                    "@{ak}=\"{}\"\n",
+                                                    single_line_excerpt(av, 120)
+                                                ));
+                                            }
+                                            if node.attrs.len() > 12 {
+                                                tip.push_str(&format!(
+                                                    "… +{} more attributes\n",
+                                                    node.attrs.len().saturating_sub(12)
+                                                ));
+                                            }
+                                        }
+                                        if let Some(ref txt) = node.inline_text {
+                                            tip.push_str(&format!(
+                                                "\n{}",
+                                                single_line_excerpt(txt, 320)
+                                            ));
+                                        }
+                                        tip
+                                    },
+                                );
                                 if resp.double_clicked() {
                                     if node.child_count > 0 && !filtering {
                                         toggle_idx = Some(node_idx);
@@ -3646,24 +3720,14 @@ impl FileRenderer for ConfigOutlineRenderer {
 
         if ext == "rpt" || matches!(fmt, "rpt" | "kicad_drc" | "kicad_erc" | "kicad_rpt") {
             if let Some(report) = parse_kicad_report(&text) {
-                return Ok(Box::new(ConfigOutlineView {
-                    body: OutlineBody::KicadReport(report),
-                    format_badge: "KiCad Report",
-                    search: String::new(),
-                    severity_filter: None,
-                    mask_secrets: false,
-                    truncated,
-                }));
+                return Ok(Box::new(ConfigOutlineView::from_kicad_report(
+                    report, truncated,
+                )));
             }
             let sections = parse_ini_like(&text, "Report");
-            return Ok(Box::new(ConfigOutlineView {
-                body: OutlineBody::Sections(sections),
-                format_badge: "RPT",
-                search: String::new(),
-                severity_filter: None,
-                mask_secrets: false,
-                truncated,
-            }));
+            return Ok(Box::new(ConfigOutlineView::from_sections(
+                sections, "RPT", truncated,
+            )));
         }
 
         let (format_badge, sections) = if matches!(ext, "yaml" | "yml") || matches!(fmt, "yaml" | "yml")
@@ -3677,14 +3741,11 @@ impl FileRenderer for ConfigOutlineRenderer {
             ("INI", parse_ini_like(&text, "General"))
         };
 
-        Ok(Box::new(ConfigOutlineView {
-            body: OutlineBody::Sections(sections),
+        Ok(Box::new(ConfigOutlineView::from_sections(
+            sections,
             format_badge,
-            search: String::new(),
-            severity_filter: None,
-            mask_secrets: false,
             truncated,
-        }))
+        )))
     }
 }
 
@@ -3772,6 +3833,20 @@ struct ConfigEntry {
     value: String,
     kind: ConfigValKind,
     line: usize,
+    is_secret: bool,
+}
+
+impl ConfigEntry {
+    fn new(key: String, value: String, kind: ConfigValKind, line: usize) -> Self {
+        let is_secret = is_secret_key(&key);
+        Self {
+            key,
+            value,
+            kind,
+            line,
+            is_secret,
+        }
+    }
 }
 
 struct ConfigSection {
@@ -3865,12 +3940,7 @@ fn parse_toml_outline(text: &str) -> Vec<ConfigSection> {
             } else {
                 val
             };
-            current.entries.push(ConfigEntry {
-                key,
-                value: display_val,
-                kind,
-                line: line_no,
-            });
+            current.entries.push(ConfigEntry::new(key, display_val, kind, line_no));
         }
     }
     if !current.entries.is_empty() || sections.is_empty() {
@@ -3934,12 +4004,7 @@ fn parse_ini_like(text: &str, default_title: &str) -> Vec<ConfigSection> {
             } else {
                 val_raw.to_owned()
             };
-            current.entries.push(ConfigEntry {
-                key,
-                value,
-                kind,
-                line: line_no,
-            });
+            current.entries.push(ConfigEntry::new(key, value, kind, line_no));
         }
     }
     if !current.entries.is_empty() || sections.is_empty() {
@@ -3966,12 +4031,7 @@ fn parse_env_outline(text: &str) -> Vec<ConfigSection> {
             } else {
                 cleaned.to_owned()
             };
-            entries.push(ConfigEntry {
-                key,
-                value,
-                kind,
-                line: line_no,
-            });
+            entries.push(ConfigEntry::new(key, value, kind, line_no));
         }
     }
     vec![ConfigSection {
@@ -4049,23 +4109,17 @@ fn parse_yaml_outline(text: &str) -> Vec<ConfigSection> {
                     key_stack.push((indent + 2, unquote_scalar(k)));
                 } else {
                     let (val_str, kind) = consume_yaml_value(val_trimmed, indent, &lines, &mut i);
-                    target.entries.push(ConfigEntry {
-                        key: full_key,
-                        value: val_str,
-                        kind,
-                        line: line_no,
-                    });
+                    target
+                        .entries
+                        .push(ConfigEntry::new(full_key, val_str, kind, line_no));
                 }
             } else {
                 let full_key = join_yaml_path(&key_stack, &idx_label);
                 let (val_str, kind) = consume_yaml_value(rest, indent, &lines, &mut i);
                 let target = current.as_mut().unwrap_or(&mut root_section);
-                target.entries.push(ConfigEntry {
-                    key: full_key,
-                    value: val_str,
-                    kind,
-                    line: line_no,
-                });
+                target
+                    .entries
+                    .push(ConfigEntry::new(full_key, val_str, kind, line_no));
             }
             continue;
         }
@@ -4107,12 +4161,9 @@ fn parse_yaml_outline(text: &str) -> Vec<ConfigSection> {
                 } else {
                     current.as_mut().unwrap_or(&mut root_section)
                 };
-                target.entries.push(ConfigEntry {
-                    key: full_key,
-                    value: val_str,
-                    kind,
-                    line: line_no,
-                });
+                target
+                    .entries
+                    .push(ConfigEntry::new(full_key, val_str, kind, line_no));
             }
         }
     }
@@ -4206,14 +4257,13 @@ fn consume_yaml_value(
 }
 
 fn is_secret_key(key: &str) -> bool {
-    let up = key.to_ascii_uppercase();
-    up.contains("SECRET")
-        || up.contains("TOKEN")
-        || up.contains("PASSWORD")
-        || up.contains("PASSWD")
-        || up.contains("API_KEY")
-        || up.contains("PRIVATE_KEY")
-        || up.contains("CREDENTIAL")
+    contains_ascii_ignore_case(key, "secret")
+        || contains_ascii_ignore_case(key, "token")
+        || contains_ascii_ignore_case(key, "password")
+        || contains_ascii_ignore_case(key, "passwd")
+        || contains_ascii_ignore_case(key, "api_key")
+        || contains_ascii_ignore_case(key, "private_key")
+        || contains_ascii_ignore_case(key, "credential")
 }
 
 // --- KiCad DRC / ERC .rpt parser ---
@@ -4402,18 +4452,378 @@ fn parse_kicad_report(text: &str) -> Option<KicadReport> {
     })
 }
 
+struct KicadReportCache {
+    all_label: String,
+    err_label: String,
+    warn_label: String,
+    unconn_label: String,
+    filtered: Vec<usize>,
+    heights: Vec<f32>,
+    prefix_y: Vec<f32>,
+    measured_width: f32,
+    prefix_dirty: bool,
+}
+
+impl KicadReportCache {
+    fn new(rep: &KicadReport) -> Self {
+        let mut cache = Self {
+            all_label: format!("All ({})", format_count(rep.violations.len())),
+            err_label: format!("Errors ({})", format_count(rep.errors)),
+            warn_label: format!("Warnings ({})", format_count(rep.warnings)),
+            unconn_label: format!("Unconnected ({})", format_count(rep.unconnected)),
+            filtered: Vec::with_capacity(rep.violations.len()),
+            heights: Vec::new(),
+            prefix_y: Vec::new(),
+            measured_width: 0.0_f32,
+            prefix_dirty: true,
+        };
+        cache.rebuild_filter(rep, None, "");
+        cache
+    }
+
+    fn rebuild_filter(
+        &mut self,
+        rep: &KicadReport,
+        severity_filter: Option<ViolationSeverity>,
+        needle_lower: &str,
+    ) {
+        self.filtered.clear();
+        let filtering = !needle_lower.is_empty();
+        for (idx, v) in rep.violations.iter().enumerate() {
+            if let Some(sev) = severity_filter {
+                if v.severity != sev {
+                    continue;
+                }
+            }
+            if filtering {
+                let matched = contains_ignore_case(&v.code, needle_lower)
+                    || contains_ignore_case(&v.title, needle_lower)
+                    || v.rule
+                        .as_deref()
+                        .is_some_and(|r| contains_ignore_case(r, needle_lower))
+                    || v.sheet
+                        .as_deref()
+                        .is_some_and(|s| contains_ignore_case(s, needle_lower))
+                    || v.locations
+                        .iter()
+                        .any(|l| contains_ignore_case(l, needle_lower));
+                if !matched {
+                    continue;
+                }
+            }
+            self.filtered.push(idx);
+        }
+        self.prefix_dirty = true;
+    }
+
+    fn ensure_layout(&mut self, rep: &KicadReport, avail_w: f32, card_gap: f32) {
+        if self.heights.len() != rep.violations.len()
+            || (avail_w - self.measured_width).abs() > 1.0_f32
+        {
+            let inner_w = (avail_w - 26.0_f32).max(80.0_f32);
+            self.heights.clear();
+            self.heights.reserve(rep.violations.len());
+            for v in &rep.violations {
+                let title_lines = ((v.title.len() as f32 * 7.2_f32) / inner_w)
+                    .ceil()
+                    .max(1.0_f32);
+                let rule_h = if v.rule.is_some() { 18.0_f32 } else { 0.0_f32 };
+                let loc_h: f32 = v
+                    .locations
+                    .iter()
+                    .map(|l| {
+                        ((l.len() as f32 * 7.0_f32) / inner_w)
+                            .ceil()
+                            .max(1.0_f32)
+                            * 16.0_f32
+                            + 2.0_f32
+                    })
+                    .sum();
+                let est = 46.0_f32 + title_lines * 17.0_f32 + rule_h + loc_h + card_gap;
+                self.heights.push(est);
+            }
+            self.measured_width = avail_w;
+            self.prefix_dirty = true;
+        }
+        if self.prefix_dirty || self.prefix_y.len() != self.filtered.len() + 1 {
+            self.prefix_y.clear();
+            self.prefix_y.reserve(self.filtered.len() + 1);
+            let mut acc = 0.0_f32;
+            self.prefix_y.push(acc);
+            for &v_idx in &self.filtered {
+                acc += self.heights[v_idx];
+                self.prefix_y.push(acc);
+            }
+            self.prefix_dirty = false;
+        }
+    }
+}
+
+struct FilteredSection {
+    sec_idx: usize,
+    /// `None` means all entries in `sections[sec_idx]` are visible.
+    entry_indices: Option<Vec<usize>>,
+    visible_count: usize,
+}
+
+struct SectionsCache {
+    has_secrets: bool,
+    section_open: Vec<bool>,
+    section_synced_epoch: Vec<u64>,
+    sync_epoch: u64,
+    filter_force_open: bool,
+    was_filtering: bool,
+    filtered: Vec<FilteredSection>,
+    filtered_match_count: usize,
+    heights: Vec<f32>,
+    prefix_y: Vec<f32>,
+    closed_card_h: f32,
+    empty_card_h: f32,
+    open_overhead_h: f32,
+    entry_stride: f32,
+    closed_calibrated: bool,
+    empty_calibrated: bool,
+    open_calibrated: bool,
+    stride_calibrated: bool,
+    measured_width: f32,
+    prefix_dirty: bool,
+}
+
+impl SectionsCache {
+    fn new(sections: &[ConfigSection]) -> Self {
+        let has_secrets = sections
+            .iter()
+            .any(|sec| sec.entries.iter().any(|e| e.is_secret));
+        let section_open = (0..sections.len()).map(|i| i < 8).collect();
+        let section_synced_epoch = vec![0_u64; sections.len()];
+        let mut cache = Self {
+            has_secrets,
+            section_open,
+            section_synced_epoch,
+            sync_epoch: 0,
+            filter_force_open: true,
+            was_filtering: false,
+            filtered: Vec::with_capacity(sections.len()),
+            filtered_match_count: 0,
+            heights: Vec::new(),
+            prefix_y: Vec::new(),
+            closed_card_h: 40.0_f32,
+            empty_card_h: 58.0_f32,
+            open_overhead_h: 44.0_f32,
+            entry_stride: 25.0_f32,
+            closed_calibrated: false,
+            empty_calibrated: false,
+            open_calibrated: false,
+            stride_calibrated: false,
+            measured_width: 0.0_f32,
+            prefix_dirty: true,
+        };
+        cache.rebuild_filter(sections, "");
+        cache
+    }
+
+    fn estimate_section_height(&self, is_open: bool, visible_count: usize) -> f32 {
+        if !is_open {
+            self.closed_card_h
+        } else if visible_count == 0 {
+            self.empty_card_h
+        } else {
+            self.open_overhead_h + (visible_count as f32) * self.entry_stride
+        }
+    }
+
+    fn rebuild_filter(&mut self, sections: &[ConfigSection], needle_lower: &str) {
+        let filtering = !needle_lower.is_empty();
+        if filtering && !self.was_filtering {
+            self.filter_force_open = true;
+        } else if !filtering && self.was_filtering {
+            self.sync_epoch = self.sync_epoch.wrapping_add(1);
+        }
+        self.was_filtering = filtering;
+
+        self.filtered.clear();
+        self.filtered_match_count = 0;
+
+        if !filtering {
+            for (sec_idx, sec) in sections.iter().enumerate() {
+                self.filtered.push(FilteredSection {
+                    sec_idx,
+                    entry_indices: None,
+                    visible_count: sec.entries.len(),
+                });
+            }
+        } else {
+            for (sec_idx, sec) in sections.iter().enumerate() {
+                if contains_ignore_case(&sec.title, needle_lower) {
+                    self.filtered_match_count += sec.entries.len().max(1);
+                    self.filtered.push(FilteredSection {
+                        sec_idx,
+                        entry_indices: None,
+                        visible_count: sec.entries.len(),
+                    });
+                } else {
+                    let mut indices: Vec<usize> = Vec::new();
+                    for (entry_idx, e) in sec.entries.iter().enumerate() {
+                        if contains_ignore_case(&e.key, needle_lower)
+                            || contains_ignore_case(&e.value, needle_lower)
+                        {
+                            indices.push(entry_idx);
+                        }
+                    }
+                    if !indices.is_empty() {
+                        let visible_count = indices.len();
+                        self.filtered_match_count += visible_count;
+                        self.filtered.push(FilteredSection {
+                            sec_idx,
+                            entry_indices: Some(indices),
+                            visible_count,
+                        });
+                    }
+                }
+            }
+        }
+        self.heights.clear();
+        self.prefix_dirty = true;
+    }
+
+    fn ensure_layout(&mut self, avail_w: f32, filtering: bool) {
+        if (avail_w - self.measured_width).abs() > 1.0_f32 {
+            self.measured_width = avail_w;
+            self.closed_calibrated = false;
+            self.empty_calibrated = false;
+            self.open_calibrated = false;
+            self.heights.clear();
+            self.prefix_dirty = true;
+        }
+        if self.heights.len() != self.filtered.len() {
+            self.heights.clear();
+            self.heights.reserve(self.filtered.len());
+            for fs in &self.filtered {
+                let is_open = if filtering {
+                    self.filter_force_open
+                } else {
+                    self.section_open[fs.sec_idx]
+                };
+                self.heights
+                    .push(self.estimate_section_height(is_open, fs.visible_count));
+            }
+            self.prefix_dirty = true;
+        }
+        if self.prefix_dirty || self.prefix_y.len() != self.filtered.len() + 1 {
+            self.prefix_y.clear();
+            self.prefix_y.reserve(self.filtered.len() + 1);
+            let mut acc = 0.0_f32;
+            self.prefix_y.push(acc);
+            for &h in &self.heights {
+                acc += h;
+                self.prefix_y.push(acc);
+            }
+            self.prefix_dirty = false;
+        }
+    }
+}
+
 enum OutlineBody {
-    Sections(Vec<ConfigSection>),
-    KicadReport(KicadReport),
+    Sections {
+        sections: Vec<ConfigSection>,
+        cache: SectionsCache,
+    },
+    KicadReport {
+        report: KicadReport,
+        cache: KicadReportCache,
+    },
 }
 
 struct ConfigOutlineView {
     body: OutlineBody,
-    format_badge: &'static str,
     search: String,
+    needle_lower: String,
     severity_filter: Option<ViolationSeverity>,
     mask_secrets: bool,
-    truncated: bool,
+    cached_chips: Vec<MetadataChip>,
+}
+
+impl ConfigOutlineView {
+    fn from_kicad_report(report: KicadReport, truncated: bool) -> Self {
+        let mut chips = Vec::new();
+        chips.push(MetadataChip::plain(report.kind.clone()));
+        if !report.target.is_empty() {
+            chips.push(MetadataChip::plain(report.target.clone()));
+        }
+        if !report.created.is_empty() {
+            chips.push(MetadataChip::plain(report.created.clone()));
+        }
+        if report.errors > 0 {
+            chips.push(MetadataChip::tinted(
+                counted(report.errors, "error", "errors"),
+                theme::ACCENT,
+            ));
+        }
+        if report.warnings > 0 {
+            chips.push(MetadataChip::plain(counted(
+                report.warnings,
+                "warning",
+                "warnings",
+            )));
+        }
+        if report.unconnected > 0 {
+            chips.push(MetadataChip::tinted(
+                format!("{} unconnected", format_count(report.unconnected)),
+                theme::BLUE,
+            ));
+        }
+        if report.violations.is_empty() {
+            chips.push(MetadataChip::tinted("Clean · 0 violations", theme::GREEN));
+        }
+        if truncated {
+            chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
+        }
+        let cache = KicadReportCache::new(&report);
+        Self {
+            body: OutlineBody::KicadReport { report, cache },
+            search: String::new(),
+            needle_lower: String::new(),
+            severity_filter: None,
+            mask_secrets: false,
+            cached_chips: chips,
+        }
+    }
+
+    fn from_sections(
+        sections: Vec<ConfigSection>,
+        format_badge: &'static str,
+        truncated: bool,
+    ) -> Self {
+        let total_entries: usize = sections.iter().map(|s| s.entries.len()).sum();
+        let mut chips = vec![
+            MetadataChip::plain(format_badge),
+            MetadataChip::plain(counted(sections.len(), "section", "sections")),
+            MetadataChip::plain(counted(total_entries, "entry", "entries")),
+        ];
+        if truncated {
+            chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
+        }
+        let cache = SectionsCache::new(&sections);
+        Self {
+            body: OutlineBody::Sections { sections, cache },
+            search: String::new(),
+            needle_lower: String::new(),
+            severity_filter: None,
+            mask_secrets: false,
+            cached_chips: chips,
+        }
+    }
+
+    fn rebuild_filter(&mut self) {
+        match &mut self.body {
+            OutlineBody::KicadReport { report, cache } => {
+                cache.rebuild_filter(report, self.severity_filter, &self.needle_lower);
+            }
+            OutlineBody::Sections { sections, cache } => {
+                cache.rebuild_filter(sections, &self.needle_lower);
+            }
+        }
+    }
 }
 
 impl RenderedView for ConfigOutlineView {
@@ -4436,147 +4846,42 @@ impl RenderedView for ConfigOutlineView {
 
     fn on_command(&mut self, cmd: ViewCommand, _ctx: &egui::Context) {
         if let ViewCommand::Find(q) = cmd {
-            self.search = q;
+            if self.search != q {
+                self.search = q;
+                self.needle_lower = self.search.trim().to_lowercase();
+                self.rebuild_filter();
+            }
         }
     }
 
     fn find_status(&self) -> Option<(usize, usize)> {
-        let needle = self.search.trim().to_lowercase();
-        if needle.is_empty() {
+        if self.needle_lower.is_empty() {
             return None;
         }
         let count = match &self.body {
-            OutlineBody::KicadReport(rep) => rep
-                .violations
-                .iter()
-                .filter(|v| {
-                    if let Some(sev) = self.severity_filter {
-                        if v.severity != sev {
-                            return false;
-                        }
-                    }
-                    v.code.to_lowercase().contains(&needle)
-                        || v.title.to_lowercase().contains(&needle)
-                        || v.rule
-                            .as_deref()
-                            .is_some_and(|r| r.to_lowercase().contains(&needle))
-                        || v.sheet
-                            .as_deref()
-                            .is_some_and(|s| s.to_lowercase().contains(&needle))
-                        || v.locations
-                            .iter()
-                            .any(|l| l.to_lowercase().contains(&needle))
-                })
-                .count(),
-            OutlineBody::Sections(sections) => sections
-                .iter()
-                .map(|sec| {
-                    let sec_hit = sec.title.to_lowercase().contains(&needle);
-                    if sec_hit {
-                        sec.entries.len().max(1)
-                    } else {
-                        sec.entries
-                            .iter()
-                            .filter(|e| {
-                                e.key.to_lowercase().contains(&needle)
-                                    || e.value.to_lowercase().contains(&needle)
-                            })
-                            .count()
-                    }
-                })
-                .sum(),
+            OutlineBody::KicadReport { cache, .. } => cache.filtered.len(),
+            OutlineBody::Sections { cache, .. } => cache.filtered_match_count,
         };
         Some((usize::from(count > 0), count))
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = Vec::new();
-        match &self.body {
-            OutlineBody::KicadReport(rep) => {
-                chips.push(MetadataChip::plain(rep.kind.clone()));
-                if !rep.target.is_empty() {
-                    chips.push(MetadataChip::plain(rep.target.clone()));
-                }
-                if !rep.created.is_empty() {
-                    chips.push(MetadataChip::plain(rep.created.clone()));
-                }
-                if rep.errors > 0 {
-                    chips.push(MetadataChip::tinted(
-                        counted(rep.errors, "error", "errors"),
-                        theme::ACCENT,
-                    ));
-                }
-                if rep.warnings > 0 {
-                    chips.push(MetadataChip::plain(counted(
-                        rep.warnings,
-                        "warning",
-                        "warnings",
-                    )));
-                }
-                if rep.unconnected > 0 {
-                    chips.push(MetadataChip::tinted(
-                        format!("{} unconnected", format_count(rep.unconnected)),
-                        theme::BLUE,
-                    ));
-                }
-                if rep.violations.is_empty() {
-                    chips.push(MetadataChip::tinted("Clean · 0 violations", theme::GREEN));
-                }
-            }
-            OutlineBody::Sections(sections) => {
-                let total_entries: usize = sections.iter().map(|s| s.entries.len()).sum();
-                chips.push(MetadataChip::plain(self.format_badge));
-                chips.push(MetadataChip::plain(counted(
-                    sections.len(),
-                    "section",
-                    "sections",
-                )));
-                chips.push(MetadataChip::plain(counted(
-                    total_entries,
-                    "entry",
-                    "entries",
-                )));
-            }
-        }
-        if self.truncated {
-            chips.push(MetadataChip::tinted("truncated at 16 MB", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, actions: &mut Vec<ShellAction>) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
 
-        match &self.body {
-            OutlineBody::KicadReport(rep) => {
-                let needle = self.search.trim().to_lowercase();
+        match &mut self.body {
+            OutlineBody::KicadReport {
+                report: rep,
+                cache,
+            } => {
+                let needle = self.needle_lower.as_str();
                 let filtering = !needle.is_empty();
-                let filtered_count = if filtering {
-                    rep.violations
-                        .iter()
-                        .filter(|v| {
-                            if let Some(sev) = self.severity_filter {
-                                if v.severity != sev {
-                                    return false;
-                                }
-                            }
-                            v.code.to_lowercase().contains(&needle)
-                                || v.title.to_lowercase().contains(&needle)
-                                || v.rule
-                                    .as_deref()
-                                    .is_some_and(|r| r.to_lowercase().contains(&needle))
-                                || v.sheet
-                                    .as_deref()
-                                    .is_some_and(|s| s.to_lowercase().contains(&needle))
-                                || v.locations
-                                    .iter()
-                                    .any(|l| l.to_lowercase().contains(&needle))
-                        })
-                        .count()
-                } else {
-                    0
-                };
+                let filtered_count = if filtering { cache.filtered.len() } else { 0 };
+                let mut next_sev = self.severity_filter;
 
                 // ONE frameless 28px hairline bar with severity counts embedded in filter tabs
                 hairline_bar_28(
@@ -4584,47 +4889,47 @@ impl RenderedView for ConfigOutlineView {
                     |ui| {
                         if compact_seg_button(
                             ui,
-                            &format!("All ({})", format_count(rep.violations.len())),
+                            &cache.all_label,
                             self.severity_filter.is_none(),
                             p,
                         )
                         .clicked()
                         {
-                            self.severity_filter = None;
+                            next_sev = None;
                         }
                         design::divider_v(ui, 14.0_f32);
                         if compact_tinted_seg_button(
                             ui,
-                            &format!("Errors ({})", format_count(rep.errors)),
+                            &cache.err_label,
                             self.severity_filter == Some(ViolationSeverity::Error),
                             theme::ACCENT,
                             p,
                         )
                         .clicked()
                         {
-                            self.severity_filter = Some(ViolationSeverity::Error);
+                            next_sev = Some(ViolationSeverity::Error);
                         }
                         if compact_tinted_seg_button(
                             ui,
-                            &format!("Warnings ({})", format_count(rep.warnings)),
+                            &cache.warn_label,
                             self.severity_filter == Some(ViolationSeverity::Warning),
                             p.amber,
                             p,
                         )
                         .clicked()
                         {
-                            self.severity_filter = Some(ViolationSeverity::Warning);
+                            next_sev = Some(ViolationSeverity::Warning);
                         }
                         if compact_tinted_seg_button(
                             ui,
-                            &format!("Unconnected ({})", format_count(rep.unconnected)),
+                            &cache.unconn_label,
                             self.severity_filter == Some(ViolationSeverity::Unconnected),
                             theme::BLUE,
                             p,
                         )
                         .clicked()
                         {
-                            self.severity_filter = Some(ViolationSeverity::Unconnected);
+                            next_sev = Some(ViolationSeverity::Unconnected);
                         }
                     },
                     |ui| {
@@ -4644,6 +4949,11 @@ impl RenderedView for ConfigOutlineView {
                         }
                     },
                 );
+
+                if next_sev != self.severity_filter {
+                    self.severity_filter = next_sev;
+                    cache.rebuild_filter(rep, self.severity_filter, needle);
+                }
 
                 if rep.violations.is_empty() {
                     let pass = egui::Frame::new()
@@ -4684,198 +4994,231 @@ impl RenderedView for ConfigOutlineView {
                 egui::ScrollArea::vertical()
                     .id_salt("kicad-rpt-violations")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut shown = 0_usize;
-                        for v in &rep.violations {
-                            if let Some(sev) = self.severity_filter {
-                                if v.severity != sev {
-                                    continue;
-                                }
-                            }
-                            if !needle.is_empty() {
-                                let matched = v.code.to_lowercase().contains(&needle)
-                                    || v.title.to_lowercase().contains(&needle)
-                                    || v.rule
-                                        .as_deref()
-                                        .is_some_and(|r| r.to_lowercase().contains(&needle))
-                                    || v.sheet
-                                        .as_deref()
-                                        .is_some_and(|s| s.to_lowercase().contains(&needle))
-                                    || v.locations
-                                        .iter()
-                                        .any(|l| l.to_lowercase().contains(&needle));
-                                if !matched {
-                                    continue;
-                                }
-                            }
-                            shown += 1;
-                            let rail_color = match v.severity {
-                                ViolationSeverity::Error => theme::ACCENT,
-                                ViolationSeverity::Warning => p.amber,
-                                ViolationSeverity::Unconnected => theme::BLUE,
-                                ViolationSeverity::Info => p.muted,
-                            };
-                            let sev_fill = rail_color.gamma_multiply(if dark { 0.16 } else { 0.11 });
-                            let card = egui::Frame::new()
-                                .fill(p.panel)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(6)
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width().max(1.0_f32));
-                                    egui::Sides::new()
-                                        .height(24.0_f32)
-                                        .spacing(8.0_f32)
-                                        .shrink_left()
-                                        .show(
-                                            ui,
-                                            |ui| {
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(
-                                                        ui.available_width().max(1.0_f32),
-                                                        24.0_f32,
-                                                    ),
-                                                    egui::Layout::left_to_right(Align::Center)
-                                                        .with_main_wrap(true),
-                                                    |ui| {
-                                                        chip_pill(
-                                                            ui,
-                                                            v.severity.label(),
-                                                            sev_fill,
-                                                            rail_color.gamma_multiply(0.45_f32),
-                                                            p.ink_on(rail_color, sev_fill),
-                                                        );
-                                                        chip_pill(
-                                                            ui,
-                                                            &format!("[{}]", v.code),
-                                                            p.plinth,
-                                                            p.hairline,
-                                                            p.text,
-                                                        );
-                                                        if let Some(sheet) = &v.sheet {
-                                                            chip_pill(
-                                                                ui,
-                                                                &format!("Sheet {sheet}"),
-                                                                p.plinth,
-                                                                p.hairline,
-                                                                p.muted,
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            },
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("Copy").size(11.5_f32),
-                                                        )
-                                                        .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    let mut full =
-                                                        format!("[{}]: {}", v.code, v.title);
-                                                    if let Some(rule) = &v.rule {
-                                                        full.push_str(&format!("\n  Rule: {rule}"));
-                                                    }
-                                                    for loc in &v.locations {
-                                                        full.push_str(&format!("\n  {loc}"));
-                                                    }
-                                                    copy_req = Some((
-                                                        full,
-                                                        format!("Copied [{}] violation", v.code),
-                                                    ));
-                                                }
-                                                ui.label(
-                                                    RichText::new(format!("L{}", v.line))
-                                                        .monospace()
-                                                        .size(11.0_f32)
-                                                        .color(p.muted),
-                                                );
-                                            },
-                                        );
-                                    ui.add_space(3.0_f32);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&v.title)
-                                                .size(theme::SMALL_TEXT)
-                                                .strong()
-                                                .color(p.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if let Some(rule) = &v.rule {
-                                        ui.label(
-                                            RichText::new(format!("Rule: {rule}"))
-                                                .size(11.5_f32)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                    for loc in &v.locations {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(loc)
-                                                    .monospace()
-                                                    .size(11.5_f32)
-                                                    .color(p.text.gamma_multiply(0.88_f32)),
-                                            )
-                                            .selectable(true)
-                                            .wrap(),
-                                        );
-                                    }
-                                });
-                            // Left severity rail accent
-                            let r = card.response.rect;
-                            let rail = Rect::from_min_max(
-                                Pos2::new(r.left() + 1.0_f32, r.top() + 4.0_f32),
-                                Pos2::new(r.left() + 3.5_f32, r.bottom() - 4.0_f32),
-                            );
-                            if rail.height() > 1.0_f32 {
-                                ui.painter().rect_filled(rail, 1, rail_color);
-                            }
-                            ui.add_space(5.0_f32);
-                        }
-                        if shown == 0 {
+                    .show_viewport(ui, |ui, viewport| {
+                        if cache.filtered.is_empty() {
                             ui.label(
-                                RichText::new("No violations match the current severity/search filter.")
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.muted),
+                                RichText::new(
+                                    "No violations match the current severity/search filter.",
+                                )
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
                             );
+                            return;
                         }
+                        let avail_w = ui.available_width().max(120.0_f32);
+                        let base_spacing_y = ui.spacing().item_spacing.y;
+                        let card_gap = 5.0_f32 + base_spacing_y;
+                        cache.ensure_layout(rep, avail_w, card_gap);
+
+                        let total = cache.filtered.len();
+                        let total_h = cache.prefix_y[total];
+                        ui.set_height(total_h);
+
+                        let overscan = 160.0_f32;
+                        let vis_top = (viewport.min.y - overscan).max(0.0_f32);
+                        let vis_bot = (viewport.max.y + overscan).min(total_h);
+                        let vis_start = cache.prefix_y[1..=total]
+                            .partition_point(|&bot| bot <= vis_top)
+                            .min(total);
+                        let vis_end = cache.prefix_y[..total]
+                            .partition_point(|&top| top < vis_bot)
+                            .max(vis_start)
+                            .min(total);
+
+                        if vis_start >= vis_end {
+                            return;
+                        }
+
+                        let content_top = ui.max_rect().top();
+                        let y_min = content_top + cache.prefix_y[vis_start];
+                        let y_max = (content_top + cache.prefix_y[vis_end])
+                            .max(content_top + viewport.max.y);
+                        let sub_rect =
+                            Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(sub_rect), |viewport_ui| {
+                            viewport_ui.spacing_mut().item_spacing.y = 0.0_f32;
+                            for pos in vis_start..vis_end {
+                                let v_idx = cache.filtered[pos];
+                                let v = &rep.violations[v_idx];
+                                let before_y = viewport_ui.cursor().top();
+                                let rail_color = match v.severity {
+                                    ViolationSeverity::Error => theme::ACCENT,
+                                    ViolationSeverity::Warning => p.amber,
+                                    ViolationSeverity::Unconnected => theme::BLUE,
+                                    ViolationSeverity::Info => p.muted,
+                                };
+                                let sev_fill =
+                                    rail_color.gamma_multiply(if dark { 0.16 } else { 0.11 });
+                                let card = viewport_ui
+                                    .push_id(v_idx, |ui| {
+                                        egui::Frame::new()
+                                            .fill(p.panel)
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = base_spacing_y;
+                                                ui.set_width(ui.available_width().max(1.0_f32));
+                                                egui::Sides::new()
+                                                    .height(24.0_f32)
+                                                    .spacing(8.0_f32)
+                                                    .shrink_left()
+                                                    .show(
+                                                        ui,
+                                                        |ui| {
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(
+                                                                    ui.available_width()
+                                                                        .max(1.0_f32),
+                                                                    24.0_f32,
+                                                                ),
+                                                                egui::Layout::left_to_right(
+                                                                    Align::Center,
+                                                                )
+                                                                .with_main_wrap(true),
+                                                                |ui| {
+                                                                    chip_pill(
+                                                                        ui,
+                                                                        v.severity.label(),
+                                                                        sev_fill,
+                                                                        rail_color.gamma_multiply(
+                                                                            0.45_f32,
+                                                                        ),
+                                                                        p.ink_on(
+                                                                            rail_color, sev_fill,
+                                                                        ),
+                                                                    );
+                                                                    chip_pill(
+                                                                        ui,
+                                                                        &format!("[{}]", v.code),
+                                                                        p.plinth,
+                                                                        p.hairline,
+                                                                        p.text,
+                                                                    );
+                                                                    if let Some(sheet) = &v.sheet {
+                                                                        chip_pill(
+                                                                            ui,
+                                                                            &format!(
+                                                                                "Sheet {sheet}"
+                                                                            ),
+                                                                            p.plinth,
+                                                                            p.hairline,
+                                                                            p.muted,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x =
+                                                                6.0_f32;
+                                                            if ui
+                                                                .add(
+                                                                    egui::Button::new(
+                                                                        RichText::new("Copy")
+                                                                            .size(11.5_f32),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                let mut full = format!(
+                                                                    "[{}]: {}",
+                                                                    v.code, v.title
+                                                                );
+                                                                if let Some(rule) = &v.rule {
+                                                                    full.push_str(&format!(
+                                                                        "\n  Rule: {rule}"
+                                                                    ));
+                                                                }
+                                                                for loc in &v.locations {
+                                                                    full.push_str(&format!(
+                                                                        "\n  {loc}"
+                                                                    ));
+                                                                }
+                                                                copy_req = Some((
+                                                                    full,
+                                                                    format!(
+                                                                        "Copied [{}] violation",
+                                                                        v.code
+                                                                    ),
+                                                                ));
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "L{}",
+                                                                    v.line
+                                                                ))
+                                                                .monospace()
+                                                                .size(11.0_f32)
+                                                                .color(p.muted),
+                                                            );
+                                                        },
+                                                    );
+                                                ui.add_space(3.0_f32);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&v.title)
+                                                            .size(theme::SMALL_TEXT)
+                                                            .strong()
+                                                            .color(p.text),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if let Some(rule) = &v.rule {
+                                                    ui.label(
+                                                        RichText::new(format!("Rule: {rule}"))
+                                                            .size(11.5_f32)
+                                                            .color(p.muted),
+                                                    );
+                                                }
+                                                for loc in &v.locations {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(loc)
+                                                                .monospace()
+                                                                .size(11.5_f32)
+                                                                .color(
+                                                                    p.text.gamma_multiply(0.88_f32),
+                                                                ),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            })
+                                    })
+                                    .inner;
+                                // Left severity rail accent
+                                let r = card.response.rect;
+                                let rail = Rect::from_min_max(
+                                    Pos2::new(r.left() + 1.0_f32, r.top() + 4.0_f32),
+                                    Pos2::new(r.left() + 3.5_f32, r.bottom() - 4.0_f32),
+                                );
+                                if rail.height() > 1.0_f32 {
+                                    viewport_ui.painter().rect_filled(rail, 1, rail_color);
+                                }
+                                viewport_ui.add_space(card_gap);
+                                let actual_h =
+                                    (viewport_ui.cursor().top() - before_y).max(20.0_f32);
+                                if (actual_h - cache.heights[v_idx]).abs() > 0.5_f32 {
+                                    cache.heights[v_idx] = actual_h;
+                                    cache.prefix_dirty = true;
+                                }
+                            }
+                        });
                     });
                 if let Some((txt, toast)) = copy_req {
                     copy_with_toast(ui.ctx(), actions, txt, toast);
                 }
             }
-            OutlineBody::Sections(sections) => {
+            OutlineBody::Sections { sections, cache } => {
                 let mut cmd_open: Option<bool> = None;
-                let needle = self.search.trim().to_lowercase();
+                let needle = self.needle_lower.as_str();
                 let filtering = !needle.is_empty();
-                let has_secrets = sections
-                    .iter()
-                    .any(|sec| sec.entries.iter().any(|e| is_secret_key(&e.key)));
-                let filtered_count: usize = if filtering {
-                    sections
-                        .iter()
-                        .map(|sec| {
-                            if sec.title.to_lowercase().contains(&needle) {
-                                sec.entries.len().max(1)
-                            } else {
-                                sec.entries
-                                    .iter()
-                                    .filter(|e| {
-                                        e.key.to_lowercase().contains(&needle)
-                                            || e.value.to_lowercase().contains(&needle)
-                                    })
-                                    .count()
-                            }
-                        })
-                        .sum()
-                } else {
-                    0
-                };
+                let has_secrets = cache.has_secrets;
+                let filtered_count = cache.filtered_match_count;
 
                 // ONE frameless 28px hairline bar: +All / −All (+ Mask secrets when secrets exist)
                 hairline_bar_28(
@@ -4896,7 +5239,9 @@ impl RenderedView for ConfigOutlineView {
                         if has_secrets {
                             design::divider_v(ui, 14.0_f32);
                             if compact_seg_button(ui, "Mask secrets", self.mask_secrets, p)
-                                .on_hover_text("Mask values of keys matching secret/token/password patterns")
+                                .on_hover_text(
+                                    "Mask values of keys matching secret/token/password patterns",
+                                )
                                 .clicked()
                             {
                                 self.mask_secrets = !self.mask_secrets;
@@ -4921,269 +5266,464 @@ impl RenderedView for ConfigOutlineView {
                     },
                 );
 
+                if let Some(open) = cmd_open {
+                    if filtering {
+                        cache.filter_force_open = open;
+                    } else {
+                        cache.section_open.fill(open);
+                    }
+                    cache.sync_epoch = cache.sync_epoch.wrapping_add(1);
+                    cache.heights.clear();
+                    cache.prefix_dirty = true;
+                }
+
                 let mask_secrets = self.mask_secrets;
                 let mut copy_req: Option<(String, String)> = None;
+                let zebra_fill = if dark {
+                    p.panel.lerp_to_gamma(p.field, 0.45_f32)
+                } else {
+                    p.panel.lerp_to_gamma(p.header, 0.32_f32)
+                };
 
                 egui::ScrollArea::vertical()
                     .id_salt("config-outline-scroll")
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut matched_sections = 0_usize;
-                        for (sec_idx, sec) in sections.iter().enumerate() {
-                            let sec_title_hit =
-                                !filtering || sec.title.to_lowercase().contains(&needle);
-                            let visible_entries: Vec<&ConfigEntry> = sec
-                                .entries
-                                .iter()
-                                .filter(|e| {
-                                    sec_title_hit
-                                        || e.key.to_lowercase().contains(&needle)
-                                        || e.value.to_lowercase().contains(&needle)
-                                })
-                                .collect();
-                            if filtering && !sec_title_hit && visible_entries.is_empty() {
-                                continue;
-                            }
-                            matched_sections += 1;
-                            let card = egui::Frame::new()
-                                .fill(p.panel)
-                                .stroke(Stroke::new(1.0_f32, p.border))
-                                .corner_radius(6)
-                                .inner_margin(egui::Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width().max(1.0_f32));
-                                    let header_text = format!(
-                                        "{}  ·  {}  ·  L{}",
-                                        sec.title,
-                                        counted(visible_entries.len(), "key", "keys"),
-                                        sec.line
-                                    );
-                                    let mut hdr = egui::CollapsingHeader::new(
-                                        RichText::new(header_text)
-                                            .size(theme::SMALL_TEXT)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .id_salt(("cfg-sec", sec_idx, &sec.title))
-                                    .default_open(sec_idx < 8);
-                                    if let Some(open) = cmd_open.or_else(|| filtering.then_some(true))
-                                    {
-                                        hdr = hdr.open(Some(open));
-                                    }
-                                    hdr.show(ui, |ui| {
-                                        if visible_entries.is_empty() {
-                                            ui.label(
-                                                RichText::new("(empty section)")
-                                                    .size(11.5_f32)
-                                                    .italics()
-                                                    .color(p.muted),
-                                            );
-                                            return;
-                                        }
-                                        ui.spacing_mut().item_spacing.y = 1.0_f32;
-                                        let avail_w = ui.available_width().max(160.0_f32);
-                                        let key_w = (avail_w * 0.28_f32)
-                                            .clamp(96.0_f32, 220.0_f32)
-                                            .min((avail_w - 200.0_f32).max(64.0_f32));
-                                        let badge_col_w = 44.0_f32;
-                                        let row_h = 22.0_f32;
-                                        for (row_i, entry) in visible_entries.iter().enumerate() {
-                                            let row_fill = if row_i % 2 == 1 {
-                                                if dark {
-                                                    p.panel.lerp_to_gamma(p.field, 0.45_f32)
-                                                } else {
-                                                    p.panel.lerp_to_gamma(p.header, 0.32_f32)
-                                                }
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            egui::Frame::new()
-                                                .fill(row_fill)
-                                                .corner_radius(3)
-                                                .inner_margin(egui::Margin::symmetric(6, 1))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width().max(1.0_f32));
-                                                    egui::Sides::new()
-                                                        .height(row_h)
-                                                        .spacing(8.0_f32)
-                                                        .shrink_left()
-                                                        .show(
-                                                            ui,
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    8.0_f32;
-                                                                let kjob = highlighted_job(
-                                                                    &entry.key,
-                                                                    &needle,
-                                                                    FontId::monospace(12.0_f32),
-                                                                    p.text,
-                                                                    p.selection,
-                                                                    key_w,
-                                                                );
-                                                                ui.allocate_ui_with_layout(
-                                                                    egui::vec2(key_w, row_h),
-                                                                    egui::Layout::left_to_right(
-                                                                        Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.set_min_width(key_w);
-                                                                        let kresp = ui.add(
-                                                                            egui::Label::new(kjob)
-                                                                                .truncate(),
-                                                                        );
-                                                                        if entry.key.len() > 22 {
-                                                                            let _ = kresp
-                                                                                .on_hover_text(
-                                                                                    entry
-                                                                                        .key
-                                                                                        .as_str(),
-                                                                                );
-                                                                        }
-                                                                    },
-                                                                );
-                                                                let (badge_col, val_col) =
-                                                                    match entry.kind {
-                                                                        ConfigValKind::String => (
-                                                                            theme::GREEN,
-                                                                            p.ink(theme::GREEN),
-                                                                        ),
-                                                                        ConfigValKind::Number => (
-                                                                            p.amber,
-                                                                            p.ink(p.amber),
-                                                                        ),
-                                                                        ConfigValKind::Bool => (
-                                                                            theme::BLUE,
-                                                                            p.ink(theme::BLUE),
-                                                                        ),
-                                                                        ConfigValKind::List
-                                                                        | ConfigValKind::InlineMap => {
-                                                                            (
-                                                                                p.accent,
-                                                                                p.ink(p.accent),
-                                                                            )
-                                                                        }
-                                                                        ConfigValKind::Null => {
-                                                                            (p.muted, p.muted)
-                                                                        }
-                                                                    };
-                                                                let bfill = badge_col
-                                                                    .gamma_multiply(0.12_f32);
-                                                                ui.allocate_ui_with_layout(
-                                                                    egui::vec2(badge_col_w, row_h),
-                                                                    egui::Layout::left_to_right(
-                                                                        Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        ui.set_min_width(
-                                                                            badge_col_w,
-                                                                        );
-                                                                        chip_pill(
-                                                                            ui,
-                                                                            entry.kind.tag(),
-                                                                            bfill,
-                                                                            badge_col
-                                                                                .gamma_multiply(
-                                                                                    0.35_f32,
-                                                                                ),
-                                                                            p.ink_on(
-                                                                                badge_col, bfill,
-                                                                            ),
-                                                                        );
-                                                                    },
-                                                                );
-                                                                let is_masked = mask_secrets
-                                                                    && is_secret_key(&entry.key);
-                                                                let display_val = if is_masked {
-                                                                    "••••••••".to_owned()
-                                                                } else {
-                                                                    single_line_excerpt(
-                                                                        &entry.value,
-                                                                        240,
-                                                                    )
-                                                                };
-                                                                let val_w = ui
-                                                                    .available_width()
-                                                                    .max(24.0_f32);
-                                                                let vjob = highlighted_job(
-                                                                    &display_val,
-                                                                    if is_masked {
-                                                                        ""
-                                                                    } else {
-                                                                        &needle
-                                                                    },
-                                                                    FontId::monospace(12.0_f32),
-                                                                    val_col,
-                                                                    p.selection,
-                                                                    val_w,
-                                                                );
-                                                                let vresp = ui.add(
-                                                                    egui::Label::new(vjob)
-                                                                        .selectable(true)
-                                                                        .truncate(),
-                                                                );
-                                                                if !is_masked
-                                                                    && entry.value.len() > 48
-                                                                {
-                                                                    let _ = vresp.on_hover_text(
-                                                                        single_line_excerpt(
-                                                                            &entry.value,
-                                                                            400,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            },
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    6.0_f32;
-                                                                if ui
-                                                                    .add(
-                                                                        egui::Button::new(
-                                                                            RichText::new("Copy")
-                                                                                .size(11.5_f32),
-                                                                        )
-                                                                        .small(),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    copy_req = Some((
-                                                                        entry.value.clone(),
-                                                                        format!(
-                                                                            "Copied {}",
-                                                                            entry.key
-                                                                        ),
-                                                                    ));
-                                                                }
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "L{}",
-                                                                        entry.line
-                                                                    ))
-                                                                    .monospace()
-                                                                    .size(10.5_f32)
-                                                                    .color(p.muted),
-                                                                );
-                                                            },
-                                                        );
-                                                });
-                                        }
-                                    });
-                                });
-                            design::specimen_card_chrome(
-                                ui.painter(),
-                                card.response.rect,
-                                6.0_f32,
-                                None,
-                                p,
-                                dark,
-                            );
-                            ui.add_space(5.0_f32);
-                        }
-                        if matched_sections == 0 {
+                    .show_viewport(ui, |ui, viewport| {
+                        if cache.filtered.is_empty() {
                             ui.label(
                                 RichText::new("No config sections or keys match the current filter.")
                                     .size(theme::SMALL_TEXT)
                                     .color(p.muted),
                             );
+                            return;
+                        }
+
+                        let avail_w = ui.available_width().max(120.0_f32);
+                        let base_spacing_y = ui.spacing().item_spacing.y;
+                        let card_gap = 5.0_f32 + base_spacing_y;
+                        cache.ensure_layout(avail_w, filtering);
+
+                        let total = cache.filtered.len();
+                        let total_h = cache.prefix_y[total];
+                        ui.set_height(total_h);
+
+                        let overscan = 160.0_f32;
+                        let vis_top = (viewport.min.y - overscan).max(0.0_f32);
+                        let vis_bot = (viewport.max.y + overscan).min(total_h);
+                        let vis_start = cache.prefix_y[1..=total]
+                            .partition_point(|&bot| bot <= vis_top)
+                            .min(total);
+                        let vis_end = cache.prefix_y[..total]
+                            .partition_point(|&top| top < vis_bot)
+                            .max(vis_start)
+                            .min(total);
+
+                        if vis_start >= vis_end {
+                            return;
+                        }
+
+                        let content_top = ui.max_rect().top();
+                        let vis_screen_top = content_top + viewport.min.y - overscan;
+                        let vis_screen_bot = content_top + viewport.max.y + overscan;
+                        let y_min = content_top + cache.prefix_y[vis_start];
+                        let y_max = (content_top + cache.prefix_y[vis_end])
+                            .max(content_top + viewport.max.y);
+                        let sub_rect =
+                            Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+
+                        let entry_stride = cache.entry_stride;
+                        let stride_calibrated = cache.stride_calibrated;
+                        let mut calibrated_stride: Option<f32> = None;
+                        let mut need_reestimate_all = false;
+
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(sub_rect), |viewport_ui| {
+                            viewport_ui.spacing_mut().item_spacing.y = 0.0_f32;
+                            for pos in vis_start..vis_end {
+                                let sec_idx = cache.filtered[pos].sec_idx;
+                                let visible_count = cache.filtered[pos].visible_count;
+                                let sec = &sections[sec_idx];
+                                let explicit_open = if filtering {
+                                    Some(cache.filter_force_open)
+                                } else if cache.section_synced_epoch[sec_idx] != cache.sync_epoch {
+                                    cache.section_synced_epoch[sec_idx] = cache.sync_epoch;
+                                    Some(cache.section_open[sec_idx])
+                                } else {
+                                    None
+                                };
+                                let entry_indices = cache.filtered[pos].entry_indices.as_deref();
+                                let before_y = viewport_ui.cursor().top();
+                                let mut hdr_clicked = false;
+                                let mut hdr_openness = 0.0_f32;
+
+                                let card = viewport_ui
+                                    .push_id(sec_idx, |ui| {
+                                        egui::Frame::new()
+                                            .fill(p.panel)
+                                            .stroke(Stroke::new(1.0_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = base_spacing_y;
+                                                ui.set_width(ui.available_width().max(1.0_f32));
+                                                let header_text = format!(
+                                                    "{}  ·  {}  ·  L{}",
+                                                    sec.title,
+                                                    counted(visible_count, "key", "keys"),
+                                                    sec.line
+                                                );
+                                                let mut hdr = egui::CollapsingHeader::new(
+                                                    RichText::new(header_text)
+                                                        .size(theme::SMALL_TEXT)
+                                                        .strong()
+                                                        .color(p.text),
+                                                )
+                                                .id_salt(("cfg-sec", sec_idx, &sec.title))
+                                                .default_open(sec_idx < 8);
+                                                if let Some(open) = explicit_open {
+                                                    hdr = hdr.open(Some(open));
+                                                }
+                                                let resp = hdr.show(ui, |ui| {
+                                                    if visible_count == 0 {
+                                                        ui.label(
+                                                            RichText::new("(empty section)")
+                                                                .size(11.5_f32)
+                                                                .italics()
+                                                                .color(p.muted),
+                                                        );
+                                                        return;
+                                                    }
+                                                    ui.spacing_mut().item_spacing.y = 1.0_f32;
+                                                    let body_w = ui.available_width().max(1.0_f32);
+                                                    let key_avail_w = body_w.max(160.0_f32);
+                                                    let key_w = (key_avail_w * 0.28_f32)
+                                                        .clamp(96.0_f32, 220.0_f32)
+                                                        .min(
+                                                            (key_avail_w - 200.0_f32).max(64.0_f32),
+                                                        );
+                                                    let badge_col_w = 44.0_f32;
+                                                    let row_h = 22.0_f32;
+
+                                                    let total_rows_h = ((visible_count as f32)
+                                                        * entry_stride
+                                                        - 1.0_f32)
+                                                        .max(0.0_f32);
+                                                    let (_rows_id, rows_rect) = ui.allocate_space(
+                                                        egui::vec2(body_w, total_rows_h),
+                                                    );
+                                                    let rel_top =
+                                                        (vis_screen_top - rows_rect.top())
+                                                            .max(0.0_f32);
+                                                    let rel_bot =
+                                                        (vis_screen_bot - rows_rect.top())
+                                                            .max(0.0_f32);
+                                                    let row_start =
+                                                        ((rel_top / entry_stride).floor() as usize)
+                                                            .min(visible_count);
+                                                    let row_end =
+                                                        ((rel_bot / entry_stride).ceil() as usize)
+                                                            .min(visible_count);
+
+                                                    if row_start < row_end {
+                                                        let r_min_y = rows_rect.top()
+                                                            + (row_start as f32) * entry_stride;
+                                                        let r_max_y = rows_rect.top()
+                                                            + (row_end as f32) * entry_stride;
+                                                        let row_sub_rect = Rect::from_x_y_ranges(
+                                                            rows_rect.x_range(),
+                                                            r_min_y..=r_max_y,
+                                                        );
+                                                        ui.scope_builder(
+                                                            egui::UiBuilder::new()
+                                                                .max_rect(row_sub_rect),
+                                                            |row_ui| {
+                                                                row_ui
+                                                                    .spacing_mut()
+                                                                    .item_spacing
+                                                                    .y = 1.0_f32;
+                                                                for row_i in row_start..row_end {
+                                                                    let entry_idx =
+                                                                        match entry_indices {
+                                                                            Some(indices) => {
+                                                                                indices[row_i]
+                                                                            }
+                                                                            None => row_i,
+                                                                        };
+                                                                    let entry =
+                                                                        &sec.entries[entry_idx];
+                                                                    let row_fill =
+                                                                        if row_i % 2 == 1 {
+                                                                            zebra_fill
+                                                                        } else {
+                                                                            Color32::TRANSPARENT
+                                                                        };
+                                                                    let r_before =
+                                                                        row_ui.cursor().top();
+                                                                    row_ui.push_id(
+                                                                        entry_idx,
+                                                                        |ui| {
+                                                                            egui::Frame::new()
+                                                                                .fill(row_fill)
+                                                                                .corner_radius(3)
+                                                                                .inner_margin(
+                                                                                    egui::Margin::symmetric(
+                                                                                        6, 1,
+                                                                                    ),
+                                                                                )
+                                                                                .show(ui, |ui| {
+                                                                                    ui.set_width(
+                                                                                        ui.available_width()
+                                                                                            .max(1.0_f32),
+                                                                                    );
+                                                                                    egui::Sides::new()
+                                                                                        .height(row_h)
+                                                                                        .spacing(8.0_f32)
+                                                                                        .shrink_left()
+                                                                                        .show(
+                                                                                            ui,
+                                                                                            |ui| {
+                                                                                                ui.spacing_mut()
+                                                                                                    .item_spacing
+                                                                                                    .x = 8.0_f32;
+                                                                                                let kjob = highlighted_job(
+                                                                                                    &entry.key,
+                                                                                                    needle,
+                                                                                                    FontId::monospace(12.0_f32),
+                                                                                                    p.text,
+                                                                                                    p.selection,
+                                                                                                    key_w,
+                                                                                                );
+                                                                                                ui.allocate_ui_with_layout(
+                                                                                                    egui::vec2(key_w, row_h),
+                                                                                                    egui::Layout::left_to_right(
+                                                                                                        Align::Center,
+                                                                                                    ),
+                                                                                                    |ui| {
+                                                                                                        ui.set_min_width(key_w);
+                                                                                                        let kresp = ui.add(
+                                                                                                            egui::Label::new(kjob)
+                                                                                                                .truncate(),
+                                                                                                        );
+                                                                                                        if entry.key.len() > 22 {
+                                                                                                            let _ = lazy_hover_text(
+                                                                                                                kresp,
+                                                                                                                || entry.key.clone(),
+                                                                                                            );
+                                                                                                        }
+                                                                                                    },
+                                                                                                );
+                                                                                                let (badge_col, val_col) =
+                                                                                                    match entry.kind {
+                                                                                                        ConfigValKind::String => (
+                                                                                                            theme::GREEN,
+                                                                                                            p.ink(theme::GREEN),
+                                                                                                        ),
+                                                                                                        ConfigValKind::Number => (
+                                                                                                            p.amber,
+                                                                                                            p.ink(p.amber),
+                                                                                                        ),
+                                                                                                        ConfigValKind::Bool => (
+                                                                                                            theme::BLUE,
+                                                                                                            p.ink(theme::BLUE),
+                                                                                                        ),
+                                                                                                        ConfigValKind::List
+                                                                                                        | ConfigValKind::InlineMap => (
+                                                                                                            p.accent,
+                                                                                                            p.ink(p.accent),
+                                                                                                        ),
+                                                                                                        ConfigValKind::Null => (
+                                                                                                            p.muted,
+                                                                                                            p.muted,
+                                                                                                        ),
+                                                                                                    };
+                                                                                                let bfill = badge_col
+                                                                                                    .gamma_multiply(0.12_f32);
+                                                                                                ui.allocate_ui_with_layout(
+                                                                                                    egui::vec2(badge_col_w, row_h),
+                                                                                                    egui::Layout::left_to_right(
+                                                                                                        Align::Center,
+                                                                                                    ),
+                                                                                                    |ui| {
+                                                                                                        ui.set_min_width(
+                                                                                                            badge_col_w,
+                                                                                                        );
+                                                                                                        chip_pill(
+                                                                                                            ui,
+                                                                                                            entry.kind.tag(),
+                                                                                                            bfill,
+                                                                                                            badge_col
+                                                                                                                .gamma_multiply(
+                                                                                                                    0.35_f32,
+                                                                                                                ),
+                                                                                                            p.ink_on(
+                                                                                                                badge_col, bfill,
+                                                                                                            ),
+                                                                                                        );
+                                                                                                    },
+                                                                                                );
+                                                                                                let is_masked =
+                                                                                                    mask_secrets && entry.is_secret;
+                                                                                                let display_val = if is_masked {
+                                                                                                    "••••••••".to_owned()
+                                                                                                } else {
+                                                                                                    single_line_excerpt(
+                                                                                                        &entry.value,
+                                                                                                        240,
+                                                                                                    )
+                                                                                                };
+                                                                                                let val_w = ui
+                                                                                                    .available_width()
+                                                                                                    .max(24.0_f32);
+                                                                                                let vjob = highlighted_job(
+                                                                                                    &display_val,
+                                                                                                    if is_masked { "" } else { needle },
+                                                                                                    FontId::monospace(12.0_f32),
+                                                                                                    val_col,
+                                                                                                    p.selection,
+                                                                                                    val_w,
+                                                                                                );
+                                                                                                let vresp = ui.add(
+                                                                                                    egui::Label::new(vjob)
+                                                                                                        .selectable(true)
+                                                                                                        .truncate(),
+                                                                                                );
+                                                                                                if !is_masked
+                                                                                                    && entry.value.len() > 48
+                                                                                                {
+                                                                                                    let _ = lazy_hover_text(
+                                                                                                        vresp,
+                                                                                                        || {
+                                                                                                            single_line_excerpt(
+                                                                                                                &entry.value,
+                                                                                                                400,
+                                                                                                            )
+                                                                                                        },
+                                                                                                    );
+                                                                                                }
+                                                                                            },
+                                                                                            |ui| {
+                                                                                                ui.spacing_mut()
+                                                                                                    .item_spacing
+                                                                                                    .x = 6.0_f32;
+                                                                                                if ui
+                                                                                                    .add(
+                                                                                                        egui::Button::new(
+                                                                                                            RichText::new("Copy")
+                                                                                                                .size(11.5_f32),
+                                                                                                        )
+                                                                                                        .small(),
+                                                                                                    )
+                                                                                                    .clicked()
+                                                                                                {
+                                                                                                    copy_req = Some((
+                                                                                                        entry.value.clone(),
+                                                                                                        format!(
+                                                                                                            "Copied {}",
+                                                                                                            entry.key
+                                                                                                        ),
+                                                                                                    ));
+                                                                                                }
+                                                                                                ui.label(
+                                                                                                    RichText::new(format!(
+                                                                                                        "L{}",
+                                                                                                        entry.line
+                                                                                                    ))
+                                                                                                    .monospace()
+                                                                                                    .size(10.5_f32)
+                                                                                                    .color(p.muted),
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                });
+                                                                        },
+                                                                    );
+                                                                    if !stride_calibrated
+                                                                        && calibrated_stride
+                                                                            .is_none()
+                                                                    {
+                                                                        let measured =
+                                                                            (row_ui.cursor().top()
+                                                                                - r_before)
+                                                                                .max(18.0_f32);
+                                                                        calibrated_stride =
+                                                                            Some(measured);
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                                hdr_clicked = resp.header_response.clicked();
+                                                hdr_openness = resp.openness;
+                                            })
+                                    })
+                                    .inner;
+                                design::specimen_card_chrome(
+                                    viewport_ui.painter(),
+                                    card.response.rect,
+                                    6.0_f32,
+                                    None,
+                                    p,
+                                    dark,
+                                );
+                                viewport_ui.add_space(card_gap);
+                                let actual_h =
+                                    (viewport_ui.cursor().top() - before_y).max(20.0_f32);
+                                if !filtering && hdr_clicked {
+                                    cache.section_open[sec_idx] = !cache.section_open[sec_idx];
+                                    cache.heights[pos] = cache.estimate_section_height(
+                                        cache.section_open[sec_idx],
+                                        visible_count,
+                                    );
+                                    cache.prefix_dirty = true;
+                                } else if hdr_openness == 0.0_f32 {
+                                    if !cache.closed_calibrated {
+                                        cache.closed_calibrated = true;
+                                        if (actual_h - cache.closed_card_h).abs() > 0.5_f32 {
+                                            cache.closed_card_h = actual_h;
+                                            need_reestimate_all = true;
+                                        }
+                                    }
+                                    if (actual_h - cache.heights[pos]).abs() > 0.5_f32 {
+                                        cache.heights[pos] = actual_h;
+                                        cache.prefix_dirty = true;
+                                    }
+                                } else if hdr_openness == 1.0_f32 {
+                                    if visible_count == 0 {
+                                        if !cache.empty_calibrated {
+                                            cache.empty_calibrated = true;
+                                            if (actual_h - cache.empty_card_h).abs() > 0.5_f32 {
+                                                cache.empty_card_h = actual_h;
+                                                need_reestimate_all = true;
+                                            }
+                                        }
+                                    } else if !cache.open_calibrated {
+                                        cache.open_calibrated = true;
+                                        let overhead = (actual_h
+                                            - (visible_count as f32) * entry_stride)
+                                            .max(24.0_f32);
+                                        if (overhead - cache.open_overhead_h).abs() > 0.5_f32 {
+                                            cache.open_overhead_h = overhead;
+                                            need_reestimate_all = true;
+                                        }
+                                    }
+                                    if (actual_h - cache.heights[pos]).abs() > 0.5_f32 {
+                                        cache.heights[pos] = actual_h;
+                                        cache.prefix_dirty = true;
+                                    }
+                                }
+                            }
+                        });
+
+                        if let Some(stride) = calibrated_stride {
+                            cache.stride_calibrated = true;
+                            if (stride - cache.entry_stride).abs() > 0.25_f32 {
+                                cache.entry_stride = stride;
+                                need_reestimate_all = true;
+                            }
+                        }
+                        if need_reestimate_all {
+                            cache.heights.clear();
+                            cache.prefix_dirty = true;
                         }
                     });
 
@@ -5266,11 +5806,49 @@ impl FileRenderer for KicadSexprRenderer {
             .iter()
             .map(|_| data_view::TableView::with_header(Some(true)))
             .collect();
+        let inline_summary = summary.inline_summary();
+        let tab_labels: Vec<String> = summary
+            .schedules
+            .iter()
+            .map(|s| format!("{} ({})", s.title, format_count(s.count)))
+            .collect();
+        let copper_layers_text = if summary.copper_layers.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Cu ({}L): {}",
+                summary.copper_layers.len(),
+                summary.copper_layers.join(", ")
+            )
+        };
+        let mut cached_chips = vec![MetadataChip::plain(summary.kind_label)];
+        if !summary.version.is_empty() && summary.version != "—" {
+            cached_chips.push(MetadataChip::plain(format!("v{}", summary.version)));
+        }
+        if !summary.copper_layers.is_empty() {
+            cached_chips.push(MetadataChip::tinted(
+                format!("{}-layer Cu", summary.copper_layers.len()),
+                theme::ACCENT,
+            ));
+        }
+        if let Some(first) = summary.schedules.first() {
+            cached_chips.push(MetadataChip::plain(format!(
+                "{} {}",
+                format_count(first.count),
+                first.title.to_lowercase()
+            )));
+        }
+        if truncated {
+            cached_chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
+        }
         Ok(Box::new(KicadSexprView {
             summary,
             tables,
             active_tab: 0,
-            truncated,
+            inline_summary,
+            tab_labels,
+            copper_layers_text,
+            cached_chips,
         }))
     }
 }
@@ -6713,7 +7291,10 @@ struct KicadSexprView {
     summary: KicadSummary,
     tables: Vec<data_view::TableView>,
     active_tab: usize,
-    truncated: bool,
+    inline_summary: String,
+    tab_labels: Vec<String>,
+    copper_layers_text: String,
+    cached_chips: Vec<MetadataChip>,
 }
 
 impl RenderedView for KicadSexprView {
@@ -6743,27 +7324,7 @@ impl RenderedView for KicadSexprView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![MetadataChip::plain(self.summary.kind_label)];
-        if !self.summary.version.is_empty() && self.summary.version != "—" {
-            chips.push(MetadataChip::plain(format!("v{}", self.summary.version)));
-        }
-        if !self.summary.copper_layers.is_empty() {
-            chips.push(MetadataChip::tinted(
-                format!("{}-layer Cu", self.summary.copper_layers.len()),
-                theme::ACCENT,
-            ));
-        }
-        if let Some(first) = self.summary.schedules.first() {
-            chips.push(MetadataChip::plain(format!(
-                "{} {}",
-                format_count(first.count),
-                first.title.to_lowercase()
-            )));
-        }
-        if self.truncated {
-            chips.push(MetadataChip::tinted("truncated at 24 MB", theme::ACCENT));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, _actions: &mut Vec<ShellAction>) {
@@ -6777,10 +7338,9 @@ impl RenderedView for KicadSexprView {
         }
 
         let bar_w = ui.available_width().max(1.0_f32);
-        let inline_summary = self.summary.inline_summary();
         let tabs_min_w = (self.summary.schedules.len().max(1) as f32) * 96.0_f32;
         let show_inline_summary =
-            !inline_summary.is_empty() && bar_w >= tabs_min_w + 210.0_f32;
+            !self.inline_summary.is_empty() && bar_w >= tabs_min_w + 210.0_f32;
         let info_popup_id = ui.id().with("kicad-board-info-pop");
         let info_open = egui::Popup::is_id_open(ui.ctx(), info_popup_id);
         let info_label = self.summary.info_button_label();
@@ -6789,16 +7349,15 @@ impl RenderedView for KicadSexprView {
         hairline_bar_28(
             ui,
             |ui| {
-                if self.summary.schedules.len() > 1 {
-                    for (i, sched) in self.summary.schedules.iter().enumerate() {
-                        let tab_lbl = format!("{} ({})", sched.title, format_count(sched.count));
-                        if compact_seg_button(ui, &tab_lbl, i == self.active_tab, p).clicked() {
+                if self.tab_labels.len() > 1 {
+                    for (i, tab_lbl) in self.tab_labels.iter().enumerate() {
+                        if compact_seg_button(ui, tab_lbl, i == self.active_tab, p).clicked() {
                             self.active_tab = i;
                         }
                     }
-                } else if let Some(sched) = self.summary.schedules.first() {
+                } else if let Some(tab_lbl) = self.tab_labels.first() {
                     ui.label(
-                        RichText::new(format!("{} ({})", sched.title, format_count(sched.count)))
+                        RichText::new(tab_lbl)
                             .size(11.5_f32)
                             .strong()
                             .color(p.text),
@@ -6863,7 +7422,7 @@ impl RenderedView for KicadSexprView {
                                 );
                             }
                         });
-                        if !self.summary.copper_layers.is_empty() {
+                        if !self.copper_layers_text.is_empty() {
                             let cu_fill =
                                 theme::GREEN.gamma_multiply(if dark { 0.15 } else { 0.11 });
                             let cu_fg = p.ink_on(theme::GREEN, cu_fill);
@@ -6875,14 +7434,10 @@ impl RenderedView for KicadSexprView {
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "Cu ({}L): {}",
-                                                self.summary.copper_layers.len(),
-                                                self.summary.copper_layers.join(", ")
-                                            ))
-                                            .monospace()
-                                            .size(11.0_f32)
-                                            .color(cu_fg),
+                                            RichText::new(&self.copper_layers_text)
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(cu_fg),
                                         )
                                         .wrap(),
                                     );
@@ -6961,7 +7516,7 @@ impl RenderedView for KicadSexprView {
                         }
                     });
                 if show_inline_summary {
-                    chip_pill(ui, &inline_summary, p.plinth, p.hairline, p.muted);
+                    chip_pill(ui, &self.inline_summary, p.plinth, p.hairline, p.muted);
                 }
             },
         );

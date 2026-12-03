@@ -141,7 +141,6 @@ impl Finder {
         let size = ctx.content_rect().size();
         let tight = size.x < 340.0_f32 || size.y < 310.0_f32;
         let margin = if tight { 6 } else { 14 };
-        let row_height = if size.x < 270.0_f32 { 98.0_f32 } else { 54.0_f32 };
         let nav_moved = up || down || page_up || page_down;
         let mut chosen = None;
         let id = egui::Id::new(OVERLAY);
@@ -286,35 +285,36 @@ impl Finder {
                     field.request_focus();
                 }
 
-                // Capture prior selected identity BEFORE refreshing `self.index.entries`
-                // so live background updates preserve the highlighted row without shifting.
                 let query_changed = opening || field.changed() || cleared_query;
-                let refreshed = self.index.generation != Some(app.home_index.generation);
-                let prev_selected = (!query_changed).then(|| self.selected_key()).flatten();
-                if refreshed {
-                    self.index.refresh(app);
-                }
-                if query_changed || refreshed {
-                    let (all, counts) = self.index.kind_counts(&self.query);
-                    self.all_count = all;
-                    self.kind_counts = counts;
-                }
 
-                let changed_kind = self.kind_filters(ui);
-                if changed_kind {
-                    field.request_focus();
-                }
-
-                // Direct #event or exact event handle navigation works regardless of active category filter.
+                // Direct #event or exact event handle navigation works regardless of active
+                // category filter; parse BEFORE touching or scanning the catalogue index.
                 if let Some(address) = event::Address::parse(&self.query) {
+                    if query_changed {
+                        self.all_count = 0;
+                        self.kind_counts = [0; 6];
+                        self.hits.clear();
+                        self.cursor = 0;
+                    }
+                    if self.kind_filters(ui) {
+                        field.request_focus();
+                    }
                     chosen = address.result(ui, app, enter);
                     return;
                 }
 
-                let changed = query_changed || changed_kind;
-                if changed || refreshed {
-                    let keep = (!changed).then_some(prev_selected).flatten();
-                    self.hits = self.index.search(&self.query, self.kind);
+                // Capture prior selected identity BEFORE refreshing `self.index.entries`
+                // so live background updates preserve the highlighted row without shifting.
+                let prev_selected = (!query_changed && self.index.may_refresh(app))
+                    .then(|| self.selected_key())
+                    .flatten();
+                let refreshed = self.index.refresh(app);
+                if query_changed || refreshed {
+                    let (all, counts, hits) = self.index.search_and_counts(&self.query, self.kind);
+                    self.all_count = all;
+                    self.kind_counts = counts;
+                    self.hits = hits;
+                    let keep = (!query_changed).then_some(prev_selected).flatten();
                     self.cursor = keep
                         .and_then(|(kind, reference)| {
                             self.hits.iter().position(|i| {
@@ -325,15 +325,27 @@ impl Finder {
                         .unwrap_or(0);
                 }
 
+                let changed_kind = self.kind_filters(ui);
+                if changed_kind {
+                    field.request_focus();
+                    self.hits = self.index.search(&self.query, self.kind);
+                    self.cursor = 0;
+                }
+
+                let (wide_row_h, narrow_row_h) = row_metrics(ui);
+                let narrow = ui.available_width() < 260.0_f32;
+                let row_h = if narrow { narrow_row_h } else { wide_row_h };
+                let row_stride = row_h + 3.0_f32;
+
                 let footer_reserve = if tight { 34.0_f32 } else { 42.0_f32 };
                 let avail_below = (ctx.content_rect().bottom()
                     - ui.cursor().top()
                     - f32::from(margin)
                     - footer_reserve
                     - 10.0_f32)
-                    .max(row_height);
-                let list_max_h = avail_below.min((size.y * 0.60_f32).max(row_height * 7.0_f32));
-                let page_step = (list_max_h / row_height).floor().max(1.0_f32) as usize;
+                    .max(row_h);
+                let list_max_h = avail_below.min((size.y * 0.60_f32).max(row_h * 7.0_f32));
+                let page_step = (list_max_h / row_stride).floor().max(1.0_f32) as usize;
 
                 if up {
                     self.cursor = self.cursor.saturating_sub(1);
@@ -456,41 +468,115 @@ impl Finder {
 
                 let query_folded = self.query.trim().to_lowercase();
                 let query_tokens: Vec<&str> = query_folded.split_whitespace().collect();
-                scroll.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0_f32;
-                    for (position, &entry_idx) in self.hits.iter().enumerate() {
-                        let entry = &self.index.entries[entry_idx];
-                        let active = position == self.cursor;
-                        let match_reason = self.index.match_reason(entry_idx, &self.query);
-                        let meta = RowMeta {
-                            actor: &entry.actor,
-                            badge: &entry.badge,
-                            members: &entry.members,
-                            tokens: &query_tokens,
-                            match_reason,
-                        };
-                        let row_resp = result_row(
-                            ui,
-                            app,
-                            entry.kind,
-                            &entry.reference,
-                            &entry.title,
-                            &entry.subtitle,
-                            &meta,
-                            active,
-                        );
-                        if active && nav_moved {
-                            row_resp.scroll_to_me(None);
-                        }
-                        if row_resp.clicked() || (active && enter) {
-                            chosen = Some((
+                let query_exact = index::is_exact_reference(&query_folded, &query_tokens);
+                if !narrow {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        scroll.show_rows(ui, wide_row_h, self.hits.len(), |ui, row_range| {
+                            let mut active_scrolled = false;
+                            let content_top =
+                                ui.max_rect().top() - row_range.start as f32 * row_stride;
+                            for position in row_range {
+                                let entry_idx = self.hits[position];
+                                let entry = &self.index.entries[entry_idx];
+                                let active = position == self.cursor;
+                                let row_resp = render_result_row(
+                                    ui,
+                                    app,
+                                    entry.kind,
+                                    &entry.reference,
+                                    &entry.title,
+                                    &entry.subtitle,
+                                    &entry.actor,
+                                    &entry.badge,
+                                    &entry.members,
+                                    &query_tokens,
+                                    active,
+                                    false,
+                                    wide_row_h,
+                                    |id| self.index.is_persona(id),
+                                    || {
+                                        self.index.match_reason(
+                                            entry_idx,
+                                            &query_tokens,
+                                            query_exact,
+                                        )
+                                    },
+                                );
+                                if active && nav_moved {
+                                    row_resp.scroll_to_me(None);
+                                    active_scrolled = true;
+                                }
+                                if row_resp.clicked() {
+                                    chosen = Some((
+                                        entry.kind,
+                                        entry.reference.clone(),
+                                        entry.work.clone(),
+                                    ));
+                                }
+                            }
+                            if nav_moved && !active_scrolled && self.cursor < self.hits.len() {
+                                let target_top = content_top + self.cursor as f32 * row_stride;
+                                let target_rect = egui::Rect::from_min_max(
+                                    egui::pos2(ui.max_rect().left(), target_top),
+                                    egui::pos2(ui.max_rect().right(), target_top + wide_row_h),
+                                );
+                                ui.scroll_to_rect(target_rect, None);
+                            }
+                        });
+                    });
+                } else {
+                    scroll.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        for (position, &entry_idx) in self.hits.iter().enumerate() {
+                            let entry = &self.index.entries[entry_idx];
+                            let active = position == self.cursor;
+                            let row_resp = render_result_row(
+                                ui,
+                                app,
                                 entry.kind,
-                                entry.reference.clone(),
-                                entry.work.clone(),
-                            ));
+                                &entry.reference,
+                                &entry.title,
+                                &entry.subtitle,
+                                &entry.actor,
+                                &entry.badge,
+                                &entry.members,
+                                &query_tokens,
+                                active,
+                                true,
+                                narrow_row_h,
+                                |id| self.index.is_persona(id),
+                                || {
+                                    self.index.match_reason(
+                                        entry_idx,
+                                        &query_tokens,
+                                        query_exact,
+                                    )
+                                },
+                            );
+                            if active && nav_moved {
+                                row_resp.scroll_to_me(None);
+                            }
+                            if row_resp.clicked() {
+                                chosen = Some((
+                                    entry.kind,
+                                    entry.reference.clone(),
+                                    entry.work.clone(),
+                                ));
+                            }
                         }
+                    });
+                }
+                if chosen.is_none() && enter {
+                    if let Some(&entry_idx) = self.hits.get(self.cursor) {
+                        let entry = &self.index.entries[entry_idx];
+                        chosen = Some((
+                            entry.kind,
+                            entry.reference.clone(),
+                            entry.work.clone(),
+                        ));
                     }
-                });
+                }
 
                 ui.add_space(5.0_f32);
                 design::divider_h(ui);
@@ -578,10 +664,7 @@ impl Finder {
             let selected_label = match previous {
                 None => format!("All ({})", self.all_count),
                 Some(k) => {
-                    let count = Kind::FILTERS
-                        .iter()
-                        .position(|&f| f == k)
-                        .map_or(0, |idx| self.kind_counts[idx]);
+                    let count = k.filter_index().map_or(0, |idx| self.kind_counts[idx]);
                     format!("{} ({count})", k.filter())
                 }
             };
@@ -736,6 +819,14 @@ struct PillSpec {
     border: Color32,
 }
 
+fn row_metrics(ui: &Ui) -> (f32, f32) {
+    let title_line_h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(14.5_f32)));
+    let sub_line_h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(12.0_f32)));
+    let wide_row_h = (title_line_h + sub_line_h + 14.0_f32).max(52.0_f32);
+    let narrow_row_h = (title_line_h * 3.0_f32 + sub_line_h * 2.0_f32 + 14.0_f32).max(98.0_f32);
+    (wide_row_h, narrow_row_h)
+}
+
 fn result_row(
     ui: &mut Ui,
     app: &App,
@@ -746,20 +837,83 @@ fn result_row(
     meta: &RowMeta<'_>,
     selected: bool,
 ) -> egui::Response {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let width = ui.available_width().max(40.0_f32);
     let narrow = width < 260.0_f32;
-    let is_persona_row = kind == Kind::Person && app.is_persona(reference);
-    let actor_is_persona = !meta.actor.is_empty() && app.is_persona(meta.actor);
-    let file_format = (kind == Kind::File).then(|| file_format_badge(heading));
+    let (wide_row_h, narrow_row_h) = row_metrics(ui);
+    let row_h = if narrow { narrow_row_h } else { wide_row_h };
+    render_result_row(
+        ui,
+        app,
+        kind,
+        reference,
+        heading,
+        detail,
+        meta.actor,
+        meta.badge,
+        meta.members,
+        meta.tokens,
+        selected,
+        narrow,
+        row_h,
+        |id| app.is_persona(id),
+        || meta.match_reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_result_row(
+    ui: &mut Ui,
+    app: &App,
+    kind: Kind,
+    reference: &str,
+    heading: &str,
+    detail: &str,
+    actor: &str,
+    badge: &str,
+    members: &[String],
+    tokens: &[&str],
+    selected: bool,
+    narrow: bool,
+    row_h: f32,
+    is_persona: impl Fn(&str) -> bool,
+    match_reason: impl FnOnce() -> Option<MatchReason>,
+) -> egui::Response {
+    let width = ui.available_width().max(40.0_f32);
+
+    // Allocate / check visibility BEFORE any match_reason, file_format_badge,
+    // is_persona, layout_no_wrap, or highlighted_galley work.
+    let preallocated = if !narrow {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        Some((rect, response))
+    } else {
+        let probe_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, row_h));
+        if !ui.is_rect_visible(probe_rect) {
+            let (_rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
+            return response;
+        }
+        None
+    };
+
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let is_persona_row = !narrow && kind == Kind::Person && is_persona(reference);
+    let actor_is_persona = !narrow && !actor.is_empty() && is_persona(actor);
+    let file_format =
+        (kind == Kind::File && (!narrow || selected)).then(|| file_format_badge(heading));
     let row_bg = if selected {
         p.panel
             .lerp_to_gamma(p.accent, if dark { 0.16_f32 } else { 0.12_f32 })
     } else {
         p.panel
     };
-    let row_accent = file_format.as_ref().map_or_else(|| kind.accent(), |(_, col, _)| *col);
+    let row_accent = file_format
+        .as_ref()
+        .map_or_else(|| kind.accent(), |(_, col, _)| *col);
     let row_accent_ink = p.ink_on(row_accent, row_bg);
     let tinted_pill = |text: String, tone: Color32| -> PillSpec {
         let bg = row_bg.lerp_to_gamma(tone, if dark { 0.20_f32 } else { 0.12_f32 });
@@ -785,7 +939,7 @@ fn result_row(
     let mut pills: Vec<PillSpec> = Vec::new();
     let mut inline_sigils: Vec<&str> = Vec::new();
     if !narrow {
-        if let Some(reason) = meta.match_reason {
+        if let Some(reason) = match_reason() {
             pills.push(tinted_pill(reason.label().to_owned(), reason.accent()));
         }
         match kind {
@@ -801,41 +955,41 @@ fn result_row(
                         pills.push(quiet_pill(format!("v{rev}")));
                     }
                 }
-                if !meta.badge.is_empty() {
-                    pills.push(quiet_pill(meta.badge.to_owned()));
+                if !badge.is_empty() {
+                    pills.push(quiet_pill(badge.to_owned()));
                 }
                 if actor_is_persona {
-                    inline_sigils.push(meta.actor);
+                    inline_sigils.push(actor);
                 }
             }
             Kind::Person => {
-                if !meta.badge.is_empty() {
-                    pills.push(tinted_pill(meta.badge.to_owned(), p.amber));
+                if !badge.is_empty() {
+                    pills.push(tinted_pill(badge.to_owned(), p.amber));
                 }
                 pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
             }
             Kind::Activity => {
-                for m in meta.members.iter().take(3) {
+                for m in members.iter().take(3) {
                     inline_sigils.push(m.as_str());
                 }
-                let label = if meta.badge.is_empty() {
+                let label = if badge.is_empty() {
                     kind.short_badge()
                 } else {
-                    meta.badge
+                    badge
                 };
                 pills.push(tinted_pill(label.to_owned(), row_accent));
             }
             Kind::Delivery => {
-                if !meta.badge.is_empty() {
-                    pills.push(quiet_pill(meta.badge.to_owned()));
+                if !badge.is_empty() {
+                    pills.push(quiet_pill(badge.to_owned()));
                 }
                 pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
             }
             Kind::Request => {
-                let label = if meta.badge.is_empty() {
+                let label = if badge.is_empty() {
                     kind.short_badge()
                 } else {
-                    meta.badge
+                    badge
                 };
                 pills.push(tinted_pill(label.to_owned(), row_accent));
             }
@@ -843,10 +997,10 @@ fn result_row(
                 pills.push(tinted_pill(kind.short_badge().to_owned(), row_accent));
             }
             Kind::Event => {
-                if !meta.badge.is_empty() {
+                if !badge.is_empty() {
                     let bg = p.field;
                     pills.push(PillSpec {
-                        text: meta.badge.to_owned(),
+                        text: badge.to_owned(),
                         fg: p.ink_on(p.text, bg),
                         bg,
                         border: p.border,
@@ -903,7 +1057,7 @@ fn result_row(
     let title = highlighted_galley(
         ui,
         heading,
-        meta.tokens,
+        tokens,
         14.5_f32,
         title_base,
         match_fg,
@@ -914,7 +1068,7 @@ fn result_row(
     let subtitle = highlighted_galley(
         ui,
         detail,
-        meta.tokens,
+        tokens,
         12.0_f32,
         sub_base,
         match_fg,
@@ -923,11 +1077,21 @@ fn result_row(
         if narrow { 2 } else { 1 },
     );
     let clipped = title.elided || subtitle.elided;
-    let height = (title.size().y + subtitle.size().y + 14.0_f32).max(52.0_f32);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    let (rect, response) = match preallocated {
+        Some(pair) => pair,
+        None => {
+            let height = (title.size().y + subtitle.size().y + 14.0_f32).max(52.0_f32);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+            if !ui.is_rect_visible(rect) {
+                return response;
+            }
+            (rect, response)
+        }
+    };
     let hovered = response.hovered() || response.has_focus();
 
-    if ui.is_rect_visible(rect) {
+    {
         // Row plate surface + active left accent bar (unselected rows stay calm with no permanent border)
         if selected {
             ui.painter().rect_filled(rect, 6, row_bg);
@@ -995,7 +1159,7 @@ fn result_row(
                     ink,
                 );
             } else if actor_is_persona {
-                app.paint_persona_sigil(ui, emblem_rect, meta.actor, None);
+                app.paint_persona_sigil(ui, emblem_rect, actor, None);
             } else {
                 ui.painter().rect_filled(emblem_rect, 6, p.plinth);
                 ui.painter().rect_stroke(

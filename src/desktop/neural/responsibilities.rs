@@ -4,6 +4,7 @@ use ai_personas::{
     persona_model::{Appraisal, Evaluation, ModelPackage},
 };
 use std::{
+    collections::HashMap,
     path::Path,
     sync::mpsc::{Receiver, TryRecvError},
 };
@@ -25,8 +26,82 @@ struct LinkedDelivery {
     shared_artifacts: usize,
 }
 
+struct PreparedLinkedButton {
+    reference: String,
+    short_title: String,
+    tip: String,
+    claimed_complete: bool,
+}
+
+struct PreparedOutcome {
+    report_index: usize,
+    reference: String,
+    status: &'static str,
+    status_color: Option<Color32>,
+    progress: f32,
+    is_complete: bool,
+    is_blocked: bool,
+    is_gap: bool,
+    is_partial: bool,
+    is_unowned: bool,
+    headline_excerpt: String,
+    arc_tip: String,
+    owner: String,
+    owner_name: String,
+    original_author: String,
+    original_author_name: String,
+    pending_offers: Vec<(String, String)>,
+    artifacts_count: usize,
+    artifacts_tip: Option<String>,
+    dependencies_count: usize,
+    dependencies_label: String,
+    dependencies_tip: Option<String>,
+    remaining_count: usize,
+    remaining_tip: Option<String>,
+    linked_buttons: Vec<PreparedLinkedButton>,
+    linked_extra_count: usize,
+    linked_extra_tip: Option<String>,
+    acceptance_proof: Option<String>,
+    scope_label: String,
+}
+
+struct PreparedDepartureMeta {
+    handle: String,
+    can_reinvite: bool,
+}
+
+struct PreparedBoard {
+    member_labels: HashMap<String, String>,
+    accepted_personas: usize,
+    volunteers_available: usize,
+    volunteer_candidates: Vec<(String, String, bool)>,
+    ended: bool,
+    phase_label: String,
+    phase_color: Option<Color32>,
+    brief_requester: String,
+    requester_is_persona: bool,
+    requester_display: String,
+    outside_open: usize,
+    outside_in_progress: usize,
+    blocked_count: usize,
+    lanes: [Vec<usize>; 3],
+    outcomes: Vec<PreparedOutcome>,
+    dissolution_handles: Vec<String>,
+    departure_meta: Vec<PreparedDepartureMeta>,
+}
+
+impl PreparedBoard {
+    fn person<'a>(&'a self, actor: &'a str) -> &'a str {
+        self.member_labels
+            .get(actor)
+            .map(String::as_str)
+            .unwrap_or(actor)
+    }
+}
+
 type RefreshPayload = (
     Value,
+    PreparedBoard,
     BTreeMap<String, design::PersonaSigilSpec>,
     BTreeMap<String, Vec<LinkedDelivery>>,
     usize,
@@ -70,6 +145,14 @@ fn load_persona_sigils(
     let mut sigils = BTreeMap::new();
     let contract = FeatureContract::standard();
     let parts = store::list(db, "participation").unwrap_or_default();
+    let mut work_parts: HashMap<&str, &store::Record> = HashMap::new();
+    for part in &parts {
+        if part.body["work"] == work {
+            if let Some(pid) = part.body["persona"].as_str().filter(|s| !s.is_empty()) {
+                work_parts.entry(pid).or_insert(part);
+            }
+        }
+    }
     let personas = store::list(db, "persona").unwrap_or_default();
     for record in personas {
         let Some(id) = record.body["id"].as_str().filter(|s| !s.is_empty()) else {
@@ -85,10 +168,7 @@ fn load_persona_sigils(
                 }
             }
         }
-        if let Some(part) = parts
-            .iter()
-            .find(|p| p.body["work"] == work && p.body["persona"] == id)
-        {
+        if let Some(part) = work_parts.get(id) {
             if let Some(digest) = part.body["last_evaluation"]
                 .as_str()
                 .and_then(|r| r.strip_prefix("object:"))
@@ -128,6 +208,31 @@ fn build_linked_deliveries(
     if deliveries.is_empty() {
         return linked;
     }
+    struct DeliveryIndex<'a> {
+        d_ref: String,
+        assets: Vec<&'a str>,
+        evidence: Vec<&'a str>,
+        title: &'a str,
+        scope: &'a str,
+        owner: &'a str,
+    }
+    let indexed: Vec<DeliveryIndex<'_>> = deliveries
+        .iter()
+        .map(|delivery| DeliveryIndex {
+            d_ref: delivery.reference.handle(),
+            assets: items(&delivery.body, "artifacts")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect(),
+            evidence: items(&delivery.body, "evidence")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect(),
+            title: s(&delivery.body, "title"),
+            scope: s(&delivery.body, "scope"),
+            owner: s(&delivery.body, "owner"),
+        })
+        .collect();
     for outcome in items(report, "outcomes") {
         let o_ref = handle(outcome);
         let o_stem_prefix = format!("{}@", asset_stem(&o_ref));
@@ -142,26 +247,26 @@ fn build_linked_deliveries(
             .filter_map(Value::as_str)
             .collect();
         let mut hits = Vec::new();
-        for delivery in deliveries {
-            let d_ref = delivery.reference.handle();
-            let d_assets: Vec<&str> = items(&delivery.body, "artifacts")
+        for delivery in &indexed {
+            let exact_shared = delivery
+                .assets
                 .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            let exact_shared = d_assets.iter().filter(|a| o_assets.contains(*a)).count();
+                .filter(|a| o_assets.contains(*a))
+                .count();
             let stem_shared = if exact_shared > 0 || o_stems.is_empty() {
                 0
             } else {
-                d_assets
+                delivery
+                    .assets
                     .iter()
                     .filter(|a| o_stems.contains(asset_stem(a)))
                     .count()
             };
-            let direct_cite = o_evidence.contains(d_ref.as_str())
-                || items(&delivery.body, "evidence")
+            let direct_cite = o_evidence.contains(delivery.d_ref.as_str())
+                || delivery
+                    .evidence
                     .iter()
-                    .filter_map(Value::as_str)
-                    .any(|ev| ev == o_ref || ev.starts_with(&o_stem_prefix));
+                    .any(|ev| *ev == o_ref || ev.starts_with(&o_stem_prefix));
             let shared = if exact_shared > 0 {
                 exact_shared
             } else {
@@ -169,10 +274,10 @@ fn build_linked_deliveries(
             };
             if shared > 0 || direct_cite {
                 hits.push(LinkedDelivery {
-                    reference: d_ref,
-                    title: s(&delivery.body, "title").to_owned(),
-                    scope: s(&delivery.body, "scope").to_owned(),
-                    owner: s(&delivery.body, "owner").to_owned(),
+                    reference: delivery.d_ref.clone(),
+                    title: delivery.title.to_owned(),
+                    scope: delivery.scope.to_owned(),
+                    owner: delivery.owner.to_owned(),
                     shared_artifacts: shared,
                 });
             }
@@ -188,6 +293,350 @@ fn build_linked_deliveries(
         }
     }
     linked
+}
+
+fn prepare_board(
+    report: &Value,
+    linked_deliveries: &BTreeMap<String, Vec<LinkedDelivery>>,
+) -> PreparedBoard {
+    let members = items(report, "members");
+    let mut member_labels: HashMap<String, String> = HashMap::with_capacity(members.len());
+    let mut accepted_personas = 0usize;
+    let mut accepted_candidates = Vec::new();
+    let mut invited_candidates = Vec::new();
+    for m in members {
+        let Some(actor) = m["actor"].as_str() else {
+            continue;
+        };
+        if !member_labels.contains_key(actor) {
+            let label = m["label"].as_str().unwrap_or(actor);
+            member_labels.insert(actor.to_owned(), label.to_owned());
+        }
+        let label = member_labels
+            .get(actor)
+            .map(String::as_str)
+            .unwrap_or(actor);
+        match s(m, "state") {
+            "accepted" => {
+                accepted_personas += 1;
+                accepted_candidates.push((actor.to_owned(), label.to_owned(), false));
+            }
+            "invited" => {
+                invited_candidates.push((actor.to_owned(), label.to_owned(), true));
+            }
+            _ => {}
+        }
+    }
+    let volunteers_available = accepted_candidates.len() + invited_candidates.len();
+    let mut volunteer_candidates = accepted_candidates;
+    volunteer_candidates.extend(invited_candidates);
+
+    let lookup_name = |actor: &str| -> String {
+        member_labels
+            .get(actor)
+            .cloned()
+            .unwrap_or_else(|| actor.to_owned())
+    };
+
+    let ended = report["phase"] == "dissolved";
+    let (phase_label, phase_color) = match s(report, "phase") {
+        "dissolved" => ("Activity ended".to_owned(), Some(theme::ACCENT)),
+        "open" => ("Open".to_owned(), Some(theme::GREEN)),
+        "" => ("Active".to_owned(), Some(TEAL)),
+        other => (title(other), None),
+    };
+    let brief_requester = s(report, "brief_requester").to_owned();
+    let requester_is_persona = member_labels.contains_key(&brief_requester);
+    let requester_display = if requester_is_persona {
+        lookup_name(&brief_requester)
+    } else {
+        brief_requester.clone()
+    };
+
+    let mut outside_open = 0usize;
+    let mut outside_in_progress = 0usize;
+    for st in items(report, "outside_steps") {
+        match s(st, "state") {
+            "open" => outside_open += 1,
+            "in_progress" => outside_in_progress += 1,
+            _ => {}
+        }
+    }
+
+    let offers = items(report, "offers");
+    let mut pending_offers_by_outcome: HashMap<&str, Vec<(String, String)>> = HashMap::new();
+    for offer in offers {
+        if matches!(s(offer, "state"), "accepted" | "declined" | "withdrawn") {
+            continue;
+        }
+        let Some(outcome_ref) = offer["outcome"].as_str() else {
+            continue;
+        };
+        let to = s(offer, "to");
+        let to_name = lookup_name(to);
+        pending_offers_by_outcome
+            .entry(outcome_ref)
+            .or_default()
+            .push((to.to_owned(), to_name));
+    }
+
+    let raw_outcomes = items(report, "outcomes");
+    let mut lanes: [Vec<usize>; 3] = Default::default();
+    let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+    let mut blocked_count = 0usize;
+
+    for (report_index, record) in raw_outcomes.iter().enumerate() {
+        let reference = handle(record);
+        let body = &record["body"];
+        let ownership = &report["ownership"][&reference];
+        let own_state = s(ownership, "state");
+        let body_state = s(body, "state");
+        if own_state != "claimed_complete" && body_state == "blocked" {
+            blocked_count += 1;
+        }
+        let lane_idx = match own_state {
+            "claimed_complete" => 2,
+            "ready_owner" | "waiting_owner" => 1,
+            _ => 0,
+        };
+        let (status, status_color) = match own_state {
+            "unowned" => ("Unowned", Some(theme::ACCENT)),
+            "follow_through_gap" => ("Owner unavailable", Some(theme::ACCENT)),
+            "waiting_owner" => ("Waiting", Some(TEAL)),
+            "ready_owner" => ("Ready", Some(theme::GREEN)),
+            "claimed_complete" => ("Claimed complete", Some(PURPLE)),
+            _ => ("Status unavailable", None),
+        };
+        let linked = linked_deliveries
+            .get(&reference)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (progress, is_complete, is_blocked, is_gap) =
+            outcome_progress_metrics(body, ownership, linked.len());
+        let is_partial = !is_complete && body_state == "partial";
+        let is_unowned = own_state == "unowned";
+
+        let artifacts = items(body, "artifacts");
+        let dependencies = items(body, "dependencies");
+        let remaining = items(body, "remaining");
+
+        let description = s(body, "description");
+        let headline = description
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        let headline_excerpt = excerpt(headline, 108);
+
+        let arc_tip = format!(
+            "{status}{}\n{} · {} · {} · {} left",
+            if !body_state.is_empty() {
+                format!(" · {}", title(body_state))
+            } else {
+                String::new()
+            },
+            counted(artifacts.len() as u64, "artifact", "artifacts"),
+            counted(
+                linked.len() as u64,
+                "linked delivery",
+                "linked deliveries",
+            ),
+            counted(dependencies.len() as u64, "dependency", "dependencies"),
+            remaining.len(),
+        );
+
+        let owner = s(body, "owner").to_owned();
+        let owner_name = if owner.is_empty() {
+            String::new()
+        } else {
+            lookup_name(&owner)
+        };
+        let original_author = s(ownership, "original_author").to_owned();
+        let original_author_name = if !original_author.is_empty() && original_author != owner {
+            lookup_name(&original_author)
+        } else {
+            String::new()
+        };
+
+        let pending_offers = pending_offers_by_outcome
+            .remove(reference.as_str())
+            .unwrap_or_default();
+
+        let artifacts_tip = if artifacts.is_empty() {
+            None
+        } else {
+            let tip = artifacts
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!tip.is_empty()).then_some(tip)
+        };
+
+        let dependencies_label = if dependencies.is_empty() {
+            String::new()
+        } else if is_blocked {
+            counted(dependencies.len() as u64, "blocker", "blockers")
+        } else {
+            counted(dependencies.len() as u64, "dependency", "dependencies")
+        };
+        let dependencies_tip = if dependencies.is_empty() {
+            None
+        } else {
+            let tip = dependencies
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|d| format!("• {}", excerpt(d, 100)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!tip.is_empty()).then_some(tip)
+        };
+
+        let remaining_tip = if remaining.is_empty() || is_complete {
+            None
+        } else {
+            let tip = remaining
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|r| format!("• {}", excerpt(r, 100)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!tip.is_empty()).then_some(tip)
+        };
+
+        let linked_buttons = linked
+            .iter()
+            .take(2)
+            .map(|deliv| {
+                let short_title = if deliv.title.is_empty() {
+                    "Linked delivery".to_owned()
+                } else {
+                    excerpt(&deliv.title, 22)
+                };
+                let scope_text = match deliv.scope.as_str() {
+                    "claimed_complete" => "Claimed complete",
+                    "partial" => "Partial delivery",
+                    other if !other.is_empty() => other,
+                    _ => "Delivery",
+                };
+                let d_owner_name = lookup_name(&deliv.owner);
+                let tip = format!(
+                    "{}\n{} · {} · {}\n{}",
+                    deliv.title,
+                    scope_text,
+                    d_owner_name,
+                    counted(
+                        deliv.shared_artifacts as u64,
+                        "shared artifact",
+                        "shared artifacts",
+                    ),
+                    deliv.reference,
+                );
+                PreparedLinkedButton {
+                    reference: deliv.reference.clone(),
+                    short_title,
+                    tip,
+                    claimed_complete: deliv.scope == "claimed_complete",
+                }
+            })
+            .collect();
+
+        let (linked_extra_count, linked_extra_tip) = if linked.len() > 2 {
+            let tip = linked
+                .iter()
+                .map(|d| format!("• {} ({})", d.title, d.reference))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (linked.len() - 2, Some(tip))
+        } else {
+            (0, None)
+        };
+
+        let acceptance_proof = ownership["accepted_responsibility"]
+            .as_str()
+            .or_else(|| ownership["accepted_handoff"].as_str())
+            .map(str::to_owned);
+
+        let scope_label = match remaining.len() {
+            0 => "Full scope".to_owned(),
+            1 => "Scope · 1 duty left".to_owned(),
+            n => format!("Scope · {n} duties left"),
+        };
+
+        let prepared_idx = outcomes.len();
+        outcomes.push(PreparedOutcome {
+            report_index,
+            reference,
+            status,
+            status_color,
+            progress,
+            is_complete,
+            is_blocked,
+            is_gap,
+            is_partial,
+            is_unowned,
+            headline_excerpt,
+            arc_tip,
+            owner,
+            owner_name,
+            original_author,
+            original_author_name,
+            pending_offers,
+            artifacts_count: artifacts.len(),
+            artifacts_tip,
+            dependencies_count: dependencies.len(),
+            dependencies_label,
+            dependencies_tip,
+            remaining_count: remaining.len(),
+            remaining_tip,
+            linked_buttons,
+            linked_extra_count,
+            linked_extra_tip,
+            acceptance_proof,
+            scope_label,
+        });
+        lanes[lane_idx].push(prepared_idx);
+    }
+
+    let dissolution_handles = items(report, "dissolutions")
+        .iter()
+        .map(handle)
+        .collect();
+
+    let departure_meta = items(report, "departures")
+        .iter()
+        .map(|departure| {
+            let dep_handle = handle(departure);
+            let who = s(&departure["body"], "actor");
+            let can_reinvite = !ended
+                && members
+                    .iter()
+                    .any(|m| m["actor"] == who && m["departure"] == dep_handle);
+            PreparedDepartureMeta {
+                handle: dep_handle,
+                can_reinvite,
+            }
+        })
+        .collect();
+
+    PreparedBoard {
+        member_labels,
+        accepted_personas,
+        volunteers_available,
+        volunteer_candidates,
+        ended,
+        phase_label,
+        phase_color,
+        brief_requester,
+        requester_is_persona,
+        requester_display,
+        outside_open,
+        outside_in_progress,
+        blocked_count,
+        lanes,
+        outcomes,
+        dissolution_handles,
+        departure_meta,
+    }
 }
 
 pub(super) fn paint_member_sigil(
@@ -254,19 +703,15 @@ fn paint_status_spectrum_bar(ui: &mut Ui, segments: &[(usize, Color32, &str)], h
     );
     let inner = rect.shrink(1.0_f32);
     if total > 0 && inner.width() > 2.0_f32 && inner.height() > 1.0_f32 {
-        let active_segs: Vec<(usize, Color32, &str)> = segments
-            .iter()
-            .copied()
-            .filter(|(n, _, _)| *n > 0)
-            .collect();
+        let active_len = segments.iter().filter(|(n, _, _)| *n > 0).count();
         let gap = 1.5_f32;
-        let total_gap = gap * (active_segs.len().saturating_sub(1) as f32);
+        let total_gap = gap * (active_len.saturating_sub(1) as f32);
         let usable_w = (inner.width() - total_gap).max(1.0_f32);
         let mut cursor_x = inner.left();
         let inner_r = rounding.saturating_sub(1);
-        for (idx, &(count, col, _)) in active_segs.iter().enumerate() {
+        for (idx, &(count, col, _)) in segments.iter().filter(|(n, _, _)| *n > 0).enumerate() {
             let is_first = idx == 0;
-            let is_last = idx + 1 == active_segs.len();
+            let is_last = idx + 1 == active_len;
             let seg_w = if is_last {
                 (inner.right() - cursor_x).max(2.0_f32)
             } else {
@@ -473,6 +918,7 @@ pub(super) struct Board {
     return_from: Option<ReturnFrom>,
     pending: Option<Receiver<Result<RefreshPayload, String>>>,
     report: Option<Value>,
+    prepared: Option<PreparedBoard>,
     sigils: BTreeMap<String, design::PersonaSigilSpec>,
     linked_deliveries: BTreeMap<String, Vec<LinkedDelivery>>,
     work_deliveries: usize,
@@ -590,6 +1036,7 @@ impl App {
         }
         if board.work == sent.work {
             board.report = None;
+            board.prepared = None;
             board.pending = None;
             board.cursor = -1;
         }
@@ -606,6 +1053,7 @@ impl Board {
         if self.work != work {
             self.terms = None;
             self.report = None;
+            self.prepared = None;
             self.linked_deliveries.clear();
             self.work_deliveries = 0;
             self.paused_holds = 0;
@@ -629,6 +1077,7 @@ impl Board {
                     let sigils = load_persona_sigils(&db, &work);
                     let deliveries = store::in_work(&db, "delivery", &work).unwrap_or_default();
                     let linked = build_linked_deliveries(&report, &deliveries);
+                    let prepared = prepare_board(&report, &linked);
                     let reviews = store::delivery_reviews(&db).unwrap_or_default();
                     let unreviewed = deliveries
                         .iter()
@@ -660,7 +1109,15 @@ impl Board {
                                 .is_some_and(|c| c["state"] != "running")
                         })
                         .count();
-                    Ok((report, sigils, linked, deliveries.len(), paused, unreviewed))
+                    Ok((
+                        report,
+                        prepared,
+                        sigils,
+                        linked,
+                        deliveries.len(),
+                        paused,
+                        unreviewed,
+                    ))
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send(result);
@@ -678,8 +1135,17 @@ impl Board {
         };
         self.pending = None;
         match result {
-            Ok((report, sigils, linked, total_deliveries, paused_holds, unreviewed_deliveries)) => {
+            Ok((
+                report,
+                prepared,
+                sigils,
+                linked,
+                total_deliveries,
+                paused_holds,
+                unreviewed_deliveries,
+            )) => {
                 self.report = Some(report);
+                self.prepared = Some(prepared);
                 self.sigils = sigils;
                 self.linked_deliveries = linked;
                 self.work_deliveries = total_deliveries;
@@ -688,6 +1154,7 @@ impl Board {
             }
             Err(error) => {
                 self.report = None;
+                self.prepared = None;
                 self.sigils.clear();
                 self.linked_deliveries.clear();
                 self.work_deliveries = 0;
@@ -734,7 +1201,7 @@ impl Board {
             self.refresh(ui.ctx(), root, work, cursor);
         }
         let loading = self.pending.is_some();
-        let Some(report) = self.report.as_ref() else {
+        let (Some(report), Some(prepared)) = (self.report.as_ref(), self.prepared.as_ref()) else {
             let p = theme::palette(ui);
             let mut do_refresh = false;
             ui.label(design::caption("Activity  /  Responsibility board", p.muted));
@@ -803,52 +1270,26 @@ impl Board {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let members = items(report, "members");
-                let ended = report["phase"] == "dissolved";
+                let raw_outcomes = items(report, "outcomes");
+                let ended = prepared.ended;
                 let headers = [
                     ("Needs follow-through", theme::ACCENT),
                     ("Active with participant", TEAL),
                     ("Claimed complete", PURPLE),
                 ];
-                let mut lanes: [Vec<&Value>; 3] = Default::default();
-                let mut blocked_count = 0usize;
-                for outcome in items(report, "outcomes") {
-                    let reference = handle(outcome);
-                    let own_state = s(&report["ownership"][&reference], "state");
-                    if own_state != "claimed_complete" && outcome["body"]["state"] == "blocked" {
-                        blocked_count += 1;
-                    }
-                    let index = match own_state {
-                        "claimed_complete" => 2,
-                        "ready_owner" | "waiting_owner" => 1,
-                        _ => 0,
-                    };
-                    lanes[index].push(outcome);
-                }
-                let total_outcomes = lanes[0].len() + lanes[1].len() + lanes[2].len();
-                let outside_steps = items(report, "outside_steps");
-                let outside_open = outside_steps
-                    .iter()
-                    .filter(|st| st["state"] == "open")
-                    .count();
-                let outside_in_progress = outside_steps
-                    .iter()
-                    .filter(|st| st["state"] == "in_progress")
-                    .count();
-                let accepted_personas = members
-                    .iter()
-                    .filter(|m| m["state"] == "accepted")
-                    .count();
+                let lanes = &prepared.lanes;
+                let blocked_count = prepared.blocked_count;
+                let total_outcomes = prepared.outcomes.len();
+                let outside_open = prepared.outside_open;
+                let outside_in_progress = prepared.outside_in_progress;
+                let accepted_personas = prepared.accepted_personas;
                 let offers = items(report, "offers");
                 let p = theme::palette(ui);
                 let dark = ui.visuals().dark_mode;
-                let (phase_label, phase_color) = match s(report, "phase") {
-                    "dissolved" => ("Activity ended".to_owned(), theme::ACCENT),
-                    "open" => ("Open".to_owned(), theme::GREEN),
-                    "" => ("Active".to_owned(), TEAL),
-                    other => (title(other), p.muted),
-                };
-                let brief_requester = s(report, "brief_requester");
-                let requester_is_persona = members.iter().any(|m| m["actor"] == brief_requester);
+                let phase_label = prepared.phase_label.as_str();
+                let phase_color = prepared.phase_color.unwrap_or(p.muted);
+                let brief_requester = prepared.brief_requester.as_str();
+                let requester_is_persona = prepared.requester_is_persona;
                 let urgent_human = outside_open + outside_in_progress + self.paused_holds;
 
                 // Calm top editorial header on `p.canvas` (consistent across wide & <700px compact)
@@ -866,7 +1307,7 @@ impl Board {
                             )
                             .wrap(),
                         );
-                        design::pill_tag(ui, &phase_label, phase_color, false, true);
+                        design::pill_tag(ui, phase_label, phase_color, false, true);
                         if loading {
                             ui.spinner();
                         }
@@ -935,28 +1376,20 @@ impl Board {
                             egui::Sense::hover(),
                         );
                         if requester_is_persona {
-                            let req_name = person(members, brief_requester);
                             paint_member_sigil(
                                 ui,
                                 req_rect,
                                 brief_requester,
-                                req_name,
+                                prepared.requester_display.as_str(),
                                 &self.sigils,
                             );
                         } else {
                             paint_human_crest(ui, req_rect, p.muted, false);
                         }
                         ui.label(
-                            RichText::new(format!(
-                                "Brief from {}",
-                                if requester_is_persona {
-                                    person(members, brief_requester)
-                                } else {
-                                    brief_requester
-                                }
-                            ))
-                            .size(12.0_f32)
-                            .color(p.muted),
+                            RichText::new(format!("Brief from {}", prepared.requester_display))
+                                .size(12.0_f32)
+                                .color(p.muted),
                         );
                         ui.label(RichText::new("·").size(12.0_f32).color(p.muted));
                     }
@@ -1120,18 +1553,18 @@ impl Board {
                                 );
                             });
                             ui.add_space(7.0_f32);
-                            for outcome in &lanes[n] {
-                                let o_ref = handle(outcome);
+                            for &outcome_idx in &lanes[n] {
+                                let prep = &prepared.outcomes[outcome_idx];
+                                let outcome = &raw_outcomes[prep.report_index];
                                 let linked = linked_deliveries
-                                    .get(&o_ref)
+                                    .get(&prep.reference)
                                     .map(Vec::as_slice)
                                     .unwrap_or(&[]);
                                 if let Some(a) = outcome_card(
                                     ui,
                                     outcome,
-                                    report,
-                                    members,
-                                    offers,
+                                    prep,
+                                    prepared,
                                     linked,
                                     sigils,
                                 ) {
@@ -1225,8 +1658,11 @@ impl Board {
                     action = Some(open);
                 }
                 ui.add_space(10.0_f32);
-                for closure in items(report, "dissolutions").iter().rev() {
+                for (closure_idx, closure) in
+                    items(report, "dissolutions").iter().enumerate().rev()
+                {
                     let body = &closure["body"];
+                    let closure_handle = prepared.dissolution_handles[closure_idx].as_str();
                     let closure_card = card(ui)
                         .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
@@ -1242,7 +1678,7 @@ impl Board {
                                 paint_human_crest(ui, crest_r, theme::ACCENT, true);
                                 ui.strong(format!("Activity ended by {}", s(body, "operator")));
                                 if ui.small_button("Closure record ↗").clicked() {
-                                    action = Some(Action::Inspect(handle(closure)));
+                                    action = Some(Action::Inspect(closure_handle.to_owned()));
                                 }
                             });
                             ui.add(egui::Label::new(s(body, "reason")).wrap());
@@ -1260,7 +1696,7 @@ impl Board {
                                 )
                                 .wrap(),
                             );
-                            ui.push_id(handle(closure), |ui| {
+                            ui.push_id(closure_handle, |ui| {
                                 if let Some(a) = outside::at_end(
                                     ui,
                                     members,
@@ -1273,7 +1709,7 @@ impl Board {
                                 ui.collapsing("Participation at closure", |ui| {
                                     for member in items(body, "members") {
                                         let actor = s(member, "actor");
-                                        let name = person(members, actor);
+                                        let name = prepared.person(actor);
                                         ui.horizontal_wrapped(|ui| {
                                             let (sig_r, _) = ui.allocate_exact_size(
                                                 egui::Vec2::splat(16.0_f32),
@@ -1316,10 +1752,11 @@ impl Board {
                         dark,
                     );
                 }
-                for departure in items(report, "departures").iter().rev() {
+                for (dep_idx, departure) in items(report, "departures").iter().enumerate().rev() {
                     let body = &departure["body"];
                     let who = s(body, "actor");
-                    let who_name = person(members, who);
+                    let who_name = prepared.person(who);
+                    let dep_meta = &prepared.departure_meta[dep_idx];
                     let dep_card = card(ui)
                         .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
@@ -1332,12 +1769,9 @@ impl Board {
                                 paint_member_sigil(ui, sig_rect, who, who_name, sigils);
                                 ui.strong(format!("{who_name} left the activity"));
                                 if ui.small_button("Departure ↗").clicked() {
-                                    action = Some(Action::Inspect(handle(departure)));
+                                    action = Some(Action::Inspect(dep_meta.handle.clone()));
                                 }
-                                if !ended
-                                    && members.iter().any(|m| {
-                                        m["actor"] == who && m["departure"] == handle(departure)
-                                    })
+                                if dep_meta.can_reinvite
                                     && ui.small_button("Invite again…").clicked()
                                 {
                                     action = Some(Action::Invite(who.into()));
@@ -1396,8 +1830,8 @@ impl Board {
                                 }
                                 let from = s(offer, "from");
                                 let to = s(offer, "to");
-                                let from_name = person(members, from);
-                                let to_name = person(members, to);
+                                let from_name = prepared.person(from);
+                                let to_name = prepared.person(to);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                                     if !from.is_empty() {
@@ -1486,7 +1920,7 @@ impl Board {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                                     let actor = s(effect, "actor");
-                                    let actor_name = person(members, actor);
+                                    let actor_name = prepared.person(actor);
                                     let (sig_rect, _) = ui.allocate_exact_size(
                                         egui::Vec2::splat(18.0_f32),
                                         egui::Sense::hover(),
@@ -1575,7 +2009,7 @@ impl Board {
                                         .as_str()
                                         .or(row["owner"].as_str())
                                         .unwrap_or("");
-                                    let who_name = person(members, who);
+                                    let who_name = prepared.person(who);
                                     if !who.is_empty() {
                                         let (sig_r, _) = ui.allocate_exact_size(
                                             egui::Vec2::splat(18.0_f32),
@@ -1689,52 +2123,20 @@ fn meta_chip(ui: &mut Ui, text: &str, color: Color32, tooltip: Option<&str>) {
 fn outcome_card(
     ui: &mut Ui,
     record: &Value,
-    report: &Value,
-    members: &[Value],
-    offers: &[Value],
+    prep: &PreparedOutcome,
+    board: &PreparedBoard,
     linked_deliveries: &[LinkedDelivery],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
 ) -> Option<Action> {
-    let reference = handle(record);
-    let body = &record["body"];
-    let ownership = &report["ownership"][&reference];
-    let owner = s(body, "owner");
-    let original_author = s(ownership, "original_author");
     let palette = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let body_state = s(body, "state");
-    let (status, status_color) = match s(ownership, "state") {
-        "unowned" => ("Unowned", theme::ACCENT),
-        "follow_through_gap" => ("Owner unavailable", theme::ACCENT),
-        "waiting_owner" => ("Waiting", TEAL),
-        "ready_owner" => ("Ready", theme::GREEN),
-        "claimed_complete" => ("Claimed complete", PURPLE),
-        _ => ("Status unavailable", palette.muted),
-    };
-    let (progress, is_complete, is_blocked, is_gap) =
-        outcome_progress_metrics(body, ownership, linked_deliveries.len());
-    let arc_color = if is_blocked {
+    let status_color = prep.status_color.unwrap_or(palette.muted);
+    let arc_color = if prep.is_blocked {
         theme::ACCENT
     } else {
         status_color
     };
     let status_ink = palette.ink(arc_color);
-    let artifacts = items(body, "artifacts");
-    let evidence = items(body, "evidence");
-    let dependencies = items(body, "dependencies");
-    let remaining = items(body, "remaining");
-    let assumptions = items(body, "assumptions");
-    let pending_offers: Vec<&Value> = offers
-        .iter()
-        .filter(|o| {
-            o["outcome"].as_str() == Some(reference.as_str())
-                && !matches!(s(o, "state"), "accepted" | "declined" | "withdrawn")
-        })
-        .collect();
-    let volunteers_available = members
-        .iter()
-        .filter(|m| matches!(s(m, "state"), "accepted" | "invited"))
-        .count();
 
     let mut action = None;
     let rendered = egui::Frame::new()
@@ -1757,11 +2159,6 @@ fn outcome_card(
             ui.set_max_width(card_width);
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0_f32;
-                let description = s(body, "description");
-                let headline = description
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("");
 
                 // Top row: painted 28px Outcome Progress Arc + wrapped headline
                 ui.horizontal_top(|ui| {
@@ -1773,37 +2170,21 @@ fn outcome_card(
                     paint_outcome_arc(
                         ui.painter(),
                         arc_rect,
-                        progress,
+                        prep.progress,
                         arc_color,
-                        is_complete,
-                        is_blocked,
-                        is_gap,
+                        prep.is_complete,
+                        prep.is_blocked,
+                        prep.is_gap,
                         palette,
                         dark,
                     );
-                    let arc_tip = format!(
-                        "{status}{}\n{} · {} · {} · {} left",
-                        if !body_state.is_empty() {
-                            format!(" · {}", title(body_state))
-                        } else {
-                            String::new()
-                        },
-                        counted(artifacts.len() as u64, "artifact", "artifacts"),
-                        counted(
-                            linked_deliveries.len() as u64,
-                            "linked delivery",
-                            "linked deliveries",
-                        ),
-                        counted(dependencies.len() as u64, "dependency", "dependencies"),
-                        remaining.len(),
-                    );
-                    arc_resp.on_hover_text(arc_tip);
+                    arc_resp.on_hover_text(prep.arc_tip.as_str());
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width().max(1.0_f32));
                         ui.spacing_mut().item_spacing.y = 2.0_f32;
                         ui.add(
                             egui::Label::new(
-                                RichText::new(excerpt(headline, 108))
+                                RichText::new(prep.headline_excerpt.as_str())
                                     .size(14.0_f32)
                                     .strong()
                                     .color(palette.text),
@@ -1816,15 +2197,15 @@ fn outcome_card(
                 // Active Owner / Volunteer / Handoff status row
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                    theme::badge(ui, status, status_color);
-                    if is_blocked {
+                    theme::badge(ui, prep.status, status_color);
+                    if prep.is_blocked {
                         meta_chip(
                             ui,
                             "Blocked",
                             theme::ACCENT,
                             Some("Outcome author marked this outcome blocked"),
                         );
-                    } else if !is_complete && body_state == "partial" {
+                    } else if prep.is_partial {
                         meta_chip(
                             ui,
                             "Partial",
@@ -1832,8 +2213,9 @@ fn outcome_card(
                             Some("Partial outputs recorded; follow-through continues"),
                         );
                     }
-                    if !owner.is_empty() {
-                        let name = person(members, owner);
+                    if !prep.owner.is_empty() {
+                        let owner = prep.owner.as_str();
+                        let name = prep.owner_name.as_str();
                         let hue = persona_color(owner);
                         let (sig_rect, mark_resp) = ui.allocate_exact_size(
                             egui::Vec2::splat(22.0_f32),
@@ -1857,20 +2239,19 @@ fn outcome_card(
                                 "{PERSONA_PROFILE_PREFIX}{owner}"
                             )));
                         }
-                        if !original_author.is_empty() && original_author != owner {
-                            let orig_name = person(members, original_author);
+                        if !prep.original_author.is_empty() && prep.original_author != prep.owner {
                             meta_chip(
                                 ui,
-                                &format!("from {orig_name}"),
+                                &format!("from {}", prep.original_author_name),
                                 palette.muted,
                                 Some("Originally authored before responsibility handoff"),
                             );
                         }
-                    } else if volunteers_available > 0 && report["phase"] != "dissolved" {
+                    } else if board.volunteers_available > 0 && !board.ended {
                         meta_chip(
                             ui,
                             &counted(
-                                volunteers_available as u64,
+                                board.volunteers_available as u64,
                                 "volunteer available",
                                 "volunteers available",
                             ),
@@ -1881,9 +2262,7 @@ fn outcome_card(
                 });
 
                 // Pending handoff offers targeting this outcome
-                for offer in &pending_offers {
-                    let to = s(offer, "to");
-                    let to_name = person(members, to);
+                for (to, to_name) in &prep.pending_offers {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0_f32;
                         meta_chip(
@@ -1903,97 +2282,51 @@ fn outcome_card(
                 }
 
                 // Telemetry chips (artifacts, blockers/deps, remaining, linked deliveries)
-                if !artifacts.is_empty()
-                    || !dependencies.is_empty()
-                    || !remaining.is_empty()
+                if prep.artifacts_count > 0
+                    || prep.dependencies_count > 0
+                    || prep.remaining_count > 0
                     || !linked_deliveries.is_empty()
                 {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                        if !artifacts.is_empty() {
-                            let tip = artifacts
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                        if prep.artifacts_count > 0 {
                             meta_chip(
                                 ui,
-                                &counted(artifacts.len() as u64, "artifact", "artifacts"),
+                                &counted(prep.artifacts_count as u64, "artifact", "artifacts"),
                                 theme::BLUE,
-                                (!tip.is_empty()).then_some(tip.as_str()),
+                                prep.artifacts_tip.as_deref(),
                             );
                         }
-                        if !dependencies.is_empty() {
-                            let tip = dependencies
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(|d| format!("• {}", excerpt(d, 100)))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            let dep_label = if is_blocked {
-                                counted(dependencies.len() as u64, "blocker", "blockers")
-                            } else {
-                                counted(dependencies.len() as u64, "dependency", "dependencies")
-                            };
+                        if prep.dependencies_count > 0 {
                             meta_chip(
                                 ui,
-                                &dep_label,
-                                if is_blocked {
+                                prep.dependencies_label.as_str(),
+                                if prep.is_blocked {
                                     theme::ACCENT
                                 } else {
                                     palette.amber
                                 },
-                                (!tip.is_empty()).then_some(tip.as_str()),
+                                prep.dependencies_tip.as_deref(),
                             );
                         }
-                        if !remaining.is_empty() && !is_complete {
-                            let tip = remaining
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(|r| format!("• {}", excerpt(r, 100)))
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                        if prep.remaining_count > 0 && !prep.is_complete {
                             meta_chip(
                                 ui,
-                                &format!("{} left", remaining.len()),
+                                &format!("{} left", prep.remaining_count),
                                 palette.muted,
-                                (!tip.is_empty()).then_some(tip.as_str()),
+                                prep.remaining_tip.as_deref(),
                             );
                         }
-                        for deliv in linked_deliveries.iter().take(2) {
-                            let deliv_col = if deliv.scope == "claimed_complete" {
+                        for deliv in &prep.linked_buttons {
+                            let deliv_col = if deliv.claimed_complete {
                                 theme::GREEN
                             } else {
                                 TEAL
                             };
                             let btn_fill = palette.wash(deliv_col);
                             let ink = palette.ink_on(deliv_col, btn_fill);
-                            let short_title = if deliv.title.is_empty() {
-                                "Linked delivery".to_owned()
-                            } else {
-                                excerpt(&deliv.title, 22)
-                            };
-                            let scope_text = match deliv.scope.as_str() {
-                                "claimed_complete" => "Claimed complete",
-                                "partial" => "Partial delivery",
-                                other if !other.is_empty() => other,
-                                _ => "Delivery",
-                            };
-                            let owner_name = person(members, &deliv.owner);
-                            let tip = format!(
-                                "{}\n{} · {} · {}\n{}",
-                                deliv.title,
-                                scope_text,
-                                owner_name,
-                                counted(
-                                    deliv.shared_artifacts as u64,
-                                    "shared artifact",
-                                    "shared artifacts",
-                                ),
-                                deliv.reference,
-                            );
                             let btn = egui::Button::new(
-                                RichText::new(format!("{short_title} ↗"))
+                                RichText::new(format!("{} ↗", deliv.short_title))
                                     .size(11.5_f32)
                                     .color(ink),
                             )
@@ -2004,24 +2337,18 @@ fn outcome_card(
                             if ui
                                 .add(btn)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tip)
+                                .on_hover_text(deliv.tip.as_str())
                                 .clicked()
                             {
                                 action = Some(Action::Inspect(deliv.reference.clone()));
                             }
                         }
-                        if linked_deliveries.len() > 2 {
-                            let extra = linked_deliveries.len() - 2;
-                            let tip = linked_deliveries
-                                .iter()
-                                .map(|d| format!("• {} ({})", d.title, d.reference))
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                        if prep.linked_extra_count > 0 {
                             meta_chip(
                                 ui,
-                                &format!("+{extra} deliveries"),
+                                &format!("+{} deliveries", prep.linked_extra_count),
                                 TEAL,
-                                Some(tip.as_str()),
+                                prep.linked_extra_tip.as_deref(),
                             );
                         }
                     });
@@ -2030,23 +2357,15 @@ fn outcome_card(
                 // Actions bar
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Outcome ↗").clicked() {
-                        action = Some(Action::Inspect(reference.clone()));
+                        action = Some(Action::Inspect(prep.reference.clone()));
                     }
-                    if let Some(proof) = ownership["accepted_responsibility"]
-                        .as_str()
-                        .or_else(|| ownership["accepted_handoff"].as_str())
-                    {
+                    if let Some(proof) = prep.acceptance_proof.as_deref() {
                         if ui.small_button("Acceptance ↗").clicked() {
                             action = Some(Action::Inspect(proof.into()));
                         }
                     }
-                    if ownership["state"] == "unowned" && report["phase"] != "dissolved" {
-                        let candidates: Vec<&Value> = members
-                            .iter()
-                            .filter(|m| m["state"] == "accepted")
-                            .chain(members.iter().filter(|m| m["state"] == "invited"))
-                            .collect();
-                        if !candidates.is_empty() {
+                    if prep.is_unowned && !board.ended {
+                        if !board.volunteer_candidates.is_empty() {
                             ui.menu_button("Ask a volunteer…", |ui| {
                                 ui.set_min_width(210.0_f32);
                                 let p = theme::palette(ui);
@@ -2054,10 +2373,9 @@ fn outcome_card(
                                 ui.add_space(3.0_f32);
                                 design::divider_h(ui);
                                 ui.add_space(3.0_f32);
-                                for member in &candidates {
-                                    let actor = s(member, "actor");
-                                    let name = person(members, actor);
-                                    let invited = member["state"] == "invited";
+                                for (actor, name, invited) in &board.volunteer_candidates {
+                                    let actor = actor.as_str();
+                                    let name = name.as_str();
                                     let clicked = ui
                                         .push_id(("volunteer-row", actor), |ui| {
                                             let bg_slot = ui.painter().add(egui::Shape::Noop);
@@ -2089,7 +2407,7 @@ fn outcome_card(
                                                             )
                                                             .selectable(false),
                                                         );
-                                                        if invited {
+                                                        if *invited {
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     RichText::new("invited")
@@ -2139,7 +2457,8 @@ fn outcome_card(
                                         action = Some(Action::Message {
                                             person: actor.into(),
                                             text: format!(
-                                                "Would you like to take responsibility for the remaining work in {reference}?"
+                                                "Would you like to take responsibility for the remaining work in {}?",
+                                                prep.reference
                                             ),
                                         });
                                         ui.close();
@@ -2199,13 +2518,15 @@ fn outcome_card(
                 });
 
                 // Scope & details drawer
-                let label = match remaining.len() {
-                    0 => "Full scope".to_owned(),
-                    1 => "Scope · 1 duty left".to_owned(),
-                    n => format!("Scope · {n} duties left"),
-                };
-                ui.push_id(&reference, |ui| {
-                    ui.collapsing(label, |ui| {
+                ui.push_id(&prep.reference, |ui| {
+                    ui.collapsing(prep.scope_label.as_str(), |ui| {
+                        let body = &record["body"];
+                        let description = s(body, "description");
+                        let remaining = items(body, "remaining");
+                        let artifacts = items(body, "artifacts");
+                        let dependencies = items(body, "dependencies");
+                        let assumptions = items(body, "assumptions");
+                        let evidence = items(body, "evidence");
                         if !description.is_empty() {
                             ui.add(egui::Label::new(description).wrap());
                         }

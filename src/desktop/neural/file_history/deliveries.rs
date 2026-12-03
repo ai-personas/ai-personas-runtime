@@ -1,29 +1,87 @@
 use super::*;
+use std::collections::HashMap;
 
 const PACKAGES: usize = 4;
 
-#[derive(Default)]
-pub(super) struct Uses {
-    subject: String,
+#[derive(Clone)]
+struct CachedUses {
     issue: (usize, String),
     offset: usize,
-    page: Read<Value>,
+    result: Result<Arc<Value>, String>,
+}
+
+#[derive(Default)]
+pub(super) struct Uses {
+    pending_subject: String,
+    pending_issue: (usize, String),
+    pending_offset: usize,
+    serial: u64,
+    pending: Option<(u64, mpsc::Receiver<(u64, Result<Value, String>)>)>,
+    cache: HashMap<String, CachedUses>,
 }
 
 impl Uses {
-    fn load(&mut self, ctx: &egui::Context, root: &Path, reference: &str, offset: usize) {
-        self.subject = reference.into();
-        self.offset = offset;
+    fn is_pending_for(&self, reference: &str) -> bool {
+        self.pending.is_some() && self.pending_subject == reference
+    }
+
+    fn poll(&mut self) {
+        let Some((expected_serial, rx)) = self.pending.as_ref() else {
+            return;
+        };
+        let expected_serial = *expected_serial;
+        let received = match rx.try_recv() {
+            Ok((serial, res)) => {
+                self.pending = None;
+                if serial != expected_serial {
+                    return;
+                }
+                res
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                Err("The delivery reader stopped.".into())
+            }
+        };
+        let subject = std::mem::take(&mut self.pending_subject);
+        if !subject.is_empty() {
+            self.cache.insert(
+                subject,
+                CachedUses {
+                    issue: std::mem::take(&mut self.pending_issue),
+                    offset: self.pending_offset,
+                    result: received.map(Arc::new),
+                },
+            );
+        }
+    }
+
+    fn load(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        reference: &str,
+        issue: (usize, String),
+        offset: usize,
+    ) {
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
+        self.pending_subject = reference.into();
+        self.pending_issue = issue;
+        self.pending_offset = offset;
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some((serial, rx));
         let root = root.to_owned();
         let reference = reference.to_owned();
-        self.page.start(ctx, move || {
-            data::open(&root)
-                .and_then(|db| {
-                    ai_personas::neural::asset_history::deliveries(
-                        &db, &reference, offset, PACKAGES,
-                    )
-                })
-                .map_err(|e| e.to_string())
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = open_readonly(&root).and_then(|db| {
+                ai_personas::neural::asset_history::deliveries(&db, &reference, offset, PACKAGES)
+                    .map_err(|e| e.to_string())
+            });
+            let _ = tx.send((serial, res));
+            ctx.request_repaint();
         });
     }
 }
@@ -35,7 +93,6 @@ impl App {
         reference: &str,
         action: &mut Option<Action>,
     ) {
-        // Pre-query delivery usage eagerly so the header displays the verified count immediately.
         let issues = &self.home_index.deliveries;
         let newest = issues
             .first()
@@ -44,28 +101,24 @@ impl App {
             .unwrap_or_default();
         let stamp = (issues.len(), newest);
         let uses = &mut self.file_history.uses;
-        if uses.subject != reference {
-            *uses = Default::default();
-            uses.issue = stamp;
-            uses.load(ui.ctx(), &self.root, reference, 0);
-        } else if uses.issue != stamp && uses.page.pending.is_none() {
-            uses.issue = stamp;
-            uses.load(ui.ctx(), &self.root, reference, uses.offset);
-        }
-        uses.page.poll();
-        let result = uses.page.result.clone();
-        let ready = uses.page.pending.is_none();
-        let current_offset = uses.offset;
+        uses.poll();
+        let cached = uses.cache.get(reference).cloned();
+        let pending_here = uses.is_pending_for(reference);
+        let result = cached.as_ref().map(|entry| entry.result.clone());
+        let ready = !pending_here;
+        let current_offset = cached.as_ref().map_or(0, |entry| entry.offset);
 
         let header_label = match &result {
-            None => "Deliveries using this revision…".to_owned(),
             Some(Ok(page)) => {
                 let total = page["total"].as_u64().unwrap_or(0);
                 format!("Deliveries using this revision · {total}")
             }
             Some(Err(_)) => "Deliveries using this revision · unavailable".to_owned(),
+            None if pending_here => "Deliveries using this revision…".to_owned(),
+            None => "Deliveries using this revision".to_owned(),
         };
 
+        let mut is_open = false;
         let mut next_offset: Option<usize> = None;
         let mut retry = false;
         let p = theme::palette(ui);
@@ -73,6 +126,7 @@ impl App {
         egui::CollapsingHeader::new(header_label)
             .id_salt(("file-edition-deliveries", reference))
             .show(ui, |ui| {
+                is_open = true;
                 let Some(res) = result else {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(13.0_f32));
@@ -193,13 +247,32 @@ impl App {
             });
 
         if retry {
+            self.file_history.uses.cache.remove(reference);
             self.file_history
                 .uses
-                .load(ui.ctx(), &self.root, reference, current_offset);
+                .load(ui.ctx(), &self.root, reference, stamp, current_offset);
         } else if let Some(offset) = next_offset {
             self.file_history
                 .uses
-                .load(ui.ctx(), &self.root, reference, offset);
+                .load(ui.ctx(), &self.root, reference, stamp, offset);
+        } else if is_open && !pending_here {
+            match &cached {
+                None => {
+                    self.file_history
+                        .uses
+                        .load(ui.ctx(), &self.root, reference, stamp, 0);
+                }
+                Some(entry) if entry.issue != stamp => {
+                    self.file_history.uses.load(
+                        ui.ctx(),
+                        &self.root,
+                        reference,
+                        stamp,
+                        entry.offset,
+                    );
+                }
+                Some(_) => {}
+            }
         }
     }
 }

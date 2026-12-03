@@ -20,11 +20,12 @@ use super::{
 use crate::desktop::{data_view, design, document, html_view, page_view, theme};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, PermissionsExt};
 #[cfg(unix)]
@@ -33,9 +34,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock, RwLock,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const DEFAULT_PLUGIN_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
@@ -45,8 +46,13 @@ const MAX_PLUGIN_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PLUGIN_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const MAX_RASTER_PIXELS: u64 = 64 * 1024 * 1024;
 const HEX_PAGE_BYTES: u64 = 1024;
+const FFMPEG_SHEET_CACHE_CAP: usize = 6;
+const FFMPEG_MEM_HASH_CAP: usize = 16 * 1024 * 1024;
+const PATH_CACHE_MAX_ENTRIES: usize = 128;
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 static NEXT_VIDEO_TEX_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PLUGIN_TEX_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Non-secret library/runtime/data path environment variables allowed to pass
 /// through into sandboxed plugins when requested via `env_passthrough`.
@@ -267,24 +273,13 @@ impl ExternalPluginManifest {
 }
 
 /// Register the universal `HexFallbackRenderer`, optional host-tool adapters
-/// (such as `ffmpeg` video contact sheets when `ffmpeg` is on `PATH`), and all
-/// discovered external plugins whose required tools are available.
+/// (such as `ffmpeg` video contact sheets, resolved lazily on first video probe),
+/// and all discovered external plugins (whose `requires_tool` probes are deferred
+/// until a matching file is scored so startup never blocks on `PATH` scans).
 pub fn register_discovered(reg: &mut RendererRegistry) {
     reg.register(Arc::new(HexFallbackRenderer::new()));
-    if let Ok(ffmpeg_path) = resolve_executable("ffmpeg") {
-        reg.register(Arc::new(FfmpegVideoContactSheetRenderer::new(ffmpeg_path)));
-    }
+    reg.register(Arc::new(FfmpegVideoContactSheetRenderer::lazy()));
     for manifest in discover_manifests() {
-        if let Some(tool) = manifest
-            .requires_tool
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if resolve_executable(tool).is_err() {
-                continue;
-            }
-        }
         reg.register(Arc::new(ExternalPluginRenderer::new(manifest)));
     }
 }
@@ -297,7 +292,11 @@ pub fn register_discovered(reg: &mut RendererRegistry) {
 /// 5. `$XDG_CONFIG_HOME/personas-studio/renderers`
 /// 6. `$HOME/.config/personas-studio/renderers`
 pub fn discover_plugin_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    discover_plugin_dirs_inner(workspace_root, false)
+}
+
+fn discover_plugin_dirs_inner(workspace_root: Option<&Path>, skip_missing: bool) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
     if let Some(ws_env) = std::env::var_os("PERSONAS_WORKSPACE_RENDERERS_DIR") {
         if !ws_env.is_empty() {
             candidates.push(PathBuf::from(ws_env));
@@ -337,9 +336,13 @@ pub fn discover_plugin_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
     }
 
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(candidates.len());
     for dir in candidates {
-        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let key = match std::fs::canonicalize(&dir) {
+            Ok(canon) => canon,
+            Err(err) if skip_missing && err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => dir.clone(),
+        };
         if seen.insert(key) {
             dirs.push(dir);
         }
@@ -357,7 +360,7 @@ pub fn discover_manifests() -> Vec<ExternalPluginManifest> {
 pub fn discover_manifests_for_workspace(
     workspace_root: Option<&Path>,
 ) -> Vec<ExternalPluginManifest> {
-    let dirs = discover_plugin_dirs(workspace_root);
+    let dirs = discover_plugin_dirs_inner(workspace_root, true);
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut manifests: Vec<ExternalPluginManifest> = Vec::new();
 
@@ -436,7 +439,7 @@ pub fn discover_manifests_in(dir: &Path) -> Vec<ExternalPluginManifest> {
 pub struct ExternalPluginRenderer {
     manifest: ExternalPluginManifest,
     descriptor: RendererDescriptor,
-    tool_available: bool,
+    tool_available: OnceLock<bool>,
 }
 
 impl ExternalPluginRenderer {
@@ -450,15 +453,16 @@ impl ExternalPluginRenderer {
         } else {
             manifest.description.clone()
         };
-        let tool_available = match manifest
+        let tool_available = OnceLock::new();
+        if manifest
             .requires_tool
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .is_none()
         {
-            Some(tool) => resolve_executable(tool).is_ok(),
-            None => true,
-        };
+            let _ = tool_available.set(true);
+        }
         let descriptor = RendererDescriptor {
             id: manifest.id.clone(),
             label: manifest.label.clone(),
@@ -479,6 +483,21 @@ impl ExternalPluginRenderer {
         &self.manifest
     }
 
+    fn is_tool_available(&self) -> bool {
+        *self.tool_available.get_or_init(|| {
+            match self
+                .manifest
+                .requires_tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(tool) => resolve_executable(tool).is_ok(),
+                None => true,
+            }
+        })
+    }
+
     fn matches_probe(&self, probe: &FileProbe) -> bool {
         if self
             .manifest
@@ -497,14 +516,13 @@ impl ExternalPluginRenderer {
         }) {
             return true;
         }
-        if !probe.declared_mime.is_empty() {
-            let mime = probe.declared_mime.to_ascii_lowercase();
-            if self.manifest.mime_prefixes.iter().any(|prefix| {
-                let p = prefix.trim().to_ascii_lowercase();
-                !p.is_empty() && mime.starts_with(&p)
-            }) {
-                return true;
-            }
+        if !probe.declared_mime.is_empty()
+            && self.manifest.mime_prefixes.iter().any(|prefix| {
+                let p = prefix.trim();
+                !p.is_empty() && starts_with_ascii_ignore_case(&probe.declared_mime, p)
+            })
+        {
+            return true;
         }
         false
     }
@@ -516,7 +534,7 @@ impl FileRenderer for ExternalPluginRenderer {
     }
 
     fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
-        if !self.tool_available {
+        if self.tool_available.get() == Some(&false) {
             return None;
         }
         if matches!(profile, RenderProfile::InlineBounded { .. }) && !self.manifest.supports_inline
@@ -533,7 +551,10 @@ impl FileRenderer for ExternalPluginRenderer {
                 return None;
             }
         }
-        self.matches_probe(probe).then_some(self.manifest.priority)
+        if !self.matches_probe(probe) {
+            return None;
+        }
+        self.is_tool_available().then_some(self.manifest.priority)
     }
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
@@ -541,19 +562,23 @@ impl FileRenderer for ExternalPluginRenderer {
             return Err("Nested external plugin invocation is suppressed.".into());
         }
         self.manifest.validate()?;
+        if !self.is_tool_available() {
+            let tool = self
+                .manifest
+                .requires_tool
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("required tool");
+            return Err(format!(
+                "Plugin `{}` requires `{tool}`, which was not found on PATH.",
+                self.manifest.label
+            ));
+        }
 
         let cap = self
             .descriptor
             .max_bytes
             .unwrap_or(DEFAULT_PLUGIN_MAX_INPUT_BYTES);
-        let (bytes, truncated) = input.read_bytes_capped(cap)?;
-        if truncated {
-            return Err(format!(
-                "Input exceeds plugin `{}` limit ({} bytes).",
-                self.manifest.label, cap
-            ));
-        }
-
         let stage = tempfile::Builder::new()
             .prefix("personas-plugin-")
             .tempdir()
@@ -562,8 +587,7 @@ impl FileRenderer for ExternalPluginRenderer {
         let input_filename = sanitized_input_filename(&input.probe.ext);
         let input_path = stage.path().join(&input_filename);
         let output_path = stage.path().join(self.manifest.output_kind.output_filename());
-        std::fs::write(&input_path, &bytes)
-            .map_err(|e| format!("Could not stage plugin input: {e}"))?;
+        stage_plugin_input(input, &input_path, cap, &self.manifest.label)?;
 
         let executable = resolve_executable(&self.manifest.command[0])?;
         let input_str = input_path.to_string_lossy().into_owned();
@@ -617,11 +641,7 @@ impl FileRenderer for ExternalPluginRenderer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.manifest.output_kind.mime());
-        let derived = RenderInput::from_bytes(
-            derived_name,
-            output_bytes.clone(),
-            Some(effective_mime),
-        );
+        let derived = RenderInput::from_bytes(derived_name, output_bytes, Some(effective_mime));
 
         // Delegate to the highest-priority built-in view (`code` / `structured` / `visual` / `html`)
         // registered in `RendererRegistry::standard()`, guarded against plugin re-entry.
@@ -634,24 +654,24 @@ impl FileRenderer for ExternalPluginRenderer {
                     continue;
                 }
                 if let Ok(inner) = reg.render_by_id(&offer.id, &derived) {
-                    return Ok(Box::new(PluginDelegatingView {
-                        renderer_id: self.descriptor.id.clone(),
-                        label: self.descriptor.label.clone(),
-                        output_kind: self.manifest.output_kind,
-                        output_bytes_len: output_len,
+                    return Ok(Box::new(PluginDelegatingView::new(
+                        self.descriptor.id.clone(),
+                        self.descriptor.label.clone(),
+                        self.manifest.output_kind,
+                        output_len,
                         inner,
-                    }));
+                    )));
                 }
             }
             if self.manifest.output_kind == PluginOutputKind::Html {
                 if let Ok(inner) = html_view::renderer().render(&derived) {
-                    return Ok(Box::new(PluginDelegatingView {
-                        renderer_id: self.descriptor.id.clone(),
-                        label: self.descriptor.label.clone(),
-                        output_kind: self.manifest.output_kind,
-                        output_bytes_len: output_len,
+                    return Ok(Box::new(PluginDelegatingView::new(
+                        self.descriptor.id.clone(),
+                        self.descriptor.label.clone(),
+                        self.manifest.output_kind,
+                        output_len,
                         inner,
-                    }));
+                    )));
                 }
             }
         }
@@ -661,10 +681,78 @@ impl FileRenderer for ExternalPluginRenderer {
             self.descriptor.id.clone(),
             self.descriptor.label.clone(),
             self.manifest.output_kind,
-            output_bytes,
+            derived.bytes.as_deref().unwrap_or(&[]),
         )
         .map(|v| Box::new(v) as Box<dyn RenderedView>)
     }
+}
+
+fn starts_with_ascii_ignore_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    if first.is_ascii_lowercase() {
+        let first_upper = first.to_ascii_uppercase();
+        for i in 0..=(h.len() - n.len()) {
+            let b = h[i];
+            if (b == first || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+    } else {
+        for i in 0..=(h.len() - n.len()) {
+            if h[i] == first && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn stage_plugin_input(
+    input: &RenderInput,
+    dst: &Path,
+    cap: u64,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(buf) = &input.bytes {
+        if (buf.len() as u64) > cap {
+            return Err(format!("Input exceeds plugin `{label}` limit ({cap} bytes)."));
+        }
+        return std::fs::write(dst, &**buf)
+            .map_err(|e| format!("Could not stage plugin input: {e}"));
+    }
+    let Some(path) = &input.path else {
+        return Err("No file path or byte buffer available.".into());
+    };
+    let mut src = File::open(path).map_err(|e| format!("Could not open file: {e}"))?;
+    if let Ok(meta) = src.metadata() {
+        if meta.is_file() && meta.len() > cap {
+            return Err(format!("Input exceeds plugin `{label}` limit ({cap} bytes)."));
+        }
+    }
+    let mut dst_file =
+        File::create(dst).map_err(|e| format!("Could not stage plugin input: {e}"))?;
+    let mut limited = src.by_ref().take(cap.saturating_add(1));
+    let copied = io::copy(&mut limited, &mut dst_file)
+        .map_err(|e| format!("Could not stage plugin input: {e}"))?;
+    if copied > cap {
+        return Err(format!("Input exceeds plugin `{label}` limit ({cap} bytes)."));
+    }
+    Ok(())
 }
 
 fn sanitized_input_filename(ext: &str) -> String {
@@ -680,18 +768,68 @@ fn sanitized_input_filename(ext: &str) -> String {
     }
 }
 
-fn minimal_safe_path() -> std::ffi::OsString {
-    if let Some(raw) = std::env::var_os("PATH") {
-        let safe: Vec<PathBuf> = std::env::split_paths(&raw)
-            .filter(|dir| dir.is_absolute() && dir.is_dir())
-            .collect();
-        if !safe.is_empty() {
-            if let Ok(joined) = std::env::join_paths(safe) {
-                return joined;
+struct PathLookupCache {
+    raw_path: Option<std::ffi::OsString>,
+    safe_path: std::ffi::OsString,
+    safe_dirs: Vec<PathBuf>,
+    resolved: HashMap<String, Option<PathBuf>>,
+}
+
+impl PathLookupCache {
+    fn from_raw(raw_path: Option<std::ffi::OsString>) -> Self {
+        let fallback = || {
+            (
+                vec![
+                    PathBuf::from("/usr/local/bin"),
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/bin"),
+                ],
+                std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin"),
+            )
+        };
+        let (safe_dirs, safe_path) = if let Some(raw) = raw_path.as_deref() {
+            let dirs: Vec<PathBuf> = std::env::split_paths(raw)
+                .filter(|dir| dir.is_absolute() && dir.is_dir())
+                .collect();
+            if !dirs.is_empty() {
+                match std::env::join_paths(&dirs) {
+                    Ok(joined) => (dirs, joined),
+                    Err(_) => fallback(),
+                }
+            } else {
+                fallback()
             }
+        } else {
+            fallback()
+        };
+        Self {
+            raw_path,
+            safe_path,
+            safe_dirs,
+            resolved: HashMap::new(),
         }
     }
-    std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin")
+}
+
+fn path_lookup_cache() -> &'static RwLock<PathLookupCache> {
+    static CACHE: OnceLock<RwLock<PathLookupCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(PathLookupCache::from_raw(std::env::var_os("PATH"))))
+}
+
+fn minimal_safe_path() -> std::ffi::OsString {
+    let raw = std::env::var_os("PATH");
+    let lock = path_lookup_cache();
+    {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if guard.raw_path == raw {
+            return guard.safe_path.clone();
+        }
+    }
+    let refreshed = PathLookupCache::from_raw(raw);
+    let out = refreshed.safe_path.clone();
+    let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+    *guard = refreshed;
+    out
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -723,14 +861,48 @@ fn resolve_executable(program: &str) -> Result<PathBuf, String> {
             "Plugin executable `{program}` must be an absolute path or a bare command name on PATH."
         ));
     }
-    let path_env = minimal_safe_path();
-    for dir in std::env::split_paths(&path_env).filter(|d| d.is_absolute()) {
+    let raw = std::env::var_os("PATH");
+    let lock = path_lookup_cache();
+    let dirs = {
+        let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+        if guard.raw_path == raw {
+            if let Some(cached) = guard.resolved.get(program) {
+                return cached
+                    .clone()
+                    .ok_or_else(|| format!("Plugin executable `{program}` was not found on PATH."));
+            }
+            Some(guard.safe_dirs.clone())
+        } else {
+            None
+        }
+    };
+    let dirs = match dirs {
+        Some(dirs) => dirs,
+        None => {
+            let refreshed = PathLookupCache::from_raw(raw.clone());
+            let dirs = refreshed.safe_dirs.clone();
+            let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+            if guard.raw_path != raw {
+                *guard = refreshed;
+            }
+            dirs
+        }
+    };
+    let mut found: Option<PathBuf> = None;
+    for dir in &dirs {
         let full = dir.join(program);
         if is_executable_file(&full) {
-            return Ok(std::fs::canonicalize(&full).unwrap_or(full));
+            found = Some(std::fs::canonicalize(&full).unwrap_or(full));
+            break;
         }
     }
-    Err(format!("Plugin executable `{program}` was not found on PATH."))
+    {
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if guard.raw_path == raw && guard.resolved.len() < PATH_CACHE_MAX_ENTRIES {
+            guard.resolved.insert(program.to_owned(), found.clone());
+        }
+    }
+    found.ok_or_else(|| format!("Plugin executable `{program}` was not found on PATH."))
 }
 
 #[cfg(target_os = "linux")]
@@ -816,31 +988,71 @@ fn drain_capped(mut pipe: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
 }
 
 fn drain_tail(mut pipe: impl Read, keep: usize) -> io::Result<Vec<u8>> {
-    let mut ring = vec![0u8; keep];
+    if keep == 0 {
+        let mut sink = [0u8; 4096];
+        while pipe.read(&mut sink)? != 0 {}
+        return Ok(Vec::new());
+    }
+    let mut ring: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
     let mut pos = 0usize;
     let mut wrapped = false;
     loop {
-        let n = pipe.read(&mut ring[pos..])?;
+        let n = pipe.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        pos += n;
-        if pos == keep {
-            pos = 0;
+        let mut slice = &buf[..n];
+        if !wrapped && ring.len() < keep {
+            let take = (keep - ring.len()).min(slice.len());
+            ring.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if ring.len() == keep && !slice.is_empty() {
+                wrapped = true;
+                pos = 0;
+            }
+        }
+        if !slice.is_empty() {
             wrapped = true;
+            if slice.len() >= keep {
+                ring.copy_from_slice(&slice[slice.len() - keep..]);
+                pos = 0;
+            } else {
+                let first = (keep - pos).min(slice.len());
+                ring[pos..pos + first].copy_from_slice(&slice[..first]);
+                let rem = slice.len() - first;
+                if rem > 0 {
+                    ring[..rem].copy_from_slice(&slice[first..]);
+                    pos = rem;
+                } else {
+                    pos = (pos + first) % keep;
+                }
+            }
         }
     }
-    let mut kept = Vec::with_capacity(if wrapped { keep } else { pos });
-    if wrapped {
-        kept.extend_from_slice(&ring[pos..]);
+    if !wrapped {
+        return Ok(ring);
     }
+    let mut kept = Vec::with_capacity(keep);
+    kept.extend_from_slice(&ring[pos..]);
     kept.extend_from_slice(&ring[..pos]);
     Ok(kept)
 }
 
 fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|e| format!("Could not open plugin output: {e}"))?;
-    let mut out = Vec::new();
+    let hint = match file.metadata() {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > max_bytes {
+                return Err(format!(
+                    "Plugin output exceeded maximum allowed size ({max_bytes} bytes)."
+                ));
+            }
+            meta.len() as usize
+        }
+        _ => 0,
+    };
+    let mut out = Vec::with_capacity(hint);
     file.by_ref()
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
@@ -919,18 +1131,23 @@ fn run_sandboxed_plugin(
         let out_handle = threads.spawn(move || drain_capped(stdout, stdout_cap));
         let err_handle = threads.spawn(move || drain_tail(stderr, MAX_PLUGIN_DIAGNOSTIC_BYTES));
 
+        let mut poll_ms = 2u64;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         kill_child_group(&mut child);
                         break Err(format!(
                             "Plugin `{label}` timed out after {}s.",
                             timeout.as_secs()
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(30));
+                    let wait = Duration::from_millis(poll_ms)
+                        .min(deadline.saturating_duration_since(now));
+                    std::thread::sleep(wait);
+                    poll_ms = (poll_ms * 2).min(30);
                 }
                 Err(err) => {
                     kill_child_group(&mut child);
@@ -968,9 +1185,36 @@ fn run_sandboxed_plugin(
 struct PluginDelegatingView {
     renderer_id: String,
     label: String,
-    output_kind: PluginOutputKind,
-    output_bytes_len: usize,
+    prefix_chips: Vec<MetadataChip>,
     inner: Box<dyn RenderedView>,
+}
+
+impl PluginDelegatingView {
+    fn new(
+        renderer_id: String,
+        label: String,
+        output_kind: PluginOutputKind,
+        output_bytes_len: usize,
+        inner: Box<dyn RenderedView>,
+    ) -> Self {
+        let mut prefix_chips = Vec::with_capacity(if output_bytes_len > 0 { 2 } else { 1 });
+        prefix_chips.push(MetadataChip::tinted(
+            format!("Plugin · {}", output_kind.label()),
+            Color32::from_rgb(126, 178, 224),
+        ));
+        if output_bytes_len > 0 {
+            prefix_chips.push(MetadataChip::plain(format!(
+                "Output {}",
+                format_compact_bytes(output_bytes_len as u64)
+            )));
+        }
+        Self {
+            renderer_id,
+            label,
+            prefix_chips,
+            inner,
+        }
+    }
 }
 
 impl RenderedView for PluginDelegatingView {
@@ -990,18 +1234,27 @@ impl RenderedView for PluginDelegatingView {
         self.inner.on_command(cmd, ctx);
     }
 
+    fn find_next(&mut self) {
+        self.inner.find_next();
+    }
+
+    fn find_prev(&mut self) {
+        self.inner.find_prev();
+    }
+
+    fn find_status(&self) -> Option<(usize, usize)> {
+        self.inner.find_status()
+    }
+
+    fn set_hosted_chrome(&mut self, hosted: bool) {
+        self.inner.set_hosted_chrome(hosted);
+    }
+
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![MetadataChip::tinted(
-            format!("Plugin · {}", self.output_kind.label()),
-            Color32::from_rgb(126, 178, 224),
-        )];
-        if self.output_bytes_len > 0 {
-            chips.push(MetadataChip::plain(format!(
-                "Output {}",
-                format_compact_bytes(self.output_bytes_len as u64)
-            )));
-        }
-        chips.extend(self.inner.metadata_chips());
+        let inner_chips = self.inner.metadata_chips();
+        let mut chips = Vec::with_capacity(self.prefix_chips.len() + inner_chips.len());
+        chips.extend(self.prefix_chips.iter().cloned());
+        chips.extend(inner_chips);
         chips
     }
 
@@ -1010,10 +1263,44 @@ impl RenderedView for PluginDelegatingView {
     }
 }
 
+fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let base = text.as_ptr() as usize;
+    text.lines()
+        .map(|line| {
+            let start = line.as_ptr() as usize - base;
+            (start, start + line.len())
+        })
+        .collect()
+}
+
+fn recompute_text_matches(
+    text: &str,
+    line_ranges: &[(usize, usize)],
+    find: &str,
+    matched_lines: &mut Vec<bool>,
+) {
+    let trimmed = find.trim();
+    if trimmed.is_empty() {
+        matched_lines.clear();
+        return;
+    }
+    let needle_lower = trimmed.to_ascii_lowercase();
+    matched_lines.clear();
+    matched_lines.reserve(line_ranges.len());
+    for &(start, end) in line_ranges {
+        matched_lines.push(contains_ascii_case_insensitive(
+            &text[start..end],
+            &needle_lower,
+        ));
+    }
+}
+
 enum FallbackPayload {
     Text {
         text: String,
+        line_ranges: Vec<(usize, usize)>,
         find: String,
+        matched_lines: Vec<bool>,
         wrap: bool,
     },
     Markdown {
@@ -1024,9 +1311,10 @@ enum FallbackPayload {
         pretty: String,
     },
     Image {
-        image: egui::ColorImage,
+        tex_name: String,
+        pending: Option<egui::ColorImage>,
         texture: Option<egui::TextureHandle>,
-        dimensions: (usize, usize),
+        dims_label: String,
         zoom: f32,
         fit: bool,
     },
@@ -1035,7 +1323,7 @@ enum FallbackPayload {
 struct PluginFallbackView {
     renderer_id: String,
     label: String,
-    output_kind: PluginOutputKind,
+    chips: Vec<MetadataChip>,
     payload: FallbackPayload,
 }
 
@@ -1044,32 +1332,43 @@ impl PluginFallbackView {
         renderer_id: String,
         label: String,
         output_kind: PluginOutputKind,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<Self, String> {
+        let mut chips = Vec::with_capacity(2);
+        chips.push(MetadataChip::tinted(
+            format!("Plugin · {}", output_kind.label()),
+            Color32::from_rgb(126, 178, 224),
+        ));
         let payload = match output_kind {
             PluginOutputKind::Text | PluginOutputKind::Html => {
-                let text = decode_text_bytes(&bytes)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                let text = decode_text_bytes(bytes)
+                    .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
+                let line_ranges = compute_line_ranges(&text);
+                chips.push(MetadataChip::plain(format!("{} lines", line_ranges.len())));
                 FallbackPayload::Text {
                     text,
+                    line_ranges,
                     find: String::new(),
+                    matched_lines: Vec::new(),
                     wrap: false,
                 }
             }
             PluginOutputKind::Markdown => {
-                let text = decode_text_bytes(&bytes)
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                let text = decode_text_bytes(bytes)
+                    .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
+                chips.push(MetadataChip::plain(format!("{} lines", text.lines().count())));
                 FallbackPayload::Markdown { text }
             }
             PluginOutputKind::Json => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = serde_json::from_slice(bytes)
                     .map_err(|e| format!("Plugin returned invalid JSON: {e}"))?;
                 let pretty = serde_json::to_string_pretty(&value)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
+                    .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned());
+                chips.push(MetadataChip::plain("JSON tree"));
                 FallbackPayload::Json { value, pretty }
             }
             PluginOutputKind::Svg => {
-                let preview = ai_personas::vector_preview::render(&bytes, 2.0, None)
+                let preview = ai_personas::vector_preview::render(bytes, 2.0, None)
                     .map_err(|e| format!("Plugin returned invalid SVG: {e}"))?;
                 let pixmap = preview.pixels;
                 let dims = (pixmap.width() as usize, pixmap.height() as usize);
@@ -1077,32 +1376,43 @@ impl PluginFallbackView {
                     [dims.0, dims.1],
                     pixmap.data(),
                 );
+                let dims_label = format!("{} × {} px", dims.0, dims.1);
+                chips.push(MetadataChip::plain(dims_label.clone()));
+                let tex_id = NEXT_PLUGIN_TEX_ID.fetch_add(1, Ordering::Relaxed);
                 FallbackPayload::Image {
-                    image,
+                    tex_name: format!("plugin-img-{tex_id}"),
+                    pending: Some(image),
                     texture: None,
-                    dimensions: dims,
+                    dims_label,
                     zoom: 1.0,
                     fit: true,
                 }
             }
             PluginOutputKind::Png => {
-                let decoded =
-                    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                let (w, h) =
+                    image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png)
+                        .into_dimensions()
                         .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
-                let (w, h) = (decoded.width(), decoded.height());
-                if u64::from(w) * u64::from(h) > MAX_RASTER_PIXELS {
+                if u64::from(w).saturating_mul(u64::from(h)) > MAX_RASTER_PIXELS {
                     return Err(format!(
                         "Plugin PNG dimensions {w} × {h} exceed preview budget."
                     ));
                 }
-                let rgba = decoded.to_rgba8();
+                let decoded =
+                    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                        .map_err(|e| format!("Plugin returned invalid PNG: {e}"))?;
+                let rgba = decoded.into_rgba8();
                 let dims = (rgba.width() as usize, rgba.height() as usize);
                 let image =
                     egui::ColorImage::from_rgba_unmultiplied([dims.0, dims.1], rgba.as_raw());
+                let dims_label = format!("{} × {} px", dims.0, dims.1);
+                chips.push(MetadataChip::plain(dims_label.clone()));
+                let tex_id = NEXT_PLUGIN_TEX_ID.fetch_add(1, Ordering::Relaxed);
                 FallbackPayload::Image {
-                    image,
+                    tex_name: format!("plugin-img-{tex_id}"),
+                    pending: Some(image),
                     texture: None,
-                    dimensions: dims,
+                    dims_label,
                     zoom: 1.0,
                     fit: true,
                 }
@@ -1111,7 +1421,7 @@ impl PluginFallbackView {
         Ok(Self {
             renderer_id,
             label,
-            output_kind,
+            chips,
             payload,
         })
     }
@@ -1151,7 +1461,21 @@ impl RenderedView for PluginFallbackView {
 
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match (&mut self.payload, cmd) {
-            (FallbackPayload::Text { find, .. }, ViewCommand::Find(q)) => *find = q,
+            (
+                FallbackPayload::Text {
+                    text,
+                    line_ranges,
+                    find,
+                    matched_lines,
+                    ..
+                },
+                ViewCommand::Find(q),
+            ) => {
+                if *find != q {
+                    *find = q;
+                    recompute_text_matches(text, line_ranges, find, matched_lines);
+                }
+            }
             (FallbackPayload::Text { wrap, .. }, ViewCommand::ToggleWrap) => *wrap = !*wrap,
             (FallbackPayload::Text { text, .. }, ViewCommand::Copy)
             | (FallbackPayload::Markdown { text }, ViewCommand::Copy) => {
@@ -1169,58 +1493,80 @@ impl RenderedView for PluginFallbackView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![MetadataChip::tinted(
-            format!("Plugin · {}", self.output_kind.label()),
-            Color32::from_rgb(126, 178, 224),
-        )];
-        match &self.payload {
-            FallbackPayload::Text { text, .. } | FallbackPayload::Markdown { text } => {
-                chips.push(MetadataChip::plain(format!("{} lines", text.lines().count())));
-            }
-            FallbackPayload::Json { .. } => {
-                chips.push(MetadataChip::plain("JSON tree"));
-            }
-            FallbackPayload::Image { dimensions, .. } => {
-                chips.push(MetadataChip::plain(format!(
-                    "{} × {} px",
-                    dimensions.0, dimensions.1
-                )));
-            }
-        }
-        chips
+        self.chips.clone()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _actions: &mut Vec<ShellAction>) {
         let p = theme::palette(ui);
         match &mut self.payload {
-            FallbackPayload::Text { text, find, wrap } => {
-                egui::ScrollArea::both()
-                    .id_salt(("plugin-text", &self.renderer_id))
-                    .show(ui, |ui| {
-                        if find.trim().is_empty() && !*wrap {
+            FallbackPayload::Text {
+                text,
+                line_ranges,
+                find,
+                matched_lines,
+                wrap,
+            } => {
+                let has_find = !find.trim().is_empty();
+                if !has_find && !*wrap {
+                    egui::ScrollArea::both()
+                        .id_salt(("plugin-text", &self.renderer_id))
+                        .show(ui, |ui| {
                             document::code(ui, text, "");
-                        } else {
-                            let needle = find.trim().to_ascii_lowercase();
-                            for line in text.lines() {
-                                let matched =
-                                    !needle.is_empty() && line.to_ascii_lowercase().contains(&needle);
+                        });
+                } else if !*wrap {
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    let hl_ink = p.ink_on(p.accent, p.selection);
+                    egui::ScrollArea::both()
+                        .id_salt(("plugin-text", &self.renderer_id))
+                        .show_rows(ui, row_height, line_ranges.len(), |ui, row_range| {
+                            for row in row_range {
+                                let (start, end) = line_ranges[row];
+                                let line = &text[start..end];
+                                let matched = matched_lines.get(row).copied().unwrap_or(false);
                                 let rich = if matched {
                                     RichText::new(line)
                                         .monospace()
                                         .background_color(p.selection)
-                                        .color(p.ink_on(p.accent, p.selection))
+                                        .color(hl_ink)
                                 } else {
                                     RichText::new(line).monospace().color(p.text)
                                 };
-                                let label = if *wrap {
-                                    egui::Label::new(rich).wrap()
-                                } else {
-                                    egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend)
-                                };
-                                ui.add(label);
+                                ui.add(
+                                    egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend),
+                                );
                             }
-                        }
-                    });
+                        });
+                } else if !has_find {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("plugin-text", &self.renderer_id))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text.as_str()).monospace().color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                } else {
+                    let hl_ink = p.ink_on(p.accent, p.selection);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("plugin-text", &self.renderer_id))
+                        .show(ui, |ui| {
+                            for (row, &(start, end)) in line_ranges.iter().enumerate() {
+                                let line = &text[start..end];
+                                let matched = matched_lines.get(row).copied().unwrap_or(false);
+                                let rich = if matched {
+                                    RichText::new(line)
+                                        .monospace()
+                                        .background_color(p.selection)
+                                        .color(hl_ink)
+                                } else {
+                                    RichText::new(line).monospace().color(p.text)
+                                };
+                                ui.add(egui::Label::new(rich).wrap());
+                            }
+                        });
+                }
             }
             FallbackPayload::Markdown { text } => {
                 egui::ScrollArea::vertical()
@@ -1237,19 +1583,25 @@ impl RenderedView for PluginFallbackView {
                     });
             }
             FallbackPayload::Image {
-                image,
+                tex_name,
+                pending,
                 texture,
-                dimensions,
+                dims_label,
                 zoom,
                 fit,
             } => {
-                let tex = texture.get_or_insert_with(|| {
-                    ui.ctx().load_texture(
-                        format!("plugin-img-{}", self.renderer_id),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
+                if texture.is_none() {
+                    if let Some(img) = pending.take() {
+                        *texture = Some(ui.ctx().load_texture(
+                            tex_name.clone(),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                let Some(tex) = texture.as_ref() else {
+                    return;
+                };
                 ui.horizontal(|ui| {
                     if ui.small_button("Fit").clicked() {
                         *fit = true;
@@ -1266,7 +1618,7 @@ impl RenderedView for PluginFallbackView {
                         *fit = false;
                         *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
                     }
-                    ui.weak(format!("{} × {} px", dimensions.0, dimensions.1));
+                    ui.weak(dims_label.as_str());
                 });
                 ui.add_space(4.0);
                 egui::ScrollArea::both()
@@ -1293,27 +1645,88 @@ impl RenderedView for PluginFallbackView {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum VideoCacheKey {
+    File {
+        path: PathBuf,
+        len: u64,
+        modified: SystemTime,
+    },
+    Memory {
+        len: usize,
+        sha256: [u8; 32],
+    },
+}
+
+#[derive(Clone)]
+struct CachedContactSheet {
+    image: Arc<egui::ColorImage>,
+    source_dims: (u32, u32),
+    meta: VideoProbeMeta,
+}
+
 /// Automatic built-in host adapter that renders a 2×2 video contact-sheet PNG
 /// via `ffmpeg` into the studio `ImageCanvas` when `ffmpeg` is available on `PATH`.
 pub struct FfmpegVideoContactSheetRenderer {
-    ffmpeg_path: PathBuf,
+    ffmpeg_path: OnceLock<Option<PathBuf>>,
     descriptor: RendererDescriptor,
+    cache: Mutex<VecDeque<(VideoCacheKey, CachedContactSheet)>>,
 }
 
 impl FfmpegVideoContactSheetRenderer {
+    fn make_descriptor() -> RendererDescriptor {
+        RendererDescriptor::builtin(
+            "builtin.ffmpeg_contact_sheet",
+            "Contact Sheet",
+            RendererGroup::Visual,
+            84,
+            Some(MAX_VIDEO_INPUT_BYTES),
+            false,
+            "2×2 video contact-sheet preview generated locally via ffmpeg",
+        )
+    }
+
     pub fn new(ffmpeg_path: PathBuf) -> Self {
+        let resolved = OnceLock::new();
+        let _ = resolved.set(Some(ffmpeg_path));
         Self {
-            ffmpeg_path,
-            descriptor: RendererDescriptor::builtin(
-                "builtin.ffmpeg_contact_sheet",
-                "Contact Sheet",
-                RendererGroup::Visual,
-                84,
-                Some(MAX_VIDEO_INPUT_BYTES),
-                false,
-                "2×2 video contact-sheet preview generated locally via ffmpeg",
-            ),
+            ffmpeg_path: resolved,
+            descriptor: Self::make_descriptor(),
+            cache: Mutex::new(VecDeque::with_capacity(FFMPEG_SHEET_CACHE_CAP)),
         }
+    }
+
+    pub fn lazy() -> Self {
+        Self {
+            ffmpeg_path: OnceLock::new(),
+            descriptor: Self::make_descriptor(),
+            cache: Mutex::new(VecDeque::with_capacity(FFMPEG_SHEET_CACHE_CAP)),
+        }
+    }
+
+    fn resolved_ffmpeg(&self) -> Option<&Path> {
+        self.ffmpeg_path
+            .get_or_init(|| resolve_executable("ffmpeg").ok())
+            .as_deref()
+    }
+
+    fn lookup_cache(&self, key: &VideoCacheKey) -> Option<CachedContactSheet> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = guard.iter().position(|(k, _)| k == key)?;
+        let entry = guard.remove(idx)?;
+        let result = entry.1.clone();
+        guard.push_back(entry);
+        Some(result)
+    }
+
+    fn store_cache(&self, key: VideoCacheKey, value: CachedContactSheet) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(idx);
+        } else if guard.len() >= FFMPEG_SHEET_CACHE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back((key, value));
     }
 }
 
@@ -1323,6 +1736,9 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
     }
 
     fn score(&self, probe: &FileProbe, profile: RenderProfile) -> Option<i16> {
+        if self.ffmpeg_path.get().is_some_and(Option::is_none) {
+            return None;
+        }
         if matches!(profile, RenderProfile::InlineBounded { .. }) {
             return None;
         }
@@ -1336,31 +1752,68 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             probe.ext.as_str(),
             "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v"
         ) {
-            return Some(84);
+            return self.resolved_ffmpeg().is_some().then_some(84);
         }
         None
     }
 
     fn render(&self, input: &RenderInput) -> Result<Box<dyn RenderedView>, String> {
-        let stage = tempfile::Builder::new()
-            .prefix("personas-ffmpeg-")
-            .tempdir()
-            .map_err(|e| format!("Could not create ffmpeg sandbox directory: {e}"))?;
+        let Some(ffmpeg_path) = self.resolved_ffmpeg() else {
+            return Err("ffmpeg was not found on PATH.".into());
+        };
 
-        let source_path = if let Some(path) = &input.path {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())
-        } else {
-            let (bytes, truncated) = input.read_bytes_capped(MAX_VIDEO_STAGED_BYTES)?;
-            if truncated {
+        let (canonical_path, cache_key) = if let Some(path) = &input.path {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let key = std::fs::metadata(&canonical).ok().and_then(|m| {
+                Some(VideoCacheKey::File {
+                    path: canonical.clone(),
+                    len: m.len(),
+                    modified: m.modified().ok()?,
+                })
+            });
+            (Some(canonical), key)
+        } else if let Some(buf) = &input.bytes {
+            if (buf.len() as u64) > MAX_VIDEO_STAGED_BYTES {
                 return Err(format!(
                     "In-memory video exceeds ffmpeg staging limit ({} bytes).",
                     MAX_VIDEO_STAGED_BYTES
                 ));
             }
+            let key = (buf.len() <= FFMPEG_MEM_HASH_CAP).then(|| VideoCacheKey::Memory {
+                len: buf.len(),
+                sha256: Sha256::digest(buf).into(),
+            });
+            (None, key)
+        } else {
+            return Err("No file path or byte buffer available.".into());
+        };
+
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = self.lookup_cache(key) {
+                return Ok(Box::new(build_contact_sheet_view(
+                    cached.image,
+                    cached.source_dims,
+                    &cached.meta,
+                    input.probe.presentation.tag,
+                    &input.display_name,
+                )));
+            }
+        }
+
+        let stage = tempfile::Builder::new()
+            .prefix("personas-ffmpeg-")
+            .tempdir()
+            .map_err(|e| format!("Could not create ffmpeg sandbox directory: {e}"))?;
+
+        let source_path = if let Some(canonical) = canonical_path {
+            canonical
+        } else if let Some(buf) = &input.bytes {
             let staged = stage.path().join(sanitized_input_filename(&input.probe.ext));
-            std::fs::write(&staged, &bytes)
+            std::fs::write(&staged, &**buf)
                 .map_err(|e| format!("Could not stage video input for ffmpeg: {e}"))?;
             staged
+        } else {
+            return Err("No file path or byte buffer available.".into());
         };
 
         let meta = probe_video_metadata(&source_path, stage.path());
@@ -1423,7 +1876,7 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
                 output_str.clone(),
             ];
             if run_sandboxed_plugin(
-                &self.ffmpeg_path,
+                ffmpeg_path,
                 &args,
                 stage.path(),
                 Duration::from_secs(25),
@@ -1458,7 +1911,7 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
                 output_str,
             ];
             run_sandboxed_plugin(
-                &self.ffmpeg_path,
+                ffmpeg_path,
                 &fallback_args,
                 stage.path(),
                 Duration::from_secs(25),
@@ -1472,61 +1925,92 @@ impl FileRenderer for FfmpegVideoContactSheetRenderer {
             return Err("ffmpeg completed without producing a contact-sheet PNG.".into());
         }
         let png_bytes = read_file_capped(&output_path, MAX_PLUGIN_OUTPUT_BYTES)?;
+        let (pw, ph) =
+            image::ImageReader::with_format(Cursor::new(&png_bytes), image::ImageFormat::Png)
+                .into_dimensions()
+                .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
+        if u64::from(pw).saturating_mul(u64::from(ph)) > MAX_RASTER_PIXELS {
+            return Err(format!(
+                "Contact-sheet dimensions {pw} × {ph} px exceed preview budget."
+            ));
+        }
         let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
             .map_err(|e| format!("ffmpeg produced invalid PNG contact sheet: {e}"))?;
         let w = decoded.width().max(1);
         let h = decoded.height().max(1);
-        if u64::from(w).saturating_mul(u64::from(h)) > MAX_RASTER_PIXELS {
-            return Err(format!(
-                "Contact-sheet dimensions {w} × {h} px exceed preview budget."
-            ));
-        }
         let rgba = decoded.into_rgba8();
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        let color_image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             rgba.as_raw(),
-        );
+        ));
 
-        let mut chips = vec![
-            MetadataChip::tinted("2×2 Sheet", theme::BLUE),
-            MetadataChip::plain(input.probe.presentation.tag),
-        ];
-        if let Some((vw, vh)) = meta.dimensions {
-            chips.push(MetadataChip::plain(format!("{vw} × {vh}")));
-        }
-        if let Some(dur) = meta.duration_secs {
-            chips.push(MetadataChip::plain(format_video_duration(dur)));
-        }
-        if let Some(codec) = &meta.codec {
-            chips.push(MetadataChip::plain(codec.to_ascii_uppercase()));
-        }
-        chips.push(MetadataChip::plain(format!("Sheet {w} × {h} px")));
-
-        let mut summary = format!("{} · Video 2×2 contact sheet", input.display_name);
-        if let Some((vw, vh)) = meta.dimensions {
-            let _ = write!(summary, " · {vw}×{vh}");
-        }
-        if let Some(dur) = meta.duration_secs {
-            let _ = write!(summary, " · {}", format_video_duration(dur));
-        }
-        if let Some(codec) = &meta.codec {
-            let _ = write!(summary, " · {}", codec.to_ascii_uppercase());
+        if let Some(key) = cache_key {
+            self.store_cache(
+                key,
+                CachedContactSheet {
+                    image: Arc::clone(&color_image),
+                    source_dims: (w, h),
+                    meta: meta.clone(),
+                },
+            );
         }
 
-        let tex_id = NEXT_VIDEO_TEX_ID.fetch_add(1, Ordering::Relaxed);
-        Ok(Box::new(FfmpegContactSheetView {
-            tex_name: format!("ffmpeg-contact-sheet-{tex_id}"),
-            pending: Some(color_image),
-            texture: None,
-            canvas: ImageCanvasState::with_backdrop(ImageBackdrop::Dark),
-            source_dims: (w, h),
-            chips,
-            copy_payload: summary,
-        }))
+        Ok(Box::new(build_contact_sheet_view(
+            color_image,
+            (w, h),
+            &meta,
+            input.probe.presentation.tag,
+            &input.display_name,
+        )))
     }
 }
 
-#[derive(Default)]
+fn build_contact_sheet_view(
+    color_image: Arc<egui::ColorImage>,
+    source_dims: (u32, u32),
+    meta: &VideoProbeMeta,
+    format_tag: &'static str,
+    display_name: &str,
+) -> FfmpegContactSheetView {
+    let (w, h) = source_dims;
+    let mut chips = Vec::with_capacity(6);
+    chips.push(MetadataChip::tinted("2×2 Sheet", theme::BLUE));
+    chips.push(MetadataChip::plain(format_tag));
+    if let Some((vw, vh)) = meta.dimensions {
+        chips.push(MetadataChip::plain(format!("{vw} × {vh}")));
+    }
+    if let Some(dur) = meta.duration_secs {
+        chips.push(MetadataChip::plain(format_video_duration(dur)));
+    }
+    if let Some(codec) = &meta.codec {
+        chips.push(MetadataChip::plain(codec.to_ascii_uppercase()));
+    }
+    chips.push(MetadataChip::plain(format!("Sheet {w} × {h} px")));
+
+    let mut summary = format!("{display_name} · Video 2×2 contact sheet");
+    if let Some((vw, vh)) = meta.dimensions {
+        let _ = write!(summary, " · {vw}×{vh}");
+    }
+    if let Some(dur) = meta.duration_secs {
+        let _ = write!(summary, " · {}", format_video_duration(dur));
+    }
+    if let Some(codec) = &meta.codec {
+        let _ = write!(summary, " · {}", codec.to_ascii_uppercase());
+    }
+
+    let tex_id = NEXT_VIDEO_TEX_ID.fetch_add(1, Ordering::Relaxed);
+    FfmpegContactSheetView {
+        tex_name: format!("ffmpeg-contact-sheet-{tex_id}"),
+        pending: Some(color_image),
+        texture: None,
+        canvas: ImageCanvasState::with_backdrop(ImageBackdrop::Dark),
+        source_dims,
+        chips,
+        copy_payload: summary,
+    }
+}
+
+#[derive(Clone, Default)]
 struct VideoProbeMeta {
     duration_secs: Option<f64>,
     dimensions: Option<(u32, u32)>,
@@ -1609,7 +2093,7 @@ fn format_video_duration(secs: f64) -> String {
 
 struct FfmpegContactSheetView {
     tex_name: String,
-    pending: Option<egui::ColorImage>,
+    pending: Option<Arc<egui::ColorImage>>,
     texture: Option<egui::TextureHandle>,
     canvas: ImageCanvasState,
     source_dims: (u32, u32),
@@ -1657,7 +2141,7 @@ impl RenderedView for FfmpegContactSheetView {
             if let Some(img) = self.pending.take() {
                 self.texture = Some(ui.ctx().load_texture(
                     self.tex_name.clone(),
-                    img,
+                    egui::ImageData::Color(img),
                     page_view::SAMPLING,
                 ));
             }
@@ -1786,13 +2270,28 @@ fn read_file_range(file: &File, offset: u64, length: usize) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
+struct HexRowFormatted {
+    addr: String,
+    hex: String,
+    ascii: String,
+}
+
 struct HexFallbackView {
     source: HexSource,
-    total_len: u64,
+    total_pages: u64,
+    page_of_label: String,
     page_index: u64,
     bom: Vec<u8>,
     page_bytes: Vec<u8>,
     page_text: String,
+    cached_offsets: String,
+    cached_hex_col: String,
+    cached_ascii_col: String,
+    cached_range_label: String,
+    cached_rows: Vec<HexRowFormatted>,
+    cached_row_hits: Vec<bool>,
+    cached_match_count: usize,
+    cached_chips: Vec<MetadataChip>,
     show_text: bool,
     wrap_text: bool,
     find_query: String,
@@ -1802,14 +2301,24 @@ struct HexFallbackView {
 impl HexFallbackView {
     fn new(source: HexSource) -> Result<Self, String> {
         let total_len = source.len();
+        let total_pages = total_len.div_ceil(HEX_PAGE_BYTES).max(1);
         let bom = source.read_at(0, 3)?;
         let mut view = Self {
             source,
-            total_len,
+            total_pages,
+            page_of_label: format!("of {total_pages}"),
             page_index: 0,
             bom,
             page_bytes: Vec::new(),
             page_text: String::new(),
+            cached_offsets: String::new(),
+            cached_hex_col: String::new(),
+            cached_ascii_col: String::new(),
+            cached_range_label: String::new(),
+            cached_rows: Vec::new(),
+            cached_row_hits: Vec::new(),
+            cached_match_count: 0,
+            cached_chips: Vec::with_capacity(3),
             show_text: false,
             wrap_text: false,
             find_query: String::new(),
@@ -1819,12 +2328,8 @@ impl HexFallbackView {
         Ok(view)
     }
 
-    fn total_pages(&self) -> u64 {
-        self.total_len.div_ceil(HEX_PAGE_BYTES).max(1)
-    }
-
     fn load_page(&mut self, index: u64) -> Result<(), String> {
-        let clamped = index.min(self.total_pages().saturating_sub(1));
+        let clamped = index.min(self.total_pages.saturating_sub(1));
         let offset = clamped * HEX_PAGE_BYTES;
         let mut raw = self.source.read_at(offset, HEX_PAGE_BYTES as usize + 3)?;
         let end = raw.len().min(HEX_PAGE_BYTES as usize);
@@ -1834,20 +2339,103 @@ impl HexFallbackView {
         self.page_bytes = raw;
         self.page_text = text;
         self.last_error = None;
+        self.rebuild_page_cache();
+        self.recompute_search_and_chips();
         Ok(())
     }
 
-    fn format_page_hex(&self) -> String {
-        let mut out = String::new();
+    fn rebuild_page_cache(&mut self) {
+        self.cached_offsets.clear();
+        self.cached_hex_col.clear();
+        self.cached_ascii_col.clear();
+        self.cached_range_label.clear();
+        self.cached_rows.clear();
+
+        if self.page_bytes.is_empty() {
+            return;
+        }
+
+        let rows = self.page_bytes.chunks(16).len();
+        self.cached_offsets.reserve(rows * 9);
+        self.cached_hex_col.reserve(rows * 50);
+        self.cached_ascii_col.reserve(rows * 33);
+
+        let base_addr = self.page_index * HEX_PAGE_BYTES;
+        let end_addr = base_addr + self.page_bytes.len() as u64 - 1;
+        let _ = write!(self.cached_range_label, "0x{base_addr:08X} – 0x{end_addr:08X}");
+
         for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-            let addr = self.page_index * HEX_PAGE_BYTES + (row * 16) as u64;
+            if row > 0 {
+                self.cached_offsets.push('\n');
+                self.cached_hex_col.push('\n');
+                self.cached_ascii_col.push('\n');
+            }
+            let _ = write!(self.cached_offsets, "{:08X}", base_addr + (row * 16) as u64);
+            for (i, &byte) in chunk.iter().enumerate() {
+                if i == 8 {
+                    self.cached_hex_col.push(' ');
+                }
+                self.cached_hex_col.push(HEX_UPPER[(byte >> 4) as usize] as char);
+                self.cached_hex_col.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
+                self.cached_hex_col.push(' ');
+                self.cached_ascii_col.push(
+                    if byte == b' ' || byte.is_ascii_graphic() {
+                        byte as char
+                    } else {
+                        '·'
+                    },
+                );
+            }
+        }
+    }
+
+    fn ensure_cached_rows(&mut self) {
+        if !self.cached_rows.is_empty() || self.page_bytes.is_empty() {
+            return;
+        }
+        let rows = self.page_bytes.chunks(16).len();
+        self.cached_rows.reserve(rows);
+        let base_addr = self.page_index * HEX_PAGE_BYTES;
+        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
+            let addr = format!("{:08X}", base_addr + (row * 16) as u64);
+            let mut hex = String::with_capacity(49);
+            let mut ascii = String::with_capacity(chunk.len() * 2);
+            for i in 0..16 {
+                if i == 8 {
+                    hex.push(' ');
+                }
+                if let Some(&byte) = chunk.get(i) {
+                    hex.push(HEX_UPPER[(byte >> 4) as usize] as char);
+                    hex.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
+                    hex.push(' ');
+                    ascii.push(if byte == b' ' || byte.is_ascii_graphic() {
+                        byte as char
+                    } else {
+                        '·'
+                    });
+                } else {
+                    hex.push_str("   ");
+                }
+            }
+            self.cached_rows.push(HexRowFormatted { addr, hex, ascii });
+        }
+    }
+
+    fn format_page_hex(&self) -> String {
+        let rows = self.page_bytes.chunks(16).len();
+        let mut out = String::with_capacity(rows * 94);
+        let base_addr = self.page_index * HEX_PAGE_BYTES;
+        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
+            let addr = base_addr + (row * 16) as u64;
             let _ = write!(out, "{addr:08X}  ");
             for i in 0..16 {
                 if i == 8 {
                     out.push(' ');
                 }
                 if let Some(&byte) = chunk.get(i) {
-                    let _ = write!(out, "{byte:02X} ");
+                    out.push(HEX_UPPER[(byte >> 4) as usize] as char);
+                    out.push(HEX_UPPER[(byte & 0x0f) as usize] as char);
+                    out.push(' ');
                 } else {
                     out.push_str("   ");
                 }
@@ -1865,47 +2453,74 @@ impl HexFallbackView {
         out
     }
 
-    fn matching_rows(&self) -> Vec<bool> {
+    fn recompute_search_and_chips(&mut self) {
         let query = self.find_query.trim();
         let rows = self.page_bytes.chunks(16).len();
-        if query.is_empty() {
-            return vec![false; rows];
-        }
-        let hex_needle = parse_hex_needle(query);
-        let ascii_needle = query.to_ascii_lowercase();
-        let mut hits = vec![false; rows];
-        if let Some(needle) = hex_needle {
-            if !needle.is_empty() && self.page_bytes.len() >= needle.len() {
-                for pos in 0..=(self.page_bytes.len() - needle.len()) {
-                    if self.page_bytes[pos..pos + needle.len()] == needle[..] {
-                        let start_row = pos / 16;
-                        let end_row = (pos + needle.len() - 1) / 16;
-                        for hit in hits.iter_mut().take(end_row + 1).skip(start_row) {
-                            *hit = true;
+        self.cached_row_hits.clear();
+        self.cached_row_hits.resize(rows, false);
+        self.cached_match_count = 0;
+
+        if !query.is_empty() && rows > 0 {
+            if let Some(needle) = parse_hex_needle(query) {
+                if !needle.is_empty() && self.page_bytes.len() >= needle.len() {
+                    for pos in 0..=(self.page_bytes.len() - needle.len()) {
+                        if self.page_bytes[pos..pos + needle.len()] == needle[..] {
+                            let start_row = pos / 16;
+                            let end_row = (pos + needle.len() - 1) / 16;
+                            for hit in self
+                                .cached_row_hits
+                                .iter_mut()
+                                .take(end_row + 1)
+                                .skip(start_row)
+                            {
+                                *hit = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-            if hits[row] {
-                continue;
-            }
-            let ascii: String = chunk
-                .iter()
-                .map(|&b| {
-                    if b == b' ' || b.is_ascii_graphic() {
-                        (b as char).to_ascii_lowercase()
-                    } else {
-                        '.'
+            let ascii_needle = query.to_ascii_lowercase();
+            if ascii_needle.len() <= 16 {
+                let mut ascii_buf = [0u8; 16];
+                for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
+                    if self.cached_row_hits[row] {
+                        continue;
                     }
-                })
-                .collect();
-            if ascii.contains(&ascii_needle) {
-                hits[row] = true;
+                    for (dst, &b) in ascii_buf[..chunk.len()].iter_mut().zip(chunk.iter()) {
+                        *dst = if b == b' ' || b.is_ascii_graphic() {
+                            b.to_ascii_lowercase()
+                        } else {
+                            b'.'
+                        };
+                    }
+                    if let Ok(ascii) = std::str::from_utf8(&ascii_buf[..chunk.len()]) {
+                        if ascii.contains(&ascii_needle) {
+                            self.cached_row_hits[row] = true;
+                        }
+                    }
+                }
             }
+            self.cached_match_count = self.cached_row_hits.iter().filter(|&&m| m).count();
         }
-        hits
+
+        self.cached_chips.clear();
+        self.cached_chips.push(MetadataChip::plain(format!(
+            "Page {} / {}",
+            self.page_index + 1,
+            self.total_pages
+        )));
+        self.cached_chips.push(MetadataChip::plain("16 B/row"));
+        if !query.is_empty() {
+            let count = self.cached_match_count;
+            self.cached_chips.push(MetadataChip::tinted(
+                format!("{count} matching row{}", if count == 1 { "" } else { "s" }),
+                if count > 0 {
+                    theme::GREEN
+                } else {
+                    theme::ACCENT
+                },
+            ));
+        }
     }
 }
 
@@ -1929,7 +2544,12 @@ impl RenderedView for HexFallbackView {
 
     fn on_command(&mut self, cmd: ViewCommand, ctx: &egui::Context) {
         match cmd {
-            ViewCommand::Find(q) => self.find_query = q,
+            ViewCommand::Find(q) => {
+                if self.find_query != q {
+                    self.find_query = q;
+                    self.recompute_search_and_chips();
+                }
+            }
             ViewCommand::Copy => {
                 let text = if self.show_text {
                     self.page_text.clone()
@@ -1944,30 +2564,11 @@ impl RenderedView for HexFallbackView {
     }
 
     fn metadata_chips(&self) -> Vec<MetadataChip> {
-        let mut chips = vec![
-            MetadataChip::plain(format!(
-                "Page {} / {}",
-                self.page_index + 1,
-                self.total_pages()
-            )),
-            MetadataChip::plain("16 B/row"),
-        ];
-        if !self.find_query.trim().is_empty() {
-            let count = self.matching_rows().into_iter().filter(|&m| m).count();
-            chips.push(MetadataChip::tinted(
-                format!("{count} matching row{}", if count == 1 { "" } else { "s" }),
-                if count > 0 {
-                    theme::GREEN
-                } else {
-                    theme::ACCENT
-                },
-            ));
-        }
-        chips
+        self.cached_chips.clone()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _actions: &mut Vec<ShellAction>) {
-        let total = self.total_pages();
+        let total = self.total_pages;
         let mut target = self.page_index + 1;
         let p = theme::palette(ui);
 
@@ -1984,7 +2585,7 @@ impl RenderedView for HexFallbackView {
             ui.label(RichText::new("Page").size(theme::SMALL_TEXT).color(p.muted));
             ui.add(egui::DragValue::new(&mut target).range(1..=total));
             ui.label(
-                RichText::new(format!("of {total}"))
+                RichText::new(self.page_of_label.as_str())
                     .size(theme::SMALL_TEXT)
                     .color(p.muted),
             );
@@ -1994,12 +2595,10 @@ impl RenderedView for HexFallbackView {
             {
                 target += 1;
             }
-            if !self.page_bytes.is_empty() {
-                let start = self.page_index * HEX_PAGE_BYTES;
-                let end = start + self.page_bytes.len() as u64 - 1;
+            if !self.cached_range_label.is_empty() {
                 ui.separator();
                 ui.label(
-                    RichText::new(format!("0x{start:08X} – 0x{end:08X}"))
+                    RichText::new(self.cached_range_label.as_str())
                         .monospace()
                         .size(theme::SMALL_TEXT)
                         .color(p.muted),
@@ -2044,54 +2643,24 @@ impl RenderedView for HexFallbackView {
                             return;
                         }
 
-                        let row_hits = self.matching_rows();
-                        let any_hits = row_hits.iter().any(|&h| h);
-                        if !any_hits {
-                            // Fast 3-column bulk layout matching byte_view.rs
+                        if self.cached_match_count == 0 {
+                            // Fast 3-column bulk layout using page-cached strings
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 18.0;
-                                let mut offsets = String::new();
-                                let mut hex_col = String::new();
-                                let mut ascii_col = String::new();
-                                for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-                                    let _ = writeln!(
-                                        offsets,
-                                        "{:08X}",
-                                        self.page_index * HEX_PAGE_BYTES + (row * 16) as u64
-                                    );
-                                    for (i, &byte) in chunk.iter().enumerate() {
-                                        if i == 8 {
-                                            hex_col.push(' ');
-                                        }
-                                        let _ = write!(hex_col, "{byte:02X} ");
-                                        ascii_col.push(
-                                            if byte == b' ' || byte.is_ascii_graphic() {
-                                                byte as char
-                                            } else {
-                                                '·'
-                                            },
-                                        );
-                                    }
-                                    hex_col.push('\n');
-                                    ascii_col.push('\n');
-                                }
                                 for (header, body, color) in [
-                                    ("Offset", offsets, p.accent),
-                                    ("Bytes", hex_col, p.text),
-                                    ("ASCII", ascii_col, p.muted),
+                                    ("Offset", self.cached_offsets.as_str(), p.accent),
+                                    ("Bytes", self.cached_hex_col.as_str(), p.text),
+                                    ("ASCII", self.cached_ascii_col.as_str(), p.muted),
                                 ] {
                                     ui.vertical(|ui| {
                                         ui.label(design::caption(header, p.muted));
-                                        ui.label(
-                                            RichText::new(body.trim_end_matches('\n'))
-                                                .monospace()
-                                                .color(color),
-                                        );
+                                        ui.label(RichText::new(body).monospace().color(color));
                                     });
                                 }
                             });
                         } else {
-                            // Row-by-row highlighted layout when search matches exist on this page
+                            // Row-by-row highlighted layout using lazily cached row strings
+                            self.ensure_cached_rows();
                             let hl_ink = p.ink_on(p.accent, p.selection);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 18.0;
@@ -2102,40 +2671,17 @@ impl RenderedView for HexFallbackView {
                                 ));
                                 ui.label(design::caption("ASCII", p.muted));
                             });
-                            for (row, chunk) in self.page_bytes.chunks(16).enumerate() {
-                                let hit = row_hits.get(row).copied().unwrap_or(false);
-                                let addr = format!(
-                                    "{:08X}",
-                                    self.page_index * HEX_PAGE_BYTES + (row * 16) as u64
-                                );
-                                let mut hex_line = String::with_capacity(50);
-                                let mut ascii_line = String::with_capacity(16);
-                                for i in 0..16 {
-                                    if i == 8 {
-                                        hex_line.push(' ');
-                                    }
-                                    if let Some(&byte) = chunk.get(i) {
-                                        let _ = write!(hex_line, "{byte:02X} ");
-                                        ascii_line.push(
-                                            if byte == b' ' || byte.is_ascii_graphic() {
-                                                byte as char
-                                            } else {
-                                                '·'
-                                            },
-                                        );
-                                    } else {
-                                        hex_line.push_str("   ");
-                                    }
-                                }
+                            for (row, formatted) in self.cached_rows.iter().enumerate() {
+                                let hit = self.cached_row_hits.get(row).copied().unwrap_or(false);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 18.0;
-                                    let mut off_rt = RichText::new(addr)
+                                    let mut off_rt = RichText::new(formatted.addr.as_str())
                                         .monospace()
                                         .color(if hit { hl_ink } else { p.accent });
-                                    let mut hex_rt = RichText::new(hex_line)
+                                    let mut hex_rt = RichText::new(formatted.hex.as_str())
                                         .monospace()
                                         .color(if hit { hl_ink } else { p.text });
-                                    let mut asc_rt = RichText::new(ascii_line)
+                                    let mut asc_rt = RichText::new(formatted.ascii.as_str())
                                         .monospace()
                                         .color(if hit { hl_ink } else { p.muted });
                                     if hit {

@@ -6,7 +6,7 @@
 use super::super::{widgets, TEAL};
 use super::{
     clock,
-    model::{clip, DeliveryNode, EdgeKind, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
+    model::{clip, DeliveryNode, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
     state_color,
     stream::{self, StreamMonitorState},
     Action, Actions, Focus, View,
@@ -17,7 +17,9 @@ use crate::desktop::{
         ui::{self as delta_ui, DeltaInspectorState},
         ChangeKind, DeltaResult, FileRevision, FileRevisionLedger,
     },
-    design, theme,
+    design,
+    flow::{CommandRunSummary, HottestHandoff, RelayTarget},
+    theme,
 };
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
@@ -25,7 +27,7 @@ use eframe::egui::{
     WidgetText,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -142,6 +144,120 @@ pub(crate) enum DeliveryFilter {
     Unreviewed,
 }
 
+struct DotGridCache {
+    width_px: i32,
+    height_px: i32,
+    dark: bool,
+    dot_col: Color32,
+    origin: Pos2,
+    mesh: Arc<egui::Mesh>,
+}
+
+#[derive(Default)]
+struct LitSet {
+    personas: HashSet<String>,
+    works: HashSet<String>,
+    deliveries: HashSet<String>,
+    outcomes: HashSet<String>,
+    user: bool,
+    empty: bool,
+}
+
+impl LitSet {
+    fn empty_set() -> Self {
+        Self {
+            empty: true,
+            ..Self::default()
+        }
+    }
+
+    fn from_nodes(nodes: BTreeSet<Node>) -> Self {
+        if nodes.is_empty() {
+            return Self::empty_set();
+        }
+        let mut out = Self {
+            empty: false,
+            ..Self::default()
+        };
+        for node in nodes {
+            match node {
+                Node::Persona(id) => {
+                    out.personas.insert(id);
+                }
+                Node::Work(id) => {
+                    out.works.insert(id);
+                }
+                Node::Delivery(r) => {
+                    out.deliveries.insert(r);
+                }
+                Node::Outcome(r) => {
+                    out.outcomes.insert(r);
+                }
+                Node::User => {
+                    out.user = true;
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    #[inline]
+    fn has_persona(&self, id: &str) -> bool {
+        self.personas.contains(id)
+    }
+
+    #[inline]
+    fn has_work(&self, id: &str) -> bool {
+        self.works.contains(id)
+    }
+
+    #[inline]
+    fn has_delivery(&self, reference: &str) -> bool {
+        self.deliveries.contains(reference)
+    }
+
+    #[inline]
+    fn has_outcome(&self, reference: &str) -> bool {
+        self.outcomes.contains(reference)
+    }
+}
+
+struct LitCache {
+    records_generation: u64,
+    timeline_generation: u64,
+    focus: Focus,
+    hovered: Option<Node>,
+    lit: Arc<LitSet>,
+}
+
+struct DeliveryListCache {
+    records_generation: u64,
+    scope_work: Option<String>,
+    delivery_filter: DeliveryFilter,
+    focus: Focus,
+    total: usize,
+    verified: usize,
+    issues: usize,
+    unreviewed: usize,
+    ordered_indices: Arc<Vec<usize>>,
+}
+
+struct DeltaSurfaceCache {
+    ledger_generation: u64,
+    records_generation: u64,
+    dark: bool,
+    scope_work: Option<String>,
+    persona_filter: Option<String>,
+    file_filter: Option<String>,
+    top_files: Arc<Vec<DeltaFileChipInfo>>,
+    filtered_rev_indices: Arc<Vec<usize>>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub delivery_filter: DeliveryFilter,
@@ -149,6 +265,10 @@ pub(crate) struct State {
     last_delivery_scroll_key: (Focus, DeliveryFilter, Option<String>),
     last_filmstrip_rev_id: Option<u64>,
     last_filmstrip_expanded: bool,
+    dot_grid: Option<DotGridCache>,
+    lit_cache: Option<LitCache>,
+    delivery_cache: Option<DeliveryListCache>,
+    delta_surface_cache: Option<DeltaSurfaceCache>,
 }
 
 struct LayoutMetrics {
@@ -237,7 +357,7 @@ pub(crate) fn show(
     }
 
     let stage_rect = ui.available_rect_before_wrap();
-    paint_dot_grid(ui.painter(), stage_rect, p, dark);
+    paint_dot_grid(ui.painter(), stage_rect, &mut state.dot_grid, p, dark);
 
     if model.personas.is_empty() {
         delta_view.playing = false;
@@ -250,18 +370,16 @@ pub(crate) fn show(
         Some(wid) => model.works.iter().filter(|w| w.id == wid).collect(),
         None => model.works.iter().collect(),
     };
-    let scoped_deliveries: Vec<&DeliveryNode> = match view.scope_work {
-        Some(wid) => model.deliveries.iter().filter(|d| d.work == wid).collect(),
-        None => model.deliveries.iter().collect(),
-    };
     let scoped_personas: Vec<&PersonaNow> = match view.scope_work {
         Some(wid) => {
-            let member_ids: BTreeSet<&str> = model
+            let member_ids: HashSet<&str> = model
                 .work(wid)
                 .map(|w| w.members.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            let delivery_owners: BTreeSet<&str> = scoped_deliveries
+            let delivery_owners: HashSet<&str> = model
+                .deliveries
                 .iter()
+                .filter(|d| d.work == wid)
                 .map(|d| d.owner.as_str())
                 .collect();
             model
@@ -314,15 +432,15 @@ pub(crate) fn show(
 
     let layout = LayoutMetrics::compute(stage_rect);
     let has_focus = *focus != Focus::None;
-    let active_lit = resolve_active_lit(view, focus, state.hovered.as_ref());
+    let active_lit = resolve_active_lit_cached(state, view, focus);
 
     paint_micro_header(ui, view, ledger, delta_view, &layout, focus, actions, p, dark);
 
     let mut next_hovered: Option<Node> = None;
-    let mut persona_order: Vec<(String, Rect)> = Vec::new();
-    let mut persona_rects: BTreeMap<String, Rect> = BTreeMap::new();
-    let mut work_rects: BTreeMap<String, Rect> = BTreeMap::new();
-    let mut delivery_rects: Vec<(String, String, String, Rect)> = Vec::new();
+    let mut persona_order: Vec<(&str, Rect)> = Vec::with_capacity(scoped_personas.len());
+    let mut persona_rects: BTreeMap<&str, Rect> = BTreeMap::new();
+    let mut work_rects: BTreeMap<&str, Rect> = BTreeMap::new();
+    let mut delivery_rects: Vec<(&str, &str, &str, Rect)> = Vec::new();
 
     // Column 1: Persona Living Cards
     ui.scope_builder(
@@ -344,6 +462,7 @@ pub(crate) fn show(
                 has_focus,
                 state.hovered.as_ref(),
                 time,
+                animating,
                 false,
                 focus,
                 actions,
@@ -395,7 +514,6 @@ pub(crate) fn show(
                 ledger,
                 delta_service,
                 delta_view,
-                &scoped_deliveries,
                 scoped_personas.len(),
                 layout.col3,
                 state,
@@ -410,7 +528,7 @@ pub(crate) fn show(
         },
     );
 
-    // Live Cubic Bézier Connection Layer + Left-Gutter Peer Collaboration Arcs
+    // Live Cubic Bézier Connection Layer + Left-Gutter Peer Collaboration Arcs + Self-Iteration Loops
     let conn_painter = ui.painter().with_clip_rect(layout.body_clip);
     paint_peer_arcs(
         ui,
@@ -422,6 +540,7 @@ pub(crate) fn show(
         time,
         animating,
         focus,
+        actions,
         p,
         dark,
     );
@@ -464,18 +583,43 @@ pub(crate) fn show(
     ui.expand_to_include_rect(layout.stage);
 }
 
-fn resolve_active_lit(view: &View, focus: &Focus, hovered: Option<&Node>) -> BTreeSet<Node> {
-    if *focus != Focus::None {
-        view.lit(focus)
-    } else if let Some(node) = hovered {
-        view.model.neighbors(node)
+fn resolve_active_lit_cached(state: &mut State, view: &View, focus: &Focus) -> Arc<LitSet> {
+    let eff_hovered = if *focus == Focus::None {
+        state.hovered.as_ref()
     } else {
-        BTreeSet::new()
+        None
+    };
+    let rec_gen = view.model.records_generation;
+    let tl_gen = view.model.timeline_generation;
+    if let Some(cache) = &state.lit_cache {
+        if cache.records_generation == rec_gen
+            && cache.timeline_generation == tl_gen
+            && cache.focus == *focus
+            && cache.hovered.as_ref() == eff_hovered
+        {
+            return Arc::clone(&cache.lit);
+        }
     }
+    let lit = if *focus != Focus::None {
+        Arc::new(LitSet::from_nodes(view.lit(focus)))
+    } else if let Some(node) = eff_hovered {
+        Arc::new(LitSet::from_nodes(view.model.neighbors(node)))
+    } else {
+        Arc::new(LitSet::empty_set())
+    };
+    state.lit_cache = Some(LitCache {
+        records_generation: rec_gen,
+        timeline_generation: tl_gen,
+        focus: focus.clone(),
+        hovered: eff_hovered.cloned(),
+        lit: Arc::clone(&lit),
+    });
+    lit
 }
 
-fn node_opacity(dark: bool, node: &Node, active_lit: &BTreeSet<Node>, has_focus: bool) -> f32 {
-    if active_lit.is_empty() || active_lit.contains(node) {
+#[inline]
+fn lit_opacity(dark: bool, is_lit: bool, lit_empty: bool, has_focus: bool) -> f32 {
+    if lit_empty || is_lit {
         1.0_f32
     } else if has_focus {
         if dark { 0.38_f32 } else { 0.52_f32 }
@@ -486,17 +630,50 @@ fn node_opacity(dark: bool, node: &Node, active_lit: &BTreeSet<Node>, has_focus:
     }
 }
 
-fn paint_dot_grid(painter: &egui::Painter, rect: Rect, p: theme::Palette, dark: bool) {
+fn paint_dot_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    cache_slot: &mut Option<DotGridCache>,
+    p: theme::Palette,
+    dark: bool,
+) {
     if !rect.is_finite() || rect.width() <= 0.0_f32 || rect.height() <= 0.0_f32 {
         return;
     }
+    let width_px = rect.width().ceil() as i32;
+    let height_px = rect.height().ceil() as i32;
+    let dot_col = p.muted.gamma_multiply(if dark { 0.07_f32 } else { 0.08_f32 });
+
+    if let Some(cache) = cache_slot.as_mut() {
+        if cache.width_px == width_px
+            && cache.height_px == height_px
+            && cache.dark == dark
+            && cache.dot_col == dot_col
+        {
+            let delta = rect.min - cache.origin;
+            if delta.x.abs() > 0.01_f32 || delta.y.abs() > 0.01_f32 {
+                let mesh_mut = Arc::make_mut(&mut cache.mesh);
+                for v in &mut mesh_mut.vertices {
+                    v.pos += delta;
+                }
+                cache.origin = rect.min;
+            }
+            if !cache.mesh.is_empty() {
+                painter
+                    .with_clip_rect(rect)
+                    .add(Shape::mesh(Arc::clone(&cache.mesh)));
+            }
+            return;
+        }
+    }
+
     let cols = ((rect.width() / DOT_SPACING).ceil() as usize).min(512);
     let rows = ((rect.height() / DOT_SPACING).ceil() as usize).min(512);
     let total = cols.saturating_mul(rows);
     if total == 0 {
+        *cache_slot = None;
         return;
     }
-    let dot_col = p.muted.gamma_multiply(if dark { 0.07_f32 } else { 0.08_f32 });
     let half = 0.9_f32;
     let mut mesh = egui::Mesh::default();
     mesh.reserve_vertices(total * 4);
@@ -517,9 +694,20 @@ fn paint_dot_grid(painter: &egui::Painter, rect: Rect, p: theme::Palette, dark: 
         y += DOT_SPACING;
         row += 1;
     }
+    let mesh = Arc::new(mesh);
     if !mesh.is_empty() {
-        painter.with_clip_rect(rect).add(Shape::mesh(mesh));
+        painter
+            .with_clip_rect(rect)
+            .add(Shape::mesh(Arc::clone(&mesh)));
     }
+    *cache_slot = Some(DotGridCache {
+        width_px,
+        height_px,
+        dark,
+        dot_col,
+        origin: rect.min,
+        mesh,
+    });
 }
 
 fn paint_empty_workspace(
@@ -690,17 +878,14 @@ fn paint_micro_header(
 ) {
     let cy = layout.header.center().y;
     let eyebrow_font = FontId::monospace(10.0_f32);
-    let col3_full_w = WidgetText::from(
+    let col3_full_galley = WidgetText::from(
         RichText::new("03 DELIVERABLES")
             .font(eyebrow_font.clone())
             .color(p.muted)
             .extra_letter_spacing(1.2_f32),
     )
-    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-    .size()
-    .x
-    .ceil()
-        + 1.0_f32;
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let col3_full_w = col3_full_galley.size().x.ceil() + 1.0_f32;
 
     // Right-aligned calm control pills first, adapting label length so "03 DELIVERABLES" stays visible.
     let mut right_x = layout.header.right();
@@ -711,18 +896,22 @@ fn paint_micro_header(
     let very_narrow_col3 = layout.col3.width() < 195.0_f32;
     if !ledger.revisions.is_empty() && right_x - layout.col3.left() > 132.0_f32 {
         let rev_n = ledger.revisions.len();
-        let compact_delta = format!("Δ {rev_n} ↗");
-        let solo_delta = format!("Δ {rev_n} diffs ↗");
-        let solo_fits = !has_other_pills
-            && !narrow_col3
-            && (right_x - layout.col3.left())
-                >= col3_full_w + 12.0_f32 + measure_header_pill_width(ui, &solo_delta);
-        let delta_label = if solo_fits { solo_delta } else { compact_delta };
-        if let Some(res) = paint_header_pill(
+        let delta_galley = if !has_other_pills && !narrow_col3 {
+            let solo_delta = format!("Δ {rev_n} diffs ↗");
+            let (g, w) = shape_header_pill(ui, &solo_delta);
+            if (right_x - layout.col3.left()) >= col3_full_w + 12.0_f32 + w {
+                g
+            } else {
+                shape_header_pill(ui, &format!("Δ {rev_n} ↗")).0
+            }
+        } else {
+            shape_header_pill(ui, &format!("Δ {rev_n} ↗")).0
+        };
+        if let Some(res) = paint_header_pill_galley(
             ui,
             right_x,
             cy,
-            &delta_label,
+            delta_galley,
             TEAL,
             "Open In-Place Visual Delta Stage",
             "stage-open-delta-stage",
@@ -731,7 +920,7 @@ fn paint_micro_header(
         ) {
             if res.clicked {
                 let focus_persona = match &*focus {
-                    Focus::Persona(pid) if !ledger.persona_revisions(pid).is_empty() => {
+                    Focus::Persona(pid) if ledger.persona_revision_count(pid) > 0 => {
                         Some(pid.clone())
                     }
                     _ => None,
@@ -746,20 +935,22 @@ fn paint_micro_header(
         }
     }
     if has_focus {
-        let esc_full = "Esc · show all";
         let scope_reserve = if has_scope { 76.0_f32 } else { 0.0_f32 };
-        let esc_full_fits = !very_narrow_col3
-            && (right_x - layout.col3.left())
-                >= col3_full_w
-                    + 12.0_f32
-                    + measure_header_pill_width(ui, esc_full)
-                    + scope_reserve;
-        let esc_label = if esc_full_fits { esc_full } else { "Esc ×" };
-        if let Some(res) = paint_header_pill(
+        let esc_galley = if !very_narrow_col3 {
+            let (g, w) = shape_header_pill(ui, "Esc · show all");
+            if (right_x - layout.col3.left()) >= col3_full_w + 12.0_f32 + w + scope_reserve {
+                g
+            } else {
+                shape_header_pill(ui, "Esc ×").0
+            }
+        } else {
+            shape_header_pill(ui, "Esc ×").0
+        };
+        if let Some(res) = paint_header_pill_galley(
             ui,
             right_x,
             cy,
-            esc_label,
+            esc_galley,
             p.accent,
             "Clear focus and reveal the full Stage (Esc)",
             "stage-clear-focus",
@@ -774,20 +965,36 @@ fn paint_micro_header(
     }
     if let Some(wid) = view.scope_work {
         let rem_for_scope = right_x - layout.col3.left() - col3_full_w - 12.0_f32;
-        let full_scope = format!("Scope: {} ×", clip(view.model.work_title(wid), 20));
-        let med_scope = format!("{} ×", clip(view.model.work_title(wid), 10));
-        let label = if !narrow_col3 && measure_header_pill_width(ui, &full_scope) <= rem_for_scope {
-            full_scope
-        } else if !very_narrow_col3 && measure_header_pill_width(ui, &med_scope) <= rem_for_scope {
-            med_scope
+        let scope_galley = if !narrow_col3 {
+            let full_scope = format!("Scope: {} ×", clip(view.model.work_title(wid), 20));
+            let (g, w) = shape_header_pill(ui, &full_scope);
+            if w <= rem_for_scope {
+                g
+            } else {
+                let med_scope = format!("{} ×", clip(view.model.work_title(wid), 10));
+                let (gm, wm) = shape_header_pill(ui, &med_scope);
+                if wm <= rem_for_scope {
+                    gm
+                } else {
+                    shape_header_pill(ui, "Scope ×").0
+                }
+            }
+        } else if !very_narrow_col3 {
+            let med_scope = format!("{} ×", clip(view.model.work_title(wid), 10));
+            let (gm, wm) = shape_header_pill(ui, &med_scope);
+            if wm <= rem_for_scope {
+                gm
+            } else {
+                shape_header_pill(ui, "Scope ×").0
+            }
         } else {
-            "Scope ×".to_owned()
+            shape_header_pill(ui, "Scope ×").0
         };
-        if let Some(res) = paint_header_pill(
+        if let Some(res) = paint_header_pill_galley(
             ui,
             right_x,
             cy,
-            &label,
+            scope_galley,
             TEAL,
             "Clear work filter and show all work",
             "stage-clear-scope",
@@ -804,19 +1011,11 @@ fn paint_micro_header(
     let painter = ui.painter().with_clip_rect(layout.header);
     let col3_avail = (right_x - layout.col3.left() - 6.0_f32).max(28.0_f32);
     let col3_label_max = col3_avail.min((layout.col3.width() - 4.0_f32).max(28.0_f32));
-    let col3_text = if col3_label_max >= col3_full_w {
-        "03 DELIVERABLES"
-    } else if col3_label_max >= 56.0_f32 {
-        "03 DELIV"
-    } else {
-        "03"
-    };
-    let eyebrows = [
+    let left_eyebrows = [
         (layout.col1.left(), (layout.col1.width() - 8.0_f32).max(40.0_f32), "01 PERSONAS · DOING NOW"),
         (layout.col2.left(), (layout.col2.width() - 8.0_f32).max(40.0_f32), "02 WORK & OUTCOMES"),
-        (layout.col3.left(), col3_label_max, col3_text),
     ];
-    for (x, max_w, text) in eyebrows {
+    for (x, max_w, text) in left_eyebrows {
         let rich = RichText::new(text)
             .font(eyebrow_font.clone())
             .color(p.muted)
@@ -830,6 +1029,24 @@ fn paint_micro_header(
         let gh = galley.size().y;
         painter.galley(pos2(x, cy - gh * 0.5_f32), galley, p.muted);
     }
+    let col3_galley = if col3_label_max >= col3_full_w {
+        col3_full_galley
+    } else {
+        let col3_text = if col3_label_max >= 56.0_f32 {
+            "03 DELIV"
+        } else {
+            "03"
+        };
+        WidgetText::from(
+            RichText::new(col3_text)
+                .font(eyebrow_font)
+                .color(p.muted)
+                .extra_letter_spacing(1.2_f32),
+        )
+        .into_galley(ui, Some(TextWrapMode::Truncate), col3_label_max, TextStyle::Small)
+    };
+    let gh3 = col3_galley.size().y;
+    painter.galley(pos2(layout.col3.left(), cy - gh3 * 0.5_f32), col3_galley, p.muted);
 
     // Subtle calibration rule beneath the micro-header
     ui.painter().hline(
@@ -844,17 +1061,16 @@ struct PillResult {
     clicked: bool,
 }
 
-fn measure_header_pill_width(ui: &Ui, label: &str) -> f32 {
-    WidgetText::from(
+fn shape_header_pill(ui: &Ui, label: &str) -> (Arc<egui::Galley>, f32) {
+    let galley = WidgetText::from(
         RichText::new(label)
             .monospace()
             .size(10.0_f32)
             .extra_letter_spacing(0.3_f32),
     )
-    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-    .size()
-    .x
-        + 14.0_f32
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let w = galley.size().x + 14.0_f32;
+    (galley, w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -869,15 +1085,25 @@ fn paint_header_pill(
     p: theme::Palette,
     dark: bool,
 ) -> Option<PillResult> {
-    let galley = WidgetText::from(
-        RichText::new(label)
-            .monospace()
-            .size(10.0_f32)
-            .extra_letter_spacing(0.3_f32),
-    )
-    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-    let pill_w = galley.size().x + 14.0_f32;
-    let pill_h = (galley.size().y + 5.0_f32).clamp(18.0_f32, HEADER_H);
+    let (galley, _) = shape_header_pill(ui, label);
+    paint_header_pill_galley(ui, right_edge, cy, galley, tone, tip, id_salt, p, dark)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_header_pill_galley(
+    ui: &mut Ui,
+    right_edge: f32,
+    cy: f32,
+    galley: Arc<egui::Galley>,
+    tone: Color32,
+    tip: &str,
+    id_salt: &str,
+    p: theme::Palette,
+    dark: bool,
+) -> Option<PillResult> {
+    let gsz = galley.size();
+    let pill_w = gsz.x + 14.0_f32;
+    let pill_h = (gsz.y + 5.0_f32).clamp(18.0_f32, HEADER_H);
     let rect = Rect::from_min_size(pos2(right_edge - pill_w, cy - pill_h * 0.5_f32), vec2(pill_w, pill_h));
     if rect.left() < ui.clip_rect().left() {
         return None;
@@ -900,7 +1126,6 @@ fn paint_header_pill(
         Stroke::new(0.85_f32, ink.gamma_multiply(if resp.hovered() { 0.78_f32 } else { 0.42_f32 })),
         StrokeKind::Inside,
     );
-    let gsz = galley.size();
     painter.galley(
         pos2(rect.center().x - gsz.x * 0.5_f32, rect.center().y - gsz.y * 0.5_f32),
         galley,
@@ -910,25 +1135,26 @@ fn paint_header_pill(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_personas_column(
+fn paint_personas_column<'a>(
     ui: &mut Ui,
-    view: &View,
+    view: &View<'a>,
     stream: &StreamMonitorState,
     ledger: &FileRevisionLedger,
     delta_service: &mut DeltaService,
     delta_view: &mut StageDeltaView,
-    personas: &[&PersonaNow],
+    personas: &[&'a PersonaNow],
     col_rect: Rect,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
+    animating: bool,
     in_delta_rail: bool,
     focus: &mut Focus,
     actions: &mut Actions,
     next_hovered: &mut Option<Node>,
-    persona_order: &mut Vec<(String, Rect)>,
-    persona_rects: &mut BTreeMap<String, Rect>,
+    persona_order: &mut Vec<(&'a str, Rect)>,
+    persona_rects: &mut BTreeMap<&'a str, Rect>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -957,7 +1183,7 @@ fn paint_personas_column(
         .show(ui, |ui| {
             ui.set_min_width(card_w);
             ui.spacing_mut().item_spacing.y = 10.0_f32;
-            for person in personas {
+            for &person in personas {
                 let card_rect = paint_persona_card(
                     ui,
                     view,
@@ -971,8 +1197,10 @@ fn paint_personas_column(
                     has_focus,
                     hovered_node,
                     time,
+                    animating,
                     in_delta_rail,
                     focus,
+                    actions,
                     next_hovered,
                     p,
                     dark,
@@ -980,8 +1208,9 @@ fn paint_personas_column(
                 if card_rect.center().y >= col_rect.top() - 2.0_f32
                     && card_rect.center().y <= col_rect.bottom() + 2.0_f32
                 {
-                    persona_order.push((person.id.clone(), card_rect));
-                    persona_rects.insert(person.id.clone(), card_rect);
+                    let pid = person.id.as_str();
+                    persona_order.push((pid, card_rect));
+                    persona_rects.insert(pid, card_rect);
                 }
             }
             ui.add_space(8.0_f32);
@@ -998,22 +1227,24 @@ fn paint_persona_card(
     delta_view: &mut StageDeltaView,
     person: &PersonaNow,
     card_w: f32,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
+    animating: bool,
     in_delta_rail: bool,
     focus: &mut Focus,
+    actions: &mut Actions,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
 ) -> Rect {
-    let node = Node::Persona(person.id.clone());
     let delta_filtered_self =
         in_delta_rail && delta_view.persona_filter.as_deref() == Some(person.id.as_str());
-    let selected = *focus == Focus::Persona(person.id.clone()) || delta_filtered_self;
-    let hovered = hovered_node == Some(&node);
-    let is_lit = active_lit.contains(&node);
+    let selected =
+        matches!(focus, Focus::Persona(id) if id == &person.id) || delta_filtered_self;
+    let hovered = matches!(hovered_node, Some(Node::Persona(id)) if id == &person.id);
+    let is_lit = active_lit.has_persona(&person.id);
     let alpha = if in_delta_rail {
         if delta_view.persona_filter.is_none() || delta_filtered_self || hovered {
             1.0_f32
@@ -1023,14 +1254,26 @@ fn paint_persona_card(
             0.74_f32
         }
     } else {
-        node_opacity(dark, &node, active_lit, has_focus)
+        lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus)
     };
     let persona_col = view.color(&person.id);
     let state_tone = state_color(person.state, p);
 
-    let revs = ledger.persona_revisions(&person.id);
-    let rev_count = revs.len();
-    let latest_rev = revs.last().copied();
+    let rev_count = ledger.persona_revision_count(&person.id);
+    let tail_indices = ledger.persona_tail_indices(&person.id, 3);
+    let latest_rev = tail_indices.last().and_then(|&idx| ledger.revisions.get(idx));
+
+    let flow_p = view.flow.persona(&person.id);
+    let cmd_summary = flow_p
+        .and_then(|fp| fp.live_command.as_deref().or(fp.last_command.as_deref()));
+    let self_iter_streak = flow_p.map_or(0, |fp| fp.self_iteration_streak);
+    let is_self_loop = flow_p
+        .and_then(|fp| fp.last_passed_to.as_ref())
+        .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }));
+    let docked_handoff = (!in_delta_rail)
+        .then(|| view.flow.hottest_for_work(view.scope_work))
+        .flatten()
+        .filter(|h| h.to == person.id);
 
     let fill = if selected {
         p.panel.lerp_to_gamma(persona_col, if dark { 0.14_f32 } else { 0.08_f32 })
@@ -1071,10 +1314,13 @@ fn paint_persona_card(
         let content_w = (inner_w - SIGIL_SIZE - 11.0_f32).max(48.0_f32);
         let corner = CornerRadius::same(10);
 
-        let mut delta_pill_hit: Option<(Rect, u64, String)> = None;
-        let mut micro_tile_hits: Vec<(Rect, u64, String)> = Vec::new();
+        let mut delta_pill_hit: Option<(Rect, u64)> = None;
+        let mut micro_tile_hits: Vec<(Rect, u64, usize)> = Vec::new();
         let mut expand_btn_hit: Option<(Rect, u64)> = None;
         let mut tool_tip_hit: Option<(Rect, String)> = None;
+        let mut self_iter_tip_hit: Option<Rect> = None;
+        let mut cmd_badge_hit: Option<(Rect, u64)> = None;
+        let mut handoff_callout_hit: Option<(Rect, u64)> = None;
 
         let frame_resp = egui::Frame::new()
             .fill(fill)
@@ -1086,6 +1332,7 @@ fn paint_persona_card(
                 ui.set_width(inner_w);
                 ui.set_min_width(inner_w);
                 ui.set_min_height((PERSONA_MIN_H - f32::from(inner_margin.top + inner_margin.bottom)).max(64.0_f32));
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0_f32;
 
@@ -1168,13 +1415,7 @@ fn paint_persona_card(
                                     pill_ink,
                                 );
                             }
-                            let tip = format!(
-                                "{rev_count} visual change{} · latest: {} ({})\nClick to inspect · Double-click to expand",
-                                if rev_count == 1 { "" } else { "s" },
-                                newest.short_name(),
-                                newest.rev_badge(),
-                            );
-                            delta_pill_hit = Some((pill_rect, newest.id, tip));
+                            delta_pill_hit = Some((pill_rect, newest.id));
                         }
                     });
 
@@ -1186,8 +1427,17 @@ fn paint_persona_card(
                             ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
-                            // Row 1: Name · Epoch · Unified Status Pill · subtle turn/folio counter
-                            paint_persona_header(ui, person, content_w, state_tone, p, dark);
+                            // Row 1: Name · Epoch · optional `↻ N` Self-Iteration Badge · Unified Status Pill · subtle turn/folio counter
+                            self_iter_tip_hit = paint_persona_header(
+                                ui,
+                                person,
+                                self_iter_streak,
+                                is_self_loop,
+                                content_w,
+                                state_tone,
+                                p,
+                                dark,
+                            );
 
                             // Row 2: Live streaming snippet (with phosphor caret) OR Hero "Doing Now" body
                             let live_draft = person
@@ -1318,8 +1568,22 @@ fn paint_persona_card(
                                 }
                             }
 
-                            // Inline Visual Change Micro-Filmstrip Row (28px tall, ONLY when `!revs.is_empty()`)
-                            if !revs.is_empty() {
+                            // Live Command-Result Badge (19px tall, ONLY when persona has live or recent command)
+                            if let Some(cmd) = cmd_summary {
+                                let badge_rect = paint_command_result_badge(
+                                    ui,
+                                    cmd,
+                                    content_w,
+                                    time,
+                                    animating,
+                                    p,
+                                    dark,
+                                );
+                                cmd_badge_hit = Some((badge_rect, cmd.id));
+                            }
+
+                            // Inline Visual Change Micro-Filmstrip Row (28px tall, ONLY when `rev_count > 0`)
+                            if rev_count > 0 && !tail_indices.is_empty() {
                                 let (strip_rect, _) =
                                     ui.allocate_exact_size(vec2(content_w, 28.0_f32), Sense::hover());
                                 if ui.is_rect_visible(strip_rect) {
@@ -1334,15 +1598,18 @@ fn paint_persona_card(
                                     } else {
                                         1
                                     };
-                                    let tile_count = revs.len().min(max_tiles);
-                                    let start_idx = revs.len().saturating_sub(tile_count);
-                                    let visible_revs = &revs[start_idx..];
+                                    let tile_count = tail_indices.len().min(max_tiles);
+                                    let start_idx = tail_indices.len().saturating_sub(tile_count);
+                                    let visible_indices = &tail_indices[start_idx..];
 
                                     let mut tile_x = strip_rect.left();
                                     let tile_y = strip_rect.center().y - tile_h * 0.5_f32;
                                     let mut latest_delta: Option<Arc<DeltaResult>> = None;
 
-                                    for (idx, rev) in visible_revs.iter().enumerate() {
+                                    for (idx, &rev_idx) in visible_indices.iter().enumerate() {
+                                        let Some(rev) = ledger.revisions.get(rev_idx) else {
+                                            continue;
+                                        };
                                         let tile_rect = Rect::from_min_size(
                                             pos2(tile_x, tile_y),
                                             vec2(tile_w, tile_h),
@@ -1379,16 +1646,9 @@ fn paint_persona_card(
                                             );
                                         }
 
-                                        let headline = revision_headline(rev, delta.as_deref());
-                                        let tip = format!(
-                                            "{} · {}\n{}\nClick to inspect · Double-click to expand",
-                                            rev.short_name(),
-                                            rev.rev_badge(),
-                                            headline,
-                                        );
-                                        micro_tile_hits.push((tile_rect, rev.id, tip));
+                                        micro_tile_hits.push((tile_rect, rev.id, rev_idx));
 
-                                        if idx + 1 == visible_revs.len() {
+                                        if idx + 1 == visible_indices.len() {
                                             latest_delta = delta;
                                         }
                                         tile_x += tile_w + tile_gap;
@@ -1505,11 +1765,20 @@ fn paint_persona_card(
                                 }
                             }
 
-                            // Row 3: Connected footer line (Next · ... / last_line | counts)
-                            paint_persona_footer(ui, person, content_w, p);
+                            // Row 3: Connected footer line (inside right stack when no docked handoff callout)
+                            if docked_handoff.is_none() {
+                                paint_persona_footer(ui, person, content_w, p);
+                            }
                         },
                     );
                 });
+
+                // Zero-Overlap Docked Handoff Callout Strip on Recipient Card (flush with left accent spine, directly above Row 3 footer)
+                if let Some(h) = docked_handoff {
+                    let h_rect = paint_docked_handoff_callout(ui, view, h, inner_w, p, dark);
+                    handoff_callout_hit = Some((h_rect, h.relay_id));
+                    paint_persona_footer(ui, person, inner_w, p);
+                }
             });
 
         card_rect = frame_resp.response.rect;
@@ -1554,30 +1823,114 @@ fn paint_persona_card(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
 
-        if let Some((tip_rect, tip_txt)) = tool_tip_hit {
-            ui.interact(
-                tip_rect,
-                ui.id().with(("persona-tool-tip", &person.id)),
-                Sense::hover(),
-            )
-            .on_hover_text(tip_txt);
-        }
-
         let mut child_acted = false;
         let mut child_hovered = false;
 
-        if let Some((pill_rect, newest_id, tip)) = delta_pill_hit {
+        if let Some((tip_rect, tip_txt)) = tool_tip_hit {
+            let resp = ui
+                .interact(
+                    tip_rect,
+                    ui.id().with(("persona-tool-tip", &person.id)),
+                    Sense::hover(),
+                )
+                .on_hover_text(tip_txt);
+            if resp.hovered() {
+                child_hovered = true;
+            }
+        }
+
+        if let Some(iter_rect) = self_iter_tip_hit {
+            let resp = ui
+                .interact(
+                    iter_rect,
+                    ui.id().with(("persona-self-iter-tip", &person.id, in_delta_rail)),
+                    Sense::hover(),
+                )
+                .on_hover_text("Self-iterating · command/tool outputs feeding back into next turn");
+            if resp.hovered() {
+                child_hovered = true;
+            }
+        }
+
+        if let Some((cmd_rect, cmd_id)) = cmd_badge_hit {
+            let resp = ui
+                .interact(
+                    cmd_rect,
+                    ui.id().with(("persona-cmd-badge", &person.id, cmd_id, in_delta_rail)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
+                child_hovered = true;
+                if let Some(cmd) = cmd_summary {
+                    resp.on_hover_text(format_command_tooltip(cmd))
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                *focus = Focus::Persona(person.id.clone());
+                actions.push(Action::InspectFlowRelay {
+                    relay_id: cmd_id,
+                    expand: false,
+                });
+                child_acted = true;
+            }
+        }
+
+        if let Some((h_rect, relay_id)) = handoff_callout_hit {
+            let resp = ui
+                .interact(
+                    h_rect,
+                    ui.id().with(("persona-handoff-callout", &person.id, relay_id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
+                child_hovered = true;
+                if let Some(h) = docked_handoff {
+                    resp.on_hover_text(format_handoff_tooltip(view, h))
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                actions.push(Action::InspectFlowRelay {
+                    relay_id,
+                    expand: false,
+                });
+                child_acted = true;
+            }
+        }
+
+        if let Some((pill_rect, newest_id)) = delta_pill_hit {
             let resp = ui
                 .interact(
                     pill_rect,
                     ui.id().with(("persona-delta-pill", &person.id, in_delta_rail)),
                     Sense::click(),
                 )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip);
-            if resp.hovered() {
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
                 child_hovered = true;
-            }
+                if let Some(newest) = latest_rev {
+                    let tip = format!(
+                        "{rev_count} visual change{} · latest: {} ({})\nClick to inspect · Double-click to expand",
+                        if rev_count == 1 { "" } else { "s" },
+                        newest.short_name(),
+                        newest.rev_badge(),
+                    );
+                    resp.on_hover_text(tip)
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
             if resp.double_clicked() {
                 *focus = Focus::Persona(person.id.clone());
                 delta_view.open_revision(newest_id, Some(person.id.clone()), true);
@@ -1589,18 +1942,32 @@ fn paint_persona_card(
             }
         }
 
-        for (tile_idx, (tile_rect, rev_id, tip)) in micro_tile_hits.into_iter().enumerate() {
+        for (tile_idx, (tile_rect, rev_id, rev_idx)) in micro_tile_hits.into_iter().enumerate() {
             let resp = ui
                 .interact(
                     tile_rect,
                     ui.id().with(("persona-delta-tile", &person.id, rev_id, tile_idx, in_delta_rail)),
                     Sense::click(),
                 )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip);
-            if resp.hovered() {
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let resp = if resp.hovered() {
                 child_hovered = true;
-            }
+                if let Some(rev) = ledger.revisions.get(rev_idx) {
+                    let delta = delta_service.get_or_request(rev.delta_key(), Priority::Visible);
+                    let headline = revision_headline(rev, delta.as_deref());
+                    let tip = format!(
+                        "{} · {}\n{}\nClick to inspect · Double-click to expand",
+                        rev.short_name(),
+                        rev.rev_badge(),
+                        headline,
+                    );
+                    resp.on_hover_text(tip)
+                } else {
+                    resp
+                }
+            } else {
+                resp
+            };
             if resp.double_clicked() {
                 *focus = Focus::Persona(person.id.clone());
                 delta_view.open_revision(rev_id, Some(person.id.clone()), true);
@@ -1632,11 +1999,11 @@ fn paint_persona_card(
         }
 
         if card_resp.hovered() || child_hovered {
-            *next_hovered = Some(node);
+            *next_hovered = Some(Node::Persona(person.id.clone()));
         }
         if !child_acted && card_resp.clicked() {
             if in_delta_rail {
-                if delta_filtered_self && *focus == Focus::Persona(person.id.clone()) {
+                if delta_filtered_self && matches!(focus, Focus::Persona(id) if id == &person.id) {
                     delta_view.persona_filter = None;
                     delta_view.file_filter = None;
                     delta_view.playing = false;
@@ -1661,63 +2028,508 @@ fn paint_persona_card(
     card_rect
 }
 
+fn cmd_one_line_tail(text: &str) -> Option<&str> {
+    text.lines().rev().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn format_elapsed_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0_f64)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_command_tooltip(cmd: &CommandRunSummary) -> String {
+    let cmd_line = cmd.command_line.trim();
+    let header_cmd = if !cmd_line.is_empty() {
+        cmd_line
+    } else if !cmd.program.trim().is_empty() {
+        cmd.program.trim()
+    } else {
+        cmd.tool.trim()
+    };
+    let mut out = format!("$ {}", clip(header_cmd, 140));
+    let status = if cmd.is_live {
+        let st = cmd.live_state.trim();
+        if st.is_empty() {
+            "Running".to_owned()
+        } else {
+            format!("Running ({st})")
+        }
+    } else if cmd.timed_out {
+        "Timed out".to_owned()
+    } else if cmd.cancelled {
+        "Cancelled".to_owned()
+    } else if let Some(code) = cmd.exit_code {
+        format!("Exit {code}")
+    } else if let Some(sig) = cmd.signal {
+        format!("Signal {sig}")
+    } else if cmd.problem {
+        "Failed".to_owned()
+    } else {
+        "Completed".to_owned()
+    };
+    out.push('\n');
+    out.push_str(&status);
+    if let Some(ms) = cmd.elapsed_ms {
+        out.push_str(" · ");
+        out.push_str(&format_elapsed_ms(ms));
+    }
+
+    let mut lines_added = 0usize;
+    if let Some(err) = cmd.error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push('\n');
+        out.push_str(&clip(err, 110));
+        lines_added += 1;
+    }
+    let streams: [&str; 2] = if cmd.problem || cmd.exit_code.is_some_and(|c| c != 0) {
+        [cmd.stderr_preview.as_str(), cmd.stdout_preview.as_str()]
+    } else {
+        [cmd.stdout_preview.as_str(), cmd.stderr_preview.as_str()]
+    };
+    for stream_text in streams {
+        for line in stream_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if lines_added >= 5 {
+                break;
+            }
+            out.push('\n');
+            out.push_str(&clip(line, 110));
+            lines_added += 1;
+        }
+        if lines_added >= 5 {
+            break;
+        }
+    }
+    out.push_str("\nClick to inspect output in Flow & Outputs");
+    out
+}
+
+fn format_handoff_tooltip(view: &View, h: &HottestHandoff) -> String {
+    let from_name = view.model.label(&h.from);
+    let to_name = view.model.label(&h.to);
+    let snip = h.snippet.trim();
+    let body = if !snip.is_empty() {
+        clip(snip, 160)
+    } else {
+        clip(&h.headline, 160)
+    };
+    if body.is_empty() {
+        format!("{from_name} → {to_name} ({})\nClick to inspect in Flow & Outputs", h.kind_badge)
+    } else {
+        format!(
+            "{from_name} → {to_name} ({})\n{body}\nClick to inspect in Flow & Outputs",
+            h.kind_badge
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_command_result_badge(
+    ui: &mut Ui,
+    cmd: &CommandRunSummary,
+    content_w: f32,
+    time: f64,
+    animating: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(content_w, 19.0_f32), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return rect;
+    }
+
+    let is_running = cmd.is_live;
+    let is_succeeded = !is_running
+        && !cmd.problem
+        && !cmd.timed_out
+        && !cmd.cancelled
+        && cmd.exit_code.is_none_or(|c| c == 0);
+    let tone = if is_running {
+        TEAL
+    } else if is_succeeded {
+        theme::GREEN
+    } else {
+        CORAL_ISSUE
+    };
+
+    let hovered = ui.rect_contains_pointer(rect);
+    let fill = if hovered {
+        p.panel.lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else {
+        widgets::dual_wash(p, dark, tone)
+    };
+    let ink = p.ink_on(tone, fill);
+    let border_col = if hovered {
+        ink.gamma_multiply(0.78_f32)
+    } else {
+        widgets::dual_border(p, dark, tone)
+    };
+
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(if hovered { 1.05_f32 } else { 0.85_f32 }, border_col),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let prog = cmd.program.trim();
+    let prog = if !prog.is_empty() {
+        prog
+    } else if !cmd.tool.trim().is_empty() {
+        cmd.tool.trim()
+    } else {
+        "cmd"
+    };
+
+    let right_tag = if is_running {
+        "RUN".to_owned()
+    } else if is_succeeded {
+        match cmd.exit_code {
+            Some(c) => format!("{c}"),
+            None => "0".to_owned(),
+        }
+    } else if cmd.timed_out {
+        "TIMEOUT".to_owned()
+    } else if cmd.cancelled {
+        "STOP".to_owned()
+    } else if let Some(c) = cmd.exit_code {
+        format!("exit {c}")
+    } else if let Some(sig) = cmd.signal {
+        format!("sig {sig}")
+    } else {
+        "ERR".to_owned()
+    };
+
+    // Narrow fallback (< 190px): single clean truncated mono line `✓ $ <program> · 0` (never wraps or clips)
+    if content_w < 190.0_f32 {
+        let mut left_x = rect.left() + 6.0_f32;
+        if is_running {
+            let dot_c = pos2(rect.left() + 8.5_f32, cy);
+            if animating {
+                let pulse = ((time * 3.2_f64).sin() * 0.5_f64 + 0.5_f64) as f32;
+                painter.circle_filled(dot_c, 3.8_f32 + 1.1_f32 * pulse, ink.gamma_multiply(0.22_f32));
+            }
+            painter.circle_filled(dot_c, 2.2_f32, ink);
+            left_x = rect.left() + 14.5_f32;
+        }
+        let compact_txt = if is_running {
+            format!("$ {prog} · RUN")
+        } else if is_succeeded {
+            format!("✓ $ {prog} · {right_tag}")
+        } else {
+            format!("✗ $ {prog} · {right_tag}")
+        };
+        let avail_w = (rect.right() - left_x - 5.0_f32).max(20.0_f32);
+        let galley = WidgetText::from(RichText::new(compact_txt).monospace().size(9.3_f32).color(ink))
+            .into_galley(ui, Some(TextWrapMode::Truncate), avail_w, TextStyle::Small);
+        painter.galley(
+            pos2(left_x, cy - galley.size().y * 0.5_f32),
+            galley,
+            ink,
+        );
+        return rect;
+    }
+
+    // Standard width (>= 190px): left status + `$ <program> · <tail>` | right mono tag pill + optional `↗`
+    let mut right_edge = rect.right() - 5.0_f32;
+    if !is_running {
+        painter.text(
+            pos2(right_edge - 4.0_f32, cy),
+            Align2::CENTER_CENTER,
+            "↗",
+            FontId::proportional(10.0_f32),
+            ink.gamma_multiply(0.85_f32),
+        );
+        right_edge -= 12.0_f32;
+    }
+
+    let tag_galley = WidgetText::from(
+        RichText::new(&right_tag)
+            .monospace()
+            .size(8.8_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let tag_w = tag_galley.size().x + 8.0_f32;
+    let tag_h = 13.5_f32;
+    let tag_rect = Rect::from_min_size(
+        pos2((right_edge - tag_w).max(rect.left() + 60.0_f32), cy - tag_h * 0.5_f32),
+        vec2(tag_w, tag_h),
+    );
+    let tag_fill = fill.lerp_to_gamma(ink, if dark { 0.16_f32 } else { 0.10_f32 });
+    let tag_ink = p.ink_on(tone, tag_fill);
+    painter.rect_filled(tag_rect, CornerRadius::same(4), tag_fill);
+    painter.galley(
+        pos2(
+            tag_rect.center().x - tag_galley.size().x * 0.5_f32,
+            tag_rect.center().y - tag_galley.size().y * 0.5_f32,
+        ),
+        tag_galley,
+        tag_ink,
+    );
+
+    let mut left_x = rect.left() + 6.5_f32;
+    let left_txt = if is_running {
+        let dot_c = pos2(rect.left() + 8.5_f32, cy);
+        if animating {
+            let pulse = ((time * 3.2_f64).sin() * 0.5_f64 + 0.5_f64) as f32;
+            painter.circle_filled(dot_c, 3.8_f32 + 1.1_f32 * pulse, ink.gamma_multiply(0.22_f32));
+        }
+        painter.circle_filled(dot_c, 2.3_f32, ink);
+        left_x = rect.left() + 15.0_f32;
+        format!("$ {prog} · running…")
+    } else if is_succeeded {
+        let tail = cmd_one_line_tail(&cmd.stdout_preview)
+            .or_else(|| cmd_one_line_tail(&cmd.stderr_preview));
+        match tail {
+            Some(t) => format!("✓ $ {prog} · {}", clip(t, 64)),
+            None => format!("✓ $ {prog}"),
+        }
+    } else {
+        let tail = cmd
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| cmd_one_line_tail(&cmd.stderr_preview))
+            .or_else(|| cmd_one_line_tail(&cmd.stdout_preview));
+        match tail {
+            Some(t) => format!("✗ $ {prog} · {}", clip(t, 64)),
+            None => format!("✗ $ {prog}"),
+        }
+    };
+
+    let left_max_w = (tag_rect.left() - left_x - 5.0_f32).max(24.0_f32);
+    let left_galley = WidgetText::from(RichText::new(left_txt).monospace().size(9.5_f32).color(ink))
+        .into_galley(ui, Some(TextWrapMode::Truncate), left_max_w, TextStyle::Small);
+    painter.galley(
+        pos2(left_x, cy - left_galley.size().y * 0.5_f32),
+        left_galley,
+        ink,
+    );
+    rect
+}
+
+fn paint_docked_handoff_callout(
+    ui: &mut Ui,
+    view: &View,
+    h: &HottestHandoff,
+    width: f32,
+    p: theme::Palette,
+    dark: bool,
+) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0_f32), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return rect;
+    }
+
+    let from_col = view.color(&h.from);
+    let hovered = ui.rect_contains_pointer(rect);
+    let fill = if hovered {
+        p.panel.lerp_to_gamma(from_col, if dark { 0.24_f32 } else { 0.14_f32 })
+    } else {
+        widgets::dual_wash(p, dark, from_col)
+    };
+    let ink = p.ink_on(from_col, fill);
+    let border_col = if hovered {
+        ink.gamma_multiply(0.80_f32)
+    } else {
+        widgets::dual_border(p, dark, from_col)
+    };
+
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(0.95_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    painter.circle_filled(pos2(rect.left() + 8.5_f32, cy), 2.6_f32, ink);
+    painter.text(
+        pos2(rect.right() - 8.5_f32, cy),
+        Align2::CENTER_CENTER,
+        "↗",
+        FontId::proportional(10.0_f32),
+        ink.gamma_multiply(0.85_f32),
+    );
+
+    let from_name = view.model.label(&h.from);
+    let snip = h.snippet.trim();
+    let body = if !snip.is_empty() {
+        snip
+    } else {
+        h.headline.trim()
+    };
+    let text = if !body.is_empty() {
+        format!("← {from_name} · \"{}\"", clip(body, 76))
+    } else {
+        format!("← {from_name} · {}", h.kind_badge)
+    };
+    let text_x = rect.left() + 15.0_f32;
+    let text_max_w = (rect.right() - 16.0_f32 - text_x).max(24.0_f32);
+    let galley = WidgetText::from(RichText::new(text).size(10.5_f32).color(ink))
+        .into_galley(ui, Some(TextWrapMode::Truncate), text_max_w, TextStyle::Small);
+    painter.galley(
+        pos2(text_x, cy - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
+    rect
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_persona_header(
     ui: &mut Ui,
     person: &PersonaNow,
+    self_iter_streak: u32,
+    is_self_loop: bool,
     content_w: f32,
     state_tone: Color32,
     p: theme::Palette,
     dark: bool,
-) {
-    let status_word = person.state.label();
+) -> Option<Rect> {
     let epoch_text = format!("E{}", person.epoch);
+    let epoch_galley =
+        WidgetText::from(RichText::new(&epoch_text).monospace().size(9.5_f32).color(p.muted))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let epoch_w = epoch_galley.size().x + 8.0_f32;
 
-    let status_w = measure_status_pill_width(ui, status_word);
-    let epoch_w = measure_pill_width(ui, &epoch_text, 9.5_f32, true);
+    let show_self_iter = self_iter_streak >= 2 || is_self_loop;
+    let self_iter_tone = if person.state.is_live() {
+        TEAL
+    } else {
+        p.amber
+    };
+    let self_iter_fill = widgets::dual_wash(p, dark, self_iter_tone);
+    let self_iter_ink = p.ink_on(self_iter_tone, self_iter_fill);
+    let self_iter_galley = show_self_iter.then(|| {
+        let lbl = if self_iter_streak >= 2 {
+            format!("↻ {self_iter_streak}")
+        } else {
+            "↻".to_owned()
+        };
+        WidgetText::from(
+            RichText::new(lbl)
+                .monospace()
+                .size(9.0_f32)
+                .strong()
+                .color(self_iter_ink),
+        )
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+    });
+    let self_iter_w = self_iter_galley
+        .as_ref()
+        .map_or(0.0_f32, |g| g.size().x + 7.0_f32 + 5.0_f32);
 
-    let counter = if person.turn > 0 {
-        Some(format!("{}t", person.turn))
+    let status_fill = if state_tone == p.muted {
+        p.field
+    } else {
+        widgets::dual_wash(p, dark, state_tone)
+    };
+    let status_ink = p.ink_on(state_tone, status_fill);
+    let status_galley = WidgetText::from(
+        RichText::new(person.state.label())
+            .size(10.5_f32)
+            .strong()
+            .color(status_ink),
+    )
+    .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let status_w = status_galley.size().x + 23.0_f32;
+
+    let fixed_badges_w = status_w + epoch_w + self_iter_w + 14.0_f32;
+    let counter_galley = if person.turn > 0 {
+        let g = WidgetText::from(
+            RichText::new(format!("{}t", person.turn))
+                .monospace()
+                .size(10.5_f32)
+                .color(p.muted),
+        )
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+        let cw = g.size().x + 6.0_f32;
+        (content_w - fixed_badges_w - cw >= 84.0_f32).then_some(g)
     } else if !person.deliveries.is_empty() {
         let n = person.deliveries.len();
-        let verbose = if n == 1 { "1 folio".to_owned() } else { format!("{n} folios") };
-        let verbose_w = WidgetText::from(RichText::new(&verbose).monospace().size(10.5_f32))
-            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-            .size()
-            .x
-            + 6.0_f32;
-        if content_w - status_w - epoch_w - verbose_w - 14.0_f32 >= 84.0_f32 {
-            Some(verbose)
+        let verbose = if n == 1 {
+            "1 folio".to_owned()
         } else {
-            Some(format!("{n}f"))
+            format!("{n} folios")
+        };
+        let vg = WidgetText::from(RichText::new(&verbose).monospace().size(10.5_f32).color(p.muted))
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+        if content_w - fixed_badges_w - (vg.size().x + 6.0_f32) >= 84.0_f32 {
+            Some(vg)
+        } else {
+            let sg = WidgetText::from(
+                RichText::new(format!("{n}f"))
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(p.muted),
+            )
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+            (content_w - fixed_badges_w - (sg.size().x + 6.0_f32) >= 84.0_f32).then_some(sg)
         }
     } else {
         None
     };
 
-    let counter_galley = counter.as_deref().and_then(|txt| {
-        let galley = WidgetText::from(RichText::new(txt).monospace().size(10.5_f32).color(p.muted))
-            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
-        let cw = galley.size().x + 6.0_f32;
-        (content_w - status_w - epoch_w - cw - 14.0_f32 >= 84.0_f32).then_some(galley)
-    });
     let counter_w = counter_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 6.0_f32);
-    let name_max_w = (content_w - counter_w - status_w - epoch_w - 14.0_f32).max(40.0_f32);
+    let name_max_w = (content_w - counter_w - fixed_badges_w).max(40.0_f32);
+    let name_galley = WidgetText::from(
+        RichText::new(&person.label)
+            .size(15.0_f32)
+            .strong()
+            .color(p.text),
+    )
+    .into_galley(ui, Some(TextWrapMode::Truncate), name_max_w, TextStyle::Body);
+    let name_w = name_galley.size().x.min(name_max_w);
 
+    let mut self_iter_rect: Option<Rect> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0_f32;
-        ui.add_sized(
-            [name_max_w.min(measure_name_width(ui, &person.label)), 18.0_f32],
-            egui::Label::new(RichText::new(&person.label).size(15.0_f32).strong().color(p.text))
-                .truncate()
-                .selectable(false)
-                .halign(Align::Min),
+        let (nr, _) = ui.allocate_exact_size(vec2(name_w, 18.0_f32), Sense::hover());
+        ui.painter().galley(
+            pos2(nr.left(), nr.center().y - name_galley.size().y * 0.5_f32),
+            name_galley,
+            p.text,
         );
 
         // Epoch mono badge
-        paint_epoch_badge(ui, &epoch_text, p);
+        paint_epoch_badge_galley(ui, epoch_galley, p);
+
+        // Optional `↻ N` Self-Iteration badge (15px tall amber/teal mono pill)
+        if let Some(iter_galley) = self_iter_galley {
+            self_iter_rect = Some(paint_self_iter_badge_galley(
+                ui,
+                iter_galley,
+                self_iter_tone,
+                self_iter_fill,
+                self_iter_ink,
+                p,
+                dark,
+            ));
+        }
 
         // Unified Live Status Pill with crisp vector state mark
-        paint_status_pill(ui, person.state, state_tone, p, dark);
+        paint_status_pill_galley(
+            ui,
+            person.state,
+            status_galley,
+            state_tone,
+            status_fill,
+            status_ink,
+            p,
+        );
 
         if let Some(galley) = counter_galley {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1727,6 +2539,7 @@ fn paint_persona_header(
             });
         }
     });
+    self_iter_rect
 }
 
 fn paint_persona_footer(ui: &mut Ui, person: &PersonaNow, content_w: f32, p: theme::Palette) {
@@ -1789,41 +2602,7 @@ fn paint_persona_footer(ui: &mut Ui, person: &PersonaNow, content_w: f32, p: the
     });
 }
 
-fn measure_status_pill_width(ui: &Ui, label: &str) -> f32 {
-    WidgetText::from(RichText::new(label).size(10.5_f32).strong())
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-        .size()
-        .x
-        .ceil()
-        + 23.0_f32
-}
-
-fn measure_name_width(ui: &Ui, label: &str) -> f32 {
-    WidgetText::from(RichText::new(label).size(15.0_f32).strong())
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body)
-        .size()
-        .x
-        .ceil()
-        + 2.0_f32
-}
-
-fn measure_pill_width(ui: &Ui, label: &str, font_size: f32, mono: bool) -> f32 {
-    let rt = if mono {
-        RichText::new(label).monospace().size(font_size)
-    } else {
-        RichText::new(label).size(font_size).strong()
-    };
-    WidgetText::from(rt)
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-        .size()
-        .x
-        .ceil()
-        + 12.0_f32
-}
-
-fn paint_epoch_badge(ui: &mut Ui, label: &str, p: theme::Palette) {
-    let galley = WidgetText::from(RichText::new(label).monospace().size(9.5_f32).color(p.muted))
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+fn paint_epoch_badge_galley(ui: &mut Ui, galley: Arc<egui::Galley>, p: theme::Palette) {
     let sz = galley.size();
     let (rect, _) = ui.allocate_exact_size(vec2(sz.x + 8.0_f32, (sz.y + 3.0_f32).max(16.0_f32)), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(4), p.field);
@@ -1835,26 +2614,42 @@ fn paint_epoch_badge(ui: &mut Ui, label: &str, p: theme::Palette) {
     );
 }
 
-fn paint_status_pill(
+fn paint_self_iter_badge_galley(
     ui: &mut Ui,
-    state: NowState,
+    galley: Arc<egui::Galley>,
     tone: Color32,
+    fill: Color32,
+    ink: Color32,
     p: theme::Palette,
     dark: bool,
+) -> Rect {
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(vec2(sz.x + 7.0_f32, 15.0_f32), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(0.8_f32, widgets::dual_border(p, dark, tone)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(rect.center().x - sz.x * 0.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+    rect
+}
+
+fn paint_status_pill_galley(
+    ui: &mut Ui,
+    state: NowState,
+    galley: Arc<egui::Galley>,
+    tone: Color32,
+    fill: Color32,
+    ink: Color32,
+    p: theme::Palette,
 ) {
-    let fill = if tone == p.muted {
-        p.field
-    } else {
-        widgets::dual_wash(p, dark, tone)
-    };
-    let ink = p.ink_on(tone, fill);
-    let galley = WidgetText::from(RichText::new(state.label()).size(10.5_f32).strong().color(ink))
-        .into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            (ui.available_width() - 20.0_f32).max(32.0_f32),
-            TextStyle::Small,
-        );
     let sz = galley.size();
     let mark_zone = 12.0_f32;
     let (rect, _) = ui.allocate_exact_size(
@@ -1986,19 +2781,19 @@ fn paint_phase_micro_chip(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_works_column(
+fn paint_works_column<'a>(
     ui: &mut Ui,
-    view: &View,
-    works: &[&WorkNode],
+    view: &View<'a>,
+    works: &[&'a WorkNode],
     col_rect: Rect,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
     focus: &mut Focus,
     actions: &mut Actions,
     next_hovered: &mut Option<Node>,
-    work_rects: &mut BTreeMap<String, Rect>,
+    work_rects: &mut BTreeMap<&'a str, Rect>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -2068,7 +2863,7 @@ fn paint_works_column(
             }
             let start_y = ui.cursor().min.y;
             ui.spacing_mut().item_spacing.y = 12.0_f32;
-            for work in works {
+            for &work in works {
                 let card_rect = paint_work_card(
                     ui,
                     view,
@@ -2096,7 +2891,7 @@ fn paint_works_column(
                             pos2(card_rect.left(), anchor_y),
                             pos2(card_rect.right(), anchor_y),
                         );
-                        work_rects.insert(work.id.clone(), anchor_rect);
+                        work_rects.insert(work.id.as_str(), anchor_rect);
                     }
                 }
             }
@@ -2114,7 +2909,7 @@ fn paint_work_card(
     view: &View,
     work: &WorkNode,
     card_w: f32,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
     time: f64,
@@ -2124,11 +2919,10 @@ fn paint_work_card(
     dark: bool,
 ) -> Rect {
     let model = view.model;
-    let node = Node::Work(work.id.clone());
-    let selected = *focus == Focus::Work(work.id.clone());
-    let hovered = hovered_node == Some(&node);
-    let is_lit = active_lit.contains(&node);
-    let alpha = node_opacity(dark, &node, active_lit, has_focus);
+    let selected = matches!(focus, Focus::Work(id) if id == &work.id);
+    let hovered = matches!(hovered_node, Some(Node::Work(id)) if id == &work.id);
+    let is_lit = active_lit.has_work(&work.id);
+    let alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus);
     let work_live = work.is_open()
         && work
             .members
@@ -2402,7 +3196,7 @@ fn paint_work_card(
         }
 
         if (work_hovered || frame_resp.response.hovered()) && !any_outcome_hovered {
-            *next_hovered = Some(node);
+            *next_hovered = Some(Node::Work(work.id.clone()));
         }
         if work_clicked {
             if selected {
@@ -2473,16 +3267,15 @@ fn paint_outcome_row(
     view: &View,
     outcome: &OutcomeNode,
     width: f32,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     time: f64,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let selected = *focus == Focus::Outcome(outcome.reference.clone());
-    let outcome_node = Node::Outcome(outcome.reference.clone());
-    let outcome_lit = !active_lit.is_empty() && active_lit.contains(&outcome_node);
+    let selected = matches!(focus, Focus::Outcome(r) if r == &outcome.reference);
+    let outcome_lit = !active_lit.is_empty() && active_lit.has_outcome(&outcome.reference);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 22.0_f32), Sense::click());
     let hovered = resp.hovered();
 
@@ -2583,30 +3376,32 @@ fn paint_outcome_row(
         label_col,
     );
 
-    // Rich hover tooltip (owner, state, full description, remaining count)
-    let owner_name = if outcome.owner.is_empty() {
-        "Unassigned"
-    } else {
-        view.model.label(&outcome.owner)
-    };
-    let state_clean = outcome.state.replace('_', " ");
-    let rem_n = outcome.remaining.len();
-    let mut tip = format!("{owner_name} · {state_clean}");
-    if !outcome.description.trim().is_empty() {
-        tip.push('\n');
-        tip.push_str(&clip(&outcome.description, 260));
-    }
-    if rem_n > 0 {
-        tip.push_str(&format!("\nRemaining: {rem_n}"));
-        if let Some(first) = outcome.remaining.first() {
-            tip.push_str(&format!(" — {}", clip(first, 110)));
+    // Rich hover tooltip (built lazily on hover — zero allocations when idle)
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let resp = if hovered {
+        let owner_name = if outcome.owner.is_empty() {
+            "Unassigned"
+        } else {
+            view.model.label(&outcome.owner)
+        };
+        let state_clean = outcome.state.replace('_', " ");
+        let rem_n = outcome.remaining.len();
+        let mut tip = format!("{owner_name} · {state_clean}");
+        if !outcome.description.trim().is_empty() {
+            tip.push('\n');
+            tip.push_str(&clip(&outcome.description, 260));
         }
-    }
-
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(tip);
-    if hovered {
-        *next_hovered = Some(outcome_node);
-    }
+        if rem_n > 0 {
+            tip.push_str(&format!("\nRemaining: {rem_n}"));
+            if let Some(first) = outcome.remaining.first() {
+                tip.push_str(&format!(" — {}", clip(first, 110)));
+            }
+        }
+        *next_hovered = Some(Node::Outcome(outcome.reference.clone()));
+        resp.on_hover_text(tip)
+    } else {
+        resp
+    };
     if resp.clicked() {
         if selected {
             *focus = Focus::None;
@@ -2736,96 +3531,243 @@ fn delivery_is_unreviewed(d: &DeliveryNode) -> bool {
     !d.reviewed && d.accepted.is_none()
 }
 
+fn ensure_delivery_list_cache(
+    state: &mut State,
+    view: &View,
+    focus: &Focus,
+) -> (usize, usize, usize, usize, Arc<Vec<usize>>) {
+    let rec_gen = view.model.records_generation;
+    if let Some(cache) = &state.delivery_cache {
+        if cache.records_generation == rec_gen
+            && cache.scope_work.as_deref() == view.scope_work
+            && cache.delivery_filter == state.delivery_filter
+            && cache.focus == *focus
+        {
+            return (
+                cache.total,
+                cache.verified,
+                cache.issues,
+                cache.unreviewed,
+                Arc::clone(&cache.ordered_indices),
+            );
+        }
+    }
+
+    let focus_target = match focus {
+        Focus::Delivery(r) => DeliveryFocusTarget::Delivery {
+            reference: r.as_str(),
+            owner: view.model.delivery(r).map(|sel| sel.owner.as_str()),
+        },
+        Focus::Persona(pid) => DeliveryFocusTarget::Persona(pid.as_str()),
+        Focus::Work(wid) => DeliveryFocusTarget::Work(wid.as_str()),
+        Focus::Outcome(oref) => match view.model.outcome(oref) {
+            Some(o) => DeliveryFocusTarget::Outcome {
+                owner: o.owner.as_str(),
+                work: o.work.as_str(),
+            },
+            None => DeliveryFocusTarget::OutcomeMissing,
+        },
+        _ => DeliveryFocusTarget::None,
+    };
+
+    let mut total = 0usize;
+    let mut verified = 0usize;
+    let mut issues = 0usize;
+    let mut unreviewed = 0usize;
+    let mut items: Vec<(u8, usize)> = Vec::new();
+    let needs_sort = !matches!(focus_target, DeliveryFocusTarget::None);
+
+    for (idx, d) in view.model.deliveries.iter().enumerate() {
+        if let Some(wid) = view.scope_work {
+            if d.work != wid {
+                continue;
+            }
+        }
+        total += 1;
+        let is_ver = delivery_is_verified(d);
+        let has_iss = delivery_has_issue(d);
+        let is_unrev = delivery_is_unreviewed(d);
+        if is_ver {
+            verified += 1;
+        }
+        if has_iss {
+            issues += 1;
+        }
+        if is_unrev {
+            unreviewed += 1;
+        }
+        let matches_filter = match state.delivery_filter {
+            DeliveryFilter::All => true,
+            DeliveryFilter::Verified => is_ver,
+            DeliveryFilter::Issues => has_iss,
+            DeliveryFilter::Unreviewed => is_unrev,
+        };
+        if matches_filter {
+            let prio = if needs_sort {
+                delivery_focus_priority(d, &focus_target)
+            } else {
+                0
+            };
+            items.push((prio, idx));
+        }
+    }
+
+    if needs_sort {
+        items.sort_by_key(|&(prio, idx)| (prio, idx));
+    }
+    let ordered_indices = Arc::new(items.into_iter().map(|(_, idx)| idx).collect::<Vec<usize>>());
+
+    state.delivery_cache = Some(DeliveryListCache {
+        records_generation: rec_gen,
+        scope_work: view.scope_work.map(str::to_owned),
+        delivery_filter: state.delivery_filter,
+        focus: focus.clone(),
+        total,
+        verified,
+        issues,
+        unreviewed,
+        ordered_indices: Arc::clone(&ordered_indices),
+    });
+    (total, verified, issues, unreviewed, ordered_indices)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_delivery_filters(
     ui: &mut Ui,
-    scoped_deliveries: &[&DeliveryNode],
+    total_n: usize,
+    verified_n: usize,
+    issues_n: usize,
+    unrev_n: usize,
     col_w: f32,
     state: &mut State,
     p: theme::Palette,
     dark: bool,
-) {
-    let total_n = scoped_deliveries.len();
-    let verified_n = scoped_deliveries.iter().filter(|d| delivery_is_verified(d)).count();
-    let issues_n = scoped_deliveries.iter().filter(|d| delivery_has_issue(d)).count();
-    let unrev_n = scoped_deliveries.iter().filter(|d| delivery_is_unreviewed(d)).count();
-
-    let verbose_labels = [
-        format!("All ({total_n})"),
-        if verified_n > 0 { format!("✓ Verified ({verified_n})") } else { "✓ Verified".into() },
-        if issues_n > 0 { format!("! Issues ({issues_n})") } else { "! Issues".into() },
-        if unrev_n > 0 { format!("Review ({unrev_n})") } else { "Review".into() },
-    ];
+) -> bool {
     let avail_w = col_w.min(ui.available_width());
-    let verbose_total_w: f32 = verbose_labels
-        .iter()
-        .map(|lbl| {
-            WidgetText::from(RichText::new(lbl.as_str()).size(10.5_f32).strong())
-                .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-                .size()
-                .x
-                + 9.0_f32
-        })
-        .sum::<f32>()
-        + 12.0_f32;
-    let compact = col_w < 330.0_f32 || verbose_total_w > avail_w - 2.0_f32;
-
-    let labels = if compact {
-        [
-            format!("All {total_n}"),
-            format!("✓ {verified_n}"),
-            format!("! {issues_n}"),
-            if unrev_n > 0 { format!("Review {unrev_n}") } else { "Review".into() },
-        ]
-    } else {
-        verbose_labels
+    let shape_pill = |ui: &Ui, lbl: &str| {
+        WidgetText::from(RichText::new(lbl).size(10.5_f32).strong())
+            .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
     };
 
+    let shape_compact = |ui: &Ui| {
+        let unrev_lbl = if unrev_n > 0 {
+            format!("Review {unrev_n}")
+        } else {
+            "Review".to_owned()
+        };
+        [
+            shape_pill(ui, &format!("All {total_n}")),
+            shape_pill(ui, &format!("✓ {verified_n}")),
+            shape_pill(ui, &format!("! {issues_n}")),
+            shape_pill(ui, &unrev_lbl),
+        ]
+    };
+
+    let galleys = if col_w < 330.0_f32 {
+        shape_compact(ui)
+    } else {
+        let verbose_labels = [
+            format!("All ({total_n})"),
+            if verified_n > 0 {
+                format!("✓ Verified ({verified_n})")
+            } else {
+                "✓ Verified".into()
+            },
+            if issues_n > 0 {
+                format!("! Issues ({issues_n})")
+            } else {
+                "! Issues".into()
+            },
+            if unrev_n > 0 {
+                format!("Review ({unrev_n})")
+            } else {
+                "Review".into()
+            },
+        ];
+        let verbose_galleys = [
+            shape_pill(ui, &verbose_labels[0]),
+            shape_pill(ui, &verbose_labels[1]),
+            shape_pill(ui, &verbose_labels[2]),
+            shape_pill(ui, &verbose_labels[3]),
+        ];
+        let verbose_total_w: f32 = verbose_galleys
+            .iter()
+            .map(|g| g.size().x + 9.0_f32)
+            .sum::<f32>()
+            + 12.0_f32;
+        if verbose_total_w > avail_w - 2.0_f32 {
+            shape_compact(ui)
+        } else {
+            verbose_galleys
+        }
+    };
+
+    let [g_all, g_ver, g_iss, g_unrev] = galleys;
     let filters = [
-        (DeliveryFilter::All, labels[0].as_str(), p.muted, "All deliveries"),
-        (DeliveryFilter::Verified, labels[1].as_str(), theme::GREEN, "Verified checks passed"),
-        (DeliveryFilter::Issues, labels[2].as_str(), CORAL_ISSUE, "Check issues"),
-        (DeliveryFilter::Unreviewed, labels[3].as_str(), p.amber, "Awaiting operator review"),
+        (DeliveryFilter::All, g_all, p.muted, "All deliveries"),
+        (DeliveryFilter::Verified, g_ver, theme::GREEN, "Verified checks passed"),
+        (DeliveryFilter::Issues, g_iss, CORAL_ISSUE, "Check issues"),
+        (DeliveryFilter::Unreviewed, g_unrev, p.amber, "Awaiting operator review"),
     ];
 
+    let mut changed = false;
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 20.0_f32;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0_f32, 4.0_f32);
-            for (kind, label, tone, tip) in filters {
-                if paint_filter_pill(ui, label, tip, tone, state.delivery_filter == kind, p, dark) {
-                    state.delivery_filter = kind;
+            for (kind, galley, tone, tip) in filters {
+                if paint_filter_pill_galley(ui, galley, tip, tone, state.delivery_filter == kind, p, dark) {
+                    if state.delivery_filter != kind {
+                        state.delivery_filter = kind;
+                        changed = true;
+                    }
                 }
             }
         });
     });
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_deliveries_column(
+fn paint_deliveries_column<'a>(
     ui: &mut Ui,
-    view: &View,
+    view: &View<'a>,
     ledger: &FileRevisionLedger,
     delta_service: &mut DeltaService,
     delta_view: &mut StageDeltaView,
-    scoped_deliveries: &[&DeliveryNode],
     scoped_persona_count: usize,
     col_rect: Rect,
     state: &mut State,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
-    delivery_rects: &mut Vec<(String, String, String, Rect)>,
+    delivery_rects: &mut Vec<(&'a str, &'a str, &'a str, Rect)>,
     p: theme::Palette,
     dark: bool,
 ) {
     let card_w = (col_rect.width() - 8.0_f32).max(80.0_f32);
     ui.spacing_mut().item_spacing.y = 6.0_f32;
 
+    let (total_n, verified_n, issues_n, unrev_n, mut ordered_indices) =
+        ensure_delivery_list_cache(state, view, focus);
+
     // Inline filter bar (shown when scoped deliveries > 5 or an explicit filter is active)
-    let show_filters = scoped_deliveries.len() > 5 || state.delivery_filter != DeliveryFilter::All;
-    if show_filters {
-        paint_delivery_filters(ui, scoped_deliveries, col_rect.width(), state, p, dark);
+    let show_filters = total_n > 5 || state.delivery_filter != DeliveryFilter::All;
+    if show_filters
+        && paint_delivery_filters(
+            ui,
+            total_n,
+            verified_n,
+            issues_n,
+            unrev_n,
+            col_rect.width(),
+            state,
+            p,
+            dark,
+        )
+    {
+        ordered_indices = ensure_delivery_list_cache(state, view, focus).4;
     }
 
     // Reset deliveries scroll position to top whenever Focus, Filter, or Scope changes
@@ -2841,7 +3783,7 @@ fn paint_deliveries_column(
     }
 
     // Subtle tinted banner pill when a Persona is focused (only when deliveries exist & >1 persona)
-    if !scoped_deliveries.is_empty() && scoped_persona_count > 1 {
+    if total_n > 0 && scoped_persona_count > 1 {
         if let Focus::Persona(pid) = &*focus {
             let owner_col = view.color(pid);
             let fill = widgets::dual_wash(p, dark, owner_col);
@@ -2867,50 +3809,14 @@ fn paint_deliveries_column(
         }
     }
 
-    // Filter and float deliveries connected to the focused node to the TOP (O(1) per delivery)
-    let ordered: Vec<&DeliveryNode> = {
-        let focus_target = match &*focus {
-            Focus::Delivery(r) => DeliveryFocusTarget::Delivery {
-                reference: r.as_str(),
-                owner: view.model.delivery(r).map(|sel| sel.owner.as_str()),
-            },
-            Focus::Persona(pid) => DeliveryFocusTarget::Persona(pid.as_str()),
-            Focus::Work(wid) => DeliveryFocusTarget::Work(wid.as_str()),
-            Focus::Outcome(oref) => match view.model.outcome(oref) {
-                Some(o) => DeliveryFocusTarget::Outcome {
-                    owner: o.owner.as_str(),
-                    work: o.work.as_str(),
-                },
-                None => DeliveryFocusTarget::OutcomeMissing,
-            },
-            _ => DeliveryFocusTarget::None,
-        };
-        let mut items: Vec<(u8, usize, &DeliveryNode)> = scoped_deliveries
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, d)| match state.delivery_filter {
-                DeliveryFilter::All => true,
-                DeliveryFilter::Verified => delivery_is_verified(d),
-                DeliveryFilter::Issues => delivery_has_issue(d),
-                DeliveryFilter::Unreviewed => delivery_is_unreviewed(d),
-            })
-            .map(|(idx, d)| (delivery_focus_priority(d, &focus_target), idx, d))
-            .collect();
-        if !matches!(focus_target, DeliveryFocusTarget::None) {
-            items.sort_by_key(|&(prio, idx, _)| (prio, idx));
-        }
-        items.into_iter().map(|(_, _, d)| d).collect()
-    };
-
     let list_viewport = Rect::from_min_max(
         pos2(col_rect.left(), ui.cursor().min.y),
         pos2(col_rect.right(), col_rect.bottom().max(ui.cursor().min.y + 20.0_f32)),
     );
 
-    if ordered.is_empty() {
+    if ordered_indices.is_empty() {
         ui.add_space(10.0_f32);
-        let msg = if scoped_deliveries.is_empty() {
+        let msg = if total_n == 0 {
             "No deliverables yet."
         } else {
             "No deliverables match this filter."
@@ -2927,7 +3833,7 @@ fn paint_deliveries_column(
         return;
     }
 
-    let hovered_node = state.hovered.clone();
+    let hovered_node = state.hovered.as_ref();
     let card_metrics = DeliveryCardMetrics::compute(ui);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0_f32;
@@ -2937,11 +3843,14 @@ fn paint_deliveries_column(
         if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.0_f32);
         }
-        scroll.show_rows(ui, card_metrics.card_h, ordered.len(), |ui, row_range| {
+        scroll.show_rows(ui, card_metrics.card_h, ordered_indices.len(), |ui, row_range| {
             ui.set_min_width(card_w);
-            let start = row_range.start.min(ordered.len());
-            let end = row_range.end.min(ordered.len()).max(start);
-            for &d in &ordered[start..end] {
+            let start = row_range.start.min(ordered_indices.len());
+            let end = row_range.end.min(ordered_indices.len()).max(start);
+            for &del_idx in &ordered_indices[start..end] {
+                let Some(d) = view.model.deliveries.get(del_idx) else {
+                    continue;
+                };
                 let card_rect = paint_delivery_card(
                     ui,
                     view,
@@ -2953,7 +3862,7 @@ fn paint_deliveries_column(
                     card_metrics,
                     active_lit,
                     has_focus,
-                    hovered_node.as_ref(),
+                    hovered_node,
                     focus,
                     next_hovered,
                     p,
@@ -2962,9 +3871,9 @@ fn paint_deliveries_column(
                 let cy = card_rect.center().y;
                 if cy >= list_viewport.top() && cy <= list_viewport.bottom() {
                     delivery_rects.push((
-                        d.reference.clone(),
-                        d.work.clone(),
-                        d.owner.clone(),
+                        d.reference.as_str(),
+                        d.work.as_str(),
+                        d.owner.as_str(),
                         card_rect,
                     ));
                 }
@@ -3013,9 +3922,9 @@ fn delivery_focus_priority(d: &DeliveryNode, target: &DeliveryFocusTarget<'_>) -
     }
 }
 
-fn paint_filter_pill(
+fn paint_filter_pill_galley(
     ui: &mut Ui,
-    label: &str,
+    galley: Arc<egui::Galley>,
     tip: &str,
     tone: Color32,
     selected: bool,
@@ -3027,8 +3936,6 @@ fn paint_filter_pill(
     } else {
         p.field
     };
-    let galley = WidgetText::from(RichText::new(label).size(10.5_f32).strong())
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
     let sz = galley.size();
     let (rect, resp) = ui.allocate_exact_size(
         vec2(sz.x + 9.0_f32, (sz.y + 5.0_f32).max(20.0_f32)),
@@ -3076,7 +3983,7 @@ fn paint_delivery_card(
     d: &DeliveryNode,
     card_w: f32,
     metrics: DeliveryCardMetrics,
-    active_lit: &BTreeSet<Node>,
+    active_lit: &LitSet,
     has_focus: bool,
     hovered_node: Option<&Node>,
     focus: &mut Focus,
@@ -3084,11 +3991,10 @@ fn paint_delivery_card(
     p: theme::Palette,
     dark: bool,
 ) -> Rect {
-    let node = Node::Delivery(d.reference.clone());
-    let selected = *focus == Focus::Delivery(d.reference.clone());
-    let hovered = hovered_node == Some(&node);
-    let is_lit = active_lit.contains(&node);
-    let alpha = node_opacity(dark, &node, active_lit, has_focus);
+    let selected = matches!(focus, Focus::Delivery(r) if r == &d.reference);
+    let hovered = matches!(hovered_node, Some(Node::Delivery(r)) if r == &d.reference);
+    let is_lit = active_lit.has_delivery(&d.reference);
+    let alpha = lit_opacity(dark, is_lit, active_lit.is_empty(), has_focus);
     let owner_col = if d.owner.is_empty() {
         p.muted
     } else {
@@ -3202,7 +4108,7 @@ fn paint_delivery_card(
         paint_delivery_artifacts_row(ui, d, footer_rect, p, dark);
 
         // Paint right-pinned 72×60px visual delta thumbnail well below the header row
-        let mut thumb_hit: Option<(Rect, u64, String)> = None;
+        let mut thumb_hit: Option<(Rect, u64, &FileRevision, Option<Arc<DeltaResult>>)> = None;
         if let Some(rev) = matched_rev {
             let body_top = inner_rect.top() + metrics.header_h + 4.0_f32;
             let body_h = (inner_rect.bottom() - body_top).max(24.0_f32);
@@ -3262,14 +4168,7 @@ fn paint_delivery_card(
                 );
             }
 
-            let headline = revision_headline(rev, delta.as_deref());
-            let tip = format!(
-                "{} · {}\n{}\nClick to inspect delivery · Double-click to expand diff",
-                rev.short_name(),
-                rev.rev_badge(),
-                headline,
-            );
-            thumb_hit = Some((thumb_rect, rev.id, tip));
+            thumb_hit = Some((thumb_rect, rev.id, rev, delta));
         }
 
         // Register parent card FIRST, then thumbnail AFTER so thumbnail hit-tests cleanly on top
@@ -3279,18 +4178,27 @@ fn paint_delivery_card(
 
         let mut thumb_acted = false;
         let mut thumb_hovered = false;
-        if let Some((thumb_rect, rev_id, tip)) = thumb_hit {
+        if let Some((thumb_rect, rev_id, rev, delta)) = thumb_hit {
             let tresp = ui
                 .interact(
                     thumb_rect,
                     ui.id().with(("del-card-thumb", &d.reference, rev_id)),
                     Sense::click(),
                 )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip);
-            if tresp.hovered() {
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let tresp = if tresp.hovered() {
                 thumb_hovered = true;
-            }
+                let headline = revision_headline(rev, delta.as_deref());
+                let tip = format!(
+                    "{} · {}\n{}\nClick to inspect delivery · Double-click to expand diff",
+                    rev.short_name(),
+                    rev.rev_badge(),
+                    headline,
+                );
+                tresp.on_hover_text(tip)
+            } else {
+                tresp
+            };
             if tresp.double_clicked() {
                 *focus = Focus::Delivery(d.reference.clone());
                 let owner_opt = (!d.owner.is_empty()).then(|| d.owner.clone());
@@ -3305,7 +4213,7 @@ fn paint_delivery_card(
         }
 
         if resp.hovered() || thumb_hovered {
-            *next_hovered = Some(node);
+            *next_hovered = Some(Node::Delivery(d.reference.clone()));
         }
         if !thumb_acted && resp.clicked() {
             if selected {
@@ -3556,31 +4464,147 @@ struct PeerArc<'a> {
     snippet: Option<&'a str>,
 }
 
+fn persona_initial(name: &str) -> Option<char> {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+fn paint_right_arrowhead(
+    painter: &egui::Painter,
+    tip: Pos2,
+    length: f32,
+    half_height: f32,
+    color: Color32,
+) {
+    let pts = vec![
+        tip,
+        pos2(tip.x - length, tip.y - half_height),
+        pos2(tip.x - length, tip.y + half_height),
+    ];
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_self_iteration_loops(
+    painter: &egui::Painter,
+    view: &View,
+    layout: &LayoutMetrics,
+    persona_order: &[(&str, Rect)],
+    active_lit: &LitSet,
+    time: f64,
+    animating: bool,
+    p: theme::Palette,
+    dark: bool,
+) {
+    for &(pid, rect) in persona_order {
+        let flow_p = view.flow.persona(pid);
+        let streak = flow_p.map_or(0, |fp| fp.self_iteration_streak);
+        let is_self_loop = flow_p
+            .and_then(|fp| fp.last_passed_to.as_ref())
+            .is_some_and(|t| matches!(t, RelayTarget::SelfLoop { .. }));
+        if !(streak >= 2 || is_self_loop) {
+            continue;
+        }
+
+        let cy = rect.center().y;
+        let x = rect.left();
+        // Tuck 15px left of `card.left()`, cleanly inside the wider left-gutter peer arcs.
+        let loop_depth = 15.0_f32.min((x - layout.gutter_x0 - 2.0_f32).max(9.0_f32));
+        let ctrl_dx = loop_depth * 1.333_f32;
+        let p0 = pos2(x, cy - 9.0_f32);
+        let p3 = pos2(x, cy + 9.0_f32);
+        let ctrl = [
+            p0,
+            pos2(x - ctrl_dx, cy - 11.5_f32),
+            pos2(x - ctrl_dx, cy + 11.5_f32),
+            p3,
+        ];
+
+        let is_live = view.model.persona(pid).is_some_and(|pr| pr.state.is_live());
+        let is_lit = active_lit.is_empty() || active_lit.has_persona(pid);
+        let base_col = if is_live {
+            p.amber.lerp_to_gamma(p.ink(TEAL), 0.35_f32)
+        } else {
+            p.amber
+        };
+        let alpha = if !is_lit {
+            if dark { 0.16_f32 } else { 0.24_f32 }
+        } else if is_live {
+            0.90_f32
+        } else if dark {
+            0.74_f32
+        } else {
+            0.82_f32
+        };
+        let loop_col = p.ink(base_col).gamma_multiply(alpha);
+
+        if is_live && is_lit {
+            paint_bezier_solid(
+                painter,
+                ctrl,
+                Stroke::new(3.6_f32, loop_col.gamma_multiply(0.18_f32)),
+                16,
+            );
+        }
+        paint_bezier_solid(painter, ctrl, Stroke::new(1.35_f32, loop_col), 16);
+        painter.circle_filled(p0, 1.8_f32, loop_col);
+        paint_right_arrowhead(
+            painter,
+            pos2(p3.x - 0.5_f32, p3.y),
+            4.5_f32,
+            2.1_f32,
+            loop_col,
+        );
+
+        // Orbiting dot ONLY when `animating && is_live`; completely static at 0.0 Hz idle!
+        if animating && is_live && is_lit {
+            let t = ((time * 0.65_f64 + phase_for(pid)) % 1.0_f64) as f32;
+            let pt = bezier_point(ctrl, t);
+            let orb_col = p.ink(base_col);
+            painter.circle_filled(pt, 4.0_f32, orb_col.gamma_multiply(0.22_f32));
+            painter.circle_filled(pt, 2.0_f32, orb_col.gamma_multiply(0.95_f32));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_peer_arcs(
     ui: &mut Ui,
     painter: &egui::Painter,
     view: &View,
     layout: &LayoutMetrics,
-    persona_order: &[(String, Rect)],
-    active_lit: &BTreeSet<Node>,
+    persona_order: &[(&str, Rect)],
+    active_lit: &LitSet,
     time: f64,
     animating: bool,
     focus: &mut Focus,
+    actions: &mut Actions,
     p: theme::Palette,
     dark: bool,
 ) {
     if persona_order.len() < 2 {
+        paint_self_iteration_loops(
+            painter,
+            view,
+            layout,
+            persona_order,
+            active_lit,
+            time,
+            animating,
+            p,
+            dark,
+        );
         return;
     }
     let model = view.model;
     let visible_idx: BTreeMap<&str, (usize, Rect)> = persona_order
         .iter()
         .enumerate()
-        .map(|(i, (id, rect))| (id.as_str(), (i, *rect)))
+        .map(|(i, &(id, rect))| (id, (i, rect)))
         .collect();
     let mut arcs: Vec<PeerArc<'_>> = Vec::new();
-    for (i, (id_a, rect_a)) in persona_order.iter().enumerate() {
+    for (i, &(id_a, rect_a)) in persona_order.iter().enumerate() {
         let Some(person_a) = model.persona(id_a) else {
             continue;
         };
@@ -3597,9 +4621,9 @@ fn paint_peer_arcs(
             arcs.push(PeerArc {
                 idx_a: i,
                 idx_b: j,
-                id_a: id_a.as_str(),
-                id_b: persona_order[j].0.as_str(),
-                rect_a: *rect_a,
+                id_a,
+                id_b: persona_order[j].0,
+                rect_a,
                 rect_b,
                 count: link.count,
                 last_seq: link.last_seq,
@@ -3607,23 +4631,84 @@ fn paint_peer_arcs(
             });
         }
     }
+
+    // Ensure the hottest active handoff arc from `view.flow` is represented even when
+    // the handoff occurred via files/deliveries/reviews before direct peer messages.
+    let flow_hottest = view.flow.hottest_for_work(view.scope_work);
+    if let Some(h) = flow_hottest {
+        if h.from != h.to {
+            if let (Some(&(i_from, r_from)), Some(&(i_to, r_to))) = (
+                visible_idx.get(h.from.as_str()),
+                visible_idx.get(h.to.as_str()),
+            ) {
+                let (idx_a, idx_b, id_a, id_b, rect_a, rect_b) = if i_from < i_to {
+                    (i_from, i_to, persona_order[i_from].0, persona_order[i_to].0, r_from, r_to)
+                } else {
+                    (i_to, i_from, persona_order[i_to].0, persona_order[i_from].0, r_to, r_from)
+                };
+                if !arcs.iter().any(|a| a.idx_a == idx_a && a.idx_b == idx_b) {
+                    arcs.push(PeerArc {
+                        idx_a,
+                        idx_b,
+                        id_a,
+                        id_b,
+                        rect_a,
+                        rect_b,
+                        count: 1,
+                        last_seq: h.seq.unwrap_or(0),
+                        snippet: (!h.snippet.trim().is_empty()).then_some(h.snippet.as_str()),
+                    });
+                }
+            }
+        }
+    }
+
     if arcs.is_empty() {
+        paint_self_iteration_loops(
+            painter,
+            view,
+            layout,
+            persona_order,
+            active_lit,
+            time,
+            animating,
+            p,
+            dark,
+        );
         return;
     }
+
+    let hottest_match: Option<(usize, &HottestHandoff, bool)> = flow_hottest.and_then(|h| {
+        arcs.iter().enumerate().find_map(|(idx, arc)| {
+            if h.from == arc.id_a && h.to == arc.id_b {
+                Some((idx, h, true))
+            } else if h.from == arc.id_b && h.to == arc.id_a {
+                Some((idx, h, false))
+            } else {
+                None
+            }
+        })
+    });
+    let hottest_arc_idx = hottest_match.map(|(idx, _, _)| idx);
 
     // Identify top 6 strongest pairs for apex count pills
     let mut ranked: Vec<usize> = (0..arcs.len()).collect();
     ranked.sort_by(|&a, &b| arcs[b].count.cmp(&arcs[a].count));
     let top_pill_indices: BTreeSet<usize> = ranked.iter().copied().take(MAX_PEER_PILLS).collect();
 
-    // Paint weaker arcs first so strongest arcs sit cleanly on top
+    // Paint weaker arcs first, strongest later, and the illuminated hottest handoff arc LAST on top
     let mut draw_order: Vec<usize> = (0..arcs.len()).collect();
-    draw_order.sort_by(|&a, &b| arcs[a].count.cmp(&arcs[b].count));
+    draw_order.sort_by(|&a, &b| {
+        let a_hot = hottest_arc_idx == Some(a);
+        let b_hot = hottest_arc_idx == Some(b);
+        a_hot.cmp(&b_hot).then_with(|| arcs[a].count.cmp(&arcs[b].count))
+    });
 
     let gutter_depth = (layout.col1.left() - layout.gutter_x0 - 4.0_f32).max(12.0_f32);
     let mut placed_pills: Vec<Rect> = Vec::new();
     let mut pill_specs: Vec<(usize, [Pos2; 4], Color32, bool)> = Vec::new();
-    let mut hottest_spark: Option<([Pos2; 4], Color32, bool)> = None;
+    let mut hottest_pill_spec: Option<(usize, [Pos2; 4], &HottestHandoff, bool, Color32, Color32, bool, f32)> = None;
+    let mut hottest_spark: Option<([Pos2; 4], Color32, bool, bool)> = None;
 
     for idx in draw_order {
         let arc = &arcs[idx];
@@ -3643,43 +4728,100 @@ fn paint_peer_arcs(
         let col_b = p.ink(view.color(arc.id_b));
         let blended = col_a.lerp_to_gamma(col_b, 0.5_f32);
 
-        let hottest_dir = model.hottest_peer_edge.as_ref().and_then(|(from, to, _ts)| {
-            if from.as_str() == arc.id_a && to.as_str() == arc.id_b {
-                Some(true)
-            } else if from.as_str() == arc.id_b && to.as_str() == arc.id_a {
-                Some(false)
-            } else {
-                None
-            }
-        });
-
-        let a_lit = active_lit.contains(&Node::Persona(arc.id_a.to_owned()));
-        let b_lit = active_lit.contains(&Node::Persona(arc.id_b.to_owned()));
+        let a_lit = active_lit.has_persona(arc.id_a);
+        let b_lit = active_lit.has_persona(arc.id_b);
         let endpoint_lit = !active_lit.is_empty() && (a_lit || b_lit);
         let dimmed = !active_lit.is_empty() && !endpoint_lit;
+        let stroke_w = 1.2_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.2_f32);
+
+        if let Some((hot_idx, h, forward)) = hottest_match {
+            if hot_idx == idx {
+                let from_base = view.color(&h.from);
+                let from_col = p.ink(from_base);
+                let handoff_col = from_col.lerp_to_gamma(p.ink(TEAL), 0.35_f32);
+                let inner_alpha = if endpoint_lit {
+                    0.94_f32
+                } else if dimmed {
+                    if dark { 0.22_f32 } else { 0.30_f32 }
+                } else if dark {
+                    0.82_f32
+                } else {
+                    0.88_f32
+                };
+                let bloom_alpha = if dimmed { 0.06_f32 } else { 0.16_f32 };
+
+                // Optical bloom + crisp inner directional stroke
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new(stroke_w + 3.4_f32, handoff_col.gamma_multiply(bloom_alpha)),
+                    22,
+                );
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new((stroke_w + 0.35_f32).max(1.8_f32), handoff_col.gamma_multiply(inner_alpha)),
+                    22,
+                );
+
+                // Origin dot at sender port + crisp 6×5px filled directional arrowhead at recipient port (`to`)
+                let (from_pt, to_pt) = if forward { (p0, p3) } else { (p3, p0) };
+                painter.circle_filled(
+                    from_pt,
+                    2.5_f32,
+                    handoff_col.gamma_multiply(inner_alpha.max(0.35_f32)),
+                );
+                paint_right_arrowhead(
+                    painter,
+                    pos2(to_pt.x - 0.5_f32, to_pt.y),
+                    6.0_f32,
+                    2.5_f32,
+                    handoff_col.gamma_multiply(if dimmed { 0.38_f32 } else { 0.96_f32 }),
+                );
+
+                if !dimmed {
+                    hottest_spark = Some((ctrl, handoff_col, forward, true));
+                }
+                hottest_pill_spec = Some((idx, ctrl, h, forward, from_base, handoff_col, endpoint_lit, stroke_w));
+                continue;
+            }
+        }
+
+        let legacy_hottest_dir = if flow_hottest.is_none() {
+            model.hottest_peer_edge.as_ref().and_then(|(from, to, _ts)| {
+                if from.as_str() == arc.id_a && to.as_str() == arc.id_b {
+                    Some(true)
+                } else if from.as_str() == arc.id_b && to.as_str() == arc.id_a {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
 
         let alpha = if endpoint_lit {
             0.85_f32
         } else if dimmed {
             if dark { 0.10_f32 } else { 0.18_f32 }
-        } else if hottest_dir.is_some() {
+        } else if legacy_hottest_dir.is_some() {
             if dark { 0.52_f32 } else { 0.60_f32 }
         } else if dark {
             0.28_f32
         } else {
             0.40_f32
         };
-        let stroke_w = 1.2_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.2_f32);
         let stroke = Stroke::new(stroke_w, blended.gamma_multiply(alpha));
 
         paint_bezier_solid(painter, ctrl, stroke, 20);
         painter.circle_filled(p0, 2.3_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
         painter.circle_filled(p3, 2.3_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
 
-        if let Some(forward) = hottest_dir {
+        if let Some(forward) = legacy_hottest_dir {
             if !dimmed {
                 let spark_col = if forward { col_a } else { col_b }.lerp_to_gamma(p.ink(TEAL), 0.35_f32);
-                hottest_spark = Some((ctrl, spark_col, forward));
+                hottest_spark = Some((ctrl, spark_col, forward, false));
             }
         }
 
@@ -3688,8 +4830,21 @@ fn paint_peer_arcs(
         }
     }
 
-    // Live directional conversation spark along the hottest peer arc (`Forge ↔ Orion`)
-    if let Some((ctrl, spark_col, forward)) = hottest_spark {
+    // Tucked left-gutter `↻` self-iteration loops cleanly inside peer arcs
+    paint_self_iteration_loops(
+        painter,
+        view,
+        layout,
+        persona_order,
+        active_lit,
+        time,
+        animating,
+        p,
+        dark,
+    );
+
+    // Live directional conversation spark along the hottest peer arc (kinetic ONLY when animating; 0.0 Hz idle!)
+    if let Some((ctrl, spark_col, forward, has_flow_arrow)) = hottest_spark {
         if animating {
             let u = ((time * 0.36_f64) % 1.0_f64) as f32;
             let t = if forward { u } else { 1.0_f32 - u };
@@ -3717,17 +4872,97 @@ fn paint_peer_arcs(
                 1.2_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, (215.0_f32 * env) as u8),
             );
-        } else {
-            // Calm static marker when workspace is completely idle (0.0 Hz)
+        } else if !has_flow_arrow {
+            // Calm static marker when workspace is completely idle (0.0 Hz) and no flow arrow is shown
             let pt = bezier_point(ctrl, if forward { 0.56_f32 } else { 0.44_f32 });
             painter.circle_filled(pt, 4.2_f32, spark_col.gamma_multiply(0.18_f32));
             painter.circle_filled(pt, 2.1_f32, spark_col.gamma_multiply(0.75_f32));
         }
     }
 
-    // Pass 1: Layout apex count pills (strongest first), resolve hover/click, and re-stroke any hovered arc BEFORE painting pills.
-    pill_specs.sort_by(|a, b| arcs[b.0].count.cmp(&arcs[a.0].count));
     let max_pill_w = (layout.col1.left() - layout.gutter_x0 - 2.0_f32).max(20.0_f32);
+
+    // Priority Pass 0: Place the illuminated hottest-handoff apex callout pill (`O→F`, ≤ 42×18px, CornerRadius 9)
+    let mut hottest_pill_to_paint: Option<(Rect, Arc<egui::Galley>, Color32, bool)> = None;
+    if let Some((idx, ctrl, h, forward, from_base, handoff_col, endpoint_lit, stroke_w)) = hottest_pill_spec {
+        let arc = &arcs[idx];
+        let from_name = model.label(&h.from);
+        let to_name = model.label(&h.to);
+        let pill_text = match (persona_initial(from_name), persona_initial(to_name)) {
+            (Some(a), Some(b)) if a != b => format!("{a}→{b}"),
+            _ => format!("→×{}", arc.count),
+        };
+        let hot_max_w = max_pill_w.min(42.0_f32);
+        let galley = WidgetText::from(RichText::new(&pill_text).monospace().size(9.0_f32).strong())
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                (hot_max_w - 8.0_f32).max(12.0_f32),
+                TextStyle::Small,
+            );
+        let pill_w = (galley.size().x + 9.0_f32).min(hot_max_w);
+        let pill_h = (galley.size().y + 4.0_f32).clamp(16.0_f32, 18.0_f32);
+
+        let mut chosen_rect = None;
+        for t in [0.50_f32, 0.38_f32, 0.62_f32, 0.28_f32, 0.72_f32, 0.22_f32, 0.78_f32] {
+            let pt = bezier_point(ctrl, t);
+            let min_x = layout.gutter_x0 + 1.0_f32;
+            let max_x = (layout.col1.left() - pill_w - 2.0_f32).max(min_x);
+            let cx_left = (pt.x - pill_w * 0.5_f32).clamp(min_x, max_x);
+            let cand = Rect::from_min_size(pos2(cx_left, pt.y - pill_h * 0.5_f32), vec2(pill_w, pill_h));
+            if layout.body_clip.contains_rect(cand) {
+                chosen_rect = Some(cand);
+                break;
+            }
+        }
+        if let Some(pill_rect) = chosen_rect {
+            placed_pills.push(pill_rect);
+            let resp = ui
+                .interact(
+                    pill_rect,
+                    ui.id().with(("peer-hottest-pill", h.relay_id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = resp.hovered();
+            let resp = if hovered {
+                // Re-stroke arc & arrowhead vividly on hover before painting pills
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new(stroke_w + 4.0_f32, handoff_col.gamma_multiply(0.24_f32)),
+                    22,
+                );
+                paint_bezier_solid(
+                    painter,
+                    ctrl,
+                    Stroke::new((stroke_w + 0.6_f32).max(2.1_f32), handoff_col.gamma_multiply(0.98_f32)),
+                    22,
+                );
+                let to_pt = if forward { ctrl[3] } else { ctrl[0] };
+                paint_right_arrowhead(
+                    painter,
+                    pos2(to_pt.x - 0.5_f32, to_pt.y),
+                    6.0_f32,
+                    2.5_f32,
+                    handoff_col,
+                );
+                resp.on_hover_text(format_handoff_tooltip(view, h))
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                actions.push(Action::InspectFlowRelay {
+                    relay_id: h.relay_id,
+                    expand: false,
+                });
+            }
+            hottest_pill_to_paint = Some((pill_rect, galley, from_base, hovered || endpoint_lit));
+        }
+    }
+
+    // Pass 1: Layout remaining apex count pills (strongest first), resolve hover/click, and re-stroke hovered arcs BEFORE painting pills.
+    pill_specs.sort_by(|a, b| arcs[b.0].count.cmp(&arcs[a.0].count));
     let mut pills_to_paint = Vec::with_capacity(pill_specs.len());
     for (idx, ctrl, blended, endpoint_lit) in pill_specs {
         let arc = &arcs[idx];
@@ -3764,36 +4999,38 @@ fn paint_peer_arcs(
         };
         placed_pills.push(pill_rect);
 
-        let label_a = model.label(arc.id_a);
-        let label_b = model.label(arc.id_b);
-        let tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
-            Some(snip) => format!(
-                "{label_a} ↔ {label_b} · {} exchanges\nLatest: \"{}\"",
-                arc.count,
-                clip(snip, 140)
-            ),
-            None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
-        };
         let resp = ui
             .interact(pill_rect, ui.id().with(("peer-arc-pill", arc.id_a, arc.id_b)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(tip);
+            .on_hover_cursor(CursorIcon::PointingHand);
 
         let hovered = resp.hovered();
-        if hovered {
+        let resp = if hovered {
             // Re-stroke arc vividly on direct pill hover before painting pills (clean Z-order)
             let hover_w = 1.4_f32 + (arc.count as f32).ln().clamp(0.0_f32, 2.2_f32);
             paint_bezier_solid(painter, ctrl, Stroke::new(hover_w, blended.gamma_multiply(0.88_f32)), 20);
             painter.circle_filled(ctrl[0], 2.6_f32, blended.gamma_multiply(0.92_f32));
             painter.circle_filled(ctrl[3], 2.6_f32, blended.gamma_multiply(0.92_f32));
-        }
+            let label_a = model.label(arc.id_a);
+            let label_b = model.label(arc.id_b);
+            let tip = match arc.snippet.filter(|s| !s.trim().is_empty()) {
+                Some(snip) => format!(
+                    "{label_a} ↔ {label_b} · {} exchanges\nLatest: \"{}\"",
+                    arc.count,
+                    clip(snip, 140)
+                ),
+                None => format!("{label_a} ↔ {label_b} · {} exchanges", arc.count),
+            };
+            resp.on_hover_text(tip)
+        } else {
+            resp
+        };
         if resp.clicked() {
             *focus = Focus::Event(arc.last_seq);
         }
         pills_to_paint.push((pill_rect, galley, blended, endpoint_lit || hovered));
     }
 
-    // Pass 2: Paint all apex pills cleanly above every arc stroke.
+    // Pass 2: Paint standard count apex pills above arc strokes.
     for (pill_rect, galley, blended, bright) in pills_to_paint {
         let pill_fill = if bright {
             p.panel.lerp_to_gamma(blended, if dark { 0.24_f32 } else { 0.14_f32 })
@@ -3831,6 +5068,46 @@ fn paint_peer_arcs(
             ink,
         );
     }
+
+    // Pass 3: Paint illuminated hottest-handoff apex pill (`O→F`) cleanly on top with soft halo.
+    if let Some((pill_rect, galley, from_base, hovered_or_lit)) = hottest_pill_to_paint {
+        let halo_col = p.ink(from_base).gamma_multiply(if dark {
+            if hovered_or_lit { 0.22_f32 } else { 0.14_f32 }
+        } else if hovered_or_lit {
+            0.16_f32
+        } else {
+            0.10_f32
+        });
+        painter.rect_filled(pill_rect.expand(2.0_f32), CornerRadius::same(11), halo_col);
+
+        let pill_fill = if hovered_or_lit {
+            p.panel.lerp_to_gamma(from_base, if dark { 0.28_f32 } else { 0.18_f32 })
+        } else {
+            widgets::dual_wash(p, dark, from_base)
+        };
+        let ink = p.ink_on(from_base, pill_fill);
+        let border_col = if hovered_or_lit {
+            ink
+        } else {
+            widgets::dual_border(p, dark, from_base)
+        };
+        painter.rect_filled(pill_rect, CornerRadius::same(9), pill_fill);
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(9),
+            Stroke::new(1.25_f32, border_col),
+            StrokeKind::Inside,
+        );
+        let gsz = galley.size();
+        painter.galley(
+            pos2(
+                pill_rect.center().x - gsz.x * 0.5_f32,
+                pill_rect.center().y - gsz.y * 0.5_f32,
+            ),
+            galley,
+            ink,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3838,50 +5115,51 @@ fn paint_persona_work_strands(
     painter: &egui::Painter,
     view: &View,
     scoped_personas: &[&PersonaNow],
-    persona_rects: &BTreeMap<String, Rect>,
-    work_rects: &BTreeMap<String, Rect>,
-    active_lit: &BTreeSet<Node>,
+    persona_rects: &BTreeMap<&str, Rect>,
+    work_rects: &BTreeMap<&str, Rect>,
+    active_lit: &LitSet,
     focus: &Focus,
     time: f64,
     p: theme::Palette,
     dark: bool,
 ) {
     let model = view.model;
-    let mut links: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut links: BTreeSet<(&str, &str)> = BTreeSet::new();
 
-    for edge in &model.edges {
-        if edge.kind == EdgeKind::Participates {
-            if let (Node::Persona(pid), Node::Work(wid)) = (&edge.from, &edge.to) {
-                if persona_rects.contains_key(pid) && work_rects.contains_key(wid) {
-                    links.insert((pid.clone(), wid.clone()));
+    // Derive visible `(persona_id, work_id)` strands directly from visible works + personas (ZERO `model.edges` scan, ZERO String clones!)
+    for &wid in work_rects.keys() {
+        if let Some(work) = model.work(wid) {
+            for m in &work.members {
+                if persona_rects.contains_key(m.as_str()) {
+                    links.insert((m.as_str(), wid));
                 }
             }
         }
     }
     for person in scoped_personas {
-        if !persona_rects.contains_key(&person.id) {
+        let pid = person.id.as_str();
+        if !persona_rects.contains_key(pid) {
             continue;
         }
-        if let Some(wid) = &person.work {
+        if let Some(wid) = person.work.as_deref() {
             if work_rects.contains_key(wid) {
-                links.insert((person.id.clone(), wid.clone()));
+                links.insert((pid, wid));
             }
         }
         for wid in &person.works {
-            if work_rects.contains_key(wid) {
-                links.insert((person.id.clone(), wid.clone()));
+            if work_rects.contains_key(wid.as_str()) {
+                links.insert((pid, wid.as_str()));
             }
         }
     }
 
     // Order: dimmed first (0), default middle (1), highlighted/live on top (2)
-    let mut ordered: Vec<(u8, String, String)> = links
+    let mut ordered: Vec<(u8, &str, &str)> = links
         .into_iter()
         .map(|(pid, wid)| {
-            let is_live = model.persona(&pid).is_some_and(|person| person.state.is_live());
-            let both_lit = active_lit.contains(&Node::Persona(pid.clone()))
-                && active_lit.contains(&Node::Work(wid.clone()));
-            let is_peer_in_persona_focus = matches!(focus, Focus::Persona(fp) if fp != &pid);
+            let is_live = model.persona(pid).is_some_and(|person| person.state.is_live());
+            let both_lit = active_lit.has_persona(pid) && active_lit.has_work(wid);
+            let is_peer_in_persona_focus = matches!(focus, Focus::Persona(fp) if fp.as_str() != pid);
             let layer = if both_lit {
                 if is_peer_in_persona_focus { 1 } else { 2 }
             } else if active_lit.is_empty() && is_live {
@@ -3897,20 +5175,19 @@ fn paint_persona_work_strands(
     ordered.sort_by_key(|(layer, _, _)| *layer);
 
     for (layer, pid, wid) in ordered {
-        let Some(&p_rect) = persona_rects.get(&pid) else { continue };
-        let Some(&w_rect) = work_rects.get(&wid) else { continue };
+        let Some(&p_rect) = persona_rects.get(pid) else { continue };
+        let Some(&w_rect) = work_rects.get(wid) else { continue };
         let start = p_rect.right_center();
         let end = w_rect.left_center();
         let dx = (end.x - start.x) * 0.48_f32;
         let ctrl = [start, pos2(start.x + dx, start.y), pos2(end.x - dx, end.y), end];
 
-        let person = model.persona(&pid);
+        let person = model.persona(pid);
         let is_live = person.is_some_and(|pr| pr.state.is_live());
         let is_waiting = person.is_some_and(|pr| pr.state == NowState::Waiting);
-        let both_lit = active_lit.contains(&Node::Persona(pid.clone()))
-            && active_lit.contains(&Node::Work(wid.clone()));
+        let both_lit = active_lit.has_persona(pid) && active_lit.has_work(wid);
 
-        let base_col = p.ink(view.color(&pid));
+        let base_col = p.ink(view.color(pid));
         let strand_col = if is_live {
             base_col.lerp_to_gamma(p.ink(TEAL), 0.45_f32)
         } else {
@@ -3939,7 +5216,7 @@ fn paint_persona_work_strands(
         if is_live && layer != 0 {
             let streaming = person.is_some_and(|pr| pr.stream_bytes > 0 || pr.live_draft.is_some());
             let speed = if streaming { 0.50_f64 } else { 0.38_f64 };
-            let phase = phase_for(&pid);
+            let phase = phase_for(pid);
             let lead_t = ((time * speed + phase) % 1.0_f64) as f32;
             paint_strand_pulse_train(painter, ctrl, strand_col, lead_t, 1.0_f32);
             if streaming {
@@ -3995,17 +5272,17 @@ fn paint_strand_pulse_train(
 fn paint_work_delivery_strands(
     painter: &egui::Painter,
     view: &View,
-    work_rects: &BTreeMap<String, Rect>,
-    delivery_rects: &[(String, String, String, Rect)],
-    active_lit: &BTreeSet<Node>,
+    work_rects: &BTreeMap<&str, Rect>,
+    delivery_rects: &[(&str, &str, &str, Rect)],
+    active_lit: &LitSet,
     p: theme::Palette,
     dark: bool,
 ) {
     let mut ordered: Vec<(u8, usize)> = delivery_rects
         .iter()
         .enumerate()
-        .map(|(i, (d_ref, _, _, _))| {
-            let d_lit = active_lit.contains(&Node::Delivery(d_ref.clone()));
+        .map(|(i, &(d_ref, _, _, _))| {
+            let d_lit = active_lit.has_delivery(d_ref);
             let layer = if !active_lit.is_empty() && d_lit {
                 2
             } else if !active_lit.is_empty() {
@@ -4019,7 +5296,7 @@ fn paint_work_delivery_strands(
     ordered.sort_by_key(|&(layer, _)| layer);
 
     for (layer, i) in ordered {
-        let (_, ref wid, ref owner_id, d_rect) = delivery_rects[i];
+        let (_, wid, owner_id, d_rect) = delivery_rects[i];
         let Some(&w_rect) = work_rects.get(wid) else {
             continue;
         };
@@ -4054,10 +5331,10 @@ fn paint_work_delivery_strands(
 fn paint_anchor_ports(
     painter: &egui::Painter,
     view: &View,
-    persona_rects: &BTreeMap<String, Rect>,
-    work_rects: &BTreeMap<String, Rect>,
-    delivery_rects: &[(String, String, String, Rect)],
-    active_lit: &BTreeSet<Node>,
+    persona_rects: &BTreeMap<&str, Rect>,
+    work_rects: &BTreeMap<&str, Rect>,
+    delivery_rects: &[(&str, &str, &str, Rect)],
+    active_lit: &LitSet,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -4065,10 +5342,9 @@ fn paint_anchor_ports(
 
     // Persona right-edge anchor ports (4px) — omitted when no works are visible
     if !work_rects.is_empty() {
-        for (pid, rect) in persona_rects {
-            let node = Node::Persona(pid.clone());
+        for (&pid, rect) in persona_rects {
             let is_live = view.model.persona(pid).is_some_and(|pr| pr.state.is_live());
-            let lit = active_lit.is_empty() || active_lit.contains(&node);
+            let lit = active_lit.is_empty() || active_lit.has_persona(pid);
             let col = p.ink(view.color(pid));
             let fill = if !lit {
                 p.border.gamma_multiply(dimmed_alpha)
@@ -4087,10 +5363,9 @@ fn paint_anchor_ports(
     }
 
     // Work left & right anchor ports (4.5px) — omit right port when a work has no deliveries
-    for (wid, rect) in work_rects {
+    for (&wid, rect) in work_rects {
         let work = view.model.work(wid);
-        let node = Node::Work(wid.clone());
-        let lit = active_lit.is_empty() || active_lit.contains(&node);
+        let lit = active_lit.is_empty() || active_lit.has_work(wid);
         let work_live = work.is_some_and(|w| {
             w.is_open()
                 && w.members
@@ -4123,8 +5398,8 @@ fn paint_anchor_ports(
     }
 
     // Delivery left-edge anchor ports tinted in owner color
-    for (d_ref, _, owner_id, rect) in delivery_rects {
-        let lit = active_lit.is_empty() || active_lit.contains(&Node::Delivery(d_ref.clone()));
+    for &(d_ref, _, owner_id, rect) in delivery_rects {
+        let lit = active_lit.is_empty() || active_lit.has_delivery(d_ref);
         let col = if owner_id.is_empty() {
             p.muted
         } else {
@@ -4316,46 +5591,42 @@ fn match_delivery_revision<'a>(
 ) -> Option<&'a FileRevision> {
     let mut best: Option<((bool, u8, bool, i64), &'a FileRevision)> = None;
 
-    for art in &d.artifacts {
-        if art.path.is_empty() {
-            continue;
-        }
-        let idxs = ledger.by_path.get(&art.path).or_else(|| {
-            art.path
-                .strip_prefix("./")
-                .and_then(|stripped| ledger.by_path.get(stripped))
-        });
-        let Some(idxs) = idxs else {
-            continue;
-        };
-        let exact = idxs
-            .iter()
-            .rev()
-            .filter_map(|&idx| ledger.revisions.get(idx))
-            .find(|rev| {
-                (!art.reference.is_empty() && rev.current.reference == art.reference)
-                    || rev.delivery_refs.iter().any(|r| r == &d.reference)
-            });
-        if let Some(rev) = exact {
-            consider_delivery_revision(&mut best, rev, true);
-        } else if let Some(latest) = idxs.last().and_then(|&idx| ledger.revisions.get(idx)) {
-            consider_delivery_revision(&mut best, latest, false);
+    // 1. O(1) indexed direct delivery-ref matches
+    if let Some(idxs) = ledger.by_delivery_ref.get(&d.reference) {
+        for &idx in idxs {
+            if let Some(rev) = ledger.revisions.get(idx) {
+                consider_delivery_revision(&mut best, rev, true);
+            }
         }
     }
 
-    if best.is_none() && !d.owner.is_empty() {
-        if let Some(idxs) = ledger.by_persona.get(&d.owner) {
-            for &idx in idxs.iter().rev().take(64) {
-                let Some(rev) = ledger.revisions.get(idx) else {
-                    continue;
-                };
-                let matches_del = rev.delivery_refs.iter().any(|r| r == &d.reference)
-                    || d.artifacts
-                        .iter()
-                        .any(|a| !a.reference.is_empty() && a.reference == rev.current.reference);
-                if matches_del {
+    // 2. O(1) indexed exact asset-handle matches for delivery artifacts
+    for art in &d.artifacts {
+        if !art.reference.is_empty() {
+            if let Some(&idx) = ledger.by_asset_handle.get(&art.reference) {
+                if let Some(rev) = ledger.revisions.get(idx) {
                     consider_delivery_revision(&mut best, rev, true);
                 }
+            }
+        }
+    }
+
+    // 3. Fallback O(1) latest-by-path match only when no exact match was found
+    if best.is_none() {
+        for art in &d.artifacts {
+            if art.path.is_empty() {
+                continue;
+            }
+            let idxs = ledger.by_path.get(&art.path).or_else(|| {
+                art.path
+                    .strip_prefix("./")
+                    .and_then(|stripped| ledger.by_path.get(stripped))
+            });
+            if let Some(latest) = idxs
+                .and_then(|v| v.last().copied())
+                .and_then(|idx| ledger.revisions.get(idx))
+            {
+                consider_delivery_revision(&mut best, latest, false);
             }
         }
     }
@@ -4453,10 +5724,10 @@ fn paint_expanded_delta_stage(
         );
 
         let has_focus = *focus != Focus::None;
-        let active_lit = resolve_active_lit(view, focus, state.hovered.as_ref());
+        let active_lit = resolve_active_lit_cached(state, view, focus);
         let mut next_hovered: Option<Node> = None;
-        let mut persona_order: Vec<(String, Rect)> = Vec::new();
-        let mut persona_rects: BTreeMap<String, Rect> = BTreeMap::new();
+        let mut persona_order: Vec<(&str, Rect)> = Vec::with_capacity(scoped_personas.len());
+        let mut persona_rects: BTreeMap<&str, Rect> = BTreeMap::new();
 
         ui.scope_builder(
             UiBuilder::new()
@@ -4477,6 +5748,7 @@ fn paint_expanded_delta_stage(
                     has_focus,
                     state.hovered.as_ref(),
                     time,
+                    animating,
                     true,
                     focus,
                     actions,
@@ -4509,6 +5781,7 @@ fn paint_expanded_delta_stage(
             time,
             animating,
             focus,
+            actions,
             p,
             dark,
         );
@@ -4562,6 +5835,118 @@ fn paint_expanded_delta_stage(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn ensure_delta_surface_cache(
+    state: &mut State,
+    view: &View,
+    ledger: &FileRevisionLedger,
+    delta_view: &mut StageDeltaView,
+    scoped_personas: &[&PersonaNow],
+    p: theme::Palette,
+    dark: bool,
+) -> (Arc<Vec<DeltaFileChipInfo>>, Arc<Vec<usize>>) {
+    if let Some(cache) = &state.delta_surface_cache {
+        if cache.ledger_generation == ledger.generation
+            && cache.records_generation == view.model.records_generation
+            && cache.dark == dark
+            && cache.scope_work.as_deref() == view.scope_work
+            && cache.persona_filter.as_deref() == delta_view.persona_filter.as_deref()
+            && cache.file_filter.as_deref() == delta_view.file_filter.as_deref()
+        {
+            return (
+                Arc::clone(&cache.top_files),
+                Arc::clone(&cache.filtered_rev_indices),
+            );
+        }
+    }
+
+    // 1. Collect chronological revision indices filtered by work scope and persona_filter
+    let persona_indices: Vec<usize> = match (view.scope_work, delta_view.persona_filter.as_deref()) {
+        (None, None) => (0..ledger.revisions.len()).collect(),
+        (None, Some(pid)) => ledger.by_persona.get(pid).cloned().unwrap_or_default(),
+        (Some(wid), Some(pid)) => {
+            let persona_in_scope = scoped_personas.iter().any(|pr| pr.id == pid);
+            ledger
+                .by_persona
+                .get(pid)
+                .map(|idxs| {
+                    idxs.iter()
+                        .copied()
+                        .filter(|&idx| {
+                            ledger.revisions.get(idx).is_some_and(|rev| {
+                                rev.work_id == wid || (rev.work_id.is_empty() && persona_in_scope)
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        (Some(wid), None) => {
+            if ledger.by_work.get("").is_none_or(Vec::is_empty) {
+                ledger.work_revision_indices(wid).to_vec()
+            } else {
+                let scoped_persona_ids: HashSet<&str> =
+                    scoped_personas.iter().map(|pr| pr.id.as_str()).collect();
+                ledger
+                    .revisions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rev)| {
+                        rev.work_id == wid
+                            || (rev.work_id.is_empty()
+                                && scoped_persona_ids.contains(rev.persona_id.as_str()))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            }
+        }
+    };
+
+    // 2. Identify top 3 highest-signal file paths before applying file_filter
+    let top_files = Arc::new(collect_top_delta_files_indices(
+        ledger,
+        &persona_indices,
+        delta_view.file_filter.as_deref(),
+        p,
+    ));
+
+    // 3. Apply optional file_filter (auto-clearing if stale)
+    let filtered_indices = match delta_view.file_filter.as_deref() {
+        Some(fpath) => {
+            let matched: Vec<usize> = persona_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    ledger
+                        .revisions
+                        .get(idx)
+                        .is_some_and(|r| r.current.path == fpath)
+                })
+                .collect();
+            if matched.is_empty() && !persona_indices.is_empty() {
+                delta_view.file_filter = None;
+                Arc::new(persona_indices)
+            } else {
+                Arc::new(matched)
+            }
+        }
+        None => Arc::new(persona_indices),
+    };
+
+    state.delta_surface_cache = Some(DeltaSurfaceCache {
+        ledger_generation: ledger.generation,
+        records_generation: view.model.records_generation,
+        dark,
+        scope_work: view.scope_work.map(str::to_owned),
+        persona_filter: delta_view.persona_filter.clone(),
+        file_filter: delta_view.file_filter.clone(),
+        top_files: Arc::clone(&top_files),
+        filtered_rev_indices: Arc::clone(&filtered_indices),
+    });
+
+    (top_files, filtered_indices)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_delta_surface(
     ui: &mut Ui,
     view: &View,
@@ -4580,61 +5965,17 @@ fn paint_delta_surface(
     ui.set_width(surface_w);
     ui.spacing_mut().item_spacing.y = 6.0_f32;
 
-    // Drop stale persona filter if persona no longer exists and has no ledger entries
+    // Drop stale persona filter if persona no longer exists and has no ledger entries (O(1))
     if delta_view.persona_filter.as_deref().is_some_and(|pid| {
-        view.model.persona(pid).is_none() && ledger.persona_revisions(pid).is_empty()
+        view.model.persona(pid).is_none() && ledger.persona_revision_count(pid) == 0
     }) {
         delta_view.persona_filter = None;
     }
 
-    let scoped_persona_ids: BTreeSet<&str> =
-        scoped_personas.iter().map(|pr| pr.id.as_str()).collect();
+    let (top_files, filtered_indices) =
+        ensure_delta_surface_cache(state, view, ledger, delta_view, scoped_personas, p, dark);
 
-    // 1. Collect chronological revisions filtered by work scope and persona_filter
-    let persona_revs: Vec<&FileRevision> = ledger
-        .revisions
-        .iter()
-        .filter(|rev| {
-            let work_ok = match view.scope_work {
-                Some(wid) => {
-                    rev.work_id == wid
-                        || (rev.work_id.is_empty()
-                            && scoped_persona_ids.contains(rev.persona_id.as_str()))
-                }
-                None => true,
-            };
-            if !work_ok {
-                return false;
-            }
-            match delta_view.persona_filter.as_deref() {
-                Some(pid) => rev.persona_id == pid,
-                None => true,
-            }
-        })
-        .collect();
-
-    // 2. Identify top 3 highest-signal file paths before applying file_filter
-    let top_files = collect_top_delta_files(&persona_revs, delta_view.file_filter.as_deref(), p);
-
-    // 3. Apply optional file_filter (auto-clearing if stale)
-    let filtered_revs: Vec<&FileRevision> = match delta_view.file_filter.as_deref() {
-        Some(fpath) => {
-            let matched: Vec<&FileRevision> = persona_revs
-                .iter()
-                .copied()
-                .filter(|r| r.current.path == fpath)
-                .collect();
-            if matched.is_empty() && !persona_revs.is_empty() {
-                delta_view.file_filter = None;
-                persona_revs
-            } else {
-                matched
-            }
-        }
-        None => persona_revs,
-    };
-
-    let total = filtered_revs.len();
+    let total = filtered_indices.len();
     let mut selected_idx = if total == 0 {
         0
     } else if delta_view.follow_live && !delta_view.playing {
@@ -4642,7 +5983,13 @@ fn paint_delta_surface(
     } else {
         delta_view
             .selected_rev_id
-            .and_then(|id| filtered_revs.iter().position(|r| r.id == id))
+            .and_then(|id| {
+                let &rev_idx = ledger.by_id.get(&id)?;
+                filtered_indices
+                    .binary_search(&rev_idx)
+                    .ok()
+                    .or_else(|| filtered_indices.iter().position(|&i| i == rev_idx))
+            })
             .unwrap_or_else(|| total.saturating_sub(1))
     };
 
@@ -4652,14 +5999,18 @@ fn paint_delta_surface(
             && selected_idx > 0
         {
             selected_idx = selected_idx.saturating_sub(1);
-            delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+            if let Some(rev) = ledger.revisions.get(filtered_indices[selected_idx]) {
+                delta_view.selected_rev_id = Some(rev.id);
+            }
             delta_view.follow_live = false;
             delta_view.playing = false;
         } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
             && selected_idx.saturating_add(1) < total
         {
             selected_idx = selected_idx.saturating_add(1);
-            delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+            if let Some(rev) = ledger.revisions.get(filtered_indices[selected_idx]) {
+                delta_view.selected_rev_id = Some(rev.id);
+            }
             delta_view.follow_live = false;
             delta_view.playing = false;
         }
@@ -4676,7 +6027,9 @@ fn paint_delta_surface(
         if elapsed >= DELTA_PLAY_INTERVAL_SECS {
             if selected_idx.saturating_add(1) < total {
                 selected_idx = selected_idx.saturating_add(1);
-                delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+                if let Some(rev) = ledger.revisions.get(filtered_indices[selected_idx]) {
+                    delta_view.selected_rev_id = Some(rev.id);
+                }
                 delta_view.last_step_at = ui_now;
             } else {
                 delta_view.playing = false;
@@ -4690,16 +6043,19 @@ fn paint_delta_surface(
     }
 
     if total > 0 {
-        delta_view.selected_rev_id = Some(filtered_revs[selected_idx].id);
+        if let Some(rev) = ledger.revisions.get(filtered_indices[selected_idx]) {
+            delta_view.selected_rev_id = Some(rev.id);
+        }
     }
 
     // Zone 1: Micro-header (`24px`, height-bounded `egui::Sides`)
     paint_delta_micro_header(
         ui,
         view,
+        ledger,
         delta_view,
         &top_files,
-        &filtered_revs,
+        &filtered_indices,
         &mut selected_idx,
         surface_w,
         ui_now,
@@ -4729,9 +6085,10 @@ fn paint_delta_surface(
         ui,
         view,
         state,
+        ledger,
         delta_service,
         delta_view,
-        &filtered_revs,
+        &filtered_indices,
         &mut selected_idx,
         surface_w,
         p,
@@ -4740,18 +6097,29 @@ fn paint_delta_surface(
 
     // Prefetch adjacent revisions so ←/→ and playback stepping feel instantaneous
     if selected_idx > 0 {
-        if let Some(prev_rev) = filtered_revs.get(selected_idx.saturating_sub(1)) {
+        if let Some(prev_rev) = filtered_indices
+            .get(selected_idx.saturating_sub(1))
+            .and_then(|&idx| ledger.revisions.get(idx))
+        {
             delta_service.request(prev_rev.delta_key(), Priority::Prefetch);
         }
     }
     if selected_idx.saturating_add(1) < total {
-        if let Some(next_rev) = filtered_revs.get(selected_idx.saturating_add(1)) {
+        if let Some(next_rev) = filtered_indices
+            .get(selected_idx.saturating_add(1))
+            .and_then(|&idx| ledger.revisions.get(idx))
+        {
             delta_service.request(next_rev.delta_key(), Priority::Prefetch);
         }
     }
 
     // Zone 3: Full Interactive Visual Diff Canvas (fills all remaining height, ~460–540px+)
-    let selected_rev = filtered_revs[selected_idx.min(total.saturating_sub(1))];
+    let Some(selected_rev) = ledger
+        .revisions
+        .get(filtered_indices[selected_idx.min(total.saturating_sub(1))])
+    else {
+        return;
+    };
     let delta = delta_service.get_or_request(selected_rev.delta_key(), Priority::Interactive);
 
     let remaining_h = (delta_rect.bottom() - ui.cursor().min.y).max(180.0_f32);
@@ -4794,6 +6162,7 @@ fn paint_delta_surface(
     }
 }
 
+#[derive(Clone)]
 struct DeltaFileChipInfo {
     full_path: String,
     short_name: String,
@@ -4833,13 +6202,17 @@ fn delta_file_chip_rank(rev: &FileRevision) -> u8 {
     }
 }
 
-fn collect_top_delta_files(
-    revs: &[&FileRevision],
+fn collect_top_delta_files_indices(
+    ledger: &FileRevisionLedger,
+    rev_indices: &[usize],
     active_filter: Option<&str>,
     p: theme::Palette,
 ) -> Vec<DeltaFileChipInfo> {
     let mut stats: BTreeMap<&str, (usize, i64, &FileRevision)> = BTreeMap::new();
-    for &rev in revs {
+    for &idx in rev_indices {
+        let Some(rev) = ledger.revisions.get(idx) else {
+            continue;
+        };
         stats
             .entry(rev.current.path.as_str())
             .and_modify(|(cnt, max_ord, latest)| {
@@ -4912,16 +6285,17 @@ fn collect_top_delta_files(
 fn paint_delta_micro_header(
     ui: &mut Ui,
     view: &View,
+    ledger: &FileRevisionLedger,
     delta_view: &mut StageDeltaView,
     top_files: &[DeltaFileChipInfo],
-    filtered_revs: &[&FileRevision],
+    filtered_indices: &[usize],
     selected_idx: &mut usize,
     surface_w: f32,
     ui_now: f64,
     p: theme::Palette,
     dark: bool,
 ) {
-    let total = filtered_revs.len();
+    let total = filtered_indices.len();
     let compact_controls = surface_w < 540.0_f32;
     let compact_title =
         surface_w < 780.0_f32 || (top_files.len() > 1 && surface_w < 1080.0_f32);
@@ -5009,7 +6383,7 @@ fn paint_delta_micro_header(
                         let is_sel =
                             cur_file_filter.as_deref() == Some(f.full_path.as_str());
                         let label = clip(&f.short_name, 18);
-                        let est_w = measure_delta_chip_width(ui, &label);
+                        let (galley, est_w) = shape_delta_chip(ui, &label);
                         if est_w > ui.available_width() {
                             if !is_sel {
                                 continue;
@@ -5024,7 +6398,7 @@ fn paint_delta_micro_header(
                             f.count,
                             if f.count == 1 { "" } else { "s" }
                         );
-                        if paint_delta_chip_btn(ui, &label, &tip, f.tone, is_sel, true, p, dark) {
+                        if paint_delta_chip_btn_galley(ui, galley, &tip, f.tone, is_sel, true, p, dark) {
                             if is_sel {
                                 next_file_filter = Some(None);
                             } else {
@@ -5082,14 +6456,16 @@ fn paint_delta_micro_header(
                         delta_view.playing = false;
                         if total > 0 {
                             *selected_idx = total.saturating_sub(1);
-                            delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                            if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
+                                delta_view.selected_rev_id = Some(rev.id);
+                            }
                         }
                     }
                 }
 
-                // `[▶ Play]` / `[⏸ Pause]`
+                // `[▶ Play]` / `[|| Pause]`
                 let play_label = if delta_view.playing {
-                    if compact_controls { "⏸" } else { "⏸ Pause" }
+                    if compact_controls { "||" } else { "|| Pause" }
                 } else if compact_controls {
                     "▶"
                 } else {
@@ -5117,7 +6493,9 @@ fn paint_delta_micro_header(
                         delta_view.last_step_at = ui_now;
                         if selected_idx.saturating_add(1) >= total {
                             *selected_idx = 0;
-                            delta_view.selected_rev_id = Some(filtered_revs[0].id);
+                            if let Some(rev) = ledger.revisions.get(filtered_indices[0]) {
+                                delta_view.selected_rev_id = Some(rev.id);
+                            }
                         }
                     }
                 }
@@ -5136,7 +6514,9 @@ fn paint_delta_micro_header(
                 ) && can_next
                 {
                     *selected_idx = selected_idx.saturating_add(1);
-                    delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                    if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
+                        delta_view.selected_rev_id = Some(rev.id);
+                    }
                     delta_view.follow_live = false;
                     delta_view.playing = false;
                 }
@@ -5172,7 +6552,9 @@ fn paint_delta_micro_header(
                 ) && can_prev
                 {
                     *selected_idx = selected_idx.saturating_sub(1);
-                    delta_view.selected_rev_id = Some(filtered_revs[*selected_idx].id);
+                    if let Some(rev) = ledger.revisions.get(filtered_indices[*selected_idx]) {
+                        delta_view.selected_rev_id = Some(rev.id);
+                    }
                     delta_view.follow_live = false;
                     delta_view.playing = false;
                 }
@@ -5189,13 +6571,11 @@ fn paint_delta_micro_header(
     }
 }
 
-fn measure_delta_chip_width(ui: &Ui, label: &str) -> f32 {
-    WidgetText::from(RichText::new(label).monospace().size(9.8_f32).strong())
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
-        .size()
-        .x
-        .ceil()
-        + 12.0_f32
+fn shape_delta_chip(ui: &Ui, label: &str) -> (Arc<egui::Galley>, f32) {
+    let galley = WidgetText::from(RichText::new(label).monospace().size(9.8_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let w = galley.size().x.ceil() + 12.0_f32;
+    (galley, w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5209,8 +6589,21 @@ fn paint_delta_chip_btn(
     p: theme::Palette,
     dark: bool,
 ) -> bool {
-    let galley = WidgetText::from(RichText::new(label).monospace().size(9.8_f32).strong())
-        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let (galley, _) = shape_delta_chip(ui, label);
+    paint_delta_chip_btn_galley(ui, galley, tip, tone, active, enabled, p, dark)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_delta_chip_btn_galley(
+    ui: &mut Ui,
+    galley: Arc<egui::Galley>,
+    tip: &str,
+    tone: Color32,
+    active: bool,
+    enabled: bool,
+    p: theme::Palette,
+    dark: bool,
+) -> bool {
     let sz = galley.size();
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(
@@ -5271,15 +6664,16 @@ fn paint_delta_filmstrip(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    ledger: &FileRevisionLedger,
     delta_service: &mut DeltaService,
     delta_view: &mut StageDeltaView,
-    filtered_revs: &[&FileRevision],
+    filtered_indices: &[usize],
     selected_idx: &mut usize,
     surface_w: f32,
     p: theme::Palette,
     dark: bool,
 ) {
-    let total = filtered_revs.len();
+    let total = filtered_indices.len();
     let frame_margin = Margin::symmetric(6, 4);
     let inner_w =
         (surface_w - f32::from(frame_margin.left + frame_margin.right) - 2.0_f32).max(160.0_f32);
@@ -5319,7 +6713,10 @@ fn paint_delta_filmstrip(
                         ui.allocate_exact_size(vec2(total_w, DELTA_STEP_H), Sense::hover());
 
                     // Auto-scroll to active card ONLY on initial open or selection change (0.0 Hz idle)
-                    let active_rev_id = filtered_revs.get(*selected_idx).map(|r| r.id);
+                    let active_rev_id = filtered_indices
+                        .get(*selected_idx)
+                        .and_then(|&idx| ledger.revisions.get(idx))
+                        .map(|r| r.id);
                     let selection_changed = !state.last_filmstrip_expanded
                         || state.last_filmstrip_rev_id != active_rev_id;
                     if selection_changed {
@@ -5349,7 +6746,9 @@ fn paint_delta_filmstrip(
                     .min(total);
 
                     for i in vis_start..vis_end {
-                        let rev = filtered_revs[i];
+                        let Some(rev) = ledger.revisions.get(filtered_indices[i]) else {
+                            continue;
+                        };
                         let card_x = content_rect.left() + (i as f32) * stride;
                         let card_rect = Rect::from_min_size(
                             pos2(card_x, content_rect.top()),

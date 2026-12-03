@@ -275,6 +275,95 @@ struct IntelCache {
     last: Option<Arc<PersonaIntel>>,
 }
 
+#[derive(Clone)]
+struct IntelCountsMemo {
+    generation: u64,
+    decisions_len: usize,
+    events_len: usize,
+    decision_count: usize,
+    latest_invocation: String,
+    model_changed_count: usize,
+}
+
+#[derive(Clone)]
+struct ModelChangedEventMeta {
+    seq: i64,
+    created_utc: String,
+    epoch: Option<u64>,
+    choice_kind: String,
+    reason: String,
+    model_digest: Option<String>,
+}
+
+#[derive(Clone)]
+struct EpochModelStats {
+    hidden_units: usize,
+    param_count: usize,
+    base_vals: Option<BTreeMap<String, f64>>,
+    intent: String,
+}
+
+fn fast_contract() -> &'static FeatureContract {
+    static CONTRACT: std::sync::OnceLock<FeatureContract> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(FeatureContract::standard)
+}
+
+fn epoch_model_stats_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, EpochModelStats>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, EpochModelStats>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn read_json_object(stmt: &mut rusqlite::Statement<'_>, digest: &str) -> Option<Value> {
+    use rusqlite::OptionalExtension as _;
+    let bytes: Vec<u8> = stmt
+        .query_row([digest], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+}
+
+fn read_epoch_model_stats(
+    stmt: &mut rusqlite::Statement<'_>,
+    model_digest: &str,
+    contract: &FeatureContract,
+) -> Option<EpochModelStats> {
+    if let Ok(guard) = epoch_model_stats_cache().lock() {
+        if let Some(cached) = guard.get(model_digest) {
+            return Some(cached.clone());
+        }
+    }
+    use rusqlite::OptionalExtension as _;
+    let bytes: Vec<u8> = stmt
+        .query_row([model_digest], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()?;
+    let pkg: ai_personas::persona_model::ModelPackage = serde_json::from_slice(&bytes).ok()?;
+    let stats = EpochModelStats {
+        hidden_units: pkg.hidden_units,
+        param_count: pkg
+            .parameters
+            .iter()
+            .filter(|param| param.value != 0.0_f64)
+            .count(),
+        base_vals: pkg
+            .evaluate(contract, &ai_personas::persona_model::Appraisal::default())
+            .ok()
+            .map(|ev| ev.inclinations()),
+        intent: pkg.intent.trim().to_owned(),
+    };
+    if let Ok(mut guard) = epoch_model_stats_cache().lock() {
+        guard.insert(model_digest.to_owned(), stats.clone());
+    }
+    Some(stats)
+}
+
 fn string_list(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
@@ -426,28 +515,50 @@ fn load_persona_intel(
     root: &std::path::Path,
     persona_id: &str,
     preferred_work: &str,
+    model_changed_events: Vec<ModelChangedEventMeta>,
 ) -> PersonaIntel {
     let mut intel = PersonaIntel::default();
     let Ok(db) = data::open(root) else {
         return intel;
     };
+    let _ = db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
+    );
+    let Ok(mut obj_stmt) = db.prepare("SELECT bytes FROM objects WHERE digest = ?1") else {
+        return intel;
+    };
 
     // 1. Latest accepted decision -> v1.0 character_stance & character_state,
     //    preferring the canonical selected activity so hero & stance share one scope.
-    let read_rows = |work_filter: Option<&str>| -> Vec<(String, String, String, String, i64, Option<String>)> {
+    type IntelRow = (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
+    let read_rows = |work_filter: Option<&str>| -> Vec<IntelRow> {
         let query = if work_filter.is_some() {
-            "SELECT id, work, response, snapshot, updated, \
-                    strftime('%Y-%m-%d %H:%M:%S UTC', updated, 'unixepoch') \
-             FROM invocations \
-             WHERE actor = ?1 AND work = ?2 AND state = 'accepted' AND response IS NOT NULL \
-             ORDER BY updated DESC, rowid DESC \
+            "SELECT i.id, i.work, i.response, i.snapshot, i.updated, \
+                    strftime('%Y-%m-%d %H:%M:%S UTC', i.updated, 'unixepoch'), \
+                    CAST(u.bytes AS TEXT) \
+             FROM invocations i \
+             LEFT JOIN heads h ON h.kind = 'character_use' AND h.id = i.id \
+             LEFT JOIN objects u ON u.digest = h.digest \
+             WHERE i.actor = ?1 AND i.work = ?2 AND i.state = 'accepted' AND i.response IS NOT NULL \
+             ORDER BY i.updated DESC, i.rowid DESC \
              LIMIT 25"
         } else {
-            "SELECT id, work, response, snapshot, updated, \
-                    strftime('%Y-%m-%d %H:%M:%S UTC', updated, 'unixepoch') \
-             FROM invocations \
-             WHERE actor = ?1 AND state = 'accepted' AND response IS NOT NULL \
-             ORDER BY updated DESC, rowid DESC \
+            "SELECT i.id, i.work, i.response, i.snapshot, i.updated, \
+                    strftime('%Y-%m-%d %H:%M:%S UTC', i.updated, 'unixepoch'), \
+                    CAST(u.bytes AS TEXT) \
+             FROM invocations i \
+             LEFT JOIN heads h ON h.kind = 'character_use' AND h.id = i.id \
+             LEFT JOIN objects u ON u.digest = h.digest \
+             WHERE i.actor = ?1 AND i.state = 'accepted' AND i.response IS NOT NULL \
+             ORDER BY i.updated DESC, i.rowid DESC \
              LIMIT 25"
         };
         let Ok(mut stmt) = db.prepare(query) else {
@@ -461,6 +572,7 @@ fn load_persona_intel(
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         };
         if let Some(work) = work_filter {
@@ -492,53 +604,63 @@ fn load_persona_intel(
     {
         let mut captured_latest = false;
         let mut timeline_rev: Vec<DecisionShiftPoint> = Vec::new();
-        for (invocation, work, response_digest, snapshot_digest, updated, accepted_utc) in rows {
-            let Ok(decision) = ai_personas::neural::store::object::<Value>(&db, &response_digest)
-            else {
-                continue;
-            };
-            if !decision.is_object() {
-                continue;
-            }
+        for (
+            invocation,
+            work,
+            response_digest,
+            snapshot_digest,
+            updated,
+            accepted_utc,
+            usage_text,
+        ) in rows
+        {
             let accepted_label = accepted_utc.unwrap_or_else(|| time_label(updated));
 
-            let parsed_stance = decision
-                .get("character_stance")
-                .and_then(Value::as_object)
-                .and_then(|stance_obj| {
-                    let leading_drives = string_list(stance_obj.get("leading_drives"));
-                    let restrained_axes = string_list(stance_obj.get("restrained_axes"));
-                    let discretionary_effect = stance_obj
-                        .get("discretionary_effect")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or_default()
-                        .to_owned();
-                    if !discretionary_effect.is_empty()
-                        || !leading_drives.is_empty()
-                        || !restrained_axes.is_empty()
-                    {
-                        Some((leading_drives, restrained_axes, discretionary_effect))
-                    } else {
-                        None
-                    }
-                });
+            let parsed_stance = if !captured_latest {
+                let Some(decision) = read_json_object(&mut obj_stmt, &response_digest) else {
+                    continue;
+                };
+                decision
+                    .get("character_stance")
+                    .and_then(Value::as_object)
+                    .and_then(|stance_obj| {
+                        let leading_drives = string_list(stance_obj.get("leading_drives"));
+                        let restrained_axes = string_list(stance_obj.get("restrained_axes"));
+                        let discretionary_effect = stance_obj
+                            .get("discretionary_effect")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if !discretionary_effect.is_empty()
+                            || !leading_drives.is_empty()
+                            || !restrained_axes.is_empty()
+                        {
+                            Some((leading_drives, restrained_axes, discretionary_effect))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
 
-            let usage = ai_personas::neural::store::head(&db, "character_use", &invocation)
-                .ok()
-                .flatten();
-            let mut decision_epoch = usage.as_ref().and_then(|u| u.body["epoch"].as_u64());
+            let usage = usage_text
+                .as_deref()
+                .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
+                .filter(Value::is_object);
+            let mut decision_epoch = usage.as_ref().and_then(|u| u["epoch"].as_u64());
             let mut state_value = usage
                 .as_ref()
-                .and_then(|u| u.body.get("character_state"))
+                .and_then(|u| u.get("character_state"))
                 .filter(|v| v.is_object())
                 .cloned();
             let mut is_active_decision = usage.is_some();
 
-            if parsed_stance.is_none() || state_value.is_none() || decision_epoch.is_none() {
-                if let Ok(snap) =
-                    ai_personas::neural::store::object::<Value>(&db, &snapshot_digest)
-                {
+            // Skip reading 50-500 KB snapshot JSON whenever `character_use` already
+            // supplies `epoch` and `character_state`.
+            if usage.is_none() || decision_epoch.is_none() || state_value.is_none() {
+                if let Some(snap) = read_json_object(&mut obj_stmt, &snapshot_digest) {
                     let purpose = snap.get("purpose").and_then(Value::as_str);
                     let is_auxiliary_snapshot = matches!(
                         purpose,
@@ -605,11 +727,11 @@ fn load_persona_intel(
                     .as_ref()
                     .and_then(|st| st.get("basis"))
                     .and_then(Value::as_str)
-                    .or_else(|| usage.as_ref().and_then(|u| u.body["basis"].as_str()))
+                    .or_else(|| usage.as_ref().and_then(|u| u["basis"].as_str()))
                     .or_else(|| {
                         usage
                             .as_ref()
-                            .is_some_and(|u| u.body["contextual"].is_object())
+                            .is_some_and(|u| u["contextual"].is_object())
                             .then_some("contextual")
                     })
                     .map(str::trim)
@@ -644,126 +766,82 @@ fn load_persona_intel(
         intel.shift_timeline = timeline_rev;
     }
 
-    // 2. Epoch history trajectory (E1 -> E2 -> ... -> En) from model_changed events
-    let contract = FeatureContract::standard();
+    // 2. Epoch history trajectory (E1 -> E2 -> ... -> En) from pre-filtered
+    //    `model_changed` events already in RAM, backed by immutable model digest cache.
+    let contract = fast_contract();
     let mut prev_model: Option<(String, Option<usize>, Option<BTreeMap<String, f64>>)> = None;
-    if let Ok(mut stmt) = db.prepare(
-        "SELECT seq, digest, created, \
-                strftime('%Y-%m-%d %H:%M:%S UTC', created, 'unixepoch') \
-         FROM events \
-         WHERE actor = ?1 AND kind = 'model_changed' \
-         ORDER BY seq ASC",
-    ) {
-        let rows: Vec<(i64, String, i64, Option<String>)> = stmt
-            .query_map([persona_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect();
-
-        for (seq, digest, created, created_utc) in rows {
-            let Ok(body) = ai_personas::neural::store::object::<Value>(&db, &digest) else {
-                continue;
-            };
-            let epoch = body["epoch"].as_u64().filter(|&n| n > 0);
-            let choice_kind = body["choice"]["kind"].as_str().unwrap_or("");
-            let kind = if choice_kind == "rollback" {
-                "rollback".to_owned()
-            } else if epoch == Some(1) {
-                "initial_activation".to_owned()
-            } else {
-                "activation".to_owned()
-            };
-            let mut reason = body["choice"]["reason"]
-                .as_str()
-                .map(str::trim)
-                .unwrap_or_default()
-                .to_owned();
-            let mut hidden_units = None;
-            let mut param_count = None;
-            let mut base_vals = None;
-            let model_digest_opt = body["model"].as_str().map(str::to_owned);
-            if let Some(model_digest) = model_digest_opt.as_deref() {
-                if let Ok(pkg) = ai_personas::neural::store::object::<
-                    ai_personas::persona_model::ModelPackage,
-                >(&db, model_digest)
-                {
-                    hidden_units = Some(pkg.hidden_units);
-                    param_count = Some(
-                        pkg.parameters
-                            .iter()
-                            .filter(|param| param.value != 0.0_f64)
-                            .count(),
-                    );
-                    base_vals = pkg
-                        .evaluate(&contract, &ai_personas::persona_model::Appraisal::default())
-                        .ok()
-                        .map(|ev| ev.inclinations());
-                    if reason.is_empty() {
-                        reason = pkg.intent.trim().to_owned();
-                    }
+    for ev in model_changed_events {
+        let epoch = ev.epoch;
+        let kind = if ev.choice_kind == "rollback" {
+            "rollback".to_owned()
+        } else if epoch == Some(1) {
+            "initial_activation".to_owned()
+        } else {
+            "activation".to_owned()
+        };
+        let mut reason = ev.reason;
+        let mut hidden_units = None;
+        let mut param_count = None;
+        let mut base_vals = None;
+        if let Some(model_digest) = ev.model_digest.as_deref() {
+            if let Some(stats) = read_epoch_model_stats(&mut obj_stmt, model_digest, contract) {
+                hidden_units = Some(stats.hidden_units);
+                param_count = Some(stats.param_count);
+                base_vals = stats.base_vals;
+                if reason.is_empty() {
+                    reason = stats.intent;
                 }
             }
-            let mut param_delta = None;
-            let mut baseline_l1_delta = None;
-            let mut baseline_reversals = 0usize;
-            let mut distinct_from_prev = false;
-            if let (Some((prev_digest, prev_params, prev_vals)), Some(cur_digest)) =
-                (&prev_model, model_digest_opt.as_deref())
-            {
-                if prev_digest.as_str() != cur_digest {
-                    distinct_from_prev = true;
-                    param_delta = (*prev_params)
-                        .zip(param_count)
-                        .map(|(p0, p1)| p1 as isize - p0 as isize);
-                    if let (Some(v0_map), Some(v1_map)) = (prev_vals.as_ref(), base_vals.as_ref()) {
-                        let mut sum = 0.0_f64;
-                        let mut cnt = 0usize;
-                        for ax in &contract.outputs {
-                            if let (Some(&v0), Some(&v1)) =
-                                (v0_map.get(&ax.id), v1_map.get(&ax.id))
-                            {
-                                if v0.is_finite() && v1.is_finite() {
-                                    let d = (v1 - v0).abs();
-                                    sum += d;
-                                    cnt += 1;
-                                    if v0 * v1 < 0.0_f64 && d >= 1e-4_f64 {
-                                        baseline_reversals += 1;
-                                    }
+        }
+        let mut param_delta = None;
+        let mut baseline_l1_delta = None;
+        let mut baseline_reversals = 0usize;
+        let mut distinct_from_prev = false;
+        if let (Some((prev_digest, prev_params, prev_vals)), Some(cur_digest)) =
+            (&prev_model, ev.model_digest.as_deref())
+        {
+            if prev_digest.as_str() != cur_digest {
+                distinct_from_prev = true;
+                param_delta = (*prev_params)
+                    .zip(param_count)
+                    .map(|(p0, p1)| p1 as isize - p0 as isize);
+                if let (Some(v0_map), Some(v1_map)) = (prev_vals.as_ref(), base_vals.as_ref()) {
+                    let mut sum = 0.0_f64;
+                    let mut cnt = 0usize;
+                    for ax in &contract.outputs {
+                        if let (Some(&v0), Some(&v1)) = (v0_map.get(&ax.id), v1_map.get(&ax.id)) {
+                            if v0.is_finite() && v1.is_finite() {
+                                let d = (v1 - v0).abs();
+                                sum += d;
+                                cnt += 1;
+                                if v0 * v1 < 0.0_f64 && d >= 1e-4_f64 {
+                                    baseline_reversals += 1;
                                 }
                             }
                         }
-                        if cnt > 0 {
-                            baseline_l1_delta = Some(sum / cnt as f64);
-                        }
+                    }
+                    if cnt > 0 {
+                        baseline_l1_delta = Some(sum / cnt as f64);
                     }
                 }
             }
-            if let Some(cur_digest) = model_digest_opt {
-                prev_model = Some((cur_digest, param_count, base_vals));
-            }
-            intel.epochs.push(EpochEntry {
-                epoch,
-                kind,
-                reason,
-                event_ref: format!("experience:event-{seq}@1"),
-                created_utc: created_utc.unwrap_or_else(|| time_label(created)),
-                hidden_units,
-                param_count,
-                param_delta,
-                baseline_l1_delta,
-                baseline_reversals,
-                distinct_from_prev,
-            });
         }
+        if let Some(cur_digest) = ev.model_digest {
+            prev_model = Some((cur_digest, param_count, base_vals));
+        }
+        intel.epochs.push(EpochEntry {
+            epoch,
+            kind,
+            reason,
+            event_ref: format!("experience:event-{}@1", ev.seq),
+            created_utc: ev.created_utc,
+            hidden_units,
+            param_count,
+            param_delta,
+            baseline_l1_delta,
+            baseline_reversals,
+            distinct_from_prev,
+        });
     }
 
     intel
@@ -995,7 +1073,14 @@ impl App {
     }
 
     fn profile_page(&mut self, ui: &mut Ui, page_scrolls: bool) {
-        let showed_full_heading = self.profile_heading(ui);
+        let initial_persona = self.persona.clone();
+        let initial_work = self.work.clone();
+        let mut dossier = self.resolve_dossier_eval(&initial_persona);
+        let showed_full_heading = self.profile_heading(ui, &dossier);
+        if self.persona != initial_persona || self.work != initial_work {
+            let updated_persona = self.persona.clone();
+            dossier = self.resolve_dossier_eval(&updated_persona);
+        }
         let person = self.selected_person();
         let id = s(&person, "id");
         self.profile_files.observe(
@@ -1069,7 +1154,6 @@ impl App {
                     let pid_owned = id.to_owned();
                     let epoch = person["epoch"].as_u64().unwrap_or(0);
                     let color = self.color(id);
-                    let dossier = self.resolve_dossier_eval(id);
 
                     let view_w = (ui.available_width() - 4.0_f32).max(200.0_f32);
 
@@ -1185,7 +1269,7 @@ impl App {
         }
     }
 
-    fn profile_heading(&mut self, ui: &mut Ui) -> bool {
+    fn profile_heading(&mut self, ui: &mut Ui, dossier: &DossierEval) -> bool {
         let current = self.label(&self.persona).to_owned();
         let color = self.color(&self.persona);
         let mut selected = None;
@@ -1195,8 +1279,7 @@ impl App {
         let pid = self.persona.clone();
         let epoch = person["epoch"].as_u64().unwrap_or(0);
         let state_text = self.persona_state(&pid);
-        let contract = FeatureContract::standard();
-        let dossier = self.resolve_dossier_eval(&pid);
+        let contract = fast_contract();
         let model_intent = self
             .snapshot
             .characters
@@ -1664,7 +1747,7 @@ impl App {
                                 &painter,
                                 radar_rect.center(),
                                 40.0_f32,
-                                &contract,
+                                contract,
                                 dossier.live_eval.as_ref(),
                                 dossier.base_eval.as_ref(),
                                 color,
@@ -1772,41 +1855,71 @@ impl App {
         work_scope: &str,
         epoch: u64,
     ) -> Option<Arc<PersonaIntel>> {
-        let decision_count = self
-            .character_decisions
-            .iter()
-            .filter(|d| d["actor"] == pid)
-            .count();
-        let latest_invocation = self
-            .character_decisions
-            .iter()
-            .rev()
-            .find(|d| d["actor"] == pid && (work_scope.is_empty() || d["work"] == work_scope))
-            .or_else(|| {
-                self.character_decisions
-                    .iter()
-                    .rev()
-                    .find(|d| d["actor"] == pid)
-            })
-            .and_then(|d| d["invocation"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let model_changed_count = self
-            .events
-            .iter()
-            .filter(|e| e["kind"] == "model_changed" && e["actor"] == pid)
-            .count();
+        let memo_id = egui::Id::new(("persona-v1-intel-counts", &self.root, pid, work_scope));
+        let generation = self.home_index.generation;
+        let decisions_len = self.character_decisions.len();
+        let events_len = self.events.len();
+        let counts = if let Some(cached) = ui
+            .data(|d| d.get_temp::<IntelCountsMemo>(memo_id))
+            .filter(|m| {
+                m.generation == generation
+                    && m.decisions_len == decisions_len
+                    && m.events_len == events_len
+            }) {
+            cached
+        } else {
+            let mut scoped_count = 0usize;
+            let mut total_count = 0usize;
+            let mut scoped_latest: Option<&str> = None;
+            let mut any_latest: Option<&str> = None;
+            for d in &self.character_decisions {
+                if d["actor"] == pid {
+                    total_count += 1;
+                    let inv = d["invocation"].as_str();
+                    if inv.is_some() {
+                        any_latest = inv;
+                    }
+                    if work_scope.is_empty() || d["work"] == work_scope {
+                        scoped_count += 1;
+                        if inv.is_some() {
+                            scoped_latest = inv;
+                        }
+                    }
+                }
+            }
+            let decision_count = if scoped_count > 0 || work_scope.is_empty() {
+                scoped_count
+            } else {
+                total_count
+            };
+            let latest_invocation = scoped_latest.or(any_latest).unwrap_or_default().to_owned();
+            let model_changed_count = self
+                .events
+                .iter()
+                .filter(|e| e["kind"] == "model_changed" && e["actor"] == pid)
+                .count();
+            let built = IntelCountsMemo {
+                generation,
+                decisions_len,
+                events_len,
+                decision_count,
+                latest_invocation,
+                model_changed_count,
+            };
+            ui.data_mut(|d| d.insert_temp(memo_id, built.clone()));
+            built
+        };
         let key = IntelKey {
             root: self.root.clone(),
             persona: pid.to_owned(),
             work: work_scope.to_owned(),
             epoch,
             model_digest: s(person, "model").to_owned(),
-            latest_invocation,
-            decision_count,
-            model_changed_count,
+            latest_invocation: counts.latest_invocation,
+            decision_count: counts.decision_count,
+            model_changed_count: counts.model_changed_count,
         };
-        let cache_id = egui::Id::new(("persona-v1-intel", &key.root, &key.persona));
+        let cache_id = egui::Id::new(("persona-v1-intel", &key.root, &key.persona, &key.work));
         let existing = ui.data(|d| d.get_temp::<IntelCache>(cache_id));
         if let Some(cache) = existing.as_ref().filter(|c| c.key == key) {
             if let Some(ready) = cache.pending.get() {
@@ -1815,6 +1928,36 @@ impl App {
             return cache.last.clone();
         }
         let last = existing.and_then(|c| c.pending.get().cloned().or(c.last));
+        let mut model_changed_events: Vec<ModelChangedEventMeta> = self
+            .events
+            .iter()
+            .filter(|e| e["kind"] == "model_changed" && e["actor"] == pid)
+            .map(|e| {
+                let body = &e["body"];
+                let seq = e["event"].as_i64().unwrap_or(0);
+                let created_utc = e["created_utc"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| time_label(e["created"].as_i64().unwrap_or(0)));
+                ModelChangedEventMeta {
+                    seq,
+                    created_utc,
+                    epoch: body["epoch"].as_u64().filter(|&n| n > 0),
+                    choice_kind: body["choice"]["kind"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    reason: body["choice"]["reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    model_digest: body["model"].as_str().map(str::to_owned),
+                }
+            })
+            .collect();
+        model_changed_events.sort_by_key(|ev| ev.seq);
+        model_changed_events.dedup_by_key(|ev| ev.seq);
         let pending = Arc::new(std::sync::OnceLock::new());
         let slot = Arc::clone(&pending);
         let root = self.root.clone();
@@ -1822,7 +1965,12 @@ impl App {
         let scoped = work_scope.to_owned();
         let ctx = ui.ctx().clone();
         std::thread::spawn(move || {
-            let loaded = Arc::new(load_persona_intel(&root, &owner, &scoped));
+            let loaded = Arc::new(load_persona_intel(
+                &root,
+                &owner,
+                &scoped,
+                model_changed_events,
+            ));
             let _ = slot.set(loaded);
             ctx.request_repaint();
         });
@@ -1939,7 +2087,7 @@ impl App {
             .panel
             .lerp_to_gamma(accent, if dark { 0.055_f32 } else { 0.04_f32 });
         let accent_ink = p.ink_on(accent, card_fill);
-        let contract = FeatureContract::standard();
+        let contract = fast_contract();
 
         let resp = egui::Frame::new()
             .fill(card_fill)
@@ -2517,7 +2665,7 @@ impl App {
                     ));
 
                     if let Some(ch) = character {
-                        let contract = FeatureContract::standard();
+                        let contract = fast_contract();
                         let hidden_units = ch.model.hidden_units;
                         let param_count = ch
                             .model
@@ -2541,7 +2689,7 @@ impl App {
                                 param.tensor == Tensor::Direct && param.value < 0.0_f64
                             })
                             .count();
-                        let connections = ch.model.appraisal_connections(&contract).ok();
+                        let connections = ch.model.appraisal_connections(contract).ok();
                         let vad_coupled: Vec<(&str, usize)> = ["valence", "arousal", "dominance"]
                             .into_iter()
                             .filter_map(|axis| {
@@ -3627,7 +3775,7 @@ fn signature(
     color: Color32,
 ) {
     let p = theme::palette(ui);
-    let contract = FeatureContract::standard();
+    let contract = fast_contract();
     let axis_count = contract.outputs.len();
     design::section_header(
         ui,
@@ -3658,7 +3806,7 @@ fn signature(
                 &painter,
                 center,
                 radius,
-                &contract,
+                contract,
                 Some(baseline),
                 None,
                 color,

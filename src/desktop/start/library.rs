@@ -244,6 +244,7 @@ impl App {
             self.create_mode = true;
             self.error = None;
             self.refresh_default_paths();
+            self.ensure_codex_probed(ctx);
         }
         if pick_folder_bar {
             self.choose_workspace(ctx);
@@ -253,6 +254,7 @@ impl App {
             self.restore_desk = Some(restore::Form::default());
         }
         if self.create_mode {
+            self.ensure_codex_probed(ctx);
             self.create_launch_bar(ctx, wide);
         }
         let pad = if wide { 22 } else { 14 };
@@ -812,8 +814,16 @@ impl App {
             paint_spectrum_bar(ui.painter(), spec_rect, &hero_hues, p.accent, p, dark, false);
         }
         ui.add_space(10.0_f32);
-        let current_query = self.library_filter.trim().to_lowercase();
-        let count_detail = if current_query.is_empty() {
+        let mut query = self.library_filter.trim().to_lowercase();
+        let mut matches: Vec<&SavedWorkspace> = if query.is_empty() {
+            self.saved.iter().collect()
+        } else {
+            self.saved
+                .iter()
+                .filter(|entry| workspace_matches(entry, &query))
+                .collect()
+        };
+        let count_detail = if query.is_empty() {
             format!(
                 "{} {}",
                 self.saved.len(),
@@ -824,13 +834,9 @@ impl App {
                 }
             )
         } else {
-            let matching = self
-                .saved
-                .iter()
-                .filter(|entry| workspace_matches(entry, &current_query))
-                .count();
-            format!("{matching} of {}", self.saved.len())
+            format!("{} of {}", matches.len(), self.saved.len())
         };
+        let mut filter_changed = false;
         if ui.available_width() >= 560.0_f32 {
             ui.horizontal(|ui| {
                 ui.label(design::display("Saved workspaces", 24.0_f32).color(p.text));
@@ -841,7 +847,7 @@ impl App {
                         egui::vec2(272.0_f32, ui.spacing().interact_size.y),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            design::search_field(
+                            filter_changed = design::search_field(
                                 ui,
                                 &mut self.library_filter,
                                 "Find workspace or persona…",
@@ -858,24 +864,29 @@ impl App {
                 library_count_pill(ui, &count_detail);
             });
             ui.add_space(6.0_f32);
-            design::search_field(
+            filter_changed = design::search_field(
                 ui,
                 &mut self.library_filter,
                 "Find workspace or persona…",
                 "library-search",
             );
         }
+        if filter_changed {
+            query = self.library_filter.trim().to_lowercase();
+            matches = if query.is_empty() {
+                self.saved.iter().collect()
+            } else {
+                self.saved
+                    .iter()
+                    .filter(|entry| workspace_matches(entry, &query))
+                    .collect()
+            };
+        }
         ui.add_space(8.0_f32);
         let mut selected = None;
         let mut clear_filter = false;
         let mut start_create_empty = false;
         {
-            let query = self.library_filter.trim().to_lowercase();
-            let matches: Vec<_> = self
-                .saved
-                .iter()
-                .filter(|entry| workspace_matches(entry, &query))
-                .collect();
             if matches.is_empty() {
                 let is_reading = self.library_read.is_some();
                 let saved_empty = self.saved.is_empty();
@@ -1051,6 +1062,7 @@ impl App {
             self.create_mode = true;
             self.error = None;
             self.refresh_default_paths();
+            self.ensure_codex_probed(ui.ctx());
         }
         ui.add_space(6.0_f32);
         if ui.available_width() >= 480.0_f32 {
@@ -1823,12 +1835,23 @@ fn paint_constellation_art(
 
 fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     let root = &entry.path;
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let (name, promoted_from_state) = workspace_display_title(root);
     let (r, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 176.0_f32), Sense::click());
     let enabled = ui.is_enabled();
+    if !ui.is_rect_visible(r) {
+        response.widget_info(|| {
+            let (name, _) = workspace_display_title(root);
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                enabled,
+                format!("Open {name}"),
+            )
+        });
+        return response;
+    }
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let (name, promoted_from_state) = workspace_display_title(root);
     let ui_ref: &Ui = ui;
     response.widget_info(|| {
         egui::WidgetInfo::labeled(

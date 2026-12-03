@@ -1,13 +1,202 @@
 use super::*;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 const COMPACT_ARTIFACT_PADDING: i8 = 7;
 const ARTIFACT_ROW_GAP: f32 = 4.0_f32;
+const STUDIO_OVERVIEW_CACHE_ID: &str = "workspace-studio-overview-cache";
+const COLLAB_MAP_CACHE_ID: &str = "workspace-collab-map-cache";
+const ASSET_PROBES_CACHE_ID: &str = "workspace-asset-probes-cache";
+const BREAKDOWN_CACHE_ID: &str = "workspace-artifact-breakdown-cache";
 
 fn probe_badge(path: &str, media: Option<&str>) -> crate::desktop::renderers::FormatPresentation {
     crate::desktop::renderers::probe_path(path, media)
 }
 
-fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
+fn lazy_hover_text(resp: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
+}
+
+fn ends_with_ascii_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ascii_ci(haystack: &str, needle_ascii_lower: &str) -> bool {
+    let needle = needle_ascii_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    for i in 0..=last_start {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i + 1..i + needle.len()]
+                .iter()
+                .zip(&needle[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct CachedStudioMessage {
+    event: Value,
+    excerpt: String,
+}
+
+struct CachedOutcome {
+    heading: String,
+    description: String,
+    unowned: bool,
+    gap: bool,
+    accepted_handoff: Option<String>,
+    remaining: Vec<String>,
+}
+
+struct CachedHandoff {
+    route: String,
+    badge: String,
+    reference: String,
+    reason: String,
+}
+
+struct StudioOverviewCache {
+    root: PathBuf,
+    work: String,
+    home_gen: u64,
+    events_len: usize,
+    cursor: i64,
+    assets_version: u64,
+    assets_len: usize,
+    messages: Vec<CachedStudioMessage>,
+    assets: Vec<Value>,
+    outcomes: Vec<CachedOutcome>,
+    handoffs_count: String,
+    handoffs: Vec<CachedHandoff>,
+}
+
+impl StudioOverviewCache {
+    fn matches(&self, app: &App) -> bool {
+        self.home_gen == app.home_index.generation
+            && self.events_len == app.events.len()
+            && self.cursor == app.cursor
+            && self.assets_version == app.snapshot.assets_version
+            && self.assets_len == app.snapshot.assets.len()
+            && self.work == app.work
+            && self.root == app.root
+    }
+}
+
+struct CollabPerson {
+    id: String,
+    label: String,
+    color: Color32,
+}
+
+struct CollabMapCache {
+    root: PathBuf,
+    work: String,
+    home_gen: u64,
+    events_len: usize,
+    cursor: i64,
+    people: Vec<CollabPerson>,
+    links: Vec<((usize, usize), usize)>,
+}
+
+impl CollabMapCache {
+    fn matches(&self, app: &App) -> bool {
+        self.home_gen == app.home_index.generation
+            && self.events_len == app.events.len()
+            && self.cursor == app.cursor
+            && self.work == app.work
+            && self.root == app.root
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedAssetProbe {
+    is_retired: bool,
+    is_current: bool,
+    ext_tag: &'static str,
+    ext_col: Color32,
+    ext_discipline: &'static str,
+    ext_display_name: &'static str,
+}
+
+struct WorkspaceAssetProbes {
+    root: PathBuf,
+    assets_version: u64,
+    assets_len: usize,
+    probes: Vec<CachedAssetProbe>,
+}
+
+impl WorkspaceAssetProbes {
+    fn matches(&self, app: &App) -> bool {
+        self.assets_version == app.snapshot.assets_version
+            && self.assets_len == app.snapshot.assets.len()
+            && self.root == app.root
+    }
+}
+
+struct SpecimenCard {
+    reference: String,
+    path: String,
+    filename: String,
+    ext_tag: &'static str,
+    ext_col: Color32,
+    ext_hover: String,
+    author_id: String,
+    author_color_base: Color32,
+    author_is_persona: bool,
+    credit: String,
+    work_id: String,
+    meta_right: String,
+    sub_line: String,
+    meta_line: String,
+    stamp_utc: String,
+}
+
+struct BreakdownCache {
+    root: PathBuf,
+    assets_version: u64,
+    assets_len: usize,
+    home_gen: u64,
+    asset_owner: String,
+    asset_work: String,
+    retired_assets: bool,
+    raw_filter: String,
+    active_dir: String,
+    scope_note: Option<String>,
+    summary_text: String,
+    more_footer: Option<String>,
+    specimens: Vec<SpecimenCard>,
+}
+
+impl BreakdownCache {
+    fn matches(&self, app: &App, raw_filter: &str, active_dir: &str) -> bool {
+        self.assets_version == app.snapshot.assets_version
+            && self.assets_len == app.snapshot.assets.len()
+            && self.home_gen == app.home_index.generation
+            && self.retired_assets == app.retired_assets
+            && self.asset_owner == app.asset_owner
+            && self.asset_work == app.asset_work
+            && self.raw_filter == raw_filter
+            && self.active_dir == active_dir
+            && self.root == app.root
+    }
+}
+
+fn compact_artifact_badge_paint(ui: &mut Ui, tag: &str, color: Color32) -> egui::Response {
     let p = theme::palette(ui);
     let tint = p.ink(color);
     let fill = tint.gamma_multiply(0.14_f32);
@@ -45,9 +234,24 @@ fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
         galley,
         ink,
     );
+    resp
+}
+
+fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
+    let resp = compact_artifact_badge_paint(ui, tag, color);
     if !hover.is_empty() {
         resp.on_hover_text(hover);
     }
+}
+
+fn compact_artifact_badge_lazy(
+    ui: &mut Ui,
+    tag: &str,
+    color: Color32,
+    hover: impl FnOnce() -> String,
+) {
+    let resp = compact_artifact_badge_paint(ui, tag, color);
+    lazy_hover_text(resp, hover);
 }
 
 fn room_broadcast_badge(ui: &mut Ui) -> egui::Response {
@@ -89,6 +293,471 @@ fn ribbon_divider(ui: &mut Ui, p: theme::Palette) {
 }
 
 impl App {
+    fn is_persona_fast(&self, id: &str) -> bool {
+        !id.is_empty() && self.home_index.persona_labels.contains_key(id)
+    }
+
+    fn work_title_str<'a>(&'a self, work: &'a str) -> &'a str {
+        self.home_index
+            .activity(work)
+            .map(|a| a.title.as_str())
+            .unwrap_or(work)
+    }
+
+    fn cached_studio_overview(&self, ctx: &egui::Context) -> Arc<StudioOverviewCache> {
+        let id = egui::Id::new(STUDIO_OVERVIEW_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<StudioOverviewCache>>(id)) {
+            if cached.matches(self) {
+                return cached;
+            }
+        }
+        let messages: Vec<CachedStudioMessage> = self
+            .events
+            .iter()
+            .rev()
+            .filter(|e| {
+                e["work"] == self.work
+                    && matches!(
+                        s(e, "kind"),
+                        "message"
+                            | "reply"
+                            | "request_reply"
+                            | "requester_message"
+                            | "requester_review"
+                    )
+            })
+            .take(3)
+            .map(|e| CachedStudioMessage {
+                excerpt: document::excerpt(s(&e["body"], "text"), 230),
+                event: e.clone(),
+            })
+            .collect();
+        let assets: Vec<Value> = self
+            .snapshot
+            .assets
+            .iter()
+            .filter(|a| {
+                a["body"]["work"] == self.work
+                    && a["body"]["retired"] != true
+                    && a["current"] != false
+            })
+            .take(6)
+            .cloned()
+            .collect();
+        let outcomes: Vec<CachedOutcome> = self
+            .records("outcomes")
+            .iter()
+            .filter(|o| o["body"]["work"] == self.work)
+            .map(|outcome| {
+                let b = &outcome["body"];
+                let reference = format!(
+                    "outcome:{}@{}",
+                    s(&outcome["reference"], "id"),
+                    outcome["reference"]["revision"]
+                );
+                let ownership = &self.snapshot.status["outcome_ownership"][&reference];
+                let gap = ownership["state"] == "follow_through_gap";
+                let unowned = ownership["state"] == "unowned";
+                let description = s(b, "description");
+                let heading = format!(
+                    "{}{} · {}",
+                    if gap { "Follow-through gap · " } else { "" },
+                    if unowned {
+                        "Unowned"
+                    } else {
+                        self.label(s(b, "owner"))
+                    },
+                    excerpt(description, 55)
+                );
+                let remaining = b["remaining"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| format!("• {}", item.as_str().unwrap_or("")))
+                    .collect();
+                CachedOutcome {
+                    heading,
+                    description: description.to_owned(),
+                    unowned,
+                    gap,
+                    accepted_handoff: ownership["accepted_handoff"].as_str().map(str::to_owned),
+                    remaining,
+                }
+            })
+            .collect();
+        let handoffs: Vec<CachedHandoff> = self
+            .records("handoffs")
+            .iter()
+            .filter(|h| h["work"] == self.work)
+            .map(|h| CachedHandoff {
+                route: format!("{} → {}", self.label(s(h, "from")), self.label(s(h, "to"))),
+                badge: if h["basis_current"] == false {
+                    "Original scope changed".to_owned()
+                } else {
+                    s(h, "state").to_owned()
+                },
+                reference: s(h, "reference").to_owned(),
+                reason: h["answer"]["reason"]
+                    .as_str()
+                    .unwrap_or(s(h, "reason"))
+                    .to_owned(),
+            })
+            .collect();
+        let built = Arc::new(StudioOverviewCache {
+            root: self.root.clone(),
+            work: self.work.clone(),
+            home_gen: self.home_index.generation,
+            events_len: self.events.len(),
+            cursor: self.cursor,
+            assets_version: self.snapshot.assets_version,
+            assets_len: self.snapshot.assets.len(),
+            messages,
+            assets,
+            outcomes,
+            handoffs_count: handoffs.len().to_string(),
+            handoffs,
+        });
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
+
+    fn cached_collab_map(&self, ctx: &egui::Context) -> Arc<CollabMapCache> {
+        let id = egui::Id::new(COLLAB_MAP_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CollabMapCache>>(id)) {
+            if cached.matches(self) {
+                return cached;
+            }
+        }
+        let member_set: HashSet<&str> = if self.work.is_empty() {
+            HashSet::new()
+        } else {
+            self.records("participation")
+                .iter()
+                .filter(|r| r["body"]["work"] == self.work)
+                .map(|r| s(&r["body"], "persona"))
+                .collect()
+        };
+        let people: Vec<CollabPerson> = self
+            .records("personas")
+            .iter()
+            .filter_map(|p| {
+                let b = &p["body"];
+                let pid = s(b, "id");
+                if !self.work.is_empty() && !member_set.contains(pid) {
+                    return None;
+                }
+                Some(CollabPerson {
+                    id: pid.to_owned(),
+                    label: s(b, "label").to_owned(),
+                    color: self.color(pid),
+                })
+            })
+            .collect();
+        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(people.len());
+        for (idx, person) in people.iter().enumerate() {
+            by_id.entry(person.id.as_str()).or_insert(idx);
+        }
+        let mut links_map = BTreeMap::<(usize, usize), usize>::new();
+        for e in self
+            .events
+            .iter()
+            .filter(|e| e["work"] == self.work && e["kind"] == "message")
+        {
+            if let (Some(&a), Some(&b)) = (by_id.get(s(e, "actor")), by_id.get(s(e, "target"))) {
+                if a != b {
+                    *links_map.entry((a, b)).or_default() += 1;
+                }
+            }
+        }
+        let built = Arc::new(CollabMapCache {
+            root: self.root.clone(),
+            work: self.work.clone(),
+            home_gen: self.home_index.generation,
+            events_len: self.events.len(),
+            cursor: self.cursor,
+            people,
+            links: links_map.into_iter().collect(),
+        });
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
+
+    fn cached_asset_probes(&self, ctx: &egui::Context) -> Arc<WorkspaceAssetProbes> {
+        let id = egui::Id::new(ASSET_PROBES_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<WorkspaceAssetProbes>>(id)) {
+            if cached.matches(self) {
+                return cached;
+            }
+        }
+        let mut probes = Vec::with_capacity(self.snapshot.assets.len());
+        for asset in self.snapshot.assets.iter() {
+            let b = &asset["body"];
+            let path = s(b, "path");
+            let media = s(asset, "media");
+            let fmt = probe_badge(path, (!media.is_empty()).then_some(media));
+            probes.push(CachedAssetProbe {
+                is_retired: b["retired"] == true,
+                is_current: asset["current"] != false,
+                ext_tag: fmt.tag,
+                ext_col: fmt.color,
+                ext_discipline: fmt.discipline,
+                ext_display_name: fmt.display_name,
+            });
+        }
+        let built = Arc::new(WorkspaceAssetProbes {
+            root: self.root.clone(),
+            assets_version: self.snapshot.assets_version,
+            assets_len: self.snapshot.assets.len(),
+            probes,
+        });
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
+
+    fn cached_artifact_breakdown(
+        &self,
+        ctx: &egui::Context,
+        raw_filter: &str,
+        active_dir: &str,
+    ) -> Arc<BreakdownCache> {
+        let id = egui::Id::new(BREAKDOWN_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<BreakdownCache>>(id)) {
+            if cached.matches(self, raw_filter, active_dir) {
+                return cached;
+            }
+        }
+        let probe_cache = self.cached_asset_probes(ctx);
+
+        let mut active_files = 0usize;
+        let mut retired_files = 0usize;
+        let mut in_scope_total = 0usize;
+        let mut top_folders: HashSet<&str> = HashSet::new();
+        let mut formats_seen: HashSet<&'static str> = HashSet::new();
+        let mut specimens: Vec<SpecimenCard> = Vec::with_capacity(12);
+
+        let filter_lower = raw_filter.to_ascii_lowercase();
+        let type_filter = filter_lower.strip_prefix("type:");
+        let has_free_filter =
+            type_filter.is_none() && !filter_lower.is_empty() && !filter_lower.starts_with("disc:");
+        let show_work = self.home_index.activities.len() > 1 && self.asset_work.is_empty();
+
+        for (asset, probe) in self.snapshot.assets.iter().zip(probe_cache.probes.iter()) {
+            let b = &asset["body"];
+            if (!self.asset_owner.is_empty() && b["owner"] != self.asset_owner)
+                || (!self.asset_work.is_empty() && b["work"] != self.asset_work)
+            {
+                continue;
+            }
+            let path = s(b, "path");
+            let mut split_cached: Option<(&str, &str)> = None;
+            if probe.is_retired {
+                retired_files += 1;
+                if !self.retired_assets {
+                    continue;
+                }
+            } else {
+                if !probe.is_current {
+                    continue;
+                }
+                active_files += 1;
+                let (folder, filename) = ai_personas::library_folders::split(path);
+                split_cached = Some((folder, filename));
+                if let Some(root_folder) = folder.split('/').next().filter(|seg| !seg.is_empty()) {
+                    top_folders.insert(root_folder);
+                }
+                formats_seen.insert(probe.ext_tag);
+                if self.retired_assets {
+                    continue;
+                }
+            }
+
+            let (folder, filename) =
+                split_cached.unwrap_or_else(|| ai_personas::library_folders::split(path));
+            if !active_dir.is_empty() {
+                let in_dir = folder == active_dir
+                    || folder
+                        .strip_prefix(active_dir)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if !in_dir {
+                    continue;
+                }
+            }
+
+            if let Some(wanted) = type_filter {
+                if !probe.ext_tag.eq_ignore_ascii_case(wanted)
+                    && !probe.ext_discipline.eq_ignore_ascii_case(wanted)
+                {
+                    continue;
+                }
+            } else if has_free_filter {
+                let path_hit = contains_ascii_ci(path, &filter_lower);
+                let cue_hit = !path_hit
+                    && b["cues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(|c| contains_ascii_ci(c, &filter_lower));
+                let media_hit = !path_hit
+                    && !cue_hit
+                    && contains_ascii_ci(s(asset, "media"), &filter_lower);
+                if !path_hit && !cue_hit && !media_hit {
+                    continue;
+                }
+            }
+
+            in_scope_total += 1;
+            if specimens.len() >= 12 {
+                continue;
+            }
+
+            let owner = s(b, "owner");
+            let author = b["last_content_author"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .unwrap_or(owner);
+            let author_is_persona = self.is_persona_fast(author);
+            let author_name = if author.is_empty() {
+                "Unattributed"
+            } else {
+                self.label(author)
+            };
+            let credit = if owner.is_empty() || owner == author {
+                author_name.to_owned()
+            } else {
+                format!("{author_name} · owner {}", self.label(owner))
+            };
+            let work_id = s(b, "work");
+            let work_label = if show_work && !work_id.is_empty() {
+                widgets::short_text(self.work_title_str(work_id), 28)
+            } else {
+                String::new()
+            };
+            let cue_summary = b["cues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let media = s(asset, "media");
+            let meta_line = if !cue_summary.is_empty() {
+                excerpt(&cue_summary, 96)
+            } else if !media.is_empty() {
+                media.to_owned()
+            } else {
+                String::new()
+            };
+            let ext_hover = match std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+            {
+                Some(ext) => format!(".{} · {}", ext.to_ascii_lowercase(), probe.ext_display_name),
+                None => probe.ext_display_name.to_owned(),
+            };
+            let size_label = asset_size(asset);
+            let meta_right = match asset["revision"].as_u64() {
+                Some(v) => format!("v{v} · {size_label}"),
+                None => size_label,
+            };
+            let sub_line = if !work_label.is_empty() {
+                if folder.is_empty() {
+                    format!("Library root  ·  {work_label}")
+                } else {
+                    format!("{folder}/  ·  {work_label}")
+                }
+            } else if folder.is_empty() {
+                "Library root".to_owned()
+            } else {
+                format!("{folder}/")
+            };
+            let created = asset["created"].as_i64().unwrap_or(0);
+            let stamp_utc = if created > 0 {
+                let hh = created.rem_euclid(86400) / 3600;
+                let mm = created.rem_euclid(3600) / 60;
+                format!("{hh:02}:{mm:02} UTC")
+            } else {
+                String::new()
+            };
+
+            specimens.push(SpecimenCard {
+                reference: s(asset, "reference").to_owned(),
+                path: path.to_owned(),
+                filename: filename.to_owned(),
+                ext_tag: probe.ext_tag,
+                ext_col: probe.ext_col,
+                ext_hover,
+                author_id: author.to_owned(),
+                author_color_base: self.color(author),
+                author_is_persona,
+                credit,
+                work_id: work_id.to_owned(),
+                meta_right,
+                sub_line,
+                meta_line,
+                stamp_utc,
+            });
+        }
+
+        let scope_note = match (!self.asset_work.is_empty(), !self.asset_owner.is_empty()) {
+            (true, true) => Some(format!(
+                "{} · {}",
+                widgets::short_text(self.work_title_str(&self.asset_work), 32),
+                self.label(&self.asset_owner)
+            )),
+            (true, false) => Some(widgets::short_text(
+                self.work_title_str(&self.asset_work),
+                40,
+            )),
+            (false, true) => Some(self.label(&self.asset_owner).to_owned()),
+            (false, false) => None,
+        };
+
+        let mut summary_parts = vec![counted(active_files as u64, "active file", "active files")];
+        if !top_folders.is_empty() {
+            summary_parts.push(counted(top_folders.len() as u64, "folder", "folders"));
+        }
+        if !formats_seen.is_empty() {
+            summary_parts.push(counted(formats_seen.len() as u64, "format", "formats"));
+        }
+        if retired_files > 0 {
+            summary_parts.push(format!("{} retired", number(retired_files as u64)));
+        }
+        let summary_text = format!(
+            "{} — open any specimen below to inspect exact bytes, version history, and provenance.",
+            summary_parts.join(" · ")
+        );
+        let more_footer = (in_scope_total > specimens.len()).then(|| {
+            format!(
+                "Showing {} most recent of {} in-scope artifacts — use Files or press Ctrl+F to search workspace text (Ctrl+K for quick jump).",
+                specimens.len(),
+                number(in_scope_total as u64)
+            )
+        });
+
+        let built = Arc::new(BreakdownCache {
+            root: self.root.clone(),
+            assets_version: self.snapshot.assets_version,
+            assets_len: self.snapshot.assets.len(),
+            home_gen: self.home_index.generation,
+            asset_owner: self.asset_owner.clone(),
+            asset_work: self.asset_work.clone(),
+            retired_assets: self.retired_assets,
+            raw_filter: raw_filter.to_owned(),
+            active_dir: active_dir.to_owned(),
+            scope_note,
+            summary_text,
+            more_footer,
+            specimens,
+        });
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
+
     pub(super) fn constrained_sheet_layout(ui: &Ui) -> bool {
         ui.available_width() < 700.0_f32
     }
@@ -110,11 +779,24 @@ impl App {
         {
             return live_board::effect_stage(effect,self.runner_observation.has_worker(work,id)).into();
         }
-        let participation = self.records("participation").iter()
-            .map(|r| &r["body"]).find(|p| p["persona"] == id && p["work"] == work);
+        let parts = self.records("participation");
+        let participation = self
+            .home_index
+            .participations
+            .get(id)
+            .and_then(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&idx| parts.get(idx).map(|r| &r["body"]))
+                    .find(|p| p["work"] == work)
+            });
         if let Some(p) = participation {
-            if p["closed_by_activity"].is_string() || self.records("work").iter()
-                .any(|w| w["body"]["id"] == work && w["body"]["phase"] == "dissolved") {
+            if p["closed_by_activity"].is_string()
+                || self
+                    .home_index
+                    .activity(work)
+                    .is_some_and(|a| a.phase == "dissolved")
+            {
                 return "Activity ended".into();
             }
             if p["departure"].is_string() { return "Left this activity".into(); }
@@ -181,97 +863,75 @@ impl App {
             return;
         }
         egui::ScrollArea::vertical()
-            .id_salt(("studio-overview",self.work.clone()))
+            .id_salt(("studio-overview", self.work.as_str()))
             .show(ui, |ui| {
                 self.activity_overview(ui);
                 if self.work.is_empty() { return; }
                 ui.add_space(12.0_f32);
                 ui.collapsing("Collaboration map",|ui| self.collaboration_map(ui));
                 ui.add_space(14.0_f32);
-                let messages: Vec<Value> = self
-                    .events
-                    .iter()
-                    .rev()
-                    .filter(|e| {
-                        e["work"] == self.work && matches!(s(e, "kind"), "message" | "reply" | "request_reply" | "requester_message" | "requester_review")
-                    })
-                    .take(3)
-                    .cloned()
-                    .collect();
-                let assets: Vec<Value> = self
-                    .snapshot
-                    .assets
-                    .iter()
-                    .filter(|a| a["body"]["work"] == self.work && a["body"]["retired"] != true && a["current"] != false)
-                    .take(6)
-                    .cloned()
-                    .collect();
+                let overview = self.cached_studio_overview(ui.ctx());
                 if ui.available_width() >= 680.0_f32 {
                     let column_gap = ui.spacing().item_spacing.x;
                     ui.spacing_mut().item_spacing.x = 18.0_f32;
                     ui.columns(2, |cols| {
                         cols[0].spacing_mut().item_spacing.x = column_gap;
                         cols[1].spacing_mut().item_spacing.x = column_gap;
-                        self.studio_recent_conversations(&mut cols[0], &messages);
-                        self.studio_created_here(&mut cols[1], &assets);
+                        self.studio_recent_conversations(&mut cols[0], &overview.messages);
+                        self.studio_created_here(&mut cols[1], &overview.assets);
                     });
                     ui.spacing_mut().item_spacing.x = column_gap;
                 } else {
-                    self.studio_recent_conversations(ui, &messages);
+                    self.studio_recent_conversations(ui, &overview.messages);
                     ui.add_space(14.0_f32);
-                    self.studio_created_here(ui, &assets);
+                    self.studio_created_here(ui, &overview.assets);
                 }
                 ui.add_space(16.0_f32);
                 section(ui, "Intended outcomes", "Authored by the personas");
-                let outcomes:Vec<_>=self.records("outcomes").iter().filter(|o|o["body"]["work"]==self.work).cloned().collect();
-                for outcome in outcomes {
-                    let b = &outcome["body"];
-                    let reference=format!("outcome:{}@{}",s(&outcome["reference"],"id"),outcome["reference"]["revision"]);
-                    let ownership=self.snapshot.status["outcome_ownership"][&reference].clone();
-                    let gap=ownership["state"]=="follow_through_gap";
-                    let unowned=ownership["state"]=="unowned";
-                    ui.collapsing(
-                        format!(
-                            "{}{} · {}",
-                            if gap{"Follow-through gap · "}else{""},
-                            if unowned{"Unowned"}else{self.label(s(b, "owner"))},
-                            excerpt(s(b, "description"), 55)
-                        ),
-                        |ui| {
-                            ui.label(s(b, "description"));
-                            if unowned{ui.label("The former participant released this duty. A volunteer can explicitly accept it.");}
-                            if gap{ui.label("The named owner stopped or has no accepted participation. This outcome remains unfinished.");}
-                            if let Some(accepted)=ownership["accepted_handoff"].as_str(){
-                                if ui.small_button("Accepted handoff ↗").clicked(){self.open_resource(ui.ctx(),accepted.into());}
+                for outcome in &overview.outcomes {
+                    ui.collapsing(&outcome.heading, |ui| {
+                        ui.label(&outcome.description);
+                        if outcome.unowned {
+                            ui.label("The former participant released this duty. A volunteer can explicitly accept it.");
+                        }
+                        if outcome.gap {
+                            ui.label("The named owner stopped or has no accepted participation. This outcome remains unfinished.");
+                        }
+                        if let Some(accepted) = outcome.accepted_handoff.as_deref() {
+                            if ui.small_button("Accepted handoff ↗").clicked() {
+                                self.open_resource(ui.ctx(), accepted.into());
                             }
-                            for item in b["remaining"].as_array().into_iter().flatten() {
-                                ui.label(format!("• {}", item.as_str().unwrap_or("")));
-                            }
-                        },
-                    );
+                        }
+                        for item in &outcome.remaining {
+                            ui.label(item);
+                        }
+                    });
                 }
-                let offers:Vec<_>=self.records("handoffs").iter().filter(|h|h["work"]==self.work).cloned().collect();
-                if !offers.is_empty(){
-                    ui.add_space(12.0_f32);section(ui,"Responsibility handoffs",&offers.len().to_string());
-                    for h in offers{
-                        ui.horizontal_wrapped(|ui|{
-                            ui.strong(format!("{} → {}",self.label(s(&h,"from")),self.label(s(&h,"to"))));
-                            theme::badge(ui,if h["basis_current"]==false{"Original scope changed"}else{s(&h,"state")},PURPLE);
-                            if ui.small_button("Inspect handoff ↗").clicked(){self.open_resource(ui.ctx(),s(&h,"reference").into());}
+                if !overview.handoffs.is_empty() {
+                    ui.add_space(12.0_f32);
+                    section(ui, "Responsibility handoffs", &overview.handoffs_count);
+                    for h in &overview.handoffs {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&h.route);
+                            theme::badge(ui, &h.badge, PURPLE);
+                            if ui.small_button("Inspect handoff ↗").clicked() {
+                                self.open_resource(ui.ctx(), h.reference.clone());
+                            }
                         });
-                        ui.label(h["answer"]["reason"].as_str().unwrap_or(s(&h,"reason")));
+                        ui.label(&h.reason);
                     }
                 }
             });
     }
-    fn studio_recent_conversations(&mut self, ui: &mut Ui, messages: &[Value]) {
+    fn studio_recent_conversations(&mut self, ui: &mut Ui, messages: &[CachedStudioMessage]) {
         section(ui, "Recent conversations", "");
-        for message in messages {
+        for entry in messages {
+            let message = &entry.event;
             card(ui).show(ui, |ui| {
                 self.message_heading(ui, message);
                 ui.add_space(6.0_f32);
                 let text = s(&message["body"], "text");
-                ui.add(egui::Label::new(document::excerpt(text, 230)).wrap());
+                ui.add(egui::Label::new(entry.excerpt.as_str()).wrap());
                 if let Some(reference) = self.message_editions(ui, text) {
                     self.open_message_edition(ui.ctx(), reference);
                 }
@@ -306,8 +966,8 @@ impl App {
         }
     }
     fn collaboration_map(&mut self, ui: &mut Ui) {
-        let people: Vec<Value> = self.records("personas").iter()
-            .filter(|p| self.work.is_empty() || !self.participation(s(&p["body"], "id")).is_null()).cloned().collect();
+        let map_cache = self.cached_collab_map(ui.ctx());
+        let people = &map_cache.people;
         let n = people.len();
         if n == 0 {
             ui.weak("Personas appear here after the workspace loads.");
@@ -353,27 +1013,11 @@ impl App {
                     )
             })
             .collect();
-        let mut links = std::collections::BTreeMap::<(usize, usize), usize>::new();
-        for e in self
-            .events
-            .iter()
-            .filter(|e| e["work"] == self.work && e["kind"] == "message")
-        {
-            if let (Some(a), Some(b)) = (
-                people.iter().position(|v| v["body"]["id"] == e["actor"]),
-                people.iter().position(|v| v["body"]["id"] == e["target"]),
-            ) {
-                if a != b {
-                    *links.entry((a, b)).or_default() += 1;
-                }
-            }
-        }
-        for ((a, b), count) in links {
+        for &((a, b), count) in &map_cache.links {
             let direction = (positions[b] - positions[a]).normalized();
             let start = positions[a] + direction * 38.0_f32;
             let end = positions[b] - direction * 43.0_f32;
-            let selected =
-                people[a]["body"]["id"] == self.persona || people[b]["body"]["id"] == self.persona;
+            let selected = people[a].id == self.persona || people[b].id == self.persona;
             let color = if selected {
                 colors.ink(TEAL).gamma_multiply(0.42_f32)
             } else {
@@ -394,11 +1038,13 @@ impl App {
                 Stroke::NONE,
             ));
         }
+        let mut clicked_id: Option<&str> = None;
+        let mut open_character = false;
+        let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
         for (i, person) in people.iter().enumerate() {
-            let b = &person["body"];
-            let id = s(b, "id");
-            let label = s(b, "label");
-            let color = colors.ink(self.color(id));
+            let id = person.id.as_str();
+            let label = person.label.as_str();
+            let color = colors.ink(person.color);
             let box_rect =
                 egui::Rect::from_center_size(positions[i], egui::vec2(138.0_f32, 50.0_f32));
             let response = ui.interact(
@@ -432,7 +1078,6 @@ impl App {
                 box_rect.left_center() + egui::vec2(21.0_f32, 0.0_f32),
                 egui::Vec2::splat(28.0_f32),
             );
-            let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
             self.paint_persona_sigil(ui, sigil_rect, id, work_filter);
             p.text(
                 box_rect.min + egui::vec2(42.0_f32, 10.0_f32),
@@ -460,16 +1105,24 @@ impl App {
                 colors.muted,
             );
             if response.clicked() {
-                self.persona = id.into();
+                clicked_id = Some(id);
             }
             if response.double_clicked() {
-                self.tool = Some(Tool::Character);
+                open_character = true;
             }
-            response.on_hover_text(format!(
-                "{}\n{}\nArrows show actual saved peer messages.",
-                label,
-                self.persona_state(id)
-            ));
+            lazy_hover_text(response, || {
+                format!(
+                    "{}\n{}\nArrows show actual saved peer messages.",
+                    label,
+                    self.persona_state(id)
+                )
+            });
+        }
+        if let Some(id) = clicked_id {
+            self.persona = id.into();
+        }
+        if open_character {
+            self.tool = Some(Tool::Character);
         }
     }
     pub(super) fn message_heading(&mut self, ui: &mut Ui, event: &Value) {
@@ -480,23 +1133,23 @@ impl App {
         let published_to_operator = published && event["body"]["recipient_kind"] == "operator";
         let operator = operator_desk::author(event);
         let broadcast = Self::is_room_broadcast(event);
-        let from = operator.map_or_else(
-            || self.label(actor).to_owned(),
-            |name| format!("Operator · {name}"),
-        );
-        let to = if published_to_operator {
+        let from: Cow<'_, str> = match operator {
+            None => Cow::Borrowed(self.label(actor)),
+            Some(name) => Cow::Owned(format!("Operator · {name}")),
+        };
+        let to: Cow<'_, str> = if published_to_operator {
             let recipient = s(&event["body"], "recipient");
             if recipient.is_empty() {
-                "Operator".to_owned()
+                Cow::Borrowed("Operator")
             } else {
-                format!("Operator · {recipient}")
+                Cow::Owned(format!("Operator · {recipient}"))
             }
         } else if broadcast || target.is_empty() {
-            String::new()
+            Cow::Borrowed("")
         } else if target == "user" {
-            "Workspace inbox".to_owned()
+            Cow::Borrowed("Workspace inbox")
         } else {
-            self.label(target).to_owned()
+            Cow::Borrowed(self.label(target))
         };
         let actor_color = self.color(actor);
         let target_color = (!broadcast
@@ -506,11 +1159,11 @@ impl App {
         .then(|| palette.ink(self.color(target)));
         let mut select_actor = false;
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
-        let actor_is_persona = operator.is_none() && self.is_persona(actor);
+        let actor_is_persona = operator.is_none() && self.is_persona_fast(actor);
         let target_is_persona = !broadcast
             && !published_to_operator
             && target != "user"
-            && self.is_persona(target);
+            && self.is_persona_fast(target);
         ui.horizontal_wrapped(|ui| {
             let ink = if operator.is_some() {
                 let ink = palette.ink(theme::ACCENT);
@@ -520,11 +1173,11 @@ impl App {
                 let (av_rect, av_resp) =
                     ui.allocate_exact_size(egui::Vec2::splat(30.0_f32), egui::Sense::click());
                 self.paint_persona_sigil(ui, av_rect, actor, work_filter);
-                if av_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("{from} · {}", self.persona_state(actor)))
-                    .clicked()
-                {
+                let av_resp = lazy_hover_text(
+                    av_resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+                    || format!("{from} · {}", self.persona_state(actor)),
+                );
+                if av_resp.clicked() {
                     select_actor = true;
                 }
                 palette.ink(actor_color)
@@ -538,9 +1191,9 @@ impl App {
                 palette.ink(actor_color)
             };
             if operator.is_some() {
-                ui.label(RichText::new(&from).size(15.5_f32).strong().color(ink));
+                ui.label(RichText::new(from.as_ref()).size(15.5_f32).strong().color(ink));
             } else {
-                ui.label(design::display(&from, 20.0_f32).color(ink));
+                ui.label(design::display(from.as_ref(), 20.0_f32).color(ink));
             }
             if broadcast || to == "*" {
                 ui.weak("→");
@@ -549,7 +1202,7 @@ impl App {
                 ui.weak("→");
                 if target == "user" || published_to_operator {
                     ui.label(
-                        RichText::new(&to)
+                        RichText::new(to.as_ref())
                             .strong()
                             .color(palette.ink(theme::ACCENT)),
                     );
@@ -558,39 +1211,43 @@ impl App {
                         ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
                     self.paint_persona_sigil(ui, t_rect, target, work_filter);
                     ui.label(
-                        RichText::new(&to)
+                        RichText::new(to.as_ref())
                             .strong()
                             .color(target_color.unwrap_or(palette.text)),
                     );
                 } else if let Some(color) = target_color {
-                    ui.label(RichText::new(&to).strong().color(color));
+                    ui.label(RichText::new(to.as_ref()).strong().color(color));
                 } else {
-                    ui.strong(&to);
+                    ui.strong(to.as_ref());
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let seq = event["event"].as_i64().unwrap_or(0);
-                let stamp = time_label(event["created"].as_i64().unwrap_or(0));
-                let created_utc = s(event, "created_utc");
+                let created = event["created"].as_i64().unwrap_or(0);
+                let hh = created.rem_euclid(86400) / 3600;
+                let mm = created.rem_euclid(3600) / 60;
+                let ss = created.rem_euclid(60);
                 let meta = if seq > 0 {
-                    format!("{}  ·  #{seq}", stamp.trim_end_matches(" UTC"))
+                    format!("{hh:02}:{mm:02}:{ss:02}  ·  #{seq}")
                 } else {
-                    stamp.trim_end_matches(" UTC").to_owned()
+                    format!("{hh:02}:{mm:02}:{ss:02}")
                 };
-                let hover = if seq > 0 && !created_utc.is_empty() {
-                    format!("Event #{seq} · {created_utc}")
-                } else if seq > 0 {
-                    format!("Event #{seq} · {stamp}")
-                } else {
-                    stamp
-                };
-                ui.label(
+                let resp = ui.label(
                     RichText::new(meta)
                         .monospace()
                         .size(11.0_f32)
                         .color(palette.muted),
-                )
-                .on_hover_text(hover);
+                );
+                lazy_hover_text(resp, || {
+                    let created_utc = s(event, "created_utc");
+                    if seq > 0 && !created_utc.is_empty() {
+                        format!("Event #{seq} · {created_utc}")
+                    } else if seq > 0 {
+                        format!("Event #{seq} · {hh:02}:{mm:02}:{ss:02} UTC")
+                    } else {
+                        format!("{hh:02}:{mm:02}:{ss:02} UTC")
+                    }
+                });
             });
         });
         if select_actor {
@@ -615,11 +1272,6 @@ impl App {
         let b = &asset["body"];
         let path = s(b, "path");
         let (folder, filename) = ai_personas::library_folders::split(path);
-        let ext_lower = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
         let media = s(asset, "media");
         let fmt = probe_badge(path, (!media.is_empty()).then_some(media));
         let (pill_tag, pill_color) = (fmt.tag, fmt.color);
@@ -634,10 +1286,10 @@ impl App {
         let pill_ink = palette.ink_on(pill_color, row_fill);
         let owner = s(b, "owner");
         let author = b["last_content_author"].as_str().unwrap_or(owner);
-        let credit = if author == owner {
-            self.label(author).to_owned()
+        let credit: Cow<'_, str> = if author == owner {
+            Cow::Borrowed(self.label(author))
         } else {
-            format!("By {} · owner {}", self.label(author), self.label(owner))
+            Cow::Owned(format!("By {} · owner {}", self.label(author), self.label(owner)))
         };
         let response = egui::Frame::new()
             .fill(row_fill)
@@ -653,22 +1305,24 @@ impl App {
                 if compact && (!self.asset_filter.trim().is_empty() || show_work) {
                     ui.horizontal(|ui| {
                         ui.set_height(line_height);
-                        let sub = if !self.asset_filter.trim().is_empty() {
+                        let sub: Cow<'_, str> = if !self.asset_filter.trim().is_empty() {
                             if folder.is_empty() {
-                                "Library root".to_owned()
+                                Cow::Borrowed("Library root")
                             } else {
-                                folder.to_owned()
+                                Cow::Borrowed(folder)
                             }
                         } else {
                             let work_id = s(b, "work");
                             if work_id.is_empty() {
-                                "Workspace".to_owned()
+                                Cow::Borrowed("Workspace")
                             } else {
-                                widgets::short_text(&self.work_name(work_id), 28)
+                                Cow::Owned(widgets::short_text(self.work_title_str(work_id), 28))
                             }
                         };
-                        ui.add(egui::Label::new(RichText::new(sub).small().weak()).truncate())
-                            .on_hover_text(path);
+                        ui.add(
+                            egui::Label::new(RichText::new(sub.as_ref()).small().weak()).truncate(),
+                        )
+                        .on_hover_text(path);
                     });
                 }
                 ui.horizontal(|ui| {
@@ -692,13 +1346,21 @@ impl App {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_max_width(left_width);
-                                let badge_hover = if ext_lower.is_empty() {
-                                    fmt.display_name.to_owned()
-                                } else {
-                                    format!(".{ext_lower} · {}", fmt.display_name)
-                                };
-                                compact_artifact_badge(ui, pill_tag, pill_color, &badge_hover);
-                                if !compact && self.is_persona(author) {
+                                compact_artifact_badge_lazy(ui, pill_tag, pill_color, || {
+                                    match std::path::Path::new(path)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .filter(|e| !e.is_empty())
+                                    {
+                                        Some(ext) => format!(
+                                            ".{} · {}",
+                                            ext.to_ascii_lowercase(),
+                                            fmt.display_name
+                                        ),
+                                        None => fmt.display_name.to_owned(),
+                                    }
+                                });
+                                if !compact && self.is_persona_fast(author) {
                                     let (a_rect, _) = ui.allocate_exact_size(
                                         egui::Vec2::splat(16.0_f32),
                                         egui::Sense::hover(),
@@ -707,17 +1369,20 @@ impl App {
                                     self.paint_persona_sigil(ui, a_rect, author, wf);
                                 }
                                 ui.add(
-                                    egui::Label::new(RichText::new(&credit).small()).truncate(),
+                                    egui::Label::new(RichText::new(credit.as_ref()).small())
+                                        .truncate(),
                                 )
-                                .on_hover_text(credit);
+                                .on_hover_text(credit.as_ref());
                             },
                         );
                     });
                 });
             })
             .response
-            .interact(egui::Sense::click())
-            .on_hover_text(format!("{}\n{}", path, s(asset, "reference")));
+            .interact(egui::Sense::click());
+        let response = lazy_hover_text(response, || {
+            format!("{}\n{}", path, s(asset, "reference"))
+        });
         if response.clicked() {
             self.open_resource(ui.ctx(), s(asset, "reference").into());
         }
@@ -799,23 +1464,6 @@ impl App {
         } else {
             String::new()
         };
-        let name_hover = if has_active_retained {
-            let kind = self.viewer.preview_kind_label();
-            if meta_path.is_empty() {
-                format!("{display_name}\n{kind}\n{}", self.selected_reference)
-            } else {
-                format!("{meta_path}\n{kind}\n{}", self.selected_reference)
-            }
-        } else if has_active_workspace {
-            let kind = self.files.preview_kind_label();
-            let loc = self
-                .files
-                .current_source_label()
-                .unwrap_or_else(|| display_name.clone());
-            format!("{loc}\n{kind}")
-        } else {
-            String::new()
-        };
         let can_external = if has_active_retained {
             self.viewer.can_open_external()
         } else if has_active_workspace {
@@ -832,6 +1480,7 @@ impl App {
         };
 
         // Deferred actions from the unified 32px hairline bar.
+        let mut title_resp: Option<egui::Response> = None;
         let mut do_save_member = false;
         let mut do_save_root = false;
         let mut do_external: Option<bool> = None;
@@ -934,7 +1583,7 @@ impl App {
                                     .x
                                     .ceil()
                                         + 4.0_f32;
-                                    ui.add_sized(
+                                    title_resp = Some(ui.add_sized(
                                         [natural_w.min(title_budget), 20.0_f32],
                                         egui::Label::new(
                                             RichText::new(&display_name)
@@ -944,8 +1593,7 @@ impl App {
                                         )
                                         .truncate()
                                         .halign(egui::Align::Min),
-                                    )
-                                    .on_hover_text(&name_hover);
+                                    ));
                                 }
                             });
                         },
@@ -1041,7 +1689,7 @@ impl App {
                                                     ui.close();
                                                 }
                                             }
-                                            if meta_path.to_ascii_lowercase().ends_with(".stl")
+                                            if ends_with_ascii_ci(&meta_path, ".stl")
                                                 || self.preview_metadata["format"] == "stl"
                                             {
                                                 if ui.button("Measure mesh…").clicked() {
@@ -1050,9 +1698,7 @@ impl App {
                                                 }
                                             }
                                             if self.selected_reference.starts_with("asset:")
-                                                && meta_path
-                                                    .to_ascii_lowercase()
-                                                    .ends_with(".scad")
+                                                && ends_with_ascii_ci(&meta_path, ".scad")
                                                 && ui.button("Render model…").clicked()
                                             {
                                                 do_render_scad = true;
@@ -1153,6 +1799,27 @@ impl App {
                     );
             });
         ui.spacing_mut().item_spacing.y = prev_y_gap;
+        if let Some(resp) = title_resp {
+            lazy_hover_text(resp, || {
+                if has_active_retained {
+                    let kind = self.viewer.preview_kind_label();
+                    if meta_path.is_empty() {
+                        format!("{display_name}\n{kind}\n{}", self.selected_reference)
+                    } else {
+                        format!("{meta_path}\n{kind}\n{}", self.selected_reference)
+                    }
+                } else if has_active_workspace {
+                    let kind = self.files.preview_kind_label();
+                    let loc = self
+                        .files
+                        .current_source_label()
+                        .unwrap_or_else(|| display_name.clone());
+                    format!("{loc}\n{kind}")
+                } else {
+                    String::new()
+                }
+            });
+        }
         let bar_r = bar_resp.response.rect;
         ui.painter().line_segment(
             [bar_r.left_bottom(), bar_r.right_bottom()],
@@ -1410,10 +2077,15 @@ impl App {
                 }
             }
             4 => {
-                let has_issue = self
-                    .records("deliveries")
-                    .iter()
-                    .any(|d| self.work.is_empty() || d["body"]["work"] == self.work);
+                let has_issue = if self.work.is_empty() {
+                    !self.home_index.deliveries.is_empty()
+                } else if let Some(activity) = self.home_index.activity(&self.work) {
+                    !activity.deliveries.is_empty()
+                } else {
+                    self.records("deliveries")
+                        .iter()
+                        .any(|d| d["body"]["work"] == self.work)
+                };
                 if ui
                     .add_enabled(
                         has_issue,
@@ -1442,13 +2114,14 @@ impl App {
             return;
         }
 
-        let workspace_dir = self.snapshot.directory.clone();
-        if self.artifact_mode == ArtifactView::Workspace && !workspace_dir.as_os_str().is_empty() {
-            self.files.sync_workspace_catalog(
-                ui.ctx(),
-                &workspace_dir,
-                "editable-workspace-files",
-            );
+        let workspace_dir = (self.artifact_mode == ArtifactView::Workspace)
+            .then(|| self.snapshot.directory.clone());
+        if let Some(dir) = workspace_dir
+            .as_deref()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            self.files
+                .sync_workspace_catalog(ui.ctx(), dir, "editable-workspace-files");
         }
 
         if compact {
@@ -1475,11 +2148,12 @@ impl App {
                             }
                         }
                         ArtifactView::Workspace => {
-                            if workspace_dir.as_os_str().is_empty() {
+                            let dir = workspace_dir.as_deref().unwrap_or(std::path::Path::new(""));
+                            if dir.as_os_str().is_empty() {
                                 ui.weak("The workspace location is unavailable.");
                             } else if self.files.workspace_sidebar_ui(
                                 ui,
-                                &workspace_dir,
+                                dir,
                                 "editable-workspace-files",
                             ) {
                                 self.stage.artifacts_sidebar_open = false;
@@ -1503,12 +2177,13 @@ impl App {
                 .show_inside(ui, |ui| match self.artifact_mode {
                     ArtifactView::Retained => self.retained_library(ui),
                     ArtifactView::Workspace => {
-                        if workspace_dir.as_os_str().is_empty() {
+                        let dir = workspace_dir.as_deref().unwrap_or(std::path::Path::new(""));
+                        if dir.as_os_str().is_empty() {
                             ui.weak("The workspace location is unavailable.");
                         } else {
                             self.files.workspace_sidebar_ui(
                                 ui,
-                                &workspace_dir,
+                                dir,
                                 "editable-workspace-files",
                             );
                         }
@@ -1526,7 +2201,8 @@ impl App {
             )
             .show_inside(ui, |ui| match self.artifact_mode {
                 ArtifactView::Workspace => {
-                    if workspace_dir.as_os_str().is_empty() {
+                    let dir = workspace_dir.as_deref().unwrap_or(std::path::Path::new(""));
+                    if dir.as_os_str().is_empty() {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(16, 14))
                             .show(ui, |ui| {
@@ -1550,7 +2226,7 @@ impl App {
                                     RichText::new(format!(
                                         "{} in {}",
                                         counted(count as u64, "file", "files"),
-                                        workspace_dir.display()
+                                        dir.display()
                                     ))
                                     .size(12.0_f32)
                                     .color(vp_p.muted),
@@ -1614,195 +2290,9 @@ impl App {
             });
     }
     fn artifact_empty_breakdown(&mut self, ui: &mut Ui) {
-        struct SpecimenCard {
-            reference: String,
-            path: String,
-            folder: String,
-            filename: String,
-            ext_tag: &'static str,
-            ext_col: Color32,
-            ext_hover: String,
-            author_id: String,
-            author_name: String,
-            owner_name: String,
-            author_is_persona: bool,
-            work_id: String,
-            work_label: String,
-            size_label: String,
-            revision: Option<u64>,
-            created: i64,
-            meta_line: String,
-        }
-
-        let mut active_files = 0usize;
-        let mut retired_files = 0usize;
-        let mut in_scope_total = 0usize;
-        let mut top_folders: BTreeSet<String> = BTreeSet::new();
-        let mut formats_seen: BTreeSet<&'static str> = BTreeSet::new();
-        let mut specimens: Vec<SpecimenCard> = Vec::with_capacity(12);
-
         let raw_filter = self.asset_filter.trim();
-        let filter_lower = raw_filter.to_ascii_lowercase();
-        let type_filter = filter_lower.strip_prefix("type:");
         let active_dir = self.artifact_folders.directory.trim_matches('/');
-        let show_work = self.home_index.activities.len() > 1 && self.asset_work.is_empty();
-
-        for asset in &self.snapshot.assets {
-            let b = &asset["body"];
-            if (!self.asset_owner.is_empty() && b["owner"] != self.asset_owner)
-                || (!self.asset_work.is_empty() && b["work"] != self.asset_work)
-            {
-                continue;
-            }
-            let is_retired = b["retired"] == true;
-            if is_retired {
-                retired_files += 1;
-                if !self.retired_assets {
-                    continue;
-                }
-            } else {
-                if asset["current"] == false {
-                    continue;
-                }
-                active_files += 1;
-                let path = s(b, "path");
-                let (folder, _) = ai_personas::library_folders::split(path);
-                if let Some(root_folder) = folder.split('/').next().filter(|seg| !seg.is_empty()) {
-                    top_folders.insert(root_folder.to_owned());
-                }
-                let media = s(asset, "media");
-                let fmt = probe_badge(path, (!media.is_empty()).then_some(media));
-                formats_seen.insert(fmt.tag);
-                if self.retired_assets {
-                    continue;
-                }
-            }
-
-            let path = s(b, "path");
-            let (folder, filename) = ai_personas::library_folders::split(path);
-            if !active_dir.is_empty() {
-                let in_dir = folder == active_dir
-                    || folder
-                        .strip_prefix(active_dir)
-                        .is_some_and(|rest| rest.starts_with('/'));
-                if !in_dir {
-                    continue;
-                }
-            }
-
-            let ext_lower = std::path::Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            let media = s(asset, "media");
-            let fmt = probe_badge(path, (!media.is_empty()).then_some(media));
-            let (badge_tag, badge_col) = (fmt.tag, fmt.color);
-
-            if let Some(wanted) = type_filter {
-                if !badge_tag.eq_ignore_ascii_case(wanted)
-                    && !fmt.discipline.eq_ignore_ascii_case(wanted)
-                {
-                    continue;
-                }
-            } else if !filter_lower.is_empty() && !filter_lower.starts_with("disc:") {
-                let path_hit = path.to_ascii_lowercase().contains(&filter_lower);
-                let cue_hit = b["cues"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|c| c.to_ascii_lowercase().contains(&filter_lower));
-                let media_hit = s(asset, "media")
-                    .to_ascii_lowercase()
-                    .contains(&filter_lower);
-                if !path_hit && !cue_hit && !media_hit {
-                    continue;
-                }
-            }
-
-            in_scope_total += 1;
-            if specimens.len() >= 12 {
-                continue;
-            }
-
-            let owner = s(b, "owner");
-            let author = b["last_content_author"]
-                .as_str()
-                .filter(|a| !a.is_empty())
-                .unwrap_or(owner);
-            let author_is_persona = self.is_persona(author);
-            let author_name = if author.is_empty() {
-                "Unattributed".to_owned()
-            } else {
-                self.label(author).to_owned()
-            };
-            let owner_name = if owner.is_empty() || owner == author {
-                String::new()
-            } else {
-                self.label(owner).to_owned()
-            };
-            let work_id = s(b, "work").to_owned();
-            let work_label = if show_work && !work_id.is_empty() {
-                widgets::short_text(&self.work_name(&work_id), 28)
-            } else {
-                String::new()
-            };
-            let cue_summary = b["cues"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let media = s(asset, "media");
-            let meta_line = if !cue_summary.is_empty() {
-                excerpt(&cue_summary, 96)
-            } else if !media.is_empty() {
-                media.to_owned()
-            } else {
-                String::new()
-            };
-            let ext_hover = if ext_lower.is_empty() {
-                fmt.display_name.to_owned()
-            } else {
-                format!(".{ext_lower} · {}", fmt.display_name)
-            };
-
-            specimens.push(SpecimenCard {
-                reference: s(asset, "reference").to_owned(),
-                path: path.to_owned(),
-                folder: folder.to_owned(),
-                filename: filename.to_owned(),
-                ext_tag: badge_tag,
-                ext_col: badge_col,
-                ext_hover,
-                author_id: author.to_owned(),
-                author_name,
-                owner_name,
-                author_is_persona,
-                work_id,
-                work_label,
-                size_label: asset_size(asset),
-                revision: asset["revision"].as_u64(),
-                created: asset["created"].as_i64().unwrap_or(0),
-                meta_line,
-            });
-        }
-
-        let scope_note = match (!self.asset_work.is_empty(), !self.asset_owner.is_empty()) {
-            (true, true) => Some(format!(
-                "{} · {}",
-                widgets::short_text(&self.work_name(&self.asset_work), 32),
-                self.label(&self.asset_owner)
-            )),
-            (true, false) => Some(widgets::short_text(&self.work_name(&self.asset_work), 40)),
-            (false, true) => Some(self.label(&self.asset_owner).to_owned()),
-            (false, false) => None,
-        };
+        let breakdown = self.cached_artifact_breakdown(ui.ctx(), raw_filter, active_dir);
 
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
@@ -1820,7 +2310,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                     theme::glyph(ui, Icon::Files, palette.ink(theme::ACCENT));
                     eyebrow(ui, "IN-SCOPE ARTIFACT SPECIMENS");
-                    if let Some(scope) = &scope_note {
+                    if let Some(scope) = &breakdown.scope_note {
                         ui.weak("·");
                         ui.label(RichText::new(scope).size(11.5_f32).color(palette.muted));
                     }
@@ -1853,27 +2343,14 @@ impl App {
                 ui.label(design::display("Select an artifact", 26.0_f32).color(palette.text));
 
                 // Quiet borderless factual summary (zero SaaS stat boxes, zero duplicated filter chrome).
-                let mut summary_parts = vec![counted(active_files as u64, "active file", "active files")];
-                if !top_folders.is_empty() {
-                    summary_parts.push(counted(top_folders.len() as u64, "folder", "folders"));
-                }
-                if !formats_seen.is_empty() {
-                    summary_parts.push(counted(formats_seen.len() as u64, "format", "formats"));
-                }
-                if retired_files > 0 {
-                    summary_parts.push(format!("{} retired", number(retired_files as u64)));
-                }
                 ui.label(
-                    RichText::new(format!(
-                        "{} — open any specimen below to inspect exact bytes, version history, and provenance.",
-                        summary_parts.join(" · ")
-                    ))
-                    .size(12.5_f32)
-                    .color(palette.muted),
+                    RichText::new(&breakdown.summary_text)
+                        .size(12.5_f32)
+                        .color(palette.muted),
                 );
                 ui.add_space(12.0_f32);
 
-                if specimens.is_empty() {
+                if breakdown.specimens.is_empty() {
                     egui::Frame::new()
                         .fill(palette.panel)
                         .stroke(Stroke::new(1.0_f32, palette.border))
@@ -1900,7 +2377,7 @@ impl App {
                     .max(220.0_f32)
                     .floor();
 
-                for row in specimens.chunks(cols) {
+                for row in breakdown.specimens.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = col_gap;
                         for card in row {
@@ -1929,16 +2406,12 @@ impl App {
                                         // Row 1: Extension badge + bold filename | right: vN · size
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                            let meta_right = match card.revision {
-                                                Some(v) => format!("v{v} · {}", card.size_label),
-                                                None => card.size_label.clone(),
-                                            };
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(&meta_right)
+                                                            RichText::new(&card.meta_right)
                                                                 .monospace()
                                                                 .size(10.0_f32)
                                                                 .color(palette.muted),
@@ -1976,19 +2449,9 @@ impl App {
                                         });
 
                                         // Row 2: Folder / scope path + recorded cue/media detail
-                                        let loc = if card.folder.is_empty() {
-                                            "Library root".to_owned()
-                                        } else {
-                                            format!("{}/", card.folder)
-                                        };
-                                        let sub_line = if !card.work_label.is_empty() {
-                                            format!("{loc}  ·  {}", card.work_label)
-                                        } else {
-                                            loc
-                                        };
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&sub_line)
+                                                RichText::new(&card.sub_line)
                                                     .monospace()
                                                     .size(10.5_f32)
                                                     .color(palette.muted),
@@ -2011,19 +2474,13 @@ impl App {
                                         // Row 3: 18px author Astrolabe (or operator crest) + attribution | right: timestamp
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                            let stamp = if card.created > 0 {
-                                                let ts = time_label(card.created);
-                                                ts.get(..5).unwrap_or(ts.as_str()).to_owned()
-                                            } else {
-                                                String::new()
-                                            };
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if !stamp.is_empty() {
+                                                    if !card.stamp_utc.is_empty() {
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(format!("{stamp} UTC"))
+                                                                RichText::new(&card.stamp_utc)
                                                                     .monospace()
                                                                     .size(10.0_f32)
                                                                     .color(palette.muted),
@@ -2061,24 +2518,15 @@ impl App {
                                                             }
                                                             let author_col = if card.author_is_persona {
                                                                 palette.ink_on(
-                                                                    self.color(&card.author_id),
+                                                                    card.author_color_base,
                                                                     card_fill,
                                                                 )
                                                             } else {
                                                                 palette.muted
                                                             };
-                                                            let credit = if card.owner_name.is_empty() {
-                                                                card.author_name.clone()
-                                                            } else {
-                                                                format!(
-                                                                    "{} · owner {}",
-                                                                    card.author_name,
-                                                                    card.owner_name
-                                                                )
-                                                            };
                                                             ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new(credit)
+                                                                    RichText::new(&card.credit)
                                                                         .size(11.5_f32)
                                                                         .color(author_col),
                                                                 )
@@ -2101,13 +2549,16 @@ impl App {
                                 palette,
                                 dark,
                             );
-                            let resp = ui
-                                .interact(frame_resp.response.rect, id, egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(format!(
-                                    "{}\n{}\nClick to inspect exact retained artifact",
-                                    card.path, card.reference
-                                ));
+                            let resp = lazy_hover_text(
+                                ui.interact(frame_resp.response.rect, id, egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand),
+                                || {
+                                    format!(
+                                        "{}\n{}\nClick to inspect exact retained artifact",
+                                        card.path, card.reference
+                                    )
+                                },
+                            );
                             if resp.has_focus() {
                                 ui.painter().rect_stroke(
                                     frame_resp.response.rect,
@@ -2124,16 +2575,12 @@ impl App {
                     ui.add_space(8.0_f32);
                 }
 
-                if in_scope_total > specimens.len() {
+                if let Some(footer) = &breakdown.more_footer {
                     ui.add_space(2.0_f32);
                     ui.label(
-                        RichText::new(format!(
-                            "Showing {} most recent of {} in-scope artifacts — use Files or press Ctrl+F to search workspace text (Ctrl+K for quick jump).",
-                            specimens.len(),
-                            number(in_scope_total as u64)
-                        ))
-                        .size(11.5_f32)
-                        .color(palette.muted),
+                        RichText::new(footer)
+                            .size(11.5_f32)
+                            .color(palette.muted),
                     );
                 }
             });

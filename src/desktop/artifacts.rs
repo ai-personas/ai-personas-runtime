@@ -293,7 +293,8 @@ pub struct Viewer {
     toast: Option<(String, Instant)>,
     details: Option<String>,
     error: Option<String>,
-    model: mesh::Viewport,
+    gl: Option<Arc<glow::Context>>,
+    model: Option<mesh::Viewport>,
     table: data_view::TableView,
     external_tx: mpsc::Sender<ExternalEvent>,
     external_rx: mpsc::Receiver<ExternalEvent>,
@@ -434,7 +435,8 @@ impl Viewer {
             toast: None,
             details: None,
             error: None,
-            model: mesh::Viewport::new(gl),
+            gl: gl.cloned(),
+            model: None,
             table: data_view::TableView::default(),
             external_tx,
             external_rx,
@@ -444,10 +446,17 @@ impl Viewer {
             external_error: None,
         }
     }
+    fn mesh_mut(&mut self) -> &mut mesh::Viewport {
+        self.model
+            .get_or_insert_with(|| mesh::Viewport::new(self.gl.as_ref()))
+    }
     pub fn destroy(&mut self) {
         self.cancel.cancel();
         self.alt_cancel.cancel();
-        self.model.destroy();
+        if let Some(model) = &mut self.model {
+            model.destroy();
+        }
+        self.gl = None;
     }
     /// Open an exact retained artifact supplied by the indexed workspace's
     /// read worker. The existing decoder and native renderers stay off the UI
@@ -986,7 +995,9 @@ impl Viewer {
         self.last_dispatched_find.clear();
         self.open_info_popover = false;
         self.toast = None;
-        self.model.reset();
+        if let Some(model) = &mut self.model {
+            model.reset();
+        }
         self.table = data_view::TableView::default();
     }
     fn load(&mut self, source: Source) {
@@ -1429,7 +1440,9 @@ impl Viewer {
                                 }
                                 other => {
                                     self.texture = None;
-                                    self.model.reset();
+                                    if let Some(model) = &mut self.model {
+                                        model.reset();
+                                    }
                                     if let Body::Parameters(_, _, datasets) = &other {
                                         self.table = data_view::TableView::with_header(
                                             datasets.first().and_then(|d| d.header),
@@ -3694,6 +3707,7 @@ impl Viewer {
         let mut deferred_switch: Option<ViewSlot> = None;
         let mut deferred_db: Option<(Arc<database::Database>, usize, usize)> = None;
         let mut deferred_byte_page: Option<(Arc<std::fs::File>, u64)> = None;
+        let mut deferred_mesh: Option<Arc<mesh::Mesh>> = None;
         let mut shell_actions: Vec<ShellAction> = Vec::new();
         let mut copy_toast: Option<String> = None;
 
@@ -3740,7 +3754,7 @@ impl Viewer {
                     );
                     self.white_paper = self.image_mat == ImageMat::Paper;
                 }
-                Body::Mesh(mesh) => self.model.ui(ui, mesh),
+                Body::Mesh(mesh) => deferred_mesh = Some(Arc::clone(mesh)),
                 Body::Wasm(module, size) => {
                     let dark = ui.visuals().dark_mode;
                     let p = theme::palette(ui);
@@ -4659,6 +4673,10 @@ impl Viewer {
                     }
                 }
             }
+        }
+
+        if let Some(mesh) = deferred_mesh {
+            self.mesh_mut().ui(ui, &mesh);
         }
 
         if let Some(msg) = copy_toast {

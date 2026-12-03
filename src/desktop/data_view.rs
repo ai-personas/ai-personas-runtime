@@ -3,7 +3,10 @@ mod row_order;
 use super::{design, theme};
 use eframe::egui::{self, Align, Color32, FontId, RichText, Stroke, Ui};
 use row_order::RowOrder;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub struct Dataset {
     /// Exact JSON Pointer; an empty pointer denotes the document root.
@@ -58,8 +61,12 @@ pub fn json_datasets(value: &serde_json::Value) -> Vec<Dataset> {
         match value {
             serde_json::Value::Object(map) => {
                 for (key, child) in map.iter().rev() {
-                    let key = key.replace('~', "~0").replace('/', "~1");
-                    pending.push((format!("{pointer}/{key}"), child));
+                    let escaped: Cow<'_, str> = if key.contains(['~', '/']) {
+                        Cow::Owned(key.replace('~', "~0").replace('/', "~1"))
+                    } else {
+                        Cow::Borrowed(key.as_str())
+                    };
+                    pending.push((format!("{pointer}/{escaped}"), child));
                 }
             }
             serde_json::Value::Array(items) => {
@@ -87,15 +94,17 @@ pub fn json_rows(value: &serde_json::Value) -> Option<Vec<Vec<String>>> {
             return None;
         }
         if items.iter().all(serde_json::Value::is_object) {
-            let keys: BTreeSet<_> = items
+            let keys_set: BTreeSet<&str> = items
                 .iter()
-                .flat_map(|v| v.as_object().unwrap().keys().cloned())
+                .flat_map(|v| v.as_object().unwrap().keys().map(String::as_str))
                 .collect();
-            let keys: Vec<_> = keys.into_iter().collect();
-            let mut rows = vec![keys.clone()];
+            let keys: Vec<String> = keys_set.into_iter().map(str::to_owned).collect();
+            let mut rows = Vec::with_capacity(items.len() + 1);
+            rows.push(keys.clone());
             rows.extend(items.iter().map(|v| {
+                let obj = v.as_object().unwrap();
                 keys.iter()
-                    .map(|k| v.get(k).map(cell).unwrap_or_default())
+                    .map(|k| obj.get(k).map(cell).unwrap_or_default())
                     .collect()
             }));
             return Some(rows);
@@ -109,7 +118,8 @@ pub fn json_rows(value: &serde_json::Value) -> Option<Vec<Vec<String>>> {
             );
         }
         if items.iter().all(|v| !v.is_object() && !v.is_array()) {
-            let mut rows = vec![vec!["Value".to_owned()]];
+            let mut rows = Vec::with_capacity(items.len() + 1);
+            rows.push(vec!["Value".to_owned()]);
             rows.extend(items.iter().map(|v| vec![cell(v)]));
             return Some(rows);
         }
@@ -122,16 +132,17 @@ pub fn json_rows(value: &serde_json::Value) -> Option<Vec<Vec<String>>> {
         }) {
             return None;
         }
-        let mut rows = vec![map.keys().cloned().collect()];
-        let len = map
+        let cols: Vec<&[serde_json::Value]> = map
             .values()
-            .map(|v| v.as_array().unwrap().len())
-            .max()
-            .unwrap_or(0);
+            .map(|v| v.as_array().unwrap().as_slice())
+            .collect();
+        let len = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+        let mut rows = Vec::with_capacity(len + 1);
+        rows.push(map.keys().cloned().collect());
         for i in 0..len {
             rows.push(
-                map.values()
-                    .map(|v| v.get(i).map(cell).unwrap_or_default())
+                cols.iter()
+                    .map(|col| col.get(i).map(cell).unwrap_or_default())
                     .collect(),
             );
         }
@@ -151,18 +162,183 @@ pub(crate) enum RichCell {
     },
 }
 
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflowed: bool,
+}
+
+impl<const N: usize> StackStr<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.overflowed = false;
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            self.overflowed = true;
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+struct DisplayByteSize(usize);
+
+impl std::fmt::Display for DisplayByteSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.0;
+        if bytes < 1024 {
+            write!(f, "{bytes} B")
+        } else if bytes < 1024 * 1024 {
+            write!(f, "{:.1} KB", bytes as f64 / 1024.0_f64)
+        } else if bytes < 1024 * 1024 * 1024 {
+            write!(f, "{:.1} MB", bytes as f64 / (1024.0_f64 * 1024.0_f64))
+        } else {
+            write!(
+                f,
+                "{:.2} GB",
+                bytes as f64 / (1024.0_f64 * 1024.0_f64 * 1024.0_f64)
+            )
+        }
+    }
+}
+
 pub(crate) fn format_byte_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0_f64)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0_f64 * 1024.0_f64))
+    DisplayByteSize(bytes).to_string()
+}
+
+fn format_count_buf(mut n: usize, buf: &mut [u8; 26]) -> &str {
+    let mut pos = buf.len();
+    let mut group = 0_u8;
+    loop {
+        if group == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            group = 0;
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        group += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+fn formatted_count_len(n: usize) -> usize {
+    let digits = if n == 0 {
+        1
     } else {
-        format!(
-            "{:.2} GB",
-            bytes as f64 / (1024.0_f64 * 1024.0_f64 * 1024.0_f64)
+        (n.ilog10() as usize) + 1
+    };
+    digits + (digits - 1) / 3
+}
+
+struct DisplayCount(usize);
+
+impl std::fmt::Display for DisplayCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut buf = [0_u8; 26];
+        f.write_str(format_count_buf(self.0, &mut buf))
+    }
+}
+
+struct DisplayCounted<'a>(usize, &'a str, &'a str);
+
+impl std::fmt::Display for DisplayCounted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}",
+            DisplayCount(self.0),
+            if self.0 == 1 { self.1 } else { self.2 }
         )
+    }
+}
+
+fn find_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let last_start = haystack.len() - nlen;
+    let mut i = 0_usize;
+    while i <= last_start {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1_usize;
+            while j < nlen {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        find_ascii_ignore_case(haystack.as_bytes(), needle_lower.as_bytes()).is_some()
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn on_hover_text_lazy(resp: egui::Response, build: impl FnOnce() -> String) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(build()));
+    })
+}
+
+fn column_label<'a>(rows: &'a [Vec<String>], has_header: bool, c: usize) -> Cow<'a, str> {
+    if has_header {
+        if let Some(name) = rows.first().and_then(|r| r.get(c)).filter(|n| !n.is_empty()) {
+            return Cow::Borrowed(name.as_str());
+        }
+    }
+    Cow::Owned(format!("Column {}", c + 1))
+}
+
+fn truncate_inline_cow<'a>(text: &'a str, max_chars: usize) -> Cow<'a, str> {
+    if text.chars().nth(max_chars).is_none() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(super::document::truncate_words(text, max_chars))
     }
 }
 
@@ -181,6 +357,31 @@ fn highlighted_layout_job(
     };
     if needle.is_empty() {
         job.append(text, 0.0_f32, base);
+        return job;
+    }
+    if text.is_ascii() && needle.is_ascii() {
+        let hbytes = text.as_bytes();
+        let nbytes = needle.as_bytes();
+        let mut cursor = 0_usize;
+        while let Some(pos) = find_ascii_ignore_case(&hbytes[cursor..], nbytes) {
+            let start = cursor + pos;
+            let end = start + nbytes.len();
+            if start > cursor {
+                job.append(&text[cursor..start], 0.0_f32, base.clone());
+            }
+            job.append(
+                &text[start..end],
+                0.0_f32,
+                egui::TextFormat {
+                    background: hl_bg,
+                    ..base.clone()
+                },
+            );
+            cursor = end;
+        }
+        if cursor < text.len() {
+            job.append(&text[cursor..], 0.0_f32, base);
+        }
         return job;
     }
     let lower = text.to_lowercase();
@@ -234,60 +435,79 @@ struct ParamsTreeState {
     filter: String,
 }
 
-fn json_subtree_matches(key: &str, value: &serde_json::Value, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if key.to_lowercase().contains(needle) {
-        return true;
-    }
-    match value {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| json_subtree_matches(k, v, needle)),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .any(|(i, v)| json_subtree_matches(&format!("[{i}]"), v, needle)),
-        serde_json::Value::Null => "null".contains(needle),
-        serde_json::Value::Bool(b) => (if *b { "true" } else { "false" }).contains(needle),
-        serde_json::Value::Number(n) => n.to_string().to_lowercase().contains(needle),
-        serde_json::Value::String(s) => s.to_lowercase().contains(needle),
+#[derive(Clone, Copy)]
+struct JsonNodeMatch {
+    matched: bool,
+    end: usize,
+}
+
+fn number_matches_ignore_case(n: &serde_json::Number, needle: &str) -> bool {
+    let mut buf = StackStr::<64>::new();
+    if write!(buf, "{n}").is_ok() && !buf.overflowed {
+        contains_ignore_case(buf.as_str(), needle)
+    } else {
+        contains_ignore_case(&n.to_string(), needle)
     }
 }
 
-fn json_match_count(key: &str, value: &serde_json::Value, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let self_hit = usize::from(key.to_lowercase().contains(needle));
-    match value {
+fn collect_json_matches(
+    key: &str,
+    value: &serde_json::Value,
+    needle: &str,
+    out: &mut Vec<JsonNodeMatch>,
+) -> (bool, usize) {
+    let idx = out.len();
+    out.push(JsonNodeMatch {
+        matched: false,
+        end: 0,
+    });
+    let self_hit = contains_ignore_case(key, needle);
+    let (matched, hits) = match value {
         serde_json::Value::Object(map) => {
-            self_hit
-                + map
-                    .iter()
-                    .map(|(k, v)| json_match_count(k, v, needle))
-                    .sum::<usize>()
+            let mut any_child = false;
+            let mut child_hits = 0_usize;
+            for (k, v) in map {
+                let (cm, ch) = collect_json_matches(k, v, needle, out);
+                any_child |= cm;
+                child_hits += ch;
+            }
+            (self_hit || any_child, usize::from(self_hit) + child_hits)
         }
         serde_json::Value::Array(items) => {
-            self_hit
-                + items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| json_match_count(&format!("[{i}]"), v, needle))
-                    .sum::<usize>()
+            let mut any_child = false;
+            let mut child_hits = 0_usize;
+            let mut idx_buf = StackStr::<24>::new();
+            for (i, v) in items.iter().enumerate() {
+                idx_buf.clear();
+                let _ = write!(idx_buf, "[{i}]");
+                let (cm, ch) = collect_json_matches(idx_buf.as_str(), v, needle, out);
+                any_child |= cm;
+                child_hits += ch;
+            }
+            (self_hit || any_child, usize::from(self_hit) + child_hits)
         }
-        serde_json::Value::Null => usize::from(self_hit > 0 || "null".contains(needle)),
+        serde_json::Value::Null => {
+            let m = self_hit || "null".contains(needle);
+            (m, usize::from(m))
+        }
         serde_json::Value::Bool(b) => {
-            usize::from(self_hit > 0 || (if *b { "true" } else { "false" }).contains(needle))
+            let m = self_hit || (if *b { "true" } else { "false" }).contains(needle);
+            (m, usize::from(m))
         }
         serde_json::Value::Number(n) => {
-            usize::from(self_hit > 0 || n.to_string().to_lowercase().contains(needle))
+            let m = self_hit || number_matches_ignore_case(n, needle);
+            (m, usize::from(m))
         }
         serde_json::Value::String(s) => {
-            usize::from(self_hit > 0 || s.to_lowercase().contains(needle))
+            let m = self_hit || contains_ignore_case(s, needle);
+            (m, usize::from(m))
         }
-    }
+    };
+    out[idx] = JsonNodeMatch {
+        matched,
+        end: out.len(),
+    };
+    (matched, hits)
 }
 
 pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
@@ -302,10 +522,12 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
         _ => false,
     };
     let mut force_open: Option<bool> = None;
+    let mut state_dirty = false;
     let mut needle = state.filter.trim().to_lowercase();
     let mut filtering = !needle.is_empty();
+    let mut match_nodes = Vec::new();
     let mut total_hits = if filtering {
-        json_match_count("Parameters", value, &needle)
+        collect_json_matches("Parameters", value, &needle, &mut match_nodes).1
     } else {
         0
     };
@@ -356,10 +578,13 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                 }
                 if filtering {
                     ui.label(
-                        RichText::new(counted(total_hits, "match", "matches"))
-                            .monospace()
-                            .size(11.5_f32)
-                            .color(if total_hits > 0 { p.accent } else { p.muted }),
+                        RichText::new(format!(
+                            "{}",
+                            DisplayCounted(total_hits, "match", "matches")
+                        ))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(if total_hits > 0 { p.accent } else { p.muted }),
                     );
                 }
             };
@@ -444,10 +669,12 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
         ui.add_space(3.0_f32);
 
         if filter_changed {
+            state_dirty = true;
             needle = state.filter.trim().to_lowercase();
             filtering = !needle.is_empty();
+            match_nodes.clear();
             total_hits = if filtering {
-                json_match_count("Parameters", value, &needle)
+                collect_json_matches("Parameters", value, &needle, &mut match_nodes).1
             } else {
                 0
             };
@@ -455,6 +682,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
     }
 
     let key_col_base = (ui.available_width() * 0.28_f32).clamp(104.0_f32, 184.0_f32);
+    let colon_color = p.hairline.lerp_to_gamma(p.muted, 0.45_f32);
 
     #[allow(clippy::too_many_arguments)]
     fn entry(
@@ -465,12 +693,23 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
         needle: &str,
         force_open: Option<bool>,
         key_col_base: f32,
+        p: theme::Palette,
+        colon_color: Color32,
+        match_nodes: Option<&[JsonNodeMatch]>,
+        cursor: &mut usize,
     ) {
-        let p = theme::palette(ui);
+        let skip_end = if let Some(nodes) = match_nodes {
+            let node = nodes[*cursor];
+            *cursor += 1;
+            if !node.matched {
+                *cursor = node.end;
+                return;
+            }
+            Some(node.end)
+        } else {
+            None
+        };
         let filtering = !needle.is_empty();
-        if filtering && !json_subtree_matches(key, value, needle) {
-            return;
-        }
         let open_cmd = force_open.or_else(|| filtering.then_some(true));
         let key_w = (key_col_base - (depth as f32) * 10.0_f32)
             .clamp(76.0_f32, key_col_base)
@@ -479,25 +718,34 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
         let render_aligned_leaf = |ui: &mut Ui, val_text: &str, val_color: Color32, italic: bool| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
-                let key_job = highlighted_layout_job(
-                    key,
-                    needle,
-                    FontId::proportional(theme::SMALL_TEXT),
-                    p.muted,
-                    p.selection,
-                );
                 ui.allocate_ui_with_layout(
                     egui::vec2(key_w, 18.0_f32),
                     egui::Layout::left_to_right(Align::Min),
                     |ui| {
-                        ui.add(egui::Label::new(key_job).wrap());
+                        if filtering {
+                            let key_job = highlighted_layout_job(
+                                key,
+                                needle,
+                                FontId::proportional(theme::SMALL_TEXT),
+                                p.muted,
+                                p.selection,
+                            );
+                            ui.add(egui::Label::new(key_job).wrap());
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(key).size(theme::SMALL_TEXT).color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        }
                     },
                 );
                 ui.label(
                     RichText::new(":")
                         .monospace()
                         .size(theme::SMALL_TEXT)
-                        .color(p.hairline.lerp_to_gamma(p.muted, 0.45_f32)),
+                        .color(colon_color),
                 );
                 if italic {
                     ui.add(
@@ -511,7 +759,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                         .selectable(true)
                         .wrap(),
                     );
-                } else {
+                } else if filtering {
                     let val_job = highlighted_layout_job(
                         val_text,
                         needle,
@@ -520,6 +768,17 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                         p.selection,
                     );
                     ui.add(egui::Label::new(val_job).selectable(true).wrap());
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(val_text)
+                                .monospace()
+                                .size(theme::SMALL_TEXT)
+                                .color(val_color),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
                 }
             });
         };
@@ -532,7 +791,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     let mut hdr = egui::CollapsingHeader::new(
                         RichText::new(format!(
                             "{key}  ·  {}",
-                            counted(map.len(), "field", "fields")
+                            DisplayCounted(map.len(), "field", "fields")
                         ))
                         .size(theme::SMALL_TEXT)
                         .strong(),
@@ -545,10 +804,25 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     hdr.show(ui, |ui| {
                         for (k, v) in map {
                             ui.push_id(k, |ui| {
-                                entry(ui, k, v, depth + 1, needle, force_open, key_col_base);
+                                entry(
+                                    ui,
+                                    k,
+                                    v,
+                                    depth + 1,
+                                    needle,
+                                    force_open,
+                                    key_col_base,
+                                    p,
+                                    colon_color,
+                                    match_nodes,
+                                    cursor,
+                                );
                             });
                         }
                     });
+                    if let Some(end) = skip_end {
+                        *cursor = end;
+                    }
                 }
             }
             serde_json::Value::Array(items) => {
@@ -558,7 +832,7 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                     let mut hdr = egui::CollapsingHeader::new(
                         RichText::new(format!(
                             "{key}  ·  {}",
-                            counted(items.len(), "item", "items")
+                            DisplayCounted(items.len(), "item", "items")
                         ))
                         .size(theme::SMALL_TEXT)
                         .strong(),
@@ -569,20 +843,30 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                         hdr = hdr.open(Some(open));
                     }
                     hdr.show(ui, |ui| {
+                        let mut idx_buf = StackStr::<24>::new();
                         for (i, v) in items.iter().enumerate() {
+                            idx_buf.clear();
+                            let _ = write!(idx_buf, "[{i}]");
                             ui.push_id(i, |ui| {
                                 entry(
                                     ui,
-                                    &format!("[{i}]"),
+                                    idx_buf.as_str(),
                                     v,
                                     depth + 1,
                                     needle,
                                     force_open,
                                     key_col_base,
+                                    p,
+                                    colon_color,
+                                    match_nodes,
+                                    cursor,
                                 );
                             });
                         }
                     });
+                    if let Some(end) = skip_end {
+                        *cursor = end;
+                    }
                 }
             }
             serde_json::Value::Null => render_aligned_leaf(ui, "null", p.muted, true),
@@ -590,8 +874,13 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
                 render_aligned_leaf(ui, if *b { "true" } else { "false" }, p.ink(theme::BLUE), false)
             }
             serde_json::Value::Number(n) => {
-                let s = n.to_string();
-                render_aligned_leaf(ui, &s, p.ink(p.amber), false);
+                let mut buf = StackStr::<64>::new();
+                if write!(buf, "{n}").is_ok() && !buf.overflowed {
+                    render_aligned_leaf(ui, buf.as_str(), p.ink(p.amber), false);
+                } else {
+                    let s = n.to_string();
+                    render_aligned_leaf(ui, &s, p.ink(p.amber), false);
+                }
             }
             serde_json::Value::String(s) => {
                 render_aligned_leaf(ui, s.as_str(), p.ink(theme::GREEN), false);
@@ -608,18 +897,41 @@ pub fn parameters(ui: &mut Ui, value: &serde_json::Value) {
             );
             if ui.small_button("Clear filter").clicked() {
                 state.filter.clear();
+                state_dirty = true;
             }
         });
     } else {
-        entry(ui, "Parameters", value, 0, &needle, force_open, key_col_base);
+        let mut cursor = 0_usize;
+        entry(
+            ui,
+            "Parameters",
+            value,
+            0,
+            &needle,
+            force_open,
+            key_col_base,
+            p,
+            colon_color,
+            filtering.then_some(match_nodes.as_slice()),
+            &mut cursor,
+        );
     }
 
-    ui.data_mut(|d| d.insert_temp(state_id, state));
+    if state_dirty {
+        ui.data_mut(|d| d.insert_temp(state_id, state));
+    }
 }
 
 type Series = Vec<(String, Vec<Option<[f64; 2]>>)>;
 #[derive(Clone, Copy, PartialEq)]
 enum Layout { Table, Record, Plot }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowsMetaKey {
+    rows_ptr: usize,
+    rows_len: usize,
+    sample_hash: u64,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct ColCacheKey {
@@ -636,12 +948,145 @@ struct ColCacheKey {
     text_size_bits: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColOrderLayoutKey {
+    sorted_col: Option<usize>,
+    avail_w_bits: u32,
+    gutter_w_bits: u32,
+}
+
 #[derive(Clone, Default)]
 struct ColLayoutCache {
     key: Option<ColCacheKey>,
     kinds: Vec<ColKind>,
     labels: Vec<String>,
     base_widths: Vec<f32>,
+    layout_key: Option<ColOrderLayoutKey>,
+    fields: Vec<usize>,
+    widths: Vec<f32>,
+    row_w: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PlotAxisBounds {
+    min: [f64; 2],
+    max: [f64; 2],
+    scale: [f64; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlotSeriesStats {
+    linear: Option<PlotAxisBounds>,
+    log: Option<PlotAxisBounds>,
+    total_finite: usize,
+    non_positive_y: usize,
+    missing: usize,
+}
+
+fn finalize_plot_bounds(mut min: [f64; 2], mut max: [f64; 2], log_y: bool) -> Option<PlotAxisBounds> {
+    if !min[0].is_finite() || !min[1].is_finite() {
+        return None;
+    }
+    // Normalize before subtracting so finite extreme values cannot overflow.
+    let scale = [
+        min[0].abs().max(max[0].abs()).max(1.0_f64),
+        if log_y {
+            1.0_f64
+        } else {
+            min[1].abs().max(max[1].abs()).max(1.0_f64)
+        },
+    ];
+    for axis in 0..2 {
+        min[axis] /= scale[axis];
+        max[axis] /= scale[axis];
+        if (max[axis] - min[axis]).abs() < 1e-12_f64 {
+            min[axis] -= 0.5_f64;
+            max[axis] += 0.5_f64;
+        }
+    }
+    Some(PlotAxisBounds { min, max, scale })
+}
+
+fn compute_plot_series_stats(series: &[(String, Vec<Option<[f64; 2]>>)]) -> PlotSeriesStats {
+    let mut lin_min = [f64::INFINITY; 2];
+    let mut lin_max = [f64::NEG_INFINITY; 2];
+    let mut log_min = [f64::INFINITY; 2];
+    let mut log_max = [f64::NEG_INFINITY; 2];
+    let mut total_finite = 0_usize;
+    let mut non_positive_y = 0_usize;
+    let mut missing = 0_usize;
+    for (_, points) in series {
+        for opt in points {
+            let Some(point) = opt else {
+                missing += 1;
+                continue;
+            };
+            total_finite += 1;
+            lin_min[0] = lin_min[0].min(point[0]);
+            lin_max[0] = lin_max[0].max(point[0]);
+            lin_min[1] = lin_min[1].min(point[1]);
+            lin_max[1] = lin_max[1].max(point[1]);
+            if point[1] <= 0.0_f64 {
+                non_positive_y += 1;
+            } else {
+                let y_log = point[1].log10();
+                if y_log.is_finite() {
+                    log_min[0] = log_min[0].min(point[0]);
+                    log_max[0] = log_max[0].max(point[0]);
+                    log_min[1] = log_min[1].min(y_log);
+                    log_max[1] = log_max[1].max(y_log);
+                } else {
+                    non_positive_y += 1;
+                }
+            }
+        }
+    }
+    PlotSeriesStats {
+        linear: finalize_plot_bounds(lin_min, lin_max, false),
+        log: finalize_plot_bounds(log_min, log_max, true),
+        total_finite,
+        non_positive_y,
+        missing,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlotGeomKey {
+    series_gen: u64,
+    rect_bits: [u32; 4],
+    pixels_bits: u32,
+    x_range_bits: [u64; 2],
+    y_range_bits: [u64; 2],
+    log_y: bool,
+}
+
+#[derive(Clone, Default)]
+struct PlotGeomCache {
+    key: Option<PlotGeomKey>,
+    polylines: Vec<(usize, Vec<egui::Pos2>)>,
+    dots: Vec<(usize, egui::Pos2)>,
+}
+
+#[derive(Clone, Default)]
+struct BlobHexCache {
+    key: Option<(usize, usize, usize, usize)>,
+    dump: String,
+}
+
+impl BlobHexCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.dump.clear();
+    }
+
+    fn get_or_format(&mut self, raw_row: usize, col: usize, preview: &[u8]) -> &str {
+        let key = (raw_row, col, preview.as_ptr() as usize, preview.len());
+        if self.key != Some(key) {
+            self.dump = format_blob_hex_lines(preview);
+            self.key = Some(key);
+        }
+        &self.dump
+    }
 }
 
 #[derive(Clone)]
@@ -651,6 +1096,7 @@ struct PlotState {
     log_y: bool,
     series_filter: String,
     series_picker_open: bool,
+    geom_cache: PlotGeomCache,
 }
 
 impl Default for PlotState {
@@ -661,6 +1107,7 @@ impl Default for PlotState {
             log_y: false,
             series_filter: String::new(),
             series_picker_open: false,
+            geom_cache: PlotGeomCache::default(),
         }
     }
 }
@@ -687,7 +1134,10 @@ impl PlotState {
 
 pub struct TableView {
     series: Series,
-    selection: Option<(bool, Option<usize>, BTreeSet<usize>)>,
+    series_stats: PlotSeriesStats,
+    series_gen: u64,
+    selection: Option<(RowsMetaKey, bool, Option<usize>, BTreeSet<usize>)>,
+    rows_meta: Option<(RowsMetaKey, usize)>,
     layout: Layout,
     record: usize, // position in the current (possibly filtered) data rows
     selected_row: Option<usize>, // original index in `rows` (invariant across sort/filter/header)
@@ -707,12 +1157,16 @@ pub struct TableView {
     col_cache: ColLayoutCache,
     plot_state: PlotState,
     expanded_blob: Option<(usize, usize)>,
+    blob_hex_cache: BlobHexCache,
 }
 impl Default for TableView {
     fn default() -> Self {
         Self {
             series: Vec::new(),
+            series_stats: PlotSeriesStats::default(),
+            series_gen: 0,
             selection: None,
+            rows_meta: None,
             layout: Layout::Table,
             record: 0,
             selected_row: None,
@@ -732,6 +1186,7 @@ impl Default for TableView {
             col_cache: ColLayoutCache::default(),
             plot_state: PlotState::default(),
             expanded_blob: None,
+            blob_hex_cache: BlobHexCache::default(),
         }
     }
 }
@@ -818,10 +1273,14 @@ fn is_numeric_cell(raw: &str) -> bool {
     if tail.is_empty() {
         return true;
     }
-    let tail_chars = tail.chars().count();
-    tail_chars <= 6
-        && !tail.chars().any(char::is_whitespace)
-        && !tail.chars().any(|c| c.is_ascii_digit())
+    let mut tail_chars = 0_usize;
+    for ch in tail.chars() {
+        tail_chars += 1;
+        if tail_chars > 6 || ch.is_whitespace() || ch.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_designator_token(token: &str) -> bool {
@@ -947,33 +1406,44 @@ fn classify_column(
     }
 }
 
-fn paint_inline_pill(
-    ui: &mut Ui,
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_pill_at(
+    painter: &egui::Painter,
+    left_x: f32,
+    center_y: f32,
     text: &str,
+    font: FontId,
     fill: Color32,
     stroke: Color32,
     fg: Color32,
     max_w: f32,
-) {
-    let font = FontId::monospace(11.5_f32);
+) -> f32 {
     let inner_max = (max_w - 12.0_f32).max(18.0_f32);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, fg);
     job.wrap.max_width = inner_max;
     job.wrap.max_rows = 1;
-    let galley = ui.painter().layout_job(job);
+    let galley = painter.layout_job(job);
     let size = egui::vec2(
         (galley.size().x + 11.0_f32).min(max_w.max(24.0_f32)),
         (galley.size().y + 4.0_f32).clamp(17.0_f32, 20.0_f32),
     );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 4, fill);
-    ui.painter()
-        .rect_stroke(rect, 4, Stroke::new(0.75_f32, stroke), egui::StrokeKind::Inside);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left_x, center_y - size.y * 0.5_f32),
+        size,
+    );
+    painter.rect_filled(rect, 4, fill);
+    painter.rect_stroke(
+        rect,
+        4,
+        Stroke::new(0.75_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
     let text_pos = egui::pos2(
         rect.left() + 5.5_f32,
         rect.center().y - galley.size().y * 0.5_f32,
     );
-    ui.painter().galley(text_pos, galley, fg);
+    painter.galley(text_pos, galley, fg);
+    size.x
 }
 
 fn telemetry_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
@@ -1032,16 +1502,20 @@ fn paint_sql_null_badge(ui: &mut Ui, p: theme::Palette, max_w: f32) {
 }
 
 fn format_blob_hex_lines(preview: &[u8]) -> String {
-    let mut out = String::new();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let lines = preview.len().div_ceil(16);
+    let mut out = String::with_capacity(lines.saturating_mul(79));
     for (line_idx, chunk) in preview.chunks(16).enumerate() {
         let offset = line_idx * 16;
-        out.push_str(&format!("{offset:08x}  "));
+        let _ = write!(out, "{offset:08x}  ");
         for i in 0..16 {
             if i == 8 {
                 out.push(' ');
             }
             if let Some(&b) = chunk.get(i) {
-                out.push_str(&format!("{b:02x} "));
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+                out.push(' ');
             } else {
                 out.push_str("   ");
             }
@@ -1063,11 +1537,15 @@ fn format_blob_hex_lines(preview: &[u8]) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_blob_hex_preview(
     ui: &mut Ui,
     title: &str,
+    raw_row: usize,
+    col: usize,
     total_bytes: usize,
     preview: &[u8],
+    hex_cache: &mut BlobHexCache,
     p: theme::Palette,
     dark: bool,
     on_close: Option<&mut bool>,
@@ -1086,18 +1564,15 @@ fn render_blob_hex_preview(
                         .strong()
                         .color(p.ink(p.accent)),
                 );
-                telemetry_pill(
-                    ui,
-                    &format!("BLOB · {}", format_byte_size(total_bytes)),
-                    p.ink(theme::BLUE),
-                    p,
-                );
+                let mut pill_buf = StackStr::<32>::new();
+                let _ = write!(pill_buf, "BLOB · {}", DisplayByteSize(total_bytes));
+                telemetry_pill(ui, pill_buf.as_str(), p.ink(theme::BLUE), p);
                 if preview.len() < total_bytes {
                     ui.label(
                         RichText::new(format!(
                             "showing first {} of {}",
-                            format_byte_size(preview.len()),
-                            format_byte_size(total_bytes)
+                            DisplayByteSize(preview.len()),
+                            DisplayByteSize(total_bytes)
                         ))
                         .size(11.5_f32)
                         .color(p.muted),
@@ -1131,7 +1606,7 @@ fn render_blob_hex_preview(
                         .color(p.muted),
                 );
             } else {
-                let dump = format_blob_hex_lines(preview);
+                let dump = hex_cache.get_or_format(raw_row, col, preview);
                 egui::ScrollArea::both()
                     .id_salt(("blob-hex-dump", title, total_bytes))
                     .max_height(152.0_f32)
@@ -1288,17 +1763,22 @@ fn series_legend_toggle(
         );
         painter.galley(text_pos, galley, text_col);
     }
-    let tip = if short != full {
-        format!(
-            "{full}\nClick to {}",
-            if enabled { "hide series" } else { "plot series" }
-        )
-    } else if enabled {
-        "Click to hide series".to_owned()
+    if short != full {
+        on_hover_text_lazy(resp, || {
+            format!(
+                "{full}\nClick to {}",
+                if enabled { "hide series" } else { "plot series" }
+            )
+        })
+        .clicked()
     } else {
-        "Click to plot series".to_owned()
-    };
-    resp.on_hover_text(tip).clicked()
+        resp.on_hover_text(if enabled {
+            "Click to hide series"
+        } else {
+            "Click to plot series"
+        })
+        .clicked()
+    }
 }
 
 impl TableView {
@@ -1335,7 +1815,7 @@ impl TableView {
             let needle = self.filter.trim().to_lowercase();
             self.matches.extend(data.iter().enumerate().filter_map(|(i, row)| {
                 row.iter()
-                    .any(|cell| cell.to_lowercase().contains(&needle))
+                    .any(|cell| contains_ignore_case(cell, &needle))
                     .then_some(i)
             }));
         } else if indexed {
@@ -1382,7 +1862,23 @@ impl TableView {
     ) {
         let dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
-        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let sample_hash = rows_sample_hash(rows);
+        let meta_key = RowsMetaKey {
+            rows_ptr: rows.as_ptr() as usize,
+            rows_len: rows.len(),
+            sample_hash,
+        };
+        let columns = match self.rows_meta {
+            Some((cached_key, cached_cols)) if cached_key == meta_key => cached_cols,
+            prev => {
+                if prev.is_some() {
+                    self.filter_header = None;
+                }
+                let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                self.rows_meta = Some((meta_key, cols));
+                cols
+            }
+        };
         if !self.initialized {
             self.header = self.header_hint.unwrap_or_else(|| {
                 rows.first()
@@ -1417,7 +1913,10 @@ impl TableView {
                 .is_some_and(|cell| matches!(cell, RichCell::SqlBlob { .. }));
             if !valid {
                 self.expanded_blob = None;
+                self.blob_hex_cache.clear();
             }
+        } else if self.blob_hex_cache.key.is_some() {
+            self.blob_hex_cache.clear();
         }
         // Keep filter/sort index synchronized before rendering the single 28px hairline bar
         // so pagination & record steppers reflect accurate counts immediately.
@@ -1427,17 +1926,7 @@ impl TableView {
             self.sync_index(initial_data, self.header, initial_header_offset);
         }
         let bar_has_header = self.header;
-        let bar_label = |c: usize| {
-            if bar_has_header {
-                rows.first()
-                    .and_then(|r| r.get(c))
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("Column {}", c + 1))
-            } else {
-                format!("Column {}", c + 1)
-            }
-        };
+        let bar_label = |c: usize| column_label(rows, bar_has_header, c).into_owned();
         let bar_filtered = !self.filter.trim().is_empty();
         let bar_indexed = bar_filtered || self.order.column.is_some();
         let bar_count = if bar_indexed {
@@ -1528,18 +2017,21 @@ impl TableView {
                 |ui: &mut Ui, x: &mut Option<usize>, y: &mut BTreeSet<usize>, picker_open: &mut bool| {
                     ui.label(RichText::new("X").size(11.5_f32).color(p.muted));
                     let combo_w = ui.available_width().clamp(84.0_f32, 155.0_f32);
+                    let selected_x_text = x
+                        .map(|c| column_label(rows, bar_has_header, c))
+                        .unwrap_or(Cow::Borrowed("Row number"));
                     egui::ComboBox::from_id_salt("plot-x")
                         .width(combo_w)
                         .truncate()
-                        .selected_text(x.map(&bar_label).unwrap_or_else(|| "Row number".into()))
+                        .selected_text(selected_x_text.as_ref())
                         .show_ui(ui, |ui| {
                             ui.selectable_value(x, None, "Row number");
                             for c in 0..columns {
-                                let full = bar_label(c);
-                                let short = truncate_inline(&full, 34);
-                                let resp = ui.selectable_value(x, Some(c), &short);
-                                if short != full {
-                                    resp.on_hover_text(full);
+                                let full = column_label(rows, bar_has_header, c);
+                                let short = truncate_inline_cow(&full, 34);
+                                let resp = ui.selectable_value(x, Some(c), short.as_ref());
+                                if short.as_ref() != full.as_ref() {
+                                    on_hover_text_lazy(resp, || full.into_owned());
                                 }
                             }
                         });
@@ -1631,20 +2123,26 @@ impl TableView {
                                     }
                                 }
                                 let combo_w = if columns > 8 { 130.0_f32 } else { 155.0_f32 };
+                                let selected_x_text = self
+                                    .x
+                                    .map(|c| column_label(rows, bar_has_header, c))
+                                    .unwrap_or(Cow::Borrowed("Row number"));
                                 egui::ComboBox::from_id_salt("plot-x")
                                     .width(combo_w)
                                     .truncate()
-                                    .selected_text(
-                                        self.x.map(&bar_label).unwrap_or_else(|| "Row number".into()),
-                                    )
+                                    .selected_text(selected_x_text.as_ref())
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut self.x, None, "Row number");
                                         for c in 0..columns {
-                                            let full = bar_label(c);
-                                            let short = truncate_inline(&full, 34);
-                                            let resp = ui.selectable_value(&mut self.x, Some(c), &short);
-                                            if short != full {
-                                                resp.on_hover_text(full);
+                                            let full = column_label(rows, bar_has_header, c);
+                                            let short = truncate_inline_cow(&full, 34);
+                                            let resp = ui.selectable_value(
+                                                &mut self.x,
+                                                Some(c),
+                                                short.as_ref(),
+                                            );
+                                            if short.as_ref() != full.as_ref() {
+                                                on_hover_text_lazy(resp, || full.into_owned());
                                             }
                                         }
                                     });
@@ -1677,22 +2175,24 @@ impl TableView {
                                             self.record = self.page.saturating_mul(TABLE_PAGE);
                                         }
                                     }
-                                    ui.label(
+                                    let page_lbl_resp = ui.label(
                                         RichText::new(format!(
                                             "{}/{}",
-                                            format_count(self.page + 1),
-                                            format_count(bar_pages)
+                                            DisplayCount(self.page + 1),
+                                            DisplayCount(bar_pages)
                                         ))
                                         .monospace()
                                         .size(11.5_f32)
                                         .color(p.muted),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Rows {}–{} of {}",
-                                        format_count(page_start.saturating_add(1)),
-                                        format_count(page_end),
-                                        format_count(bar_count)
-                                    ));
+                                    );
+                                    on_hover_text_lazy(page_lbl_resp, || {
+                                        format!(
+                                            "Rows {}–{} of {}",
+                                            DisplayCount(page_start.saturating_add(1)),
+                                            DisplayCount(page_end),
+                                            DisplayCount(bar_count)
+                                        )
+                                    });
                                     if ui
                                         .add_enabled(
                                             self.page > 0,
@@ -1721,7 +2221,7 @@ impl TableView {
                                         self.record = self.record.saturating_add(1);
                                     }
                                     ui.label(
-                                        RichText::new(format!("/{}", format_count(bar_count)))
+                                        RichText::new(format!("/{}", DisplayCount(bar_count)))
                                             .monospace()
                                             .size(11.5_f32)
                                             .color(p.muted),
@@ -1761,21 +2261,23 @@ impl TableView {
                                         self.filter.clear();
                                         filter_changed = true;
                                     }
-                                    ui.label(
+                                    let filter_lbl_resp = ui.label(
                                         RichText::new(format!(
                                             "{}/{}",
-                                            format_count(bar_count),
-                                            format_count(initial_data.len())
+                                            DisplayCount(bar_count),
+                                            DisplayCount(initial_data.len())
                                         ))
                                         .monospace()
                                         .size(11.0_f32)
                                         .color(p.accent),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Matched {} of {} rows",
-                                        format_count(bar_count),
-                                        format_count(initial_data.len())
-                                    ));
+                                    );
+                                    on_hover_text_lazy(filter_lbl_resp, || {
+                                        format!(
+                                            "Matched {} of {} rows",
+                                            DisplayCount(bar_count),
+                                            DisplayCount(initial_data.len())
+                                        )
+                                    });
                                 }
                                 filter_changed |= ui
                                     .add(
@@ -1824,8 +2326,8 @@ impl TableView {
                             ui.label(
                                 RichText::new(format!(
                                     "{}/{}",
-                                    format_count(bar_count),
-                                    format_count(initial_data.len())
+                                    DisplayCount(bar_count),
+                                    DisplayCount(initial_data.len())
                                 ))
                                 .monospace()
                                 .size(11.0_f32)
@@ -1863,8 +2365,8 @@ impl TableView {
                             ui.label(
                                 RichText::new(format!(
                                     "{}/{}",
-                                    format_count(self.page + 1),
-                                    format_count(bar_pages)
+                                    DisplayCount(self.page + 1),
+                                    DisplayCount(bar_pages)
                                 ))
                                 .monospace()
                                 .size(11.5_f32)
@@ -1897,7 +2399,7 @@ impl TableView {
                             ui.add(egui::DragValue::new(&mut position).range(1..=bar_count));
                             self.record = position.saturating_sub(1);
                             ui.label(
-                                RichText::new(format!("/{}", format_count(bar_count)))
+                                RichText::new(format!("/{}", DisplayCount(bar_count)))
                                     .monospace()
                                     .size(11.5_f32)
                                     .color(p.muted),
@@ -1926,40 +2428,39 @@ impl TableView {
 
         let has_header = self.header;
         let header_offset = usize::from(has_header).min(rows.len());
-        let label = |c: usize| {
-            if has_header {
-                rows.first()
-                    .and_then(|r| r.get(c))
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("Column {}", c + 1))
-            } else {
-                format!("Column {}", c + 1)
-            }
-        };
         let data = &rows[header_offset..];
         let rich_data = rich_rows.map(|rr| &rr[header_offset.min(rr.len())..]);
         if self.layout == Layout::Plot {
             let plot_colors = plot_series_colors(p);
             if columns <= 8 {
+                let mut toggle: Option<(usize, bool)> = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                    let mut y_iter = self.y.iter().copied().peekable();
+                    let mut rank = 0_usize;
                     for c in 0..columns {
-                        let full = label(c);
-                        let short = truncate_inline(&full, 28);
-                        let enabled = self.y.contains(&c);
-                        let rank = self.y.iter().take_while(|&&y_col| y_col < c).count();
+                        while y_iter.peek().is_some_and(|&yc| yc < c) {
+                            y_iter.next();
+                            rank += 1;
+                        }
+                        let enabled = y_iter.peek() == Some(&c);
+                        let full = column_label(rows, has_header, c);
+                        let short = truncate_inline_cow(&full, 28);
                         let dot_col = plot_colors[rank % plot_colors.len()];
                         if series_legend_toggle(ui, enabled, dot_col, &short, &full, p) {
-                            if enabled {
-                                self.y.remove(&c);
-                            } else {
-                                self.y.insert(c);
-                            }
+                            toggle = Some((c, enabled));
                         }
                     }
                 });
+                if let Some((c, was_enabled)) = toggle {
+                    if was_enabled {
+                        self.y.remove(&c);
+                    } else {
+                        self.y.insert(c);
+                    }
+                }
             } else if self.plot_state.series_picker_open {
+                let mut toggle: Option<(usize, bool)> = None;
                 egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
@@ -1993,24 +2494,24 @@ impl TableView {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                                     let mut shown = 0_usize;
+                                    let mut y_iter = self.y.iter().copied().peekable();
+                                    let mut rank = 0_usize;
                                     for c in 0..columns {
-                                        let full = label(c);
-                                        if !q.is_empty() && !full.to_lowercase().contains(&q) {
+                                        while y_iter.peek().is_some_and(|&yc| yc < c) {
+                                            y_iter.next();
+                                            rank += 1;
+                                        }
+                                        let enabled = y_iter.peek() == Some(&c);
+                                        let full = column_label(rows, has_header, c);
+                                        if !q.is_empty() && !contains_ignore_case(&full, &q) {
                                             continue;
                                         }
                                         shown += 1;
-                                        let short = truncate_inline(&full, 28);
-                                        let enabled = self.y.contains(&c);
-                                        let rank =
-                                            self.y.iter().take_while(|&&y_col| y_col < c).count();
+                                        let short = truncate_inline_cow(&full, 28);
                                         let dot_col = plot_colors[rank % plot_colors.len()];
                                         if series_legend_toggle(ui, enabled, dot_col, &short, &full, p)
                                         {
-                                            if enabled {
-                                                self.y.remove(&c);
-                                            } else {
-                                                self.y.insert(c);
-                                            }
+                                            toggle = Some((c, enabled));
                                         }
                                     }
                                     if shown == 0 {
@@ -2023,22 +2524,30 @@ impl TableView {
                                 });
                             });
                     });
+                if let Some((c, was_enabled)) = toggle {
+                    if was_enabled {
+                        self.y.remove(&c);
+                    } else {
+                        self.y.insert(c);
+                    }
+                }
             } else if !self.y.is_empty() {
                 // Compact color-dot legend chips for active series when picker is collapsed.
-                let active_cols: Vec<usize> = self.y.iter().copied().collect();
                 let max_chips = 10_usize;
+                let total_active = self.y.len();
+                let mut remove_col: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                    for (rank, &c) in active_cols.iter().take(max_chips).enumerate() {
-                        let full = label(c);
-                        let short = truncate_inline(&full, 24);
+                    for (rank, &c) in self.y.iter().take(max_chips).enumerate() {
+                        let full = column_label(rows, has_header, c);
+                        let short = truncate_inline_cow(&full, 24);
                         let dot_col = plot_colors[rank % plot_colors.len()];
                         if series_legend_toggle(ui, true, dot_col, &short, &full, p) {
-                            self.y.remove(&c);
+                            remove_col = Some(c);
                         }
                     }
-                    if active_cols.len() > max_chips {
-                        let extra = active_cols.len().saturating_sub(max_chips);
+                    if total_active > max_chips {
+                        let extra = total_active.saturating_sub(max_chips);
                         if ui
                             .small_button(format!("+{extra} more"))
                             .on_hover_text("Open series picker")
@@ -2048,10 +2557,15 @@ impl TableView {
                         }
                     }
                 });
+                if let Some(c) = remove_col {
+                    self.y.remove(&c);
+                }
             }
             ui.add_space(4.0_f32);
-            let selection = (has_header, self.x, self.y.clone());
-            if self.selection.as_ref() != Some(&selection) {
+            let selection_matches = self.selection.as_ref().is_some_and(|(mk, h, x, y)| {
+                *mk == meta_key && *h == has_header && *x == self.x && *y == self.y
+            });
+            if !selection_matches {
                 self.series = self
                     .y
                     .iter()
@@ -2068,23 +2582,44 @@ impl TableView {
                                 Some([x, y])
                             })
                             .collect();
-                        (label(c), points)
+                        (column_label(rows, has_header, c).into_owned(), points)
                     })
                     .collect();
-                self.selection = Some(selection);
+                self.series_stats = compute_plot_series_stats(&self.series);
+                self.series_gen = self.series_gen.wrapping_add(1);
+                self.selection = Some((meta_key, has_header, self.x, self.y.clone()));
                 self.plot_state.reset_view();
             }
-            let x_label_text = self.x.map(label).unwrap_or_else(|| "Row number".into());
+            let x_label_text = self
+                .x
+                .map(|c| column_label(rows, has_header, c))
+                .unwrap_or(Cow::Borrowed("Row number"));
             let avail_h = ui.available_height();
             let height = (avail_h - 8.0_f32).clamp(200.0_f32, 640.0_f32);
             if avail_h >= 210.0_f32 {
-                plot(ui, &self.series, &x_label_text, height, &mut self.plot_state);
+                plot(
+                    ui,
+                    &self.series,
+                    &self.series_stats,
+                    self.series_gen,
+                    x_label_text.as_ref(),
+                    height,
+                    &mut self.plot_state,
+                );
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("plot-viewport")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        plot(ui, &self.series, &x_label_text, height, &mut self.plot_state);
+                        plot(
+                            ui,
+                            &self.series,
+                            &self.series_stats,
+                            self.series_gen,
+                            x_label_text.as_ref(),
+                            height,
+                            &mut self.plot_state,
+                        );
                     });
             }
         } else {
@@ -2131,18 +2666,18 @@ impl TableView {
                             let sub = if filtered {
                                 format!(
                                     "No rows in {} contain \"{}\".",
-                                    counted(data.len(), "row", "rows"),
-                                    truncate_inline(self.filter.trim(), 48)
+                                    DisplayCounted(data.len(), "row", "rows"),
+                                    truncate_inline_cow(self.filter.trim(), 48)
                                 )
                             } else if rows.len() == 1 && has_header {
                                 format!(
                                     "{} defined in the header row, with 0 data rows below it.",
-                                    counted(columns, "column", "columns")
+                                    DisplayCounted(columns, "column", "columns")
                                 )
                             } else if columns > 0 {
                                 format!(
                                     "This table defines {} and currently contains 0 rows.",
-                                    counted(columns, "column", "columns")
+                                    DisplayCounted(columns, "column", "columns")
                                 )
                             } else {
                                 "This dataset is empty.".to_owned()
@@ -2218,10 +2753,12 @@ impl TableView {
                     &data[index],
                     rich_row,
                     columns,
-                    &label,
+                    rows,
+                    has_header,
                     focus_col,
                     self.selected_col.is_some(),
                     &mut self.expanded_blob,
+                    &mut self.blob_hex_cache,
                     header_offset + index,
                 );
                 if clear_focus {
@@ -2290,18 +2827,14 @@ impl TableView {
                 .saturating_mul(TABLE_PAGE)
                 .min(count);
             let page_len = page_end.saturating_sub(page_start);
-            let sorted_col = self.order.column;
-            let fields: Vec<usize> = sorted_col
-                .into_iter()
-                .chain((0..columns).filter(|&c| Some(c) != sorted_col))
-                .collect();
+            let sorted_col = self.order.column.filter(|&c| c < columns);
 
             // Cache column classification, labels, and measured base widths per dataset/page/font-size.
             let cache_key = ColCacheKey {
                 rows_ptr: rows.as_ptr() as usize,
                 rows_len: rows.len(),
                 columns,
-                sample_hash: rows_sample_hash(rows),
+                sample_hash,
                 has_header,
                 page: self.page,
                 indexed,
@@ -2324,9 +2857,12 @@ impl TableView {
                 let header_font = FontId::proportional(theme::SMALL_TEXT);
                 let mono_font = FontId::monospace(12.5_f32);
                 let text_font = FontId::proportional(theme::SMALL_TEXT);
-                let mut kinds = Vec::with_capacity(columns);
-                let mut labels = Vec::with_capacity(columns);
-                let mut base_widths = Vec::with_capacity(columns);
+                self.col_cache.kinds.clear();
+                self.col_cache.labels.clear();
+                self.col_cache.base_widths.clear();
+                self.col_cache.kinds.reserve(columns);
+                self.col_cache.labels.reserve(columns);
+                self.col_cache.base_widths.reserve(columns);
                 for c in 0..columns {
                     let kind = classify_column(
                         data,
@@ -2337,8 +2873,8 @@ impl TableView {
                         page_end,
                         c,
                     );
-                    let col_label = label(c);
-                    let short_hdr = truncate_inline(&col_label, 32);
+                    let col_label = column_label(rows, has_header, c).into_owned();
+                    let short_hdr = truncate_inline_cow(&col_label, 32).into_owned();
                     let hdr_w = ui
                         .painter()
                         .layout_no_wrap(short_hdr, header_font.clone(), p.text)
@@ -2388,57 +2924,86 @@ impl TableView {
                         ColKind::CodeToken => (96.0_f32, 238.0_f32),
                         ColKind::Text => (108.0_f32, 286.0_f32),
                     };
-                    kinds.push(kind);
-                    labels.push(col_label);
-                    base_widths.push(hdr_w.max(sample_w).clamp(min_w, max_w));
-                }
-                self.col_cache = ColLayoutCache {
-                    key: Some(cache_key),
-                    kinds,
-                    labels,
-                    base_widths,
-                };
-            }
-            let col_kinds: Vec<ColKind> = fields
-                .iter()
-                .map(|&c| self.col_cache.kinds.get(c).copied().unwrap_or(ColKind::Text))
-                .collect();
-            let col_labels: Vec<String> = fields
-                .iter()
-                .map(|&c| {
+                    self.col_cache.kinds.push(kind);
+                    self.col_cache.labels.push(col_label);
                     self.col_cache
-                        .labels
-                        .get(c)
-                        .cloned()
-                        .unwrap_or_else(|| label(c))
-                })
-                .collect();
-            let mut col_widths: Vec<f32> = fields
-                .iter()
-                .map(|&c| self.col_cache.base_widths.get(c).copied().unwrap_or(112.0_f32))
-                .collect();
-            let gutter_w = ((format_count(data.len()).len() as f32) * 8.0_f32 + 22.0_f32)
+                        .base_widths
+                        .push(hdr_w.max(sample_w).clamp(min_w, max_w));
+                }
+                self.col_cache.key = Some(cache_key);
+                self.col_cache.layout_key = None;
+            }
+            let gutter_w = ((formatted_count_len(data.len()) as f32) * 8.0_f32 + 22.0_f32)
                 .clamp(44.0_f32, 72.0_f32);
             let avail_w = (ui.available_width() - 2.0_f32).max(160.0_f32);
-            let raw_total_w = gutter_w + col_widths.iter().sum::<f32>();
-            if raw_total_w < avail_w && !col_widths.is_empty() {
-                let extra = avail_w - raw_total_w;
-                let text_count = col_kinds.iter().filter(|&&k| k == ColKind::Text).count();
-                if text_count > 0 {
-                    let per = extra / text_count as f32;
-                    for (w, &k) in col_widths.iter_mut().zip(&col_kinds) {
-                        if k == ColKind::Text {
+            let order_layout_key = ColOrderLayoutKey {
+                sorted_col,
+                avail_w_bits: avail_w.to_bits(),
+                gutter_w_bits: gutter_w.to_bits(),
+            };
+            if self.col_cache.layout_key != Some(order_layout_key) {
+                self.col_cache.fields.clear();
+                self.col_cache.fields.reserve(columns);
+                if let Some(sc) = sorted_col {
+                    self.col_cache.fields.push(sc);
+                }
+                for c in 0..columns {
+                    if Some(c) != sorted_col {
+                        self.col_cache.fields.push(c);
+                    }
+                }
+                self.col_cache.widths.clear();
+                self.col_cache.widths.reserve(self.col_cache.fields.len());
+                let mut text_count = 0_usize;
+                let mut sum_w = 0.0_f32;
+                for &c in &self.col_cache.fields {
+                    let w = self
+                        .col_cache
+                        .base_widths
+                        .get(c)
+                        .copied()
+                        .unwrap_or(112.0_f32);
+                    if self.col_cache.kinds.get(c).copied().unwrap_or(ColKind::Text)
+                        == ColKind::Text
+                    {
+                        text_count += 1;
+                    }
+                    sum_w += w;
+                    self.col_cache.widths.push(w);
+                }
+                let raw_total_w = gutter_w + sum_w;
+                if raw_total_w < avail_w && !self.col_cache.widths.is_empty() {
+                    let extra = avail_w - raw_total_w;
+                    if text_count > 0 {
+                        let per = extra / text_count as f32;
+                        for (w, &c) in self
+                            .col_cache
+                            .widths
+                            .iter_mut()
+                            .zip(&self.col_cache.fields)
+                        {
+                            if self.col_cache.kinds.get(c).copied().unwrap_or(ColKind::Text)
+                                == ColKind::Text
+                            {
+                                *w += per;
+                            }
+                        }
+                    } else {
+                        let per = extra / self.col_cache.widths.len() as f32;
+                        for w in &mut self.col_cache.widths {
                             *w += per;
                         }
                     }
-                } else {
-                    let per = extra / col_widths.len() as f32;
-                    for w in &mut col_widths {
-                        *w += per;
-                    }
+                    sum_w += extra;
                 }
+                self.col_cache.row_w = (gutter_w + sum_w).max(avail_w);
+                self.col_cache.layout_key = Some(order_layout_key);
             }
-            let row_w = (gutter_w + col_widths.iter().sum::<f32>()).max(avail_w);
+            let fields = &self.col_cache.fields;
+            let col_widths = &self.col_cache.widths;
+            let col_kinds = &self.col_cache.kinds;
+            let col_labels = &self.col_cache.labels;
+            let row_w = self.col_cache.row_w;
             let needs_hscroll = row_w > avail_w + 1.0_f32;
             let header_h = 30.0_f32;
             let row_h = 26.0_f32;
@@ -2457,6 +3022,7 @@ impl TableView {
             let blob_active_fill = p.accent.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 });
             let blob_active_stroke = p.accent.gamma_multiply(0.62_f32);
             let blob_fg = p.ink_on(theme::BLUE, blob_fill);
+            let blob_active_fg = p.ink(p.accent);
             let expanded_blob_now = self.expanded_blob;
             let mut blob_toggle: Option<(usize, usize)> = None;
             let zebra_fill = if dark {
@@ -2472,8 +3038,22 @@ impl TableView {
             let desig_fill = p.accent.gamma_multiply(if dark { 0.14_f32 } else { 0.11_f32 });
             let desig_stroke = p.accent.gamma_multiply(if dark { 0.38_f32 } else { 0.34_f32 });
             let desig_fg = p.ink(p.accent);
+            let neg_fg = p.ink(theme::ACCENT);
             let token_fill = p.plinth;
             let token_stroke = p.hairline;
+            let null_fill = p.plinth.gamma_multiply(0.92_f32);
+            let null_stroke = Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.9_f32));
+            let hdr_div_stroke = Stroke::new(0.75_f32, p.hairline);
+            let hdr_active_stroke = Stroke::new(2.0_f32, p.accent);
+            let row_bottom_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.70_f32));
+            let gutter_div_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.65_f32));
+            let col_div_stroke = Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.55_f32));
+            let header_font = FontId::proportional(theme::SMALL_TEXT);
+            let gutter_font = FontId::monospace(12.0_f32);
+            let num_font = FontId::monospace(12.5_f32);
+            let cell_text_font = FontId::proportional(theme::SMALL_TEXT);
+            let pill_font = FontId::monospace(11.5_f32);
+            let null_font = FontId::monospace(11.0_f32);
             let selected_data_row = self
                 .selected_row
                 .and_then(|raw| raw.checked_sub(header_offset))
@@ -2497,6 +3077,17 @@ impl TableView {
             let mut select_change: Option<Option<(usize, Option<usize>)>> = None;
             let mut sort_toggle: Option<(usize, bool)> = None;
 
+            #[derive(Clone, Copy)]
+            enum CellTooltipKind {
+                SqlNull,
+                SqlBlob { total_bytes: usize, is_open: bool },
+                Empty,
+                Numeric,
+                Designator,
+                CodeToken,
+                Text { long_or_multi: bool },
+            }
+
             let table_resp = egui::Frame::new()
                 .fill(p.panel)
                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -2511,6 +3102,10 @@ impl TableView {
                             ui.set_min_width(row_w);
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
+                            let hclip = ui.clip_rect();
+                            let vis_left = hclip.left() - 1.0_f32;
+                            let vis_right = hclip.right() + 1.0_f32;
+
                             // Crisp sticky header row pinned above vertical scroll body.
                             let (hdr_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(row_w, header_h),
@@ -2522,33 +3117,48 @@ impl TableView {
                                 egui::pos2(x, hdr_rect.top()),
                                 egui::vec2(gutter_w, header_h),
                             );
-                            let num_hdr_resp = ui.interact(
-                                num_hdr_rect,
-                                ui.id().with("tbl-hdr-idx"),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().text(
-                                egui::pos2(num_hdr_rect.right() - 10.0_f32, num_hdr_rect.center().y),
-                                egui::Align2::RIGHT_CENTER,
-                                "#",
-                                FontId::monospace(12.0_f32),
-                                p.muted,
-                            );
-                            num_hdr_resp.on_hover_text(
-                                "Original data row number, not its rank. Click to select row; double-click or press Enter to inspect its full record.",
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(num_hdr_rect.right(), hdr_rect.top() + 5.0_f32),
-                                    egui::pos2(num_hdr_rect.right(), hdr_rect.bottom() - 5.0_f32),
-                                ],
-                                Stroke::new(0.75_f32, p.hairline),
-                            );
+                            if num_hdr_rect.right() >= vis_left && num_hdr_rect.left() <= vis_right
+                            {
+                                let num_hdr_resp = ui.interact(
+                                    num_hdr_rect,
+                                    ui.id().with("tbl-hdr-idx"),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(
+                                        num_hdr_rect.right() - 10.0_f32,
+                                        num_hdr_rect.center().y,
+                                    ),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "#",
+                                    gutter_font.clone(),
+                                    p.muted,
+                                );
+                                num_hdr_resp.on_hover_text(
+                                    "Original data row number, not its rank. Click to select row; double-click or press Enter to inspect its full record.",
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(num_hdr_rect.right(), hdr_rect.top() + 5.0_f32),
+                                        egui::pos2(
+                                            num_hdr_rect.right(),
+                                            hdr_rect.bottom() - 5.0_f32,
+                                        ),
+                                    ],
+                                    hdr_div_stroke,
+                                );
+                            }
                             x += gutter_w;
 
                             for (idx, &c) in fields.iter().enumerate() {
                                 let w = col_widths[idx];
-                                let kind = col_kinds[idx];
+                                if x + w < vis_left || x > vis_right {
+                                    x += w;
+                                    continue;
+                                }
+                                let kind = col_kinds.get(c).copied().unwrap_or(ColKind::Text);
+                                let col_label =
+                                    col_labels.get(c).map(String::as_str).unwrap_or("");
                                 let cell_rect = egui::Rect::from_min_size(
                                     egui::pos2(x, hdr_rect.top()),
                                     egui::vec2(w, header_h),
@@ -2566,17 +3176,20 @@ impl TableView {
                                 let active = Some(c) == sorted_col;
                                 let sort_arrow = self.order.indicator(c);
                                 let title_color = if active { p.accent } else { p.text };
-                                let title_text = if let Some(arrow) = sort_arrow {
-                                    format!("{} {arrow}", col_labels[idx])
-                                } else {
-                                    col_labels[idx].clone()
-                                };
                                 let inner_w = (w - 18.0_f32).max(16.0_f32);
-                                let mut job = egui::text::LayoutJob::simple_singleline(
-                                    title_text,
-                                    FontId::proportional(theme::SMALL_TEXT),
-                                    title_color,
-                                );
+                                let mut job = egui::text::LayoutJob::default();
+                                let tf = egui::TextFormat {
+                                    font_id: header_font.clone(),
+                                    color: title_color,
+                                    ..Default::default()
+                                };
+                                if let Some(arrow) = sort_arrow {
+                                    job.append(col_label, 0.0_f32, tf.clone());
+                                    job.append(" ", 0.0_f32, tf.clone());
+                                    job.append(arrow, 0.0_f32, tf);
+                                } else {
+                                    job.append(col_label, 0.0_f32, tf);
+                                }
                                 job.wrap.max_width = inner_w;
                                 job.wrap.max_rows = 1;
                                 let galley = ui.painter().layout_job(job);
@@ -2597,28 +3210,36 @@ impl TableView {
                                 if active {
                                     ui.painter().line_segment(
                                         [
-                                            egui::pos2(cell_rect.left() + 4.0_f32, cell_rect.bottom() - 1.5_f32),
-                                            egui::pos2(cell_rect.right() - 4.0_f32, cell_rect.bottom() - 1.5_f32),
+                                            egui::pos2(
+                                                cell_rect.left() + 4.0_f32,
+                                                cell_rect.bottom() - 1.5_f32,
+                                            ),
+                                            egui::pos2(
+                                                cell_rect.right() - 4.0_f32,
+                                                cell_rect.bottom() - 1.5_f32,
+                                            ),
                                         ],
-                                        Stroke::new(2.0_f32, p.accent),
+                                        hdr_active_stroke,
                                     );
                                 }
                                 if idx + 1 < fields.len() {
                                     ui.painter().line_segment(
                                         [
                                             egui::pos2(cell_rect.right(), hdr_rect.top() + 5.0_f32),
-                                            egui::pos2(cell_rect.right(), hdr_rect.bottom() - 5.0_f32),
+                                            egui::pos2(
+                                                cell_rect.right(),
+                                                hdr_rect.bottom() - 5.0_f32,
+                                            ),
                                         ],
-                                        Stroke::new(0.75_f32, p.hairline),
+                                        hdr_div_stroke,
                                     );
                                 }
                                 if resp.clicked() {
                                     sort_toggle = Some((c, kind == ColKind::Numeric));
                                 }
-                                resp.on_hover_text(format!(
-                                    "{}\nClick to sort column",
-                                    col_labels[idx]
-                                ));
+                                on_hover_text_lazy(resp, || {
+                                    format!("{col_label}\nClick to sort column")
+                                });
                                 x += w;
                             }
                             ui.painter().line_segment(
@@ -2640,6 +3261,14 @@ impl TableView {
                             vscroll.show_rows(ui, row_h, page_len, |ui, row_range| {
                                 ui.set_min_width(row_w);
                                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                                let body_clip = ui.clip_rect();
+                                let row_vis_left = body_clip.left() - 1.0_f32;
+                                let row_vis_right = body_clip.right() + 1.0_f32;
+                                let mut dash_galley: Option<Arc<egui::Galley>> = None;
+                                let mut null_galley: Option<Arc<egui::Galley>> = None;
+                                let mut count_buf = [0_u8; 26];
+                                let mut pill_buf = StackStr::<40>::new();
+
                                 for offset in row_range {
                                     let position = page_start + offset;
                                     let row_i = if indexed {
@@ -2658,7 +3287,11 @@ impl TableView {
                                         ui.painter().rect_filled(
                                             row_rect,
                                             0,
-                                            if hovered { selected_hover_fill } else { selected_fill },
+                                            if hovered {
+                                                selected_hover_fill
+                                            } else {
+                                                selected_fill
+                                            },
                                         );
                                         ui.painter().rect_filled(
                                             egui::Rect::from_min_size(
@@ -2675,10 +3308,16 @@ impl TableView {
                                     }
                                     ui.painter().line_segment(
                                         [
-                                            egui::pos2(row_rect.left(), row_rect.bottom() - 0.5_f32),
-                                            egui::pos2(row_rect.right(), row_rect.bottom() - 0.5_f32),
+                                            egui::pos2(
+                                                row_rect.left(),
+                                                row_rect.bottom() - 0.5_f32,
+                                            ),
+                                            egui::pos2(
+                                                row_rect.right(),
+                                                row_rect.bottom() - 0.5_f32,
+                                            ),
                                         ],
-                                        Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.70_f32)),
+                                        row_bottom_stroke,
                                     );
 
                                     // Index gutter cell (#)
@@ -2687,231 +3326,324 @@ impl TableView {
                                         egui::pos2(cx, row_rect.top()),
                                         egui::vec2(gutter_w, row_h),
                                     );
-                                    let idx_resp = ui
-                                        .interact(
-                                            idx_rect,
-                                            ui.id().with(("tbl-row-idx", row_i)),
-                                            egui::Sense::click(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Click to select row · Double-click or Enter to inspect full record");
-                                    ui.painter().text(
-                                        egui::pos2(idx_rect.right() - 10.0_f32, idx_rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        format_count(row_i + 1),
-                                        FontId::monospace(12.0_f32),
-                                        if idx_resp.hovered() || is_selected_row {
-                                            p.ink(p.accent)
-                                        } else {
-                                            p.muted
-                                        },
-                                    );
-                                    if idx_resp.double_clicked() {
-                                        open_record = Some((position, row_i, None));
-                                    } else if idx_resp.clicked() {
-                                        select_change = Some(Some((header_offset + row_i, None)));
+                                    if idx_rect.right() >= row_vis_left
+                                        && idx_rect.left() <= row_vis_right
+                                    {
+                                        let idx_resp = ui
+                                            .interact(
+                                                idx_rect,
+                                                ui.id().with(("tbl-row-idx", row_i)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(
+                                                "Click to select row · Double-click or Enter to inspect full record",
+                                            );
+                                        let row_num = format_count_buf(row_i + 1, &mut count_buf);
+                                        ui.painter().text(
+                                            egui::pos2(
+                                                idx_rect.right() - 10.0_f32,
+                                                idx_rect.center().y,
+                                            ),
+                                            egui::Align2::RIGHT_CENTER,
+                                            row_num,
+                                            gutter_font.clone(),
+                                            if idx_resp.hovered() || is_selected_row {
+                                                desig_fg
+                                            } else {
+                                                p.muted
+                                            },
+                                        );
+                                        if idx_resp.double_clicked() {
+                                            open_record = Some((position, row_i, None));
+                                        } else if idx_resp.clicked() {
+                                            select_change =
+                                                Some(Some((header_offset + row_i, None)));
+                                        }
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(idx_rect.right(), row_rect.top()),
+                                                egui::pos2(idx_rect.right(), row_rect.bottom()),
+                                            ],
+                                            gutter_div_stroke,
+                                        );
                                     }
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(idx_rect.right(), row_rect.top()),
-                                            egui::pos2(idx_rect.right(), row_rect.bottom()),
-                                        ],
-                                        Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.65_f32)),
-                                    );
                                     cx += gutter_w;
+
+                                    let rich_row_slice =
+                                        rich_data.and_then(|rd| rd.get(row_i));
+                                    let center_y = row_rect.center().y;
 
                                     for (col_pos, &c) in fields.iter().enumerate() {
                                         let w = col_widths[col_pos];
-                                        let kind = col_kinds[col_pos];
+                                        if cx + w < row_vis_left || cx > row_vis_right {
+                                            cx += w;
+                                            continue;
+                                        }
+                                        let kind =
+                                            col_kinds.get(c).copied().unwrap_or(ColKind::Text);
+                                        let col_label =
+                                            col_labels.get(c).map(String::as_str).unwrap_or("");
                                         let raw = row.get(c).map(String::as_str).unwrap_or("");
                                         let trimmed = raw.trim();
-                                        let rich_cell = rich_data
-                                            .and_then(|rd| rd.get(row_i))
-                                            .and_then(|rr| rr.get(c));
-                                        let is_blob_cell = matches!(rich_cell, Some(RichCell::SqlBlob { .. }));
+                                        let rich_cell =
+                                            rich_row_slice.and_then(|rr| rr.get(c));
+                                        let is_blob_cell =
+                                            matches!(rich_cell, Some(RichCell::SqlBlob { .. }));
                                         let cell_rect = egui::Rect::from_min_size(
                                             egui::pos2(cx, row_rect.top()),
                                             egui::vec2(w, row_h),
                                         );
-                                        let cell_clip = cell_rect.intersect(ui.clip_rect());
+                                        let cell_clip = cell_rect.intersect(body_clip);
                                         let is_selected_cell =
                                             is_selected_row && selected_col == Some(c);
-                                        let layout = if kind == ColKind::Numeric
-                                            && !matches!(
-                                                rich_cell,
-                                                Some(RichCell::SqlNull | RichCell::SqlBlob { .. })
-                                            )
-                                        {
-                                            egui::Layout::right_to_left(Align::Center)
-                                        } else {
-                                            egui::Layout::left_to_right(Align::Center)
-                                        };
-                                        let cell_inner = egui::Rect::from_min_max(
-                                            egui::pos2(cell_rect.left() + 8.0_f32, cell_rect.top()),
-                                            egui::pos2(
-                                                (cell_rect.right() - 8.0_f32)
-                                                    .max(cell_rect.left() + 8.0_f32),
-                                                cell_rect.bottom(),
-                                            ),
-                                        );
-                                        let mut cell_ui = ui.new_child(
-                                            egui::UiBuilder::new()
-                                                .id_salt(("tbl-cell", row_i, c))
-                                                .max_rect(cell_inner)
-                                                .layout(layout),
-                                        );
-                                        cell_ui.set_clip_rect(cell_clip);
-                                        cell_ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        let inner_left = cell_rect.left() + 8.0_f32;
+                                        let inner_right =
+                                            (cell_rect.right() - 8.0_f32).max(inner_left);
+                                        let inner_w = inner_right - inner_left;
+                                        let cell_painter = ui.painter().with_clip_rect(cell_clip);
 
-                                        let cell_tooltip = if matches!(rich_cell, Some(RichCell::SqlNull)) {
-                                            let avail_w = cell_ui.available_width();
-                                            paint_sql_null_badge(&mut cell_ui, p, avail_w);
-                                            format!(
-                                                "{} · SQL NULL\nClick to select · Double-click to inspect record",
-                                                col_labels[col_pos]
-                                            )
-                                        } else if let Some(RichCell::SqlBlob { total_bytes, .. }) = rich_cell {
-                                            let is_open =
-                                                expanded_blob_now == Some((header_offset + row_i, c));
-                                            let chip_label = format!(
+                                        let tooltip_kind = if matches!(
+                                            rich_cell,
+                                            Some(RichCell::SqlNull)
+                                        ) {
+                                            let base_null = null_galley.get_or_insert_with(|| {
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.append(
+                                                    "NULL",
+                                                    0.0_f32,
+                                                    egui::TextFormat {
+                                                        font_id: null_font.clone(),
+                                                        color: p.muted,
+                                                        italics: true,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                ui.painter().layout_job(job)
+                                            });
+                                            let max_text_w = (inner_w - 10.0_f32).max(16.0_f32);
+                                            let galley = if base_null.size().x <= max_text_w {
+                                                Arc::clone(base_null)
+                                            } else {
+                                                let mut job = egui::text::LayoutJob::default();
+                                                job.append(
+                                                    "NULL",
+                                                    0.0_f32,
+                                                    egui::TextFormat {
+                                                        font_id: null_font.clone(),
+                                                        color: p.muted,
+                                                        italics: true,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                                job.wrap.max_width = max_text_w;
+                                                job.wrap.max_rows = 1;
+                                                cell_painter.layout_job(job)
+                                            };
+                                            let size = egui::vec2(
+                                                (galley.size().x + 10.0_f32)
+                                                    .min(inner_w.max(24.0_f32)),
+                                                (galley.size().y + 3.0_f32)
+                                                    .clamp(16.0_f32, 19.0_f32),
+                                            );
+                                            let badge_rect = egui::Rect::from_min_size(
+                                                egui::pos2(inner_left, center_y - size.y * 0.5_f32),
+                                                size,
+                                            );
+                                            cell_painter.rect_filled(badge_rect, 4, null_fill);
+                                            cell_painter.rect_stroke(
+                                                badge_rect,
+                                                4,
+                                                null_stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let pos = egui::pos2(
+                                                badge_rect.left() + 5.0_f32,
+                                                badge_rect.center().y - galley.size().y * 0.5_f32,
+                                            );
+                                            cell_painter.galley(pos, galley, p.muted);
+                                            CellTooltipKind::SqlNull
+                                        } else if let Some(RichCell::SqlBlob {
+                                            total_bytes, ..
+                                        }) = rich_cell
+                                        {
+                                            let is_open = expanded_blob_now
+                                                == Some((header_offset + row_i, c));
+                                            pill_buf.clear();
+                                            let _ = write!(
+                                                pill_buf,
                                                 "BLOB · {}{}",
-                                                format_byte_size(*total_bytes),
+                                                DisplayByteSize(*total_bytes),
                                                 if is_open { " ▾" } else { " ▸" }
                                             );
-                                            let avail_w = cell_ui.available_width();
-                                            paint_inline_pill(
-                                                &mut cell_ui,
-                                                &chip_label,
+                                            paint_inline_pill_at(
+                                                &cell_painter,
+                                                inner_left,
+                                                center_y,
+                                                pill_buf.as_str(),
+                                                pill_font.clone(),
                                                 if is_open { blob_active_fill } else { blob_fill },
-                                                if is_open { blob_active_stroke } else { blob_stroke },
-                                                if is_open { p.ink(p.accent) } else { blob_fg },
-                                                avail_w,
+                                                if is_open {
+                                                    blob_active_stroke
+                                                } else {
+                                                    blob_stroke
+                                                },
+                                                if is_open { blob_active_fg } else { blob_fg },
+                                                inner_w,
                                             );
-                                            format!(
-                                                "{} · BLOB ({} bytes)\nClick to {} inline hex preview · Double-click to open record",
-                                                col_labels[col_pos],
-                                                format_count(*total_bytes),
-                                                if is_open { "collapse" } else { "expand" }
-                                            )
+                                            CellTooltipKind::SqlBlob {
+                                                total_bytes: *total_bytes,
+                                                is_open,
+                                            }
                                         } else if trimmed.is_empty() {
-                                            cell_ui.add(
-                                                egui::Label::new(
-                                                    RichText::new("—")
-                                                        .size(theme::SMALL_TEXT)
-                                                        .color(p.muted),
+                                            let dash = dash_galley.get_or_insert_with(|| {
+                                                ui.painter().layout_no_wrap(
+                                                    "—".to_owned(),
+                                                    cell_text_font.clone(),
+                                                    p.muted,
                                                 )
-                                                .selectable(false),
+                                            });
+                                            let dx = if kind == ColKind::Numeric {
+                                                (inner_right - dash.size().x).max(inner_left)
+                                            } else {
+                                                inner_left
+                                            };
+                                            cell_painter.galley(
+                                                egui::pos2(dx, center_y - dash.size().y * 0.5_f32),
+                                                Arc::clone(dash),
+                                                p.muted,
                                             );
-                                            format!(
-                                                "{} · empty\nClick to select · Double-click to inspect record",
-                                                col_labels[col_pos]
-                                            )
+                                            CellTooltipKind::Empty
                                         } else if kind == ColKind::Numeric {
-                                            let neg = trimmed.starts_with('-');
-                                            let fg = if neg { p.ink(theme::ACCENT) } else { p.text };
-                                            cell_ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(trimmed)
-                                                        .monospace()
-                                                        .size(12.5_f32)
-                                                        .color(fg),
-                                                )
-                                                .selectable(false)
-                                                .truncate(),
+                                            let fg = if trimmed.starts_with('-') {
+                                                neg_fg
+                                            } else {
+                                                p.text
+                                            };
+                                            let mut job = egui::text::LayoutJob::single_section(
+                                                trimmed.to_owned(),
+                                                egui::TextFormat {
+                                                    font_id: num_font.clone(),
+                                                    color: fg,
+                                                    ..Default::default()
+                                                },
                                             );
-                                            format!(
-                                                "{} · Click to select · Double-click for record · Right-click to copy",
-                                                col_labels[col_pos]
-                                            )
+                                            job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                                inner_w.max(1.0_f32),
+                                            );
+                                            let galley = cell_painter.layout_job(job);
+                                            let tx = (inner_right - galley.size().x).max(inner_left);
+                                            cell_painter.galley(
+                                                egui::pos2(
+                                                    tx,
+                                                    center_y - galley.size().y * 0.5_f32,
+                                                ),
+                                                galley,
+                                                fg,
+                                            );
+                                            CellTooltipKind::Numeric
                                         } else if kind == ColKind::Designator
                                             && is_designator_cell(trimmed)
                                         {
-                                            let tokens: Vec<&str> = trimmed
+                                            let mut pill_x = inner_left;
+                                            let mut total_tokens = 0_usize;
+                                            let mut fit = true;
+                                            for tok in trimmed
                                                 .split(|ch: char| {
                                                     ch == ',' || ch.is_ascii_whitespace()
                                                 })
                                                 .map(str::trim)
                                                 .filter(|t| !t.is_empty())
-                                                .collect();
-                                            let max_pills = 3_usize;
-                                            let shown = tokens.len().min(max_pills);
-                                            for tok in &tokens[..shown] {
-                                                let avail = cell_ui.available_width();
-                                                if avail < 26.0_f32 {
-                                                    break;
+                                            {
+                                                total_tokens += 1;
+                                                if fit && total_tokens <= 3 {
+                                                    let avail = inner_right - pill_x;
+                                                    if avail < 26.0_f32 {
+                                                        fit = false;
+                                                    } else {
+                                                        let drawn_w = paint_inline_pill_at(
+                                                            &cell_painter,
+                                                            pill_x,
+                                                            center_y,
+                                                            tok,
+                                                            pill_font.clone(),
+                                                            desig_fill,
+                                                            desig_stroke,
+                                                            desig_fg,
+                                                            avail,
+                                                        );
+                                                        pill_x += drawn_w + 4.0_f32;
+                                                    }
                                                 }
-                                                paint_inline_pill(
-                                                    &mut cell_ui,
-                                                    tok,
-                                                    desig_fill,
-                                                    desig_stroke,
-                                                    desig_fg,
-                                                    avail,
-                                                );
                                             }
-                                            if tokens.len() > shown {
-                                                let avail_w = cell_ui.available_width();
-                                                if avail_w >= 24.0_f32 {
-                                                    let more =
-                                                        format!("+{}", tokens.len() - shown);
-                                                    paint_inline_pill(
-                                                        &mut cell_ui,
-                                                        &more,
+                                            if total_tokens > 3 {
+                                                let avail = inner_right - pill_x;
+                                                if avail >= 24.0_f32 {
+                                                    pill_buf.clear();
+                                                    let _ = write!(
+                                                        pill_buf,
+                                                        "+{}",
+                                                        total_tokens - 3
+                                                    );
+                                                    paint_inline_pill_at(
+                                                        &cell_painter,
+                                                        pill_x,
+                                                        center_y,
+                                                        pill_buf.as_str(),
+                                                        pill_font.clone(),
                                                         token_fill,
                                                         token_stroke,
                                                         p.muted,
-                                                        avail_w,
+                                                        avail,
                                                     );
                                                 }
                                             }
-                                            format!(
-                                                "{}\nClick to select · Double-click for record · Right-click to copy",
-                                                hover_excerpt(trimmed, 1200)
-                                            )
+                                            CellTooltipKind::Designator
                                         } else if kind == ColKind::CodeToken
                                             && !raw.contains(['\n', '\r'])
-                                            && trimmed.chars().count() <= 40
+                                            && trimmed.chars().nth(40).is_none()
                                         {
-                                            let avail_w = cell_ui.available_width();
-                                            paint_inline_pill(
-                                                &mut cell_ui,
+                                            paint_inline_pill_at(
+                                                &cell_painter,
+                                                inner_left,
+                                                center_y,
                                                 trimmed,
+                                                pill_font.clone(),
                                                 token_fill,
                                                 token_stroke,
                                                 p.text,
-                                                avail_w,
+                                                inner_w,
                                             );
-                                            format!(
-                                                "{trimmed}\nClick to select · Double-click for record · Right-click to copy"
-                                            )
+                                            CellTooltipKind::CodeToken
                                         } else {
                                             let long_or_multi = raw.contains(['\n', '\r'])
-                                                || raw.chars().count() > 48;
+                                                || raw.chars().nth(48).is_some();
                                             let display_str = if long_or_multi {
                                                 cell_excerpt(raw, 64)
                                             } else {
                                                 raw.to_owned()
                                             };
-                                            cell_ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(display_str)
-                                                        .size(theme::SMALL_TEXT)
-                                                        .color(p.text),
-                                                )
-                                                .selectable(false)
-                                                .truncate(),
+                                            let mut job = egui::text::LayoutJob::single_section(
+                                                display_str,
+                                                egui::TextFormat {
+                                                    font_id: cell_text_font.clone(),
+                                                    color: p.text,
+                                                    ..Default::default()
+                                                },
                                             );
-                                            if long_or_multi {
-                                                format!(
-                                                    "{}\n\nClick to select · Double-click for record · Right-click to copy",
-                                                    hover_excerpt(raw, 1200)
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{} · Click to select · Double-click for record · Right-click to copy",
-                                                    col_labels[col_pos]
-                                                )
-                                            }
+                                            job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                                inner_w.max(1.0_f32),
+                                            );
+                                            let galley = cell_painter.layout_job(job);
+                                            cell_painter.galley(
+                                                egui::pos2(
+                                                    inner_left,
+                                                    center_y - galley.size().y * 0.5_f32,
+                                                ),
+                                                galley,
+                                                p.text,
+                                            );
+                                            CellTooltipKind::Text { long_or_multi }
                                         };
 
                                         let cell_resp = ui
@@ -2920,8 +3652,46 @@ impl TableView {
                                                 ui.id().with(("tbl-cell-hit", row_i, c)),
                                                 egui::Sense::click(),
                                             )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(cell_tooltip);
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let cell_resp = on_hover_text_lazy(cell_resp, || {
+                                            match tooltip_kind {
+                                                CellTooltipKind::SqlNull => format!(
+                                                    "{col_label} · SQL NULL\nClick to select · Double-click to inspect record"
+                                                ),
+                                                CellTooltipKind::SqlBlob {
+                                                    total_bytes,
+                                                    is_open,
+                                                } => format!(
+                                                    "{col_label} · BLOB ({} bytes)\nClick to {} inline hex preview · Double-click to open record",
+                                                    DisplayCount(total_bytes),
+                                                    if is_open { "collapse" } else { "expand" }
+                                                ),
+                                                CellTooltipKind::Empty => format!(
+                                                    "{col_label} · empty\nClick to select · Double-click to inspect record"
+                                                ),
+                                                CellTooltipKind::Numeric => format!(
+                                                    "{col_label} · Click to select · Double-click for record · Right-click to copy"
+                                                ),
+                                                CellTooltipKind::Designator => format!(
+                                                    "{}\nClick to select · Double-click for record · Right-click to copy",
+                                                    hover_excerpt(trimmed, 1200)
+                                                ),
+                                                CellTooltipKind::CodeToken => format!(
+                                                    "{trimmed}\nClick to select · Double-click for record · Right-click to copy"
+                                                ),
+                                                CellTooltipKind::Text {
+                                                    long_or_multi: true,
+                                                } => format!(
+                                                    "{}\n\nClick to select · Double-click for record · Right-click to copy",
+                                                    hover_excerpt(raw, 1200)
+                                                ),
+                                                CellTooltipKind::Text {
+                                                    long_or_multi: false,
+                                                } => format!(
+                                                    "{col_label} · Click to select · Double-click for record · Right-click to copy"
+                                                ),
+                                            }
+                                        });
                                         if is_selected_cell {
                                             ui.painter().rect_stroke(
                                                 cell_rect,
@@ -2951,8 +3721,11 @@ impl TableView {
                                                 open_record = Some((position, row_i, Some(c)));
                                                 ui.close();
                                             }
-                                            if let Some(RichCell::SqlBlob { preview, .. }) = rich_cell {
-                                                if ui.button("Toggle inline hex preview").clicked() {
+                                            if let Some(RichCell::SqlBlob { preview, .. }) =
+                                                rich_cell
+                                            {
+                                                if ui.button("Toggle inline hex preview").clicked()
+                                                {
                                                     blob_toggle = Some((header_offset + row_i, c));
                                                     ui.close();
                                                 }
@@ -2974,8 +3747,10 @@ impl TableView {
                                                     ui.close();
                                                 }
                                             } else if ui.button("Select row in table").clicked() {
-                                                select_change =
-                                                    Some(Some((header_offset + row_i, Some(c))));
+                                                select_change = Some(Some((
+                                                    header_offset + row_i,
+                                                    Some(c),
+                                                )));
                                                 ui.close();
                                             }
                                         });
@@ -2984,12 +3759,12 @@ impl TableView {
                                             ui.painter().line_segment(
                                                 [
                                                     egui::pos2(cell_rect.right(), row_rect.top()),
-                                                    egui::pos2(cell_rect.right(), row_rect.bottom()),
+                                                    egui::pos2(
+                                                        cell_rect.right(),
+                                                        row_rect.bottom(),
+                                                    ),
                                                 ],
-                                                Stroke::new(
-                                                    0.5_f32,
-                                                    p.hairline.gamma_multiply(0.55_f32),
-                                                ),
+                                                col_div_stroke,
                                             );
                                         }
                                         cx += w;
@@ -3009,6 +3784,7 @@ impl TableView {
             if let Some(target) = blob_toggle {
                 if self.expanded_blob == Some(target) {
                     self.expanded_blob = None;
+                    self.blob_hex_cache.clear();
                 } else {
                     self.expanded_blob = Some(target);
                 }
@@ -3023,23 +3799,24 @@ impl TableView {
                 {
                     ui.add_space(6.0_f32);
                     let display_row = b_raw_row.saturating_sub(header_offset) + 1;
-                    let title = format!(
-                        "Row {} · {}",
-                        format_count(display_row),
-                        label(b_col)
-                    );
+                    let col_name = column_label(rows, has_header, b_col);
+                    let title = format!("Row {} · {col_name}", DisplayCount(display_row));
                     let mut close_blob = false;
                     render_blob_hex_preview(
                         ui,
                         &title,
+                        b_raw_row,
+                        b_col,
                         *total_bytes,
                         preview,
+                        &mut self.blob_hex_cache,
                         p,
                         dark,
                         Some(&mut close_blob),
                     );
                     if close_blob {
                         self.expanded_blob = None;
+                        self.blob_hex_cache.clear();
                     }
                 }
             }
@@ -3088,6 +3865,7 @@ fn render_record_value(
     raw_row: usize,
     col: usize,
     expanded_blob: &mut Option<(usize, usize)>,
+    blob_hex_cache: &mut BlobHexCache,
     palette: theme::Palette,
     dark: bool,
 ) {
@@ -3101,9 +3879,11 @@ fn render_record_value(
     }) = rich
     {
         let is_open = *expanded_blob == Some((raw_row, col));
-        let label_text = format!(
+        let mut label_buf = StackStr::<40>::new();
+        let _ = write!(
+            label_buf,
             "BLOB · {}{}",
-            format_byte_size(*total_bytes),
+            DisplayByteSize(*total_bytes),
             if is_open { " ▾" } else { " ▸" }
         );
         let fill = if is_open {
@@ -3119,7 +3899,7 @@ fn render_record_value(
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new(label_text)
+                    RichText::new(label_buf.as_str())
                         .monospace()
                         .size(12.0_f32)
                         .color(fg),
@@ -3132,6 +3912,7 @@ fn render_record_value(
         {
             if is_open {
                 *expanded_blob = None;
+                blob_hex_cache.clear();
             } else {
                 *expanded_blob = Some((raw_row, col));
             }
@@ -3142,14 +3923,18 @@ fn render_record_value(
             render_blob_hex_preview(
                 ui,
                 col_name,
+                raw_row,
+                col,
                 *total_bytes,
                 preview,
+                blob_hex_cache,
                 palette,
                 dark,
                 Some(&mut close_blob),
             );
             if close_blob {
                 *expanded_blob = None;
+                blob_hex_cache.clear();
             }
         }
         return;
@@ -3171,8 +3956,7 @@ fn render_record_value(
         }
         Some(v) => {
             let trimmed = v.trim();
-            let mono = number(trimmed).is_some()
-                || is_numeric_cell(trimmed)
+            let mono = is_numeric_cell(trimmed)
                 || is_designator_cell(trimmed)
                 || is_code_token_cell(trimmed);
             let text = if mono {
@@ -3199,10 +3983,12 @@ fn record_sheet(
     row: &[String],
     rich_row: Option<&[RichCell]>,
     columns: usize,
-    label: &impl Fn(usize) -> String,
+    rows: &[Vec<String>],
+    has_header: bool,
     first: Option<usize>,
     selected_cell: bool,
     expanded_blob: &mut Option<(usize, usize)>,
+    blob_hex_cache: &mut BlobHexCache,
     raw_row: usize,
 ) -> bool {
     let dark = ui.visuals().dark_mode;
@@ -3234,20 +4020,18 @@ fn record_sheet(
                     ui.set_width(ui.available_width().max(1.0_f32));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Row {}", format_count(index + 1)))
+                            RichText::new(format!("Row {}", DisplayCount(index + 1)))
                                 .size(theme::BODY_TEXT)
                                 .strong(),
                         );
-                        telemetry_pill(
-                            ui,
-                            &format!(
-                                "{} / {} populated",
-                                format_count(populated),
-                                counted(columns, "field", "fields")
-                            ),
-                            palette.muted,
-                            palette,
+                        let mut pop_buf = StackStr::<80>::new();
+                        let _ = write!(
+                            pop_buf,
+                            "{} / {} populated",
+                            DisplayCount(populated),
+                            DisplayCounted(columns, "field", "fields")
                         );
+                        telemetry_pill(ui, pop_buf.as_str(), palette.muted, palette);
                         if ui
                             .small_button("Copy row")
                             .on_hover_text("Copy all fields in this row as tab-separated text")
@@ -3258,7 +4042,7 @@ fn record_sheet(
                     });
                     for c in first.into_iter().chain((0..columns).filter(|&c| first != Some(c))) {
                         let is_first = first == Some(c);
-                        let name = label(c);
+                        let name = column_label(rows, has_header, c);
                         let cell = row.get(c);
                         let rich = rich_row.and_then(|rr| rr.get(c));
                         if is_first && selected_cell {
@@ -3273,7 +4057,7 @@ fn record_sheet(
                                     ui.horizontal_wrapped(|ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&name)
+                                                RichText::new(name.as_ref())
                                                     .size(theme::SMALL_TEXT)
                                                     .strong()
                                                     .color(palette.ink(palette.accent)),
@@ -3287,11 +4071,14 @@ fn record_sheet(
                                             palette,
                                         );
                                         if let Some(value) = cell {
-                                            if !matches!(rich, Some(RichCell::SqlNull | RichCell::SqlBlob { .. }))
-                                                && ui
-                                                    .small_button("Copy")
-                                                    .on_hover_text(format!("Copy {name}"))
-                                                    .clicked()
+                                            if !matches!(
+                                                rich,
+                                                Some(RichCell::SqlNull | RichCell::SqlBlob { .. })
+                                            ) && on_hover_text_lazy(
+                                                ui.small_button("Copy"),
+                                                || format!("Copy {name}"),
+                                            )
+                                            .clicked()
                                             {
                                                 ui.ctx().copy_text(value.clone());
                                             }
@@ -3309,10 +4096,11 @@ fn record_sheet(
                                         ui,
                                         cell,
                                         rich,
-                                        &name,
+                                        name.as_ref(),
                                         raw_row,
                                         c,
                                         expanded_blob,
+                                        blob_hex_cache,
                                         palette,
                                         dark,
                                     );
@@ -3335,7 +4123,7 @@ fn record_sheet(
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&name)
+                                        RichText::new(name.as_ref())
                                             .size(theme::SMALL_TEXT)
                                             .strong()
                                             .color(if is_first {
@@ -3350,11 +4138,13 @@ fn record_sheet(
                                     telemetry_pill(ui, "Sorted", palette.muted, palette);
                                 }
                                 if let Some(value) = cell {
-                                    if !matches!(rich, Some(RichCell::SqlNull | RichCell::SqlBlob { .. }))
-                                        && ui
-                                            .small_button("Copy")
-                                            .on_hover_text(format!("Copy {name}"))
-                                            .clicked()
+                                    if !matches!(
+                                        rich,
+                                        Some(RichCell::SqlNull | RichCell::SqlBlob { .. })
+                                    ) && on_hover_text_lazy(ui.small_button("Copy"), || {
+                                        format!("Copy {name}")
+                                    })
+                                    .clicked()
                                     {
                                         ui.ctx().copy_text(value.clone());
                                     }
@@ -3364,10 +4154,11 @@ fn record_sheet(
                                 ui,
                                 cell,
                                 rich,
-                                &name,
+                                name.as_ref(),
                                 raw_row,
                                 c,
                                 expanded_blob,
+                                blob_hex_cache,
                                 palette,
                                 dark,
                             );
@@ -3399,9 +4190,12 @@ fn plot_series_colors(p: theme::Palette) -> [Color32; 8] {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plot(
     ui: &mut Ui,
     series: &[(String, Vec<Option<[f64; 2]>>)],
+    stats: &PlotSeriesStats,
+    series_gen: u64,
     x_label: &str,
     height: f32,
     state: &mut PlotState,
@@ -3409,31 +4203,10 @@ fn plot(
     let p = theme::palette(ui);
     let colors = plot_series_colors(p);
     let log_y = state.log_y;
-    let mut min = [f64::INFINITY; 2];
-    let mut max = [f64::NEG_INFINITY; 2];
-    let mut non_positive_y = 0_usize;
-    let mut total_finite = 0_usize;
-    for point in series
-        .iter()
-        .flat_map(|(_, points)| points.iter().flatten())
-    {
-        total_finite += 1;
-        if log_y && point[1] <= 0.0_f64 {
-            non_positive_y += 1;
-            continue;
-        }
-        let y_val = if log_y { point[1].log10() } else { point[1] };
-        if !y_val.is_finite() {
-            non_positive_y += 1;
-            continue;
-        }
-        min[0] = min[0].min(point[0]);
-        max[0] = max[0].max(point[0]);
-        min[1] = min[1].min(y_val);
-        max[1] = max[1].max(y_val);
-    }
-    if !min[0].is_finite() || !min[1].is_finite() {
-        if log_y && total_finite > 0 {
+    let non_positive_y = if log_y { stats.non_positive_y } else { 0 };
+    let bounds = if log_y { stats.log } else { stats.linear };
+    let Some(PlotAxisBounds { min, max, scale }) = bounds else {
+        if log_y && stats.total_finite > 0 {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::Label::new(
@@ -3463,24 +4236,7 @@ fn plot(
             );
         }
         return;
-    }
-    // Normalize before subtracting so finite extreme values cannot overflow.
-    let scale = [
-        min[0].abs().max(max[0].abs()).max(1.0_f64),
-        if log_y {
-            1.0_f64
-        } else {
-            min[1].abs().max(max[1].abs()).max(1.0_f64)
-        },
-    ];
-    for axis in 0..2 {
-        min[axis] /= scale[axis];
-        max[axis] /= scale[axis];
-        if (max[axis] - min[axis]).abs() < 1e-12_f64 {
-            min[axis] -= 0.5_f64;
-            max[axis] += 0.5_f64;
-        }
-    }
+    };
     let outer_w = ui.available_width().max(1.0_f32);
     let (outer, _) = ui.allocate_exact_size(egui::vec2(outer_w, height), egui::Sense::hover());
     let left_pad = 72.0_f32.min(outer.width() * 0.35_f32);
@@ -3516,14 +4272,17 @@ fn plot(
     // never fight clicks or hovers over `[Fit | Log Y]`.
     let hud_font = FontId::proportional(11.5_f32);
     let transformed = state.is_transformed();
-    let fit_label = if transformed {
-        format!("Fit {:.1}×", state.zoom_display().clamp(0.1, 9999.0))
+    let fit_label: Cow<'static, str> = if transformed {
+        Cow::Owned(format!(
+            "Fit {:.1}×",
+            state.zoom_display().clamp(0.1, 9999.0)
+        ))
     } else {
-        "Fit".to_owned()
+        Cow::Borrowed("Fit")
     };
     let fit_w = ui
         .painter()
-        .layout_no_wrap(fit_label.clone(), hud_font.clone(), p.text)
+        .layout_no_wrap(fit_label.as_ref().to_owned(), hud_font.clone(), p.text)
         .size()
         .x
         + 12.0_f32;
@@ -3683,13 +4442,13 @@ fn plot(
         egui::Stroke::new(1.0_f32, p.border),
         egui::StrokeKind::Inside,
     );
-    let x_caption = if log_y {
-        format!("{x_label}  ·  Log₁₀ Y")
+    let x_caption: Cow<'_, str> = if log_y {
+        Cow::Owned(format!("{x_label}  ·  Log₁₀ Y"))
     } else {
-        x_label.to_owned()
+        Cow::Borrowed(x_label)
     };
     let x_galley = egui::WidgetText::from(
-        RichText::new(x_caption)
+        RichText::new(x_caption.as_ref())
             .size(theme::SMALL_TEXT)
             .color(p.muted),
     )
@@ -3704,6 +4463,9 @@ fn plot(
         outer.bottom() - x_galley.size().y - 5.0_f32,
     );
     painter.galley(x_pos, x_galley, p.muted);
+
+    let x_scale = f64::from(rect.width()) / vspan_x;
+    let y_scale = f64::from(rect.height()) / vspan_y;
     let position = |point: [f64; 2]| -> Option<egui::Pos2> {
         let uy = if log_y {
             if point[1] <= 0.0_f64 {
@@ -3716,8 +4478,8 @@ fn plot(
         if !uy.is_finite() {
             return None;
         }
-        let px = rect.left() + ((point[0] / scale[0] - vmin[0]) / vspan_x) as f32 * rect.width();
-        let py = rect.bottom() - ((uy - vmin[1]) / vspan_y) as f32 * rect.height();
+        let px = rect.left() + ((point[0] / scale[0] - vmin[0]) * x_scale) as f32;
+        let py = rect.bottom() - ((uy - vmin[1]) * y_scale) as f32;
         if px.is_finite() && py.is_finite() {
             Some(egui::pos2(px, py))
         } else {
@@ -3732,54 +4494,132 @@ fn plot(
     let plot_painter = ui.painter().with_clip_rect(rect);
     let hover_bounds = rect.expand(12.0_f32);
     let dot_bounds = rect.expand(4.0_f32);
-    for (n, (label, values)) in series.iter().enumerate() {
-        let color = colors[n % colors.len()];
-        for segment in values
-            .split(Option::is_none)
-            .filter(|segment| !segment.is_empty())
-        {
-            let dense = segment.len() as f32 > rect.width() * pixels;
-            let mut line = Vec::new();
-            let mut bin = PixelColumn::default();
-            for (i, value) in segment.iter().flatten().enumerate() {
-                let Some(point) = position(*value) else {
-                    bin.flush(&mut line);
-                    if line.len() > 1 {
-                        plot_painter.add(egui::Shape::line(
-                            std::mem::take(&mut line),
-                            egui::Stroke::new(1.5_f32, color),
-                        ));
-                    } else {
-                        line.clear();
-                    }
-                    continue;
-                };
-                if dense {
-                    let bin_x = (point.x * pixels)
-                        .clamp(-1e9_f32, 1e9_f32)
-                        .floor() as i64;
-                    bin.push(i, point, bin_x, &mut line);
+
+    let geom_key = PlotGeomKey {
+        series_gen,
+        rect_bits: [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ],
+        pixels_bits: pixels.to_bits(),
+        x_range_bits: [state.x_range[0].to_bits(), state.x_range[1].to_bits()],
+        y_range_bits: [state.y_range[0].to_bits(), state.y_range[1].to_bits()],
+        log_y,
+    };
+
+    if state.geom_cache.key != Some(geom_key) {
+        state.geom_cache.polylines.clear();
+        state.geom_cache.dots.clear();
+        let max_dense_pts = ((rect.width() * pixels).ceil() as usize).saturating_mul(4);
+        for (n, (label, values)) in series.iter().enumerate() {
+            let color = colors[n % colors.len()];
+            for segment in values
+                .split(Option::is_none)
+                .filter(|segment| !segment.is_empty())
+            {
+                let dense = segment.len() as f32 > rect.width() * pixels;
+                let init_cap = if dense {
+                    max_dense_pts.min(segment.len())
                 } else {
-                    if dot_bounds.contains(point) {
-                        plot_painter.circle_filled(point, 2.0_f32, color);
+                    segment.len()
+                };
+                let mut line = Vec::with_capacity(init_cap);
+                let mut bin = PixelColumn::default();
+                for (i, value) in segment.iter().flatten().enumerate() {
+                    let Some(point) = position(*value) else {
+                        bin.flush(&mut line);
+                        if line.len() > 1 {
+                            state
+                                .geom_cache
+                                .polylines
+                                .push((n, std::mem::take(&mut line)));
+                        } else {
+                            line.clear();
+                        }
+                        continue;
+                    };
+                    if dense {
+                        let bin_x = (point.x * pixels)
+                            .clamp(-1e9_f32, 1e9_f32)
+                            .floor() as i64;
+                        bin.push(i, point, bin_x, &mut line);
+                    } else {
+                        if dot_bounds.contains(point) {
+                            state.geom_cache.dots.push((n, point));
+                        }
+                        line.push(point);
                     }
-                    line.push(point);
-                }
-                if let Some(cursor) = hover {
-                    if hover_bounds.contains(point) {
-                        let distance = cursor.distance_sq(point);
-                        if nearest.as_ref().is_none_or(|item| distance < item.0) {
-                            nearest = Some((distance, label, color, *value, point));
+                    if let Some(cursor) = hover {
+                        if hover_bounds.contains(point) {
+                            let distance = cursor.distance_sq(point);
+                            if nearest.as_ref().is_none_or(|item| distance < item.0) {
+                                nearest = Some((distance, label, color, *value, point));
+                            }
                         }
                     }
                 }
+                bin.flush(&mut line);
+                if line.len() > 1 {
+                    state.geom_cache.polylines.push((n, line));
+                }
             }
-            bin.flush(&mut line);
-            if line.len() > 1 {
-                plot_painter.add(egui::Shape::line(line, egui::Stroke::new(1.5_f32, color)));
+        }
+        state.geom_cache.key = Some(geom_key);
+    } else if let Some(cursor) = hover {
+        let hb_left = hover_bounds.left();
+        let hb_right = hover_bounds.right();
+        let hb_top = hover_bounds.top();
+        let hb_bottom = hover_bounds.bottom();
+        for (n, (label, values)) in series.iter().enumerate() {
+            let color = colors[n % colors.len()];
+            for value in values.iter().flatten() {
+                let px = rect.left() + ((value[0] / scale[0] - vmin[0]) * x_scale) as f32;
+                if !px.is_finite() || px < hb_left || px > hb_right {
+                    continue;
+                }
+                let dx = cursor.x - px;
+                let dx_sq = dx * dx;
+                if nearest.as_ref().is_some_and(|item| dx_sq >= item.0) {
+                    continue;
+                }
+                let uy = if log_y {
+                    if value[1] <= 0.0_f64 {
+                        continue;
+                    }
+                    value[1].log10()
+                } else {
+                    value[1] / scale[1]
+                };
+                if !uy.is_finite() {
+                    continue;
+                }
+                let py = rect.bottom() - ((uy - vmin[1]) * y_scale) as f32;
+                if !py.is_finite() || py < hb_top || py > hb_bottom {
+                    continue;
+                }
+                let dy = cursor.y - py;
+                let distance = dx_sq + dy * dy;
+                if nearest.as_ref().is_none_or(|item| distance < item.0) {
+                    nearest = Some((distance, label, color, *value, egui::pos2(px, py)));
+                }
             }
         }
     }
+
+    for &(n, point) in &state.geom_cache.dots {
+        let color = colors[n % colors.len()];
+        plot_painter.circle_filled(point, 2.0_f32, color);
+    }
+    for (n, line) in &state.geom_cache.polylines {
+        let color = colors[*n % colors.len()];
+        plot_painter.add(egui::Shape::line(
+            line.clone(),
+            egui::Stroke::new(1.5_f32, color),
+        ));
+    }
+
     if let Some((_, label, color, value, point)) = nearest {
         let guide = Stroke::new(0.75_f32, p.muted.gamma_multiply(0.45_f32));
         plot_painter.line_segment(
@@ -3793,10 +4633,12 @@ fn plot(
         plot_painter.circle_filled(point, 3.5_f32, color);
         plot_painter.circle_stroke(point, 5.5_f32, Stroke::new(1.2_f32, p.text));
         let y_suffix = if log_y { " (log Y)" } else { "" };
-        response.on_hover_text(format!(
-            "{label}\n{x_label}: {}\nValue{y_suffix}: {}\nScroll to zoom · Drag to pan · Double-click to fit",
-            value[0], value[1]
-        ));
+        on_hover_text_lazy(response, || {
+            format!(
+                "{label}\n{x_label}: {}\nValue{y_suffix}: {}\nScroll to zoom · Drag to pan · Double-click to fit",
+                value[0], value[1]
+            )
+        });
     } else if !pointer_in_hud {
         response.on_hover_text("Scroll to zoom · Drag to pan · Double-click to fit");
     }
@@ -3847,10 +4689,14 @@ fn plot(
         let fit_fg = if transformed { p.ink(p.accent) } else { p.muted };
         if hud_ui
             .add(
-                egui::Button::new(RichText::new(&fit_label).size(11.5_f32).color(fit_fg))
-                    .small()
-                    .frame_when_inactive(false)
-                    .corner_radius(4),
+                egui::Button::new(
+                    RichText::new(fit_label.as_ref())
+                        .size(11.5_f32)
+                        .color(fit_fg),
+                )
+                .small()
+                .frame_when_inactive(false)
+                .corner_radius(4),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Reset pan and zoom to fit all data (or double-click plot)")
@@ -3897,64 +4743,39 @@ fn plot(
             state.reset_view();
         }
     }
-    let missing: usize = series
-        .iter()
-        .map(|(_, v)| v.iter().filter(|p| p.is_none()).count())
-        .sum();
+    let missing = stats.missing;
     if missing > 0 || non_positive_y > 0 {
         ui.add_space(4.0_f32);
-        let mut notes = Vec::new();
+        let mut notes = String::with_capacity(128);
         if missing > 0 {
-            notes.push(if missing == 1 {
-                "1 missing or nonnumeric value is shown as a gap.".to_owned()
+            if missing == 1 {
+                notes.push_str("1 missing or nonnumeric value is shown as a gap. ");
             } else {
-                format!(
-                    "{} missing or nonnumeric values are shown as gaps.",
-                    format_count(missing)
-                )
-            });
+                let _ = write!(
+                    notes,
+                    "{} missing or nonnumeric values are shown as gaps. ",
+                    DisplayCount(missing)
+                );
+            }
         }
         if non_positive_y > 0 {
-            notes.push(format!(
-                "{} non-positive Y {} omitted in Log Y scale.",
-                format_count(non_positive_y),
+            let _ = write!(
+                notes,
+                "{} non-positive Y {} omitted in Log Y scale. ",
+                DisplayCount(non_positive_y),
                 if non_positive_y == 1 { "value" } else { "values" }
-            ));
+            );
         }
-        notes.push("Points follow file order.".to_owned());
+        notes.push_str("Points follow file order.");
         ui.add(
             egui::Label::new(
-                RichText::new(notes.join(" "))
+                RichText::new(notes)
                     .size(theme::SMALL_TEXT)
                     .color(p.muted),
             )
             .wrap(),
         );
     }
-}
-
-fn format_count(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn counted(n: usize, singular: &str, plural: &str) -> String {
-    format!(
-        "{} {}",
-        format_count(n),
-        if n == 1 { singular } else { plural }
-    )
-}
-
-fn truncate_inline(text: &str, max_chars: usize) -> String {
-    super::document::truncate_words(text, max_chars)
 }
 
 fn cell_excerpt(text: &str, max_chars: usize) -> String {
@@ -3984,12 +4805,10 @@ fn cell_excerpt(text: &str, max_chars: usize) -> String {
 }
 
 fn hover_excerpt(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    let Some(next) = chars.next() else {
-        return head;
+    let Some((byte_idx, next)) = text.char_indices().nth(max_chars) else {
+        return text.to_owned();
     };
-    let mut out = super::document::truncate_head(head, Some(next), max_chars);
+    let mut out = super::document::truncate_head(text[..byte_idx].to_owned(), Some(next), max_chars);
     out.push_str("\n\nOpen the row record or right-click to copy the full value.");
     out
 }

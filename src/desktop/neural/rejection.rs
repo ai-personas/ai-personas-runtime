@@ -2,6 +2,14 @@
 mod inputs;
 mod resources;
 use super::*;
+use std::borrow::Cow;
+
+fn hover_str(resp: egui::Response, text: &str) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
+    })
+}
 
 #[derive(Clone)]
 struct Target {
@@ -11,6 +19,28 @@ struct Target {
     source: String,
 }
 
+struct TargetLabels {
+    return_label: String,
+    subtitle: String,
+    loading_label: String,
+    event_tag: String,
+    received_notice_label: String,
+    no_full_notice_label: String,
+}
+
+impl TargetLabels {
+    fn for_seq(seq: i64) -> Self {
+        Self {
+            return_label: format!("← Response at #{seq}"),
+            subtitle: format!("Activity record · Event #{seq}"),
+            loading_label: format!("Loading response record for event #{seq}…"),
+            event_tag: format!("EVENT #{seq}"),
+            received_notice_label: format!("Received notice #{seq}"),
+            no_full_notice_label: format!("No full notice #{seq} in its inbox"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Response,
@@ -18,14 +48,191 @@ enum Page {
     Following,
 }
 
-type Report = Result<Value, String>;
+struct CachedChoiceHeader {
+    status_title: String,
+    next_label: String,
+}
+
+impl CachedChoiceHeader {
+    fn from_row(row: &Value) -> Self {
+        Self {
+            status_title: title(row["status"].as_str().unwrap_or("judgment_unavailable")),
+            next_label: format!(
+                "Next: {}",
+                row["continuation"].as_str().unwrap_or("unavailable")
+            ),
+        }
+    }
+}
+
+struct CachedCitedRow {
+    reference: String,
+    brief: Option<String>,
+    observation: &'static str,
+}
+
+struct CachedSelectedRow {
+    path: Option<String>,
+    reference: String,
+    brief: Option<String>,
+    detail: String,
+    end_exclusive: bool,
+}
+
+struct CachedFollowingRow {
+    choice_header: Option<CachedChoiceHeader>,
+    inspect_label: Option<String>,
+}
+
+struct LoadedReport {
+    raw: Value,
+    hue: Color32,
+    proposed_header: Option<CachedChoiceHeader>,
+    cited_rows: Option<Vec<CachedCitedRow>>,
+    inbox_heading: String,
+    selected_heading: Option<String>,
+    selected_rows: Option<Vec<CachedSelectedRow>>,
+    following_count: Option<usize>,
+    following_rows: Vec<CachedFollowingRow>,
+}
+
+impl LoadedReport {
+    fn from_value(raw: Value) -> Self {
+        let hue = persona_color(s(&raw, "persona"));
+        let proposed_header = raw["proposed"]
+            .is_object()
+            .then(|| CachedChoiceHeader::from_row(&raw["proposed"]));
+        let cited_rows = raw["cited_for_character"].as_array().map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let reference = s(row, "reference");
+                    let brief = match brief_address(reference) {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(s) => Some(s),
+                    };
+                    let observation = match s(row, "observation") {
+                        "previous_choice" => "Previous choice",
+                        "record" => "Supplied record",
+                        "incoming_event" => "Incoming event",
+                        "recalled_pair" => "Recalled pair",
+                        "action_with_return" => "Action with its return",
+                        "before_action" => "Carried with appraisal",
+                        _ if row["in_previous_judgment"] == true => {
+                            "Earlier citation · no observation here"
+                        }
+                        _ => "Not supplied as an observation",
+                    };
+                    CachedCitedRow {
+                        reference: reference.to_owned(),
+                        brief,
+                        observation,
+                    }
+                })
+                .collect()
+        });
+        let inbox_heading = match raw["incoming_count"].as_u64() {
+            Some(1) => "In this input · 1 inbox entry".to_owned(),
+            Some(n) => format!("In this input · {n} inbox entries"),
+            None => "In this input · unknown inbox entries".to_owned(),
+        };
+        let (selected_heading, selected_rows) = match raw["selected"].as_array() {
+            Some(rows) => {
+                let heading = format!("Selected resources: {}", rows.len());
+                let cached = rows
+                    .iter()
+                    .map(|row| {
+                        let reference = s(row, "reference");
+                        let path = row["path"].as_str().map(str::to_owned);
+                        let brief = if path.is_none() {
+                            match brief_address(reference) {
+                                Cow::Borrowed(_) => None,
+                                Cow::Owned(s) => Some(s),
+                            }
+                        } else {
+                            None
+                        };
+                        let (detail, end_exclusive) = if let (Some(a), Some(b), Some(n)) = (
+                            row["range"][0].as_u64(),
+                            row["range"][1].as_u64(),
+                            row["bytes"].as_u64(),
+                        ) {
+                            let form = title(s(row, "form"));
+                            if a == 0 && b == n {
+                                (format!("{form} · all {n} bytes"), false)
+                            } else {
+                                (format!("{form} · bytes {a}–{b} of {n}"), true)
+                            }
+                        } else {
+                            let text = match s(row, "form") {
+                                "binary_metadata" => "Binary file · metadata only",
+                                "recovery_metadata" => "Withheld in context recovery",
+                                "pointer" => "Pointer to another input slot",
+                                "record" => "Record",
+                                _ => "Other supplied view",
+                            };
+                            (text.to_owned(), false)
+                        };
+                        CachedSelectedRow {
+                            path,
+                            reference: reference.to_owned(),
+                            brief,
+                            detail,
+                            end_exclusive,
+                        }
+                    })
+                    .collect();
+                (Some(heading), Some(cached))
+            }
+            None => (None, None),
+        };
+        let following_raw = raw["following"].as_array();
+        let following_count = following_raw.map(Vec::len);
+        let following_rows = following_raw
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        if row["unavailable"].is_string() {
+                            CachedFollowingRow {
+                                choice_header: None,
+                                inspect_label: None,
+                            }
+                        } else {
+                            CachedFollowingRow {
+                                choice_header: Some(CachedChoiceHeader::from_row(&row["choice"])),
+                                inspect_label: row["notice_event"]
+                                    .as_i64()
+                                    .map(|n| format!("Inspect rejection #{n} →")),
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            raw,
+            hue,
+            proposed_header,
+            cited_rows,
+            inbox_heading,
+            selected_heading,
+            selected_rows,
+            following_count,
+            following_rows,
+        }
+    }
+}
+
+type Report = Result<LoadedReport, String>;
 pub(super) struct Reader {
     target: Target,
-    back: Vec<(Target, Page)>,
+    labels: TargetLabels,
+    back: Vec<(Target, Page, TargetLabels)>,
     page: Page,
     away: Option<(String, Option<Tool>)>,
     pending: Option<mpsc::Receiver<Report>>,
     report: Option<Report>,
+    heading_gen: Option<u64>,
+    heading: String,
     open_after_check: Option<(String, String)>,
     input_changed: bool,
 }
@@ -70,6 +277,8 @@ impl Reader {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.report = None;
+        self.heading_gen = None;
+        self.heading.clear();
         self.open_after_check = None;
         self.input_changed = false;
         let (ctx, root, t) = (ctx.clone(), root.to_owned(), self.target.clone());
@@ -81,7 +290,7 @@ impl Reader {
                     if r["source"] != t.source || r["invocation"] != t.call || r["work"] != t.work {
                         Err("The recorded notice changed. Reopen it from the timeline.".into())
                     } else {
-                        Ok(r)
+                        Ok(LoadedReport::from_value(r))
                     }
                 });
             let _ = tx.send(result);
@@ -96,8 +305,10 @@ impl Reader {
             Err(mpsc::TryRecvError::Empty) => return None,
         };
         self.pending = None;
+        self.heading_gen = None;
+        self.heading.clear();
         let (call, input) = self.open_after_check.take()?;
-        let report = self.report.as_ref()?.as_ref().ok()?;
+        let report = &self.report.as_ref()?.as_ref().ok()?.raw;
         if report["following"]
             .as_array()?
             .iter()
@@ -113,11 +324,18 @@ impl Reader {
         let seq = self.target.seq;
         let p = theme::palette(ui);
         let mut action = None;
-        if let Some((t, _)) = self.back.last() {
-            if theme::ghost_btn(ui, &format!("← Response at #{}", t.seq)).clicked() {
+        if let Some((_, _, back_labels)) = self.back.last() {
+            if theme::ghost_btn(ui, &back_labels.return_label).clicked() {
                 return Some(Action::Back);
             }
             ui.add_space(4.0_f32);
+        }
+        if let Some(Ok(loaded)) = &self.report {
+            if self.heading_gen != Some(app.home_index.generation) {
+                let person = app.label(s(&loaded.raw, "persona"));
+                self.heading = format!("{person}’s rejected response");
+                self.heading_gen = Some(app.home_index.generation);
+            }
         }
         let Some(result) = &self.report else {
             ui.add_space(6.0_f32);
@@ -125,15 +343,15 @@ impl Reader {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 ui.spinner();
                 ui.label(
-                    RichText::new(format!("Loading response record for event #{seq}…"))
+                    RichText::new(&self.labels.loading_label)
                         .size(theme::SMALL_TEXT)
                         .color(p.muted),
                 );
             });
             return None;
         };
-        let r = match result {
-            Ok(r) => r,
+        let loaded = match result {
+            Ok(loaded) => loaded,
             Err(e) => {
                 let mut refresh = false;
                 design::state_card(
@@ -150,9 +368,9 @@ impl Reader {
                 return refresh.then_some(Action::Refresh);
             }
         };
+        let r = &loaded.raw;
         let persona_id = s(r, "persona");
-        let person = app.label(persona_id);
-        let hue = persona_color(persona_id);
+        let hue = loaded.hue;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0_f32;
             let (sig_rect, _) =
@@ -163,12 +381,12 @@ impl Reader {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0_f32;
                     ui.label(
-                        RichText::new(format!("{person}’s rejected response"))
+                        RichText::new(&self.heading)
                             .size(15.5_f32)
                             .strong()
                             .color(p.ink(hue)),
                     );
-                    design::pill_tag(ui, &format!("EVENT #{seq}"), theme::CORAL, true, false);
+                    design::pill_tag(ui, &self.labels.event_tag, theme::CORAL, true, false);
                 });
                 ui.label(
                     RichText::new(
@@ -180,7 +398,7 @@ impl Reader {
             });
         });
         ui.add_space(8.0_f32);
-        let following_count = r["following"].as_array().map(Vec::len);
+        let following_count = loaded.following_count;
         design::segmented_tabs(
             ui,
             ("refusal-tabs", seq),
@@ -231,8 +449,8 @@ impl Reader {
                     panel_card(ui, None, |ui| {
                         eyebrow(ui, "Proposed · not applied");
                         ui.add_space(2.0_f32);
-                        if r["proposed"].is_object() {
-                            choices(ui, &r["proposed"], true, s(r, "invocation"));
+                        if let Some(header) = &loaded.proposed_header {
+                            choices(ui, &r["proposed"], header, true, s(r, "invocation"));
                             if r["proposed"]["named_invocation"] != r["invocation"] {
                                 ui.add_space(4.0_f32);
                                 muted_note(
@@ -265,25 +483,15 @@ impl Reader {
                     panel_card(ui, None, |ui| {
                         eyebrow(ui, "Experiences cited for character maintenance");
                         ui.add_space(2.0_f32);
-                        if let Some(rows) = r["cited_for_character"].as_array() {
+                        if let Some(rows) = &loaded.cited_rows {
                             if rows.is_empty() {
                                 ui.weak("The response cited none.");
                             }
                             for row in rows {
                                 ui.horizontal_wrapped(|ui| {
-                                    address(ui, s(row, "reference"));
-                                    ui.label(match s(row, "observation") {
-                                        "previous_choice" => "Previous choice",
-                                        "record" => "Supplied record",
-                                        "incoming_event" => "Incoming event",
-                                        "recalled_pair" => "Recalled pair",
-                                        "action_with_return" => "Action with its return",
-                                        "before_action" => "Carried with appraisal",
-                                        _ if row["in_previous_judgment"] == true => {
-                                            "Earlier citation · no observation here"
-                                        }
-                                        _ => "Not supplied as an observation",
-                                    });
+                                    let brief = row.brief.as_deref().unwrap_or(&row.reference);
+                                    hover_str(ui.code(brief), &row.reference);
+                                    ui.label(row.observation);
                                 });
                             }
                         } else {
@@ -292,41 +500,24 @@ impl Reader {
                     });
                     ui.add_space(8.0_f32);
                     panel_card(ui, None, |ui| {
-                        let count = r["incoming_count"]
-                            .as_u64()
-                            .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-                        let entries = if count == "1" { "entry" } else { "entries" };
-                        ui.strong(format!("In this input · {count} inbox {entries}"));
+                        ui.strong(&loaded.inbox_heading);
                         ui.add_space(3.0_f32);
-                        if let Some(rows) = r["selected"].as_array() {
-                            ui.label(format!("Selected resources: {}", rows.len()));
+                        if let (Some(heading), Some(rows)) =
+                            (&loaded.selected_heading, &loaded.selected_rows)
+                        {
+                            ui.label(heading);
                             for row in rows {
                                 ui.horizontal_wrapped(|ui| {
-                                    if let Some(path) = row["path"].as_str() {
-                                        ui.strong(path).on_hover_text(s(row, "reference"));
+                                    if let Some(path) = &row.path {
+                                        hover_str(ui.strong(path), &row.reference);
                                     } else {
-                                        address(ui, s(row, "reference"));
+                                        let brief = row.brief.as_deref().unwrap_or(&row.reference);
+                                        hover_str(ui.code(brief), &row.reference);
                                     }
-                                    if let (Some(a), Some(b), Some(n)) = (
-                                        row["range"][0].as_u64(),
-                                        row["range"][1].as_u64(),
-                                        row["bytes"].as_u64(),
-                                    ) {
-                                        let form = title(s(row, "form"));
-                                        if a == 0 && b == n {
-                                            ui.weak(format!("{form} · all {n} bytes"));
-                                        } else {
-                                            ui.weak(format!("{form} · bytes {a}–{b} of {n}"))
-                                                .on_hover_text("End exclusive");
-                                        }
+                                    if row.end_exclusive {
+                                        hover_str(ui.weak(&row.detail), "End exclusive");
                                     } else {
-                                        ui.weak(match s(row, "form") {
-                                            "binary_metadata" => "Binary file · metadata only",
-                                            "recovery_metadata" => "Withheld in context recovery",
-                                            "pointer" => "Pointer to another input slot",
-                                            "record" => "Record",
-                                            _ => "Other supplied view",
-                                        });
+                                        ui.weak(&row.detail);
                                     }
                                 });
                             }
@@ -373,7 +564,11 @@ impl Reader {
                                 );
                             });
                     }
-                    for row in r["following"].as_array().into_iter().flatten() {
+                    let raw_following = r["following"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    for (row, cached) in raw_following.iter().zip(loaded.following_rows.iter()) {
                         ui.add_space(8.0_f32);
                         if let Some(gap) = row["unavailable"].as_str() {
                             panel_card(ui, None, |ui| {
@@ -401,19 +596,23 @@ impl Reader {
                                 );
                                 ui.label(
                                     RichText::new(if row["received_notice"] == true {
-                                        format!("Received notice #{seq}")
+                                        &self.labels.received_notice_label
                                     } else {
-                                        format!("No full notice #{seq} in its inbox")
+                                        &self.labels.no_full_notice_label
                                     })
                                     .size(theme::SMALL_TEXT)
                                     .color(p.muted),
                                 );
                             });
                             ui.add_space(4.0_f32);
-                            choices(ui, &row["choice"], false, s(row, "invocation"));
+                            if let Some(header) = &cached.choice_header {
+                                choices(ui, &row["choice"], header, false, s(row, "invocation"));
+                            }
                             ui.add_space(4.0_f32);
-                            if let Some(n) = row["notice_event"].as_i64() {
-                                if ui.link(format!("Inspect rejection #{n} →")).clicked() {
+                            if let (Some(n), Some(inspect_label)) =
+                                (row["notice_event"].as_i64(), &cached.inspect_label)
+                            {
+                                if ui.link(inspect_label).clicked() {
                                     action = Some(Action::Follow(Target {
                                         seq: n,
                                         work: self.target.work.clone(),
@@ -434,7 +633,7 @@ impl Reader {
                             }
                         });
                     }
-                    if r["following"].as_array().is_some_and(Vec::is_empty) {
+                    if following_count == Some(0) {
                         ui.add_space(8.0_f32);
                         panel_card(ui, None, |ui| {
                             ui.label(
@@ -457,15 +656,16 @@ impl Reader {
     }
 }
 
-fn choices(ui: &mut Ui, row: &Value, detail: bool, invocation: &str) {
+fn choices(
+    ui: &mut Ui,
+    row: &Value,
+    header: &CachedChoiceHeader,
+    detail: bool,
+    invocation: &str,
+) {
     ui.horizontal_wrapped(|ui| {
-        ui.strong(title(
-            row["status"].as_str().unwrap_or("judgment_unavailable"),
-        ));
-        ui.label(format!(
-            "Next: {}",
-            row["continuation"].as_str().unwrap_or("unavailable")
-        ));
+        ui.strong(&header.status_title);
+        ui.label(&header.next_label);
     });
     if let Some(ops) = row["operations"].as_array() {
         if ops.is_empty() {
@@ -473,8 +673,10 @@ fn choices(ui: &mut Ui, row: &Value, detail: bool, invocation: &str) {
         } else {
             ui.horizontal_wrapped(|ui| {
                 for op in ops {
-                    ui.code(op["tool"].as_str().unwrap_or("(unnamed tool)"))
-                        .on_hover_text(s(op, "id"));
+                    hover_str(
+                        ui.code(op["tool"].as_str().unwrap_or("(unnamed tool)")),
+                        s(op, "id"),
+                    );
                 }
             });
         }
@@ -489,24 +691,31 @@ fn choices(ui: &mut Ui, row: &Value, detail: bool, invocation: &str) {
         }
     }
 }
+
+fn brief_address(reference: &str) -> Cow<'_, str> {
+    if reference.len() <= 42 {
+        return Cow::Borrowed(reference);
+    }
+    let prefix_end = reference
+        .char_indices()
+        .nth(26)
+        .map_or(reference.len(), |(i, _)| i);
+    let suffix_start = reference
+        .char_indices()
+        .rev()
+        .nth(5)
+        .map_or(0, |(i, _)| i);
+    let mut out =
+        String::with_capacity(prefix_end + '…'.len_utf8() + (reference.len() - suffix_start));
+    out.push_str(&reference[..prefix_end]);
+    out.push('…');
+    out.push_str(&reference[suffix_start..]);
+    Cow::Owned(out)
+}
+
 fn address(ui: &mut Ui, reference: &str) {
-    let brief = if reference.len() > 42 {
-        format!(
-            "{}…{}",
-            reference.chars().take(26).collect::<String>(),
-            reference
-                .chars()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<String>()
-        )
-    } else {
-        reference.to_owned()
-    };
-    ui.code(brief).on_hover_text(reference);
+    let brief = brief_address(reference);
+    hover_str(ui.code(brief.as_ref()), reference);
 }
 
 impl App {
@@ -526,10 +735,13 @@ impl App {
         };
         let mut reader = Reader {
             target,
+            labels: TargetLabels::for_seq(seq),
             back: vec![],
             page: Page::Response,
             report: None,
             pending: None,
+            heading_gen: None,
+            heading: String::new(),
             away: None,
             open_after_check: None,
             input_changed: false,
@@ -552,10 +764,7 @@ impl App {
             self.rejection = None;
             return;
         }
-        if ui
-            .link(format!("← Response at #{}", reader.target.seq))
-            .clicked()
-        {
+        if ui.link(&reader.labels.return_label).clicked() {
             self.tool = *editor;
             if journal {
                 self.live_board
@@ -601,7 +810,6 @@ impl App {
             .corner_radius(egui::CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(16, 14))
             .shadow(p.elevated_shadow());
-        let subtitle = format!("Activity record · Event #{}", r.target.seq);
         egui::Window::new("Response record")
             .id(win_id)
             .order(egui::Order::Foreground)
@@ -615,7 +823,12 @@ impl App {
             .min_size(min_size)
             .max_size(bounds)
             .show(ctx, |ui| {
-                if design::sheet_header_bar(ui, "Response record", Some(subtitle.as_str()), true) {
+                if design::sheet_header_bar(
+                    ui,
+                    "Response record",
+                    Some(r.labels.subtitle.as_str()),
+                    true,
+                ) {
                     open = false;
                 }
                 action = r.draw(ui, self);
@@ -646,14 +859,18 @@ impl App {
                 self.open_choice_or_record(ctx, reference);
             }
             Some(Action::Follow(t)) => {
-                r.back.push((std::mem::replace(&mut r.target, t), r.page));
+                let next_labels = TargetLabels::for_seq(t.seq);
+                let prev_target = std::mem::replace(&mut r.target, t);
+                let prev_labels = std::mem::replace(&mut r.labels, next_labels);
+                r.back.push((prev_target, r.page, prev_labels));
                 r.page = Page::Response;
                 r.load(ctx, &self.root);
             }
             Some(Action::Back) => {
-                if let Some((t, p)) = r.back.pop() {
+                if let Some((t, p, labels)) = r.back.pop() {
                     r.target = t;
                     r.page = p;
+                    r.labels = labels;
                     r.load(ctx, &self.root);
                 }
             }

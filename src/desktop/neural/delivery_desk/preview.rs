@@ -1,6 +1,5 @@
 //! A bounded in-page preview of a single immutable package member.
 use super::{issued_document, *};
-use ai_personas::neural::issued_files::{Edition, Source};
 use crate::desktop::{
     data_view, design, document, html_view as html,
     neural::pdf_pages as pdf,
@@ -9,7 +8,9 @@ use crate::desktop::{
         RendererGroup, RendererOffer, RendererRegistry, ShellAction, ViewCommand,
     },
 };
+use rusqlite::OptionalExtension;
 use std::{
+    collections::{HashMap, VecDeque},
     fmt::Write as _,
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
@@ -39,6 +40,13 @@ const ZOOM_GESTURE_HINT: &str =
     "Drag to pan · Ctrl+scroll to zoom · Double-click to toggle 100%/Fit";
 const BUILTIN_SOURCE_ID: &str = "__builtin_source";
 const BUILTIN_HEX_ID: &str = "__builtin_hex";
+const VIEW_LRU_CAP: usize = 8;
+const WORKER_PROVENANCE_CAP: usize = 32;
+const WORKER_BLOB_CAP: usize = 8;
+const WORKER_BLOB_MAX_BYTES: usize = 64 * 1024 * 1024;
+const WORKER_MEMBER_CAP: usize = 8;
+const WORKER_MEMBER_MAX_BYTES: usize = 32 * 1024 * 1024;
+const WORKER_STUDIO_CAP: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -316,6 +324,7 @@ struct Job {
     cam_cancel: Arc<artifacts::PreviewCancellation>,
     preferred_renderer: Option<String>,
     force_hex: bool,
+    package_paths: Option<Arc<BTreeMap<PathBuf, String>>>,
 }
 
 struct CamMeta {
@@ -344,7 +353,10 @@ struct HexData {
     len: u64,
     page: u64,
     cached_page: Option<u64>,
-    cached_bytes: Vec<u8>,
+    cached_empty: bool,
+    cached_offsets: String,
+    cached_hex: String,
+    cached_ascii: String,
     cached_text: String,
     show_text: bool,
     reason: Option<String>,
@@ -373,7 +385,10 @@ impl HexData {
             len,
             page: 0,
             cached_page: None,
-            cached_bytes: Vec::new(),
+            cached_empty: true,
+            cached_offsets: String::new(),
+            cached_hex: String::new(),
+            cached_ascii: String::new(),
             cached_text: String::new(),
             show_text: false,
             reason,
@@ -425,9 +440,43 @@ impl HexData {
         let bom = self.read_slice(0, 3);
         let text = hex_page_text(&raw, end, page, &bom);
         raw.truncate(end);
+
+        let row_count = raw.len().div_ceil(16);
+        let mut offsets = String::with_capacity(row_count * 9);
+        let mut hex = String::with_capacity(row_count * 50);
+        let mut ascii = String::with_capacity(row_count * 17);
+        for (row, chunk) in raw.chunks(16).enumerate() {
+            let _ = writeln!(offsets, "{:08X}", page * HEX_PAGE_BYTES + (row * 16) as u64);
+            for (i, &byte) in chunk.iter().enumerate() {
+                if i == 8 {
+                    hex.push(' ');
+                }
+                let _ = write!(hex, "{byte:02X} ");
+                ascii.push(if byte == b' ' || byte.is_ascii_graphic() {
+                    byte as char
+                } else {
+                    '·'
+                });
+            }
+            hex.push('\n');
+            ascii.push('\n');
+        }
+        if offsets.ends_with('\n') {
+            offsets.pop();
+        }
+        if hex.ends_with('\n') {
+            hex.pop();
+        }
+        if ascii.ends_with('\n') {
+            ascii.pop();
+        }
+
         self.page = page;
         self.cached_page = Some(page);
-        self.cached_bytes = raw;
+        self.cached_empty = raw.is_empty();
+        self.cached_offsets = offsets;
+        self.cached_hex = hex;
+        self.cached_ascii = ascii;
         self.cached_text = text;
     }
 
@@ -513,7 +562,7 @@ impl HexData {
                     .max_height((height - 12.0_f32).max(160.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        if self.cached_bytes.is_empty() {
+                        if self.cached_empty {
                             ui.weak("Empty file");
                             return;
                         }
@@ -527,39 +576,16 @@ impl HexData {
                         } else {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 18.0_f32;
-                                let mut offsets = String::new();
-                                let mut hex = String::new();
-                                let mut chars = String::new();
-                                for (row, chunk) in self.cached_bytes.chunks(16).enumerate() {
-                                    let _ = writeln!(
-                                        offsets,
-                                        "{:08X}",
-                                        self.page * HEX_PAGE_BYTES + (row * 16) as u64
-                                    );
-                                    for (i, &byte) in chunk.iter().enumerate() {
-                                        if i == 8 {
-                                            hex.push(' ');
-                                        }
-                                        let _ = write!(hex, "{byte:02X} ");
-                                        chars.push(if byte == b' ' || byte.is_ascii_graphic() {
-                                            byte as char
-                                        } else {
-                                            '·'
-                                        });
-                                    }
-                                    hex.push('\n');
-                                    chars.push('\n');
-                                }
                                 for (label, body, color) in [
-                                    ("Offset", offsets, p.accent),
-                                    ("Bytes", hex, p.text),
-                                    ("ASCII", chars, p.muted),
+                                    ("Offset", self.cached_offsets.as_str(), p.accent),
+                                    ("Bytes", self.cached_hex.as_str(), p.text),
+                                    ("ASCII", self.cached_ascii.as_str(), p.muted),
                                 ] {
                                     ui.vertical(|ui| {
                                         ui.label(design::caption(label, p.muted));
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(body.trim_end_matches('\n'))
+                                                RichText::new(body)
                                                     .monospace()
                                                     .size(12.5_f32)
                                                     .color(color),
@@ -681,8 +707,22 @@ enum Content {
     Document(issued_document::Document),
 }
 
+#[derive(Clone)]
+struct ProvenanceSummary {
+    edition: String,
+    issuing_decision: String,
+    file: String,
+    path: String,
+    content_revision: String,
+    content_author: String,
+    content_decision: String,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone)]
 struct Identity {
-    source: Source,
+    source: ProvenanceSummary,
     member: Option<(String, usize, String)>,
 }
 
@@ -712,6 +752,138 @@ impl Identity {
 
 type Answer = (u64, ai_personas::neural::Result<(Identity, Content)>);
 
+struct LruCache<K, V> {
+    entries: VecDeque<(K, V)>,
+    cap: usize,
+}
+
+impl<K: PartialEq, V: Clone> LruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(cap),
+            cap,
+        }
+    }
+
+    fn get_cloned(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let val = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, val));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+struct ByteLru<K, V> {
+    entries: VecDeque<(K, V, usize)>,
+    cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<K: PartialEq, V: Clone> ByteLru<K, V> {
+    fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(cap),
+            cap,
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn get_cloned(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let val = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V, byte_len: usize) {
+        if byte_len > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
+            if let Some((_, _, old_len)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_len);
+            }
+        }
+        while self.entries.len() >= self.cap
+            || self.total_bytes.saturating_add(byte_len) > self.max_bytes
+        {
+            if let Some((_, _, evicted_len)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_len);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.push_back((key, val, byte_len));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+struct CachedEdition {
+    edition: String,
+    rowid: i64,
+    issuing_decision: String,
+    members: BTreeSet<String>,
+}
+
+struct WorkerState {
+    db: Option<rusqlite::Connection>,
+    db_root: Option<PathBuf>,
+    edition: Option<CachedEdition>,
+    provenance: LruCache<(String, String), ProvenanceSummary>,
+    blobs: ByteLru<String, Arc<[u8]>>,
+    members: ByteLru<(String, usize, u32), (Arc<[u8]>, String)>,
+    studio_snapshots: LruCache<(String, String), (Arc<tempfile::TempDir>, PathBuf)>,
+}
+
+impl Default for WorkerState {
+    fn default() -> Self {
+        Self {
+            db: None,
+            db_root: None,
+            edition: None,
+            provenance: LruCache::new(WORKER_PROVENANCE_CAP),
+            blobs: ByteLru::new(WORKER_BLOB_CAP, WORKER_BLOB_MAX_BYTES),
+            members: ByteLru::new(WORKER_MEMBER_CAP, WORKER_MEMBER_MAX_BYTES),
+            studio_snapshots: LruCache::new(WORKER_STUDIO_CAP),
+        }
+    }
+}
+
+impl WorkerState {
+    fn reset_for_root(&mut self, root: &Path) {
+        self.db = None;
+        self.db_root = Some(root.to_path_buf());
+        self.edition = None;
+        self.provenance.clear();
+        self.blobs.clear();
+        self.members.clear();
+        self.studio_snapshots.clear();
+    }
+}
+
 struct Worker {
     tx: mpsc::Sender<Job>,
     rx: mpsc::Receiver<Answer>,
@@ -722,6 +894,7 @@ impl Worker {
         let (tx, jobs) = mpsc::channel::<Job>();
         let (out, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            let mut state = WorkerState::default();
             while let Ok(first) = jobs.recv() {
                 let job = jobs.try_iter().last().unwrap_or(first);
                 let cancelled = || {
@@ -730,7 +903,7 @@ impl Worker {
                 if cancelled() {
                     continue;
                 }
-                let answer = load(&job, cancelled);
+                let answer = fast_load(&mut state, &job, cancelled);
                 if cancelled() {
                     continue;
                 }
@@ -778,11 +951,57 @@ enum View {
     Note(String),
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ViewKey {
+    edition: String,
+    reference: String,
+    file_digest: String,
+    member_index: Option<usize>,
+    page: u32,
+    preferred_renderer: Option<String>,
+    force_hex: bool,
+}
+
+struct CachedView {
+    view: View,
+    identity: Option<Identity>,
+    page_count: Option<u32>,
+    resolved_renderer: Option<String>,
+    is_default_renderer: bool,
+    html_source: bool,
+    doc_source: bool,
+    table_source: bool,
+    source_page: usize,
+    image_zoom: ImageZoom,
+}
+
+fn matches_view_key(entry_key: &ViewKey, entry: &CachedView, want: &ViewKey) -> bool {
+    if entry_key == want {
+        return true;
+    }
+    if entry_key.edition != want.edition
+        || entry_key.reference != want.reference
+        || entry_key.file_digest != want.file_digest
+        || entry_key.member_index != want.member_index
+        || entry_key.page != want.page
+    {
+        return false;
+    }
+    match &want.preferred_renderer {
+        Some(want_r) => {
+            entry.resolved_renderer.as_deref() == Some(want_r.as_str())
+                && (entry_key.force_hex == want.force_hex || matches!(entry.view, View::Hex(_)))
+        }
+        None => entry.is_default_renderer && entry_key.force_hex == want.force_hex,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Inline {
     gl: Option<Arc<eframe::glow::Context>>,
     studio: Option<artifacts::Viewer>,
     worker: Option<Worker>,
+    root: PathBuf,
     latest: Arc<AtomicU64>,
     cam_cancel: Arc<artifacts::PreviewCancellation>,
     reference: String,
@@ -799,10 +1018,18 @@ pub(super) struct Inline {
     image_grid: bool,
     prev_image_hud_rect: Option<egui::Rect>,
     preferred_renderer: Option<String>,
+    resolved_renderer: Option<String>,
+    is_default_renderer: bool,
     image_zoom: ImageZoom,
     view: View,
+    active_key: Option<ViewKey>,
+    pending_key: Option<(u64, ViewKey)>,
+    view_cache: VecDeque<(ViewKey, CachedView)>,
     member: Option<archive::Member>,
     directory: Option<archive::Listing>,
+    directory_identity: Option<Identity>,
+    directory_key: Option<ViewKey>,
+    archive_cam_by_digest: HashMap<String, bool>,
 }
 
 impl Drop for Inline {
@@ -822,12 +1049,27 @@ impl Inline {
     }
 
     pub fn release(&mut self) {
+        self.latest.fetch_add(1, Ordering::Relaxed);
+        self.cam_cancel.cancel();
+        self.cam_cancel = Arc::default();
         if let Some(mut viewer) = self.studio.take() {
             viewer.destroy();
         }
+        self.worker = None;
+        self.view_cache.clear();
+        self.directory = None;
+        self.directory_identity = None;
+        self.directory_key = None;
+        self.archive_cam_by_digest.clear();
+        self.active_key = None;
+        self.pending_key = None;
+        self.resolved_renderer = None;
+        self.is_default_renderer = false;
     }
 
     pub fn clear(&mut self) {
+        self.stash_current_view();
+        self.stash_pinned_directory();
         self.latest.fetch_add(1, Ordering::Relaxed);
         self.cam_cancel.cancel();
         self.cam_cancel = Arc::default();
@@ -844,11 +1086,158 @@ impl Inline {
         self.table_source = false;
         self.source_page = 0;
         self.preferred_renderer = None;
+        self.resolved_renderer = None;
+        self.is_default_renderer = false;
         self.image_zoom.reset();
         self.prev_image_hud_rect = None;
         self.view = View::Pending;
+        self.active_key = None;
+        self.pending_key = None;
         self.member = None;
         self.directory = None;
+        self.directory_identity = None;
+        self.directory_key = None;
+    }
+
+    pub fn archive_has_cam(&self, file: &File) -> bool {
+        if !file.format.archive() {
+            return false;
+        }
+        let Some(digest) = file.digest.as_deref() else {
+            return false;
+        };
+        self.archive_cam_by_digest
+            .get(digest)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn current_view_key(&self, file: &File) -> Option<ViewKey> {
+        let digest = file.digest.as_ref()?;
+        let bytes = file.bytes?;
+        if bytes > HEX_READ_LIMIT {
+            return None;
+        }
+        let over_rich_limit = bytes > SOURCE_LIMIT;
+        let force_hex =
+            self.preferred_renderer.as_deref() == Some(BUILTIN_HEX_ID) || over_rich_limit;
+        Some(ViewKey {
+            edition: self.edition.clone(),
+            reference: file.reference.clone(),
+            file_digest: digest.clone(),
+            member_index: self.member.as_ref().map(|m| m.index),
+            page: self.pages.page,
+            preferred_renderer: self.preferred_renderer.clone(),
+            force_hex,
+        })
+    }
+
+    fn push_view_cache(&mut self, key: ViewKey, cached: CachedView) {
+        if let Some(pos) = self.view_cache.iter().position(|(k, _)| k == &key) {
+            self.view_cache.remove(pos);
+        }
+        while self.view_cache.len() >= VIEW_LRU_CAP {
+            self.view_cache.pop_front();
+        }
+        self.view_cache.push_back((key, cached));
+    }
+
+    fn stash_current_view(&mut self) {
+        if matches!(self.view, View::Pending | View::Studio | View::Note(_)) {
+            return;
+        }
+        let Some(key) = self.active_key.take() else {
+            return;
+        };
+        let view = std::mem::take(&mut self.view);
+        let cached = CachedView {
+            view,
+            identity: self.identity.take(),
+            page_count: self.pages.count,
+            resolved_renderer: self.resolved_renderer.take(),
+            is_default_renderer: std::mem::take(&mut self.is_default_renderer),
+            html_source: self.html_source,
+            doc_source: self.doc_source,
+            table_source: self.table_source,
+            source_page: self.source_page,
+            image_zoom: self.image_zoom,
+        };
+        self.push_view_cache(key, cached);
+    }
+
+    fn stash_pinned_directory(&mut self) {
+        if let (Some(listing), Some(key)) = (self.directory.take(), self.directory_key.take()) {
+            let identity = self.directory_identity.take();
+            let cached = CachedView {
+                view: View::Archive(listing),
+                identity,
+                page_count: None,
+                resolved_renderer: None,
+                is_default_renderer: true,
+                html_source: false,
+                doc_source: false,
+                table_source: false,
+                source_page: 0,
+                image_zoom: ImageZoom::default(),
+            };
+            self.push_view_cache(key, cached);
+        } else {
+            self.directory = None;
+            self.directory_identity = None;
+            self.directory_key = None;
+        }
+    }
+
+    fn activate_or_request(
+        &mut self,
+        ui: &Ui,
+        root: &Path,
+        file: &File,
+        package_paths: Option<&Arc<BTreeMap<PathBuf, String>>>,
+    ) {
+        if let Some(want) = self.current_view_key(file) {
+            let hit_pos = self
+                .view_cache
+                .iter()
+                .rposition(|(k, _)| k == &want)
+                .or_else(|| {
+                    self.view_cache
+                        .iter()
+                        .rposition(|(k, v)| matches_view_key(k, v, &want))
+                });
+            if let Some(pos) = hit_pos {
+                if let Some((entry_key, cached)) = self.view_cache.remove(pos) {
+                    self.latest.fetch_add(1, Ordering::Relaxed);
+                    self.cam_cancel.cancel();
+                    self.cam_cancel = Arc::default();
+                    self.pending_key = None;
+                    if let Some(viewer) = &mut self.studio {
+                        viewer.clear_selection();
+                    }
+                    if let View::Archive(ref listing) = cached.view {
+                        if let Some(digest) = file.digest.as_deref() {
+                            self.archive_cam_by_digest
+                                .entry(digest.to_owned())
+                                .or_insert_with(|| listing.has_cam());
+                        }
+                    }
+                    self.view = cached.view;
+                    self.identity = cached.identity;
+                    self.active_key = Some(entry_key);
+                    self.resolved_renderer = cached.resolved_renderer;
+                    self.is_default_renderer = cached.is_default_renderer;
+                    self.pages.count = cached.page_count.or(self.pages.count);
+                    self.html_source = cached.html_source;
+                    self.doc_source = cached.doc_source;
+                    self.table_source = cached.table_source;
+                    self.source_page = cached.source_page;
+                    self.image_zoom = cached.image_zoom;
+                    self.prev_image_hud_rect = None;
+                    return;
+                }
+            }
+        }
+        self.request(ui, root, file, package_paths);
     }
 
     pub fn detected_pdf(&self, reference: &str) -> bool {
@@ -1091,12 +1480,22 @@ impl Inline {
         }
     }
 
-    fn request(&mut self, ui: &Ui, root: &Path, file: &File) {
+    fn request(
+        &mut self,
+        ui: &Ui,
+        root: &Path,
+        file: &File,
+        package_paths: Option<&Arc<BTreeMap<PathBuf, String>>>,
+    ) {
         let serial = self.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.cam_cancel.cancel();
         self.cam_cancel = Arc::default();
         ui.ctx().request_repaint();
         self.identity = None;
+        self.active_key = None;
+        self.pending_key = None;
+        self.resolved_renderer = None;
+        self.is_default_renderer = false;
         self.source_page = 0;
         let force_hex = self.preferred_renderer.as_deref() == Some(BUILTIN_HEX_ID);
         self.view = match (file.bytes, &file.digest) {
@@ -1111,9 +1510,26 @@ impl Inline {
             )),
             (Some(n), Some(digest)) => {
                 let over_rich_limit = n > SOURCE_LIMIT;
+                let effective_force_hex = force_hex || over_rich_limit;
+                let view_key = ViewKey {
+                    edition: self.edition.clone(),
+                    reference: file.reference.clone(),
+                    file_digest: digest.clone(),
+                    member_index: self.member.as_ref().map(|m| m.index),
+                    page: self.pages.page,
+                    preferred_renderer: self.preferred_renderer.clone(),
+                    force_hex: effective_force_hex,
+                };
                 let worker = self
                     .worker
                     .get_or_insert_with(|| Worker::new(self.latest.clone()));
+                let markdown_paths = if self.member.is_none()
+                    && matches!(file.format.kind, Kind::Markdown)
+                {
+                    package_paths.cloned()
+                } else {
+                    None
+                };
                 let job = Job {
                     root: root.into(),
                     edition: self.edition.clone(),
@@ -1136,9 +1552,11 @@ impl Inline {
                     member: self.member.clone(),
                     cam_cancel: self.cam_cancel.clone(),
                     preferred_renderer: self.preferred_renderer.clone(),
-                    force_hex: force_hex || over_rich_limit,
+                    force_hex: effective_force_hex,
+                    package_paths: markdown_paths,
                 };
                 if worker.tx.send(job).is_ok() {
+                    self.pending_key = Some((serial, view_key));
                     View::Pending
                 } else {
                     View::Note("The file preview worker is unavailable.".into())
@@ -1147,7 +1565,30 @@ impl Inline {
         };
     }
 
-    pub fn sync_and_poll(&mut self, ui: &Ui, root: &Path, edition: &str, file: &File) {
+    pub fn sync_and_poll(
+        &mut self,
+        ui: &Ui,
+        root: &Path,
+        edition: &str,
+        file: &File,
+        package_paths: Option<Arc<BTreeMap<PathBuf, String>>>,
+    ) {
+        self.sync_and_poll_inner(ui, root, edition, file, package_paths.as_ref());
+    }
+
+    fn sync_and_poll_inner(
+        &mut self,
+        ui: &Ui,
+        root: &Path,
+        edition: &str,
+        file: &File,
+        package_paths: Option<&Arc<BTreeMap<PathBuf, String>>>,
+    ) {
+        if self.root.as_path() != root {
+            self.release();
+            self.clear();
+            self.root = root.to_path_buf();
+        }
         if self.reference != file.reference
             || self.edition != edition
             || self.file_bytes != file.bytes
@@ -1156,7 +1597,7 @@ impl Inline {
             self.file_bytes = file.bytes;
             self.reference.clone_from(&file.reference);
             self.edition = edition.into();
-            self.request(ui, root, file);
+            self.activate_or_request(ui, root, file, package_paths);
         }
         let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
         let reference = member_key.as_deref().unwrap_or(&file.reference);
@@ -1166,6 +1607,11 @@ impl Inline {
                 if serial != self.latest.load(Ordering::Relaxed) {
                     continue;
                 }
+                let arrived_key = self
+                    .pending_key
+                    .take()
+                    .filter(|(s, _)| *s == serial)
+                    .map(|(_, k)| k);
                 self.view = match result.map(|(identity, content)| {
                     self.identity = Some(identity);
                     content
@@ -1177,24 +1623,32 @@ impl Inline {
                         cam,
                         source_text,
                         source_meta,
-                    }) => View::Image {
-                        texture: ui.ctx().load_texture(
-                            format!("delivery-{reference}"),
-                            pixels,
-                            egui::TextureOptions::LINEAR,
-                        ),
-                        note,
-                        drawing,
-                        mode: ImageMode::Drawn,
-                        cam,
-                        source_text,
-                        source_meta,
-                    },
+                    }) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Image {
+                            texture: ui.ctx().load_texture(
+                                format!("delivery-{reference}"),
+                                pixels,
+                                egui::TextureOptions::LINEAR,
+                            ),
+                            note,
+                            drawing,
+                            mode: ImageMode::Drawn,
+                            cam,
+                            source_text,
+                            source_meta,
+                        }
+                    }
                     Ok(Content::Pdf(pixels, pages)) => {
                         if self.pages.count.is_none() && !matches!(kind, Kind::Pdf) {
                             ui.ctx().request_repaint();
                         }
                         self.pages.count = Some(pages);
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
                         View::Pdf(ui.ctx().load_texture(
                             format!("delivery-{reference}-page-{}", self.pages.page),
                             pixels,
@@ -1205,40 +1659,90 @@ impl Inline {
                         preview,
                         source_text,
                         meta,
-                    }) => View::Html {
-                        preview,
-                        source_text,
-                        meta,
-                    },
+                    }) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Html {
+                            preview,
+                            source_text,
+                            meta,
+                        }
+                    }
                     Ok(Content::Archive(listing)) => {
+                        if let Some(digest) = file.digest.as_deref() {
+                            if self.archive_cam_by_digest.len() >= 256 {
+                                self.archive_cam_by_digest.clear();
+                            }
+                            self.archive_cam_by_digest
+                                .insert(digest.to_owned(), listing.has_cam());
+                        }
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
                         View::Archive(self.directory.take().unwrap_or(listing))
                     }
                     Ok(Content::Table {
                         rows,
                         source_text,
                         meta,
-                    }) => View::Table {
-                        rows,
-                        table: Default::default(),
-                        source_text,
-                        meta,
-                    },
-                    Ok(Content::Text(doc)) => View::Text(doc),
+                    }) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Table {
+                            rows,
+                            table: Default::default(),
+                            source_text,
+                            meta,
+                        }
+                    }
+                    Ok(Content::Text(doc)) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = Some(BUILTIN_SOURCE_ID.to_owned());
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Text(doc)
+                    }
                     Ok(Content::Registry {
                         outcome,
                         has_text_source,
-                    }) => View::Registry(RegistryState {
-                        outcome,
-                        has_text_source,
-                        find_query: String::new(),
-                        find_open: false,
-                        find_just_opened: false,
-                        wrap_on: false,
-                        toast: None,
-                    }),
-                    Ok(Content::Hex(hex)) => View::Hex(hex),
-                    Ok(Content::Document(doc)) => View::Document(doc),
+                    }) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = Some(outcome.active_id.clone());
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Registry(RegistryState {
+                            outcome,
+                            has_text_source,
+                            find_query: String::new(),
+                            find_open: false,
+                            find_just_opened: false,
+                            wrap_on: false,
+                            toast: None,
+                        })
+                    }
+                    Ok(Content::Hex(hex)) => {
+                        let hex_id = hex
+                            .offers
+                            .iter()
+                            .find(|o| o.group == RendererGroup::Binary)
+                            .map_or(BUILTIN_HEX_ID, |o| o.id.as_str())
+                            .to_owned();
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = Some(hex_id);
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Hex(hex)
+                    }
+                    Ok(Content::Document(doc)) => {
+                        self.active_key = arrived_key;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = self.preferred_renderer.is_none();
+                        View::Document(doc)
+                    }
                     Ok(Content::Studio(directory, path, sha256)) => {
+                        // Never cache unit View::Studio in view_cache.
+                        self.active_key = None;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = false;
                         let viewer = self
                             .studio
                             .get_or_insert_with(|| artifacts::Viewer::new(ui.ctx(), self.gl.as_ref()));
@@ -1248,6 +1752,9 @@ impl Inline {
                         }
                     }
                     Err(e) => {
+                        self.active_key = None;
+                        self.resolved_renderer = None;
+                        self.is_default_renderer = false;
                         if let Some(total) = e
                             .downcast_ref::<ai_personas::pdf_preview::RenderError>()
                             .and_then(|e| e.page_count)
@@ -1268,14 +1775,14 @@ impl Inline {
         edition: &str,
         file: &File,
         stage_height: Option<f32>,
+        package_paths: Option<Arc<BTreeMap<PathBuf, String>>>,
     ) -> Option<(String, String)> {
-        self.sync_and_poll(ui, root, edition, file);
+        self.sync_and_poll_inner(ui, root, edition, file, package_paths.as_ref());
         let mut back_to_archive = false;
         let studio_inside_archive = matches!(self.view, View::Studio)
             && self.studio.as_ref().is_some_and(|v| v.inside_archive());
-        let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
-        let reference = member_key.as_deref().unwrap_or(&file.reference);
-        let (path, kind, member_h) = match &self.member {
+        let mut member_key = self.member.as_ref().map(|m| m.key(&file.reference));
+        let (mut path, mut kind, member_h) = match &self.member {
             Some(m) => {
                 let p_col = theme::palette(ui);
                 let dark = ui.visuals().dark_mode;
@@ -1319,7 +1826,11 @@ impl Inline {
             None => (file.path.clone(), file.format.kind, 0.0_f32),
         };
         if back_to_archive {
+            self.stash_current_view();
             self.latest.fetch_add(1, Ordering::Relaxed);
+            self.cam_cancel.cancel();
+            self.cam_cancel = Arc::default();
+            self.pending_key = None;
             self.member = None;
             if let Some(viewer) = &mut self.studio {
                 viewer.clear_selection();
@@ -1330,16 +1841,45 @@ impl Inline {
             self.table_source = false;
             self.source_page = 0;
             self.preferred_renderer = None;
+            self.resolved_renderer = None;
+            self.is_default_renderer = false;
             self.image_zoom.reset();
             self.prev_image_hud_rect = None;
-            self.request(ui, root, file);
+            let want_digest = file.digest.as_deref().unwrap_or("");
+            let pinned_matches = self.directory_key.as_ref().is_some_and(|k| {
+                k.edition == self.edition
+                    && k.reference == file.reference
+                    && k.file_digest == want_digest
+                    && k.member_index.is_none()
+            });
+            if pinned_matches {
+                if let Some(listing) = self.directory.take() {
+                    self.view = View::Archive(listing);
+                    self.identity = self.directory_identity.take();
+                    self.active_key = self.directory_key.take();
+                    self.is_default_renderer = true;
+                } else {
+                    self.activate_or_request(ui, root, file, package_paths.as_ref());
+                }
+            } else {
+                self.directory = None;
+                self.directory_identity = None;
+                self.directory_key = None;
+                self.activate_or_request(ui, root, file, package_paths.as_ref());
+            }
+            member_key = None;
+            path = file.path.clone();
+            kind = file.format.kind;
+            ui.ctx().request_repaint();
         }
+        let reference = member_key.as_deref().unwrap_or(&file.reference);
 
         let stage_height = stage_height.map(|h| (h - member_h).max(200.0_f32));
         let document = file.bytes.is_some_and(|n| n <= SOURCE_LIMIT)
             && (matches!(kind, Kind::Pdf) || self.pages.count.is_some());
         if document && self.pages.navigation(ui, reference) {
-            self.request(ui, root, file);
+            self.stash_current_view();
+            self.activate_or_request(ui, root, file, package_paths.as_ref());
         }
         // Pass live stage height into PDF viewport so PDFs fill the tall workbench pane.
         self.pages.height_limit = stage_height.map(|h| (h - 38.0_f32).max(240.0_f32));
@@ -2529,18 +3069,24 @@ impl Inline {
                         }
                     });
                 if retry_clicked {
-                    self.request(ui, root, file);
+                    self.request(ui, root, file, package_paths.as_ref());
                 }
             }
         }
 
         if let Some(next_id) = switch_renderer {
+            self.stash_current_view();
             self.preferred_renderer = Some(next_id);
-            self.request(ui, root, file);
+            self.activate_or_request(ui, root, file, package_paths.as_ref());
+            ui.ctx().request_repaint();
         }
         if let Some(member) = selected {
             if let View::Archive(listing) = std::mem::take(&mut self.view) {
                 self.directory = Some(listing);
+                self.directory_identity = self.identity.take();
+                self.directory_key = self.active_key.take();
+            } else {
+                self.stash_current_view();
             }
             self.member = Some(member);
             self.pages = Default::default();
@@ -2549,9 +3095,12 @@ impl Inline {
             self.table_source = false;
             self.source_page = 0;
             self.preferred_renderer = None;
+            self.resolved_renderer = None;
+            self.is_default_renderer = false;
             self.image_zoom.reset();
             self.prev_image_hud_rect = None;
-            self.request(ui, root, file);
+            self.activate_or_request(ui, root, file, package_paths.as_ref());
+            ui.ctx().request_repaint();
         }
         follow
     }
@@ -3217,44 +3766,413 @@ fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) -> f32 {
     resp.rect.height()
 }
 
-fn load(job: &Job, cancelled: impl Fn() -> bool) -> ai_personas::neural::Result<(Identity, Content)> {
-    let db = data::open(&job.root)?;
-    let edition = Edition::open(&db, &job.edition)?;
-    let limit = if job.force_hex {
-        Some(HEX_READ_LIMIT)
+fn open_readonly(root: &Path) -> ai_personas::neural::Result<rusqlite::Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = rusqlite::Connection::open_with_flags(root.join("neural.sqlite"), flags)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384; PRAGMA mmap_size=2147418112;",
+    )?;
+    let format: String =
+        db.query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
+            r.get(0)
+        })?;
+    if format != "neural-runtime-v2" {
+        return Err(ai_personas::neural::failure("Unsupported workspace format"));
+    }
+    Ok(db)
+}
+
+fn parse_exact_handle<'a>(
+    handle: &'a str,
+    expected_kind: &str,
+) -> ai_personas::neural::Result<(&'a str, i64)> {
+    let (kind, rest) = handle
+        .split_once(':')
+        .ok_or_else(|| ai_personas::neural::failure("reference requires kind:id@revision"))?;
+    if kind != expected_kind {
+        return Err(ai_personas::neural::failure(format!(
+            "Expected {expected_kind} reference, got {handle}"
+        )));
+    }
+    let (id, rev_str) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| ai_personas::neural::failure("reference requires an exact revision"))?;
+    let rev: i64 = rev_str.parse()?;
+    if format!("{kind}:{id}@{rev}") != handle {
+        return Err(ai_personas::neural::failure(format!(
+            "Non-canonical reference {handle}"
+        )));
+    }
+    Ok((id, rev))
+}
+
+fn ensure_db<'a>(
+    state: &'a mut WorkerState,
+    root: &Path,
+) -> ai_personas::neural::Result<&'a rusqlite::Connection> {
+    if state.db_root.as_deref() != Some(root) {
+        state.reset_for_root(root);
+    }
+    if state.db.is_none() {
+        state.db = Some(open_readonly(root)?);
+    }
+    Ok(state.db.as_ref().unwrap())
+}
+
+fn fetch_edition(
+    db: &rusqlite::Connection,
+    edition: &str,
+) -> ai_personas::neural::Result<CachedEdition> {
+    let (id, rev) = parse_exact_handle(edition, "delivery")?;
+    let mut stmt = db.prepare_cached(
+        "SELECT v.rowid, v.digest, o.bytes, i.id, i.actor, i.work
+         FROM versions v
+         JOIN objects o ON o.digest = v.digest
+         JOIN invocations i ON i.id = v.invocation AND i.state = 'accepted'
+         WHERE v.kind = 'delivery' AND v.id = ?1 AND v.revision = ?2",
+    )?;
+    let (rowid, digest, raw, inv_id, actor, work): (i64, String, Vec<u8>, String, String, String) =
+        stmt.query_row(rusqlite::params![id, rev], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(|| {
+            ai_personas::neural::failure(format!(
+                "Delivery {edition} has no accepted issuing decision."
+            ))
+        })?;
+    if ai_personas::store::sha256_bytes(&raw) != digest {
+        return Err(ai_personas::neural::failure(
+            "retained object digest mismatch",
+        ));
+    }
+    let body: Value = serde_json::from_slice(&raw)?;
+    if body["owner"].as_str() != Some(actor.as_str())
+        || body["work"].as_str() != Some(work.as_str())
+    {
+        return Err(ai_personas::neural::failure(
+            "Delivery issuer differs from its accepted issuing decision.",
+        ));
+    }
+    let members: BTreeSet<String> = body["artifacts"]
+        .as_array()
+        .ok_or_else(|| ai_personas::neural::failure("Delivery lacks its file list."))?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Ok(CachedEdition {
+        edition: edition.to_owned(),
+        rowid,
+        issuing_decision: format!("experience:{inv_id}@1"),
+        members,
+    })
+}
+
+fn fetch_provenance(
+    db: &rusqlite::Connection,
+    edition: &CachedEdition,
+    reference: &str,
+) -> ai_personas::neural::Result<ProvenanceSummary> {
+    let (asset_id, asset_rev) = parse_exact_handle(reference, "asset")?;
+    let mut asset_stmt = db.prepare_cached(
+        "SELECT v.rowid, v.digest, o.bytes, i.id, i.actor
+         FROM versions v
+         JOIN objects o ON o.digest = v.digest
+         JOIN invocations i ON i.id = v.invocation AND i.state = 'accepted'
+         WHERE v.kind = 'asset' AND v.id = ?1 AND v.revision = ?2",
+    )?;
+    let (asset_rowid, digest, raw, inv_id, inv_actor): (i64, String, Vec<u8>, String, String) =
+        asset_stmt
+            .query_row(rusqlite::params![asset_id, asset_rev], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?
+            .ok_or_else(|| {
+                ai_personas::neural::failure(format!(
+                    "Cannot verify the source of issued file {reference}"
+                ))
+            })?;
+    if asset_rowid >= edition.rowid {
+        return Err(ai_personas::neural::failure(format!(
+            "The file {reference} was not committed before issue {}",
+            edition.edition
+        )));
+    }
+    if ai_personas::store::sha256_bytes(&raw) != digest {
+        return Err(ai_personas::neural::failure(
+            "retained object digest mismatch",
+        ));
+    }
+    let body: Value = serde_json::from_slice(&raw)?;
+    let path = body["path"]
+        .as_str()
+        .ok_or_else(|| ai_personas::neural::failure("Issued file has no recorded path."))?
+        .to_owned();
+    let blob = body["blob"]
+        .as_str()
+        .ok_or_else(|| ai_personas::neural::failure("Issued file has no content digest."))?
+        .to_owned();
+
+    let (content_revision, content_author, content_decision) = if body["organized_by"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty())
+    {
+        let mut found = None;
+        for rev in (1..asset_rev).rev() {
+            let row: Option<(String, Vec<u8>, String, String)> = asset_stmt
+                .query_row(rusqlite::params![asset_id, rev], |r| {
+                    Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            let Some((p_digest, p_raw, p_inv, p_actor)) = row else {
+                break;
+            };
+            if ai_personas::store::sha256_bytes(&p_raw) != p_digest {
+                return Err(ai_personas::neural::failure(
+                    "retained object digest mismatch",
+                ));
+            }
+            let p_body: Value = serde_json::from_slice(&p_raw)?;
+            if p_body["blob"].as_str() != Some(blob.as_str()) {
+                return Err(ai_personas::neural::failure(format!(
+                    "Cannot verify the source of issued file {reference}"
+                )));
+            }
+            if !p_body["organized_by"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                let author = p_body["last_content_author"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&p_actor)
+                    .to_owned();
+                found = Some((
+                    format!("asset:{asset_id}@{rev}"),
+                    author,
+                    format!("experience:{p_inv}@1"),
+                ));
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            ai_personas::neural::failure(format!(
+                "Cannot verify the source of issued file {reference}"
+            ))
+        })?
     } else {
-        Some(SOURCE_LIMIT)
+        let author = body["last_content_author"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&inv_actor)
+            .to_owned();
+        (
+            reference.to_owned(),
+            author,
+            format!("experience:{inv_id}@1"),
+        )
     };
-    let (source, bytes) = edition.read(&job.reference, limit)?;
+
+    let mut size_stmt = db.prepare_cached("SELECT length(bytes) FROM objects WHERE digest = ?1")?;
+    let length: i64 = size_stmt
+        .query_row([blob.as_str()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            ai_personas::neural::failure(format!(
+                "Missing retained file bytes for {path} (object:{blob})"
+            ))
+        })?;
+    let bytes: u64 = length.try_into()?;
+
+    Ok(ProvenanceSummary {
+        edition: edition.edition.clone(),
+        issuing_decision: edition.issuing_decision.clone(),
+        file: reference.to_owned(),
+        path,
+        content_revision,
+        content_author,
+        content_decision,
+        bytes,
+        sha256: blob,
+    })
+}
+
+fn fetch_blob(db: &rusqlite::Connection, digest: &str) -> ai_personas::neural::Result<Arc<[u8]>> {
+    let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")?;
+    let raw: Vec<u8> = stmt
+        .query_row([digest], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            ai_personas::neural::failure(format!("Missing retained object: object:{digest}"))
+        })?;
+    if ai_personas::store::sha256_bytes(&raw) != digest {
+        return Err(ai_personas::neural::failure(
+            "retained object digest mismatch",
+        ));
+    }
+    if ai_personas::neural::provider_evidence::historical_view(db, digest, &raw)?.is_some() {
+        return Err(ai_personas::neural::failure(
+            "Use asset.read to inspect the public metadata of this historical provider receipt",
+        ));
+    }
+    Ok(Arc::from(raw))
+}
+
+fn fast_load(
+    state: &mut WorkerState,
+    job: &Job,
+    cancelled: impl Fn() -> bool,
+) -> ai_personas::neural::Result<(Identity, Content)> {
+    if state.db_root.as_deref() != Some(job.root.as_path()) {
+        state.reset_for_root(&job.root);
+    }
+
+    if state
+        .edition
+        .as_ref()
+        .is_none_or(|e| e.edition != job.edition)
+    {
+        let db = ensure_db(state, &job.root)?;
+        match fetch_edition(db, &job.edition) {
+            Ok(ed) => state.edition = Some(ed),
+            Err(e) => {
+                state.db = None;
+                return Err(e);
+            }
+        }
+    }
+    let is_member = state
+        .edition
+        .as_ref()
+        .is_some_and(|e| e.members.contains(&job.reference));
+    if !is_member {
+        return Err(ai_personas::neural::failure(format!(
+            "{} is not an issued file of {}",
+            job.reference, job.edition
+        )));
+    }
+
+    let prov_key = (job.edition.clone(), job.reference.clone());
+    let source = if let Some(cached) = state.provenance.get_cloned(&prov_key) {
+        cached
+    } else {
+        if state.db.is_none() {
+            state.db = Some(open_readonly(&job.root)?);
+        }
+        let fetched = {
+            let db = state.db.as_ref().unwrap();
+            let ed = state.edition.as_ref().unwrap();
+            fetch_provenance(db, ed, &job.reference)
+        };
+        match fetched {
+            Ok(prov) => {
+                state.provenance.insert(prov_key, prov.clone());
+                prov
+            }
+            Err(e) => {
+                state.db = None;
+                return Err(e);
+            }
+        }
+    };
+
     if source.path != job.file_path || source.sha256 != job.file_digest {
         return Err(ai_personas::neural::failure(
             "The file differs from the selection on the delivery desk.",
         ));
     }
+
+    let limit = if job.force_hex {
+        HEX_READ_LIMIT
+    } else {
+        SOURCE_LIMIT
+    };
+    if source.bytes > limit {
+        return Err(ai_personas::neural::failure(
+            "This file is too large for an inline preview.",
+        ));
+    }
+
+    let blob_bytes = if let Some(cached) = state.blobs.get_cloned(&source.sha256) {
+        cached
+    } else {
+        if cancelled() {
+            return Err(ai_personas::neural::failure("Preview cancelled."));
+        }
+        let db = ensure_db(state, &job.root)?;
+        match fetch_blob(db, &source.sha256) {
+            Ok(arc) => {
+                if (arc.len() as u64) <= SOURCE_LIMIT {
+                    state
+                        .blobs
+                        .insert(source.sha256.clone(), Arc::clone(&arc), arc.len());
+                }
+                arc
+            }
+            Err(e) => {
+                state.db = None;
+                return Err(e);
+            }
+        }
+    };
+
+    if cancelled() {
+        return Err(ai_personas::neural::failure("Preview cancelled."));
+    }
+
+    let (member, payload_bytes, payload_sha256) = match &job.member {
+        Some(entry) => {
+            let mkey = (source.sha256.clone(), entry.index, entry.crc);
+            let (mbytes, mhash) = if let Some(cached) = state.members.get_cloned(&mkey) {
+                cached
+            } else {
+                let extracted = entry.contents(&blob_bytes)?;
+                let mhash = ai_personas::store::sha256_bytes(&extracted);
+                let marc: Arc<[u8]> = Arc::from(extracted);
+                if (marc.len() as u64) <= SOURCE_LIMIT {
+                    state.members.insert(
+                        mkey,
+                        (Arc::clone(&marc), mhash.clone()),
+                        marc.len(),
+                    );
+                }
+                (marc, mhash)
+            };
+            (
+                Some((entry.path.clone(), mbytes.len(), mhash.clone())),
+                mbytes,
+                mhash,
+            )
+        }
+        None => (None, blob_bytes, source.sha256.clone()),
+    };
+
     let paths = (!job.force_hex
         && matches!(job.kind, Kind::Markdown)
         && job.member.is_none()
-        && bytes.len() <= issued_document::LIMIT)
-        .then(|| edition.into_paths());
-    drop(db);
-    let (member, bytes) = match &job.member {
-        Some(entry) => {
-            let bytes = entry.contents(&bytes)?;
-            (
-                Some((
-                    entry.path.clone(),
-                    bytes.len(),
-                    ai_personas::store::sha256_bytes(&bytes),
-                )),
-                bytes,
-            )
-        }
-        None => (None, bytes),
-    };
-    Ok((
-        Identity { source, member },
-        render(job, bytes, paths.as_ref(), cancelled)?,
-    ))
+        && payload_bytes.len() <= issued_document::LIMIT)
+        .then(|| job.package_paths.as_deref())
+        .flatten();
+
+    let content = render(
+        state,
+        job,
+        payload_bytes,
+        &payload_sha256,
+        paths,
+        cancelled,
+    )?;
+    Ok((Identity { source, member }, content))
 }
 
 #[derive(Deserialize)]
@@ -3676,24 +4594,49 @@ fn render_cam_layer(
     })
 }
 
-fn studio_snapshot(job: &Job, bytes: Vec<u8>) -> ai_personas::neural::Result<Content> {
-    use sha2::{Digest, Sha256};
-    let directory = Arc::new(tempfile::tempdir()?);
+fn is_text_decodable(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        return true;
+    }
+    let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    !body
+        .iter()
+        .take(4096)
+        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
+}
+
+fn studio_snapshot(
+    state: &mut WorkerState,
+    job: &Job,
+    bytes: &Arc<[u8]>,
+    sha256: &str,
+) -> ai_personas::neural::Result<Content> {
     let name = Path::new(&job.path)
         .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("file"));
-    let path = directory.path().join(name);
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    std::fs::write(&path, bytes)?;
-    Ok(Content::Studio(directory, path, sha256))
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_owned();
+    let key = (sha256.to_owned(), name.clone());
+    if let Some((directory, path)) = state.studio_snapshots.get_cloned(&key) {
+        if path.is_file() {
+            return Ok(Content::Studio(directory, path, sha256.to_owned()));
+        }
+    }
+    let directory = Arc::new(tempfile::tempdir()?);
+    let path = directory.path().join(&name);
+    std::fs::write(&path, bytes.as_ref())?;
+    state
+        .studio_snapshots
+        .insert(key, (Arc::clone(&directory), path.clone()));
+    Ok(Content::Studio(directory, path, sha256.to_owned()))
 }
 
 fn render_via_registry(
     job: &Job,
-    bytes: Vec<u8>,
+    bytes_arc: Arc<[u8]>,
     is_large_markdown: bool,
 ) -> ai_personas::neural::Result<Content> {
-    let bytes_arc: Arc<[u8]> = Arc::from(bytes);
     let declared_mime = (!job.media.is_empty()).then_some(job.media.as_str());
     let probe = probe_bytes(&job.path, &bytes_arc, declared_mime);
     let profile = RenderProfile::InlineBounded {
@@ -3708,7 +4651,7 @@ fn render_via_registry(
         } else {
             registry.match_all(&probe, profile)
         };
-        let has_source = !over_limit && decode_text_bytes(&bytes_arc).is_some();
+        let has_source = !over_limit && is_text_decodable(&bytes_arc);
         let reason = over_limit.then(|| {
             format!(
                 "File exceeds the {} rich-preview bound — showing paged byte / hex inspector.",
@@ -3752,7 +4695,7 @@ fn render_via_registry(
         registry.render_with_fallback(&input, job.preferred_renderer.as_deref(), profile)
     {
         outcome.view.set_hosted_chrome(true);
-        let has_text_source = decode_text_bytes(&bytes_arc).is_some();
+        let has_text_source = is_text_decodable(&bytes_arc);
         return Ok(Content::Registry {
             outcome,
             has_text_source,
@@ -3777,8 +4720,10 @@ fn render_via_registry(
 }
 
 fn render(
+    state: &mut WorkerState,
     job: &Job,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    sha256: &str,
     paths: Option<&BTreeMap<PathBuf, String>>,
     cancelled: impl Fn() -> bool,
 ) -> ai_personas::neural::Result<Content> {
@@ -3840,7 +4785,7 @@ fn render(
         }
         Kind::Raster => {
             let reader =
-                || image::ImageReader::new(Cursor::new(bytes.as_slice())).with_guessed_format();
+                || image::ImageReader::new(Cursor::new(bytes.as_ref())).with_guessed_format();
             let (w, h) = reader()?.into_dimensions()?;
             if u64::from(w) * u64::from(h) > RASTER_PIXELS {
                 return Err(ai_personas::neural::failure(
@@ -3873,7 +4818,7 @@ fn render(
             if cancelled() {
                 return Err(ai_personas::neural::failure("Preview cancelled."));
             }
-            studio_snapshot(job, bytes)
+            studio_snapshot(state, job, &bytes, sha256)
         }
         Kind::Html => {
             let preview = html::Preview::read(&bytes)?;
@@ -3914,7 +4859,7 @@ fn render(
             render_via_registry(job, bytes, true)
         }
         Kind::Registry => render_via_registry(job, bytes, false),
-        Kind::Other => studio_snapshot(job, bytes),
+        Kind::Other => studio_snapshot(state, job, &bytes, sha256),
     }
 }
 

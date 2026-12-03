@@ -1,18 +1,54 @@
 //! Contact sheet for one person's recorded visual inputs. Thumbnails are
 //! display derivatives; opening a picture resolves the original byte object.
 use super::*;
-use ai_personas::neural::{
-    store,
-    visual_history::{self, Image, Page, Query, Source},
+use ai_personas::neural::visual_history::{Image, Page, Query, Source};
+use regex::{Regex, RegexBuilder};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::Mutex,
 };
-use std::path::Path;
 
 const PER_PAGE: usize = 6;
+const MAX_CACHED_TEXTURES: usize = 64;
+const VISUAL_SCOPE: &str = "Ordered image inputs of your accepted active-character decisions, most recent decision first. Labels are from that input only. One image can have several source references. Search returns references, not pixels or a judgment about what anyone noticed.";
 
+#[derive(Clone)]
 struct PictureMeta {
     texture: egui::TextureHandle,
     orig_width: u32,
     orig_height: u32,
+}
+
+#[derive(Default)]
+struct TextureLru {
+    entries: BTreeMap<String, PictureMeta>,
+    order: VecDeque<String>,
+}
+
+impl TextureLru {
+    fn get(&mut self, digest: &str) -> Option<PictureMeta> {
+        let meta = self.entries.get(digest)?.clone();
+        if let Some(pos) = self.order.iter().position(|d| d == digest) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(digest.to_owned());
+        Some(meta)
+    }
+
+    fn insert(&mut self, digest: String, meta: PictureMeta) {
+        if let Some(pos) = self.order.iter().position(|d| d == &digest) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(digest.clone());
+        self.entries.insert(digest, meta);
+        while self.order.len() > MAX_CACHED_TEXTURES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
 }
 
 type Pictures = BTreeMap<String, Result<PictureMeta, String>>;
@@ -28,18 +64,428 @@ pub(in super::super) struct VisualHistory {
     applied_regex: bool,
     pending: Option<mpsc::Receiver<Sheet>>,
     result: Option<Sheet>,
+    textures: Arc<Mutex<TextureLru>>,
+}
+
+#[derive(Deserialize)]
+struct UsageImages {
+    #[serde(default)]
+    image_inputs: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+struct FastSnap {
+    actor: String,
+    work: String,
+    #[serde(default)]
+    observation_through: Option<i64>,
+    #[serde(default)]
+    image_blobs: Vec<(String, String)>,
+    #[serde(default)]
+    data: FastSnapData,
+}
+
+#[derive(Default, Deserialize)]
+struct FastSnapData {
+    #[serde(default)]
+    context_recovery: Value,
+    #[serde(default)]
+    context_accounting: FastAccounting,
+    #[serde(default)]
+    new_events: Vec<Value>,
+    #[serde(default)]
+    selected_resources: Vec<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct FastAccounting {
+    #[serde(default)]
+    images: Vec<Value>,
+}
+
+fn compile_visual_pattern(q: &Query) -> Result<Regex, String> {
+    if q.page_size == 0 {
+        return Err("Choose a positive page size".into());
+    }
+    if q.regex {
+        Regex::new(&q.query).map_err(|e| e.to_string())
+    } else {
+        RegexBuilder::new(&regex::escape(&q.query))
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn image_matches(image: &Image, pattern: &Regex) -> bool {
+    [&image.reference, &image.decision, &image.work, &image.mime]
+        .into_iter()
+        .any(|s| pattern.is_match(s))
+        || image.sources_in_input.iter().any(|s| {
+            [
+                Some(&s.via),
+                Some(&s.reference),
+                s.event.as_ref(),
+                s.operation.as_ref(),
+                s.path.as_ref(),
+                s.rendered_from.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| pattern.is_match(v))
+                || s.page
+                    .is_some_and(|n| pattern.is_match(&format!("Page {n}")))
+        })
+}
+
+fn matches_read_fast(
+    db: &Connection,
+    asset_blob_cache: &mut HashMap<String, Option<String>>,
+    digest: &str,
+    mime: &str,
+    bytes: u64,
+    read: &Value,
+    needs_range: bool,
+) -> bool {
+    let Some(reference) = read["reference"].as_str() else {
+        return false;
+    };
+    let Some(read_digest) = read["image_blob"].as_str() else {
+        return false;
+    };
+    if read_digest != digest
+        || read["mime"].as_str() != Some(mime)
+        || read["bytes"].as_u64() != Some(bytes)
+    {
+        return false;
+    }
+    if needs_range || read.get("range").is_some() {
+        let ok_range = read["range"].as_array().is_some_and(|r| {
+            r.len() == 2 && r[0].as_u64() == Some(0) && r[1].as_u64() == Some(bytes)
+        });
+        if !ok_range {
+            return false;
+        }
+    }
+    if let Some(rest) = reference.strip_prefix("asset:") {
+        if read["metadata"]["blob"].as_str() != Some(digest) {
+            return false;
+        }
+        let blob = asset_blob_cache
+            .entry(reference.to_owned())
+            .or_insert_with(|| {
+                let (id, rev_str) = rest.rsplit_once('@')?;
+                let rev: i64 = rev_str.parse().ok()?;
+                if format!("asset:{id}@{rev}") != reference {
+                    return None;
+                }
+                db.prepare_cached(
+                    "SELECT json_extract(CAST(o.bytes AS TEXT), '$.blob')
+                     FROM versions v
+                     JOIN objects o ON o.digest = v.digest
+                     WHERE v.kind = 'asset' AND v.id = ?1 AND v.revision = ?2",
+                )
+                .ok()?
+                .query_row(params![id, rev], |r| r.get::<_, Option<String>>(0))
+                .optional()
+                .ok()
+                .flatten()
+                .flatten()
+            });
+        return blob.as_deref() == Some(digest);
+    }
+    reference.strip_prefix("object:") == Some(digest)
+}
+
+fn fast_sources(
+    db: &Connection,
+    asset_blob_cache: &mut HashMap<String, Option<String>>,
+    snap: &FastSnap,
+    digest: &str,
+    mime: &str,
+    bytes: u64,
+) -> Vec<Source> {
+    let mut out = Vec::new();
+    let mut add = |v: &Value, via: &str, event: Option<&Value>| {
+        let Some(r) = v["reference"].as_str() else {
+            return;
+        };
+        if !matches_read_fast(
+            db,
+            asset_blob_cache,
+            digest,
+            mime,
+            bytes,
+            v,
+            event.is_none() || matches!(via, "asset.read" | "persona.read"),
+        ) {
+            return;
+        }
+        let owned = |val: &Value| val.as_str().map(str::to_owned);
+        out.push(Source {
+            via: via.into(),
+            reference: r.into(),
+            event: event.and_then(|e| owned(&e["experience"])),
+            operation: event.and_then(|e| owned(&e["body"]["operation"])),
+            path: match via {
+                "image.read" => owned(&v["path"]),
+                "workspace.open" => owned(&v["workspace_path"]),
+                _ => owned(&v["metadata"]["path"]),
+            },
+            rendered_from: match via {
+                "document.render_pdf" | "image.render_svg" => owned(&v["source"]),
+                _ => None,
+            },
+            page: if via == "document.render_pdf" {
+                v["page"].as_u64()
+            } else {
+                None
+            },
+        });
+    };
+    for e in &snap.data.new_events {
+        if e["kind"] == "tool_result" && e["target"] == snap.actor && e["actor"] == snap.actor {
+            if let Some(tool) = e["body"]["tool"].as_str() {
+                add(&e["supplied_result"], tool, Some(e));
+            }
+        }
+    }
+    for r in &snap.data.selected_resources {
+        add(
+            r,
+            if r.get("opened_from").is_some() {
+                "workspace.open"
+            } else {
+                "selection"
+            },
+            None,
+        );
+    }
+    out
+}
+
+fn fast_visual_search(db: &Connection, owner: &str, q: &Query) -> Result<Page, String> {
+    let _ = db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
+    );
+    let pattern = compile_visual_pattern(q)?;
+    let known: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE kind = 'persona' AND id = ?1)",
+            [owner],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !known {
+        return Err("Choose a retained persona to inspect visual history".into());
+    }
+    let call_bound = q
+        .through_decision
+        .as_deref()
+        .map(|r| {
+            r.strip_prefix("experience:")
+                .and_then(|s| s.strip_suffix("@1"))
+                .ok_or_else(|| "Use the exact through_decision from this history".to_owned())
+        })
+        .transpose()?;
+
+    let bound: Option<(i64, String)> = db
+        .query_row(
+            "SELECT a.rowid, i.id
+             FROM invocations i
+             JOIN versions a ON a.kind = 'decision_effects' AND a.id = i.id AND a.revision = 1 AND a.invocation = i.id
+             WHERE i.actor = ?1 AND i.state = 'accepted'
+               AND (?2 IS NULL OR i.work = ?2)
+               AND (?3 IS NULL OR i.id = ?3)
+             ORDER BY a.rowid DESC
+             LIMIT 1",
+            params![owner, q.work, call_bound],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if call_bound.is_some() && bound.is_none() {
+        return Err("The selected decision is unavailable in this visual history".into());
+    }
+
+    let mut page = Page {
+        owner: owner.into(),
+        through_decision: bound.as_ref().map(|(_, id)| format!("experience:{id}@1")),
+        offset: q.offset,
+        next_offset: None,
+        items: Vec::new(),
+        scope: VISUAL_SCOPE,
+    };
+    let through = bound.map_or(0, |(n, _)| n);
+
+    let exact = q
+        .query
+        .strip_prefix("experience:")
+        .and_then(|s| s.strip_suffix("@1"))
+        .filter(|s| !q.regex && s.starts_with("call-") && *s == s.to_ascii_lowercase());
+    let unfiltered = q.query.is_empty() || exact.is_some();
+
+    let mut stmt = db
+        .prepare(
+            "SELECT i.id, i.work, i.snapshot, CAST(u.bytes AS TEXT)
+             FROM invocations i
+             JOIN versions v ON v.kind = 'character_use' AND v.id = i.id AND v.revision = 1 AND v.invocation = i.id
+             JOIN objects u ON u.digest = v.digest
+             LEFT JOIN versions a ON a.kind = 'decision_effects' AND a.id = i.id AND a.revision = 1 AND a.invocation = i.id
+             WHERE i.actor = ?1 AND i.state = 'accepted'
+               AND (?2 IS NULL OR i.work = ?2)
+               AND (a.rowid <= ?3 OR a.rowid IS NULL)
+               AND (?4 IS NULL OR i.id = ?4)
+               AND json_array_length(CAST(u.bytes AS TEXT), '$.image_inputs') > 0
+             ORDER BY a.rowid IS NULL DESC, a.rowid DESC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut snap_stmt = db
+        .prepare("SELECT bytes FROM objects WHERE digest = ?1")
+        .map_err(|e| e.to_string())?;
+    let mut len_stmt = db
+        .prepare("SELECT length(bytes) FROM objects WHERE digest = ?1")
+        .map_err(|e| e.to_string())?;
+
+    let mut asset_blob_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut rows = stmt
+        .query(params![owner, q.work, through, exact])
+        .map_err(|e| e.to_string())?;
+    let mut matched = 0usize;
+
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let call: String = row.get(0).map_err(|e| e.to_string())?;
+        let work: String = row.get(1).map_err(|e| e.to_string())?;
+        let snap_digest: String = row.get(2).map_err(|e| e.to_string())?;
+        let usage_text: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+
+        let slots = usage_text
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<UsageImages>(t).ok())
+            .map(|u| u.image_inputs)
+            .unwrap_or_default();
+        if slots.is_empty() {
+            continue;
+        }
+
+        // Skip entire decisions before the current page (or after it is full)
+        // without reading their snapshots when browsing unfiltered.
+        if unfiltered {
+            if page.items.len() == q.page_size {
+                page.next_offset = Some(matched);
+                return Ok(page);
+            }
+            if matched + slots.len() <= q.offset {
+                matched += slots.len();
+                continue;
+            }
+        }
+
+        let Some(snap_bytes): Option<Vec<u8>> = snap_stmt
+            .query_row([&snap_digest], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let Ok(snap) = serde_json::from_slice::<FastSnap>(&snap_bytes) else {
+            continue;
+        };
+        if !snap.data.context_recovery.is_null() {
+            continue;
+        }
+        let image_blobs = if snap.image_blobs.is_empty() {
+            &slots
+        } else {
+            &snap.image_blobs
+        };
+        let image_count = image_blobs.len();
+        let decision = format!("experience:{call}@1");
+        let work_name = if snap.work.is_empty() {
+            work.as_str()
+        } else {
+            snap.work.as_str()
+        };
+
+        for (index, (digest, mime)) in image_blobs.iter().enumerate() {
+            if unfiltered {
+                if page.items.len() == q.page_size {
+                    page.next_offset = Some(matched);
+                    return Ok(page);
+                }
+                if matched < q.offset {
+                    matched += 1;
+                    continue;
+                }
+            }
+            let reference = format!("object:{digest}");
+            let bytes = snap
+                .data
+                .context_accounting
+                .images
+                .get(index)
+                .filter(|a| a["reference"] == reference && a["mime"] == *mime)
+                .and_then(|a| a["bytes"].as_u64())
+                .or_else(|| {
+                    len_stmt
+                        .query_row([digest], |r| r.get::<_, i64>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .and_then(|n| u64::try_from(n).ok())
+                })
+                .unwrap_or(0);
+            let sources_in_input =
+                fast_sources(db, &mut asset_blob_cache, &snap, digest, mime, bytes);
+            let image = Image {
+                reference,
+                mime: mime.clone(),
+                bytes,
+                position: index + 1,
+                image_count,
+                decision: decision.clone(),
+                work: work_name.to_owned(),
+                observation_through: snap.observation_through,
+                sources_in_input,
+            };
+            if !unfiltered && !image_matches(&image, &pattern) {
+                continue;
+            }
+            if page.items.len() == q.page_size {
+                page.next_offset = Some(matched);
+                return Ok(page);
+            }
+            if matched >= q.offset {
+                page.items.push(image);
+            }
+            matched += 1;
+        }
+    }
+
+    Ok(page)
 }
 
 fn thumbnail(
-    db: &rusqlite::Connection,
+    db: &Connection,
     ctx: &egui::Context,
     item: &Image,
+    textures: &Arc<Mutex<TextureLru>>,
 ) -> Result<PictureMeta, String> {
     let digest = item
         .reference
         .strip_prefix("object:")
         .ok_or("Missing image object")?;
-    let bytes = store::bytes(db, digest).map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = textures.lock() {
+        if let Some(cached) = guard.get(digest) {
+            return Ok(cached);
+        }
+    }
+    let bytes: Vec<u8> = db
+        .prepare_cached("SELECT bytes FROM objects WHERE digest = ?1")
+        .and_then(|mut s| s.query_row([digest], |r| r.get(0)))
+        .map_err(|e| e.to_string())?;
     let image = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     let (orig_width, orig_height) = (image.width(), image.height());
     let pixels = image.thumbnail(520, 340).to_rgba8();
@@ -50,11 +496,15 @@ fn thumbnail(
         preview,
         egui::TextureOptions::LINEAR,
     );
-    Ok(PictureMeta {
+    let meta = PictureMeta {
         texture,
         orig_width,
         orig_height,
-    })
+    };
+    if let Ok(mut guard) = textures.lock() {
+        guard.insert(digest.to_owned(), meta.clone());
+    }
+    Ok(meta)
 }
 
 fn mime_format_pill(mime: &str) -> (&'static str, Color32) {
@@ -396,10 +846,12 @@ impl VisualHistory {
         call: &str,
     ) {
         let decision = format!("experience:{call}@1");
+        let textures = Arc::clone(&self.textures);
         *self = Self {
             root: root.into(),
             owner: owner.into(),
             term: decision.clone(),
+            textures,
             ..Default::default()
         };
         self.load(ctx, 0, Some(decision));
@@ -418,19 +870,26 @@ impl VisualHistory {
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        let (ctx, root, owner) = (ctx.clone(), self.root.clone(), self.owner.clone());
+        let (ctx, root, owner, textures) = (
+            ctx.clone(),
+            self.root.clone(),
+            self.owner.clone(),
+            Arc::clone(&self.textures),
+        );
         std::thread::spawn(move || {
-            let result = data::open(&root).and_then(|db| {
-                let page = visual_history::search(&db, &owner, &q)?;
-                let mut pictures = Pictures::new();
-                for item in &page.items {
-                    pictures
-                        .entry(item.reference.clone())
-                        .or_insert_with(|| thumbnail(&db, &ctx, item));
-                }
-                Ok((page, pictures))
-            });
-            let _ = tx.send(result.map_err(|e| e.to_string()));
+            let result = data::open(&root)
+                .map_err(|e| e.to_string())
+                .and_then(|db| {
+                    let page = fast_visual_search(&db, &owner, &q)?;
+                    let mut pictures = Pictures::new();
+                    for item in &page.items {
+                        pictures
+                            .entry(item.reference.clone())
+                            .or_insert_with(|| thumbnail(&db, &ctx, item, &textures));
+                    }
+                    Ok((page, pictures))
+                });
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
@@ -444,9 +903,11 @@ impl VisualHistory {
         activities: &home_index::Index,
     ) -> Option<String> {
         if self.owner != owner || self.root != root {
+            let textures = Arc::clone(&self.textures);
             *self = Self {
                 owner: owner.into(),
                 root: root.into(),
+                textures,
                 ..Default::default()
             };
             self.load(ui.ctx(), 0, None);

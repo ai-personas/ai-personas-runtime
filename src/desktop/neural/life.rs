@@ -1,7 +1,15 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap},
+    hash::{Hash, Hasher},
+};
 
 const LIFE_PAGE_SIZE: usize = 40;
+
+const FLAG_SOCIAL: u8 = 1 << 0;
+const FLAG_CHARACTER: u8 = 1 << 1;
+const FLAG_FEEDBACK: u8 = 1 << 2;
+const FLAG_MEMBERSHIP: u8 = 1 << 3;
 
 const LIFE_FILTERS: [(usize, &str); 6] = [
     (0, "All"),
@@ -12,32 +20,91 @@ const LIFE_FILTERS: [(usize, &str); 6] = [
     (5, "Participation"),
 ];
 
-impl App {
-    pub(super) fn life_history(&mut self, ui: &mut Ui) {
-        let p = theme::palette(ui);
-        let search_id = egui::Id::new(("persona-life-search", self.persona.as_str()));
-        let page_id = egui::Id::new(("persona-life-page", self.persona.as_str()));
-        let mut search_query = ui
-            .ctx()
-            .data(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-        let mut page = ui
-            .ctx()
-            .data(|d| d.get_temp::<usize>(page_id).unwrap_or(0));
+#[derive(Clone, PartialEq, Eq)]
+struct LifeBaseKey {
+    root: PathBuf,
+    persona: String,
+    events_len: usize,
+    first_event_seq: Option<i64>,
+    last_event_seq: Option<i64>,
+    cursor: i64,
+    decisions_len: usize,
+    last_decision_order: Option<i64>,
+    meta_sig: u64,
+}
 
-        let activities: BTreeMap<_, _> = self
-            .records("work")
-            .iter()
-            .map(|r| {
+struct LifeBaseEntry {
+    event_idx: usize,
+    flags: u8,
+}
+
+struct LifeBaseData {
+    activities: HashMap<String, (String, bool)>,
+    stances: HashMap<String, HashMap<String, String>>,
+    candidate_intents: HashMap<String, String>,
+    entries: Vec<LifeBaseEntry>,
+    counts: [usize; 6],
+}
+
+#[derive(Clone)]
+struct LifeCache {
+    seen_generation: u64,
+    base_key: LifeBaseKey,
+    base: Arc<LifeBaseData>,
+    filter: usize,
+    needle: String,
+    filtered_indices: Arc<Vec<usize>>,
+}
+
+fn stance_for<'a>(base: &'a LifeBaseData, e: &Value) -> Option<&'a str> {
+    let inv = e["invocation"].as_str()?;
+    base.stances
+        .get(inv)
+        .and_then(|by_actor| by_actor.get(s(e, "actor")))
+        .map(String::as_str)
+}
+
+impl App {
+    fn life_meta_sig(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let works = self.records("work");
+        works.len().hash(&mut h);
+        for r in works {
+            s(&r["body"], "id").hash(&mut h);
+            r["reference"]["revision"].as_i64().hash(&mut h);
+            activity_title(&r["body"]).hash(&mut h);
+            (r["body"]["kind"] == "social").hash(&mut h);
+        }
+        let personas = self.records("personas");
+        personas.len().hash(&mut h);
+        for r in personas {
+            let id = s(&r["body"], "id");
+            id.hash(&mut h);
+            self.label(id).hash(&mut h);
+        }
+        self.snapshot.candidates.len().hash(&mut h);
+        for c in &self.snapshot.candidates {
+            s(c, "reference").hash(&mut h);
+            s(&c["body"], "intent").hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn build_life_base(&self) -> LifeBaseData {
+        let work_records = self.records("work");
+        let mut activities: HashMap<String, (String, bool)> =
+            HashMap::with_capacity(work_records.len());
+        for r in work_records {
+            activities.insert(
+                s(&r["body"], "id").to_owned(),
                 (
-                    s(&r["body"], "id").to_owned(),
-                    (
-                        activity_title(&r["body"]).to_owned(),
-                        r["body"]["kind"] == "social",
-                    ),
-                )
-            })
-            .collect();
-        let mut invitations: BTreeMap<&str, i64> = BTreeMap::new();
+                    activity_title(&r["body"]).to_owned(),
+                    r["body"]["kind"] == "social",
+                ),
+            );
+        }
+
+        let mut invitations: HashMap<&str, i64> = HashMap::new();
         for e in &self.events {
             if e["kind"] == "invitation" && e["target"] == self.persona {
                 if let Some(seq) = e["event"].as_i64() {
@@ -48,67 +115,213 @@ impl App {
                 }
             }
         }
-        let stances: BTreeMap<(&str, &str), &str> = self
-            .character_decisions
-            .iter()
-            .filter_map(|d| {
-                let inv = d["invocation"].as_str().filter(|v| !v.is_empty())?;
-                let actor = d["actor"].as_str().filter(|v| !v.is_empty())?;
-                let effect = d
-                    .get("character_stance")
-                    .and_then(|st| st.get("discretionary_effect"))
-                    .and_then(Value::as_str)
-                    .map(|raw| {
-                        raw.trim()
-                            .trim_matches(|c| matches!(c, '"' | '“' | '”'))
-                            .trim()
-                    })
-                    .filter(|v| !v.is_empty())?;
-                Some(((inv, actor), effect))
-            })
-            .collect();
 
-        let base_events: Vec<&Value> = self
-            .events
-            .iter()
-            .rev()
-            .filter(|e| {
-                let kind = s(e, "kind");
-                let work = s(e, "work");
-                let visible = e["actor"] == self.persona
-                    || e["target"] == self.persona
-                    || (e["target"] == "*"
-                        && invitations.get(work).is_some_and(|joined| {
-                            e["event"].as_i64().is_some_and(|seq| seq >= *joined)
-                        }));
-                visible
-                    && (is_membership_event(kind) || is_general_life_event(kind))
-                    && !(kind == "delivery" && e["target"] == "user")
-            })
-            .collect();
+        let mut stances: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for d in &self.character_decisions {
+            let Some(inv) = d["invocation"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(actor) = d["actor"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(effect) = d
+                .get("character_stance")
+                .and_then(|st| st.get("discretionary_effect"))
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    raw.trim()
+                        .trim_matches(|c| matches!(c, '"' | '“' | '”'))
+                        .trim()
+                })
+                .filter(|v| !v.is_empty())
+            else {
+                continue;
+            };
+            stances
+                .entry(inv.to_owned())
+                .or_default()
+                .insert(actor.to_owned(), effect.to_owned());
+        }
 
+        let mut candidate_intents: HashMap<String, String> =
+            HashMap::with_capacity(self.snapshot.candidates.len());
+        for c in &self.snapshot.candidates {
+            let reference = s(c, "reference");
+            if reference.is_empty() {
+                continue;
+            }
+            let intent = s(&c["body"], "intent");
+            if !intent.trim().is_empty() {
+                candidate_intents
+                    .entry(reference.to_owned())
+                    .or_insert_with(|| intent.to_owned());
+            }
+        }
+
+        let mut entries = Vec::new();
         let mut counts = [0usize; 6];
-        counts[0] = base_events.len();
-        for e in &base_events {
+        for (event_idx, e) in self.events.iter().enumerate().rev() {
             let kind = s(e, "kind");
-            let social = activities
-                .get(s(e, "work"))
-                .is_some_and(|(_, social)| *social);
-            if !social {
-                counts[1] += 1;
-            } else {
+            let work = s(e, "work");
+            let visible = e["actor"] == self.persona
+                || e["target"] == self.persona
+                || (e["target"] == "*"
+                    && invitations.get(work).is_some_and(|joined| {
+                        e["event"].as_i64().is_some_and(|seq| seq >= *joined)
+                    }));
+            if !(visible
+                && (is_membership_event(kind) || is_general_life_event(kind))
+                && !(kind == "delivery" && e["target"] == "user"))
+            {
+                continue;
+            }
+            let social = activities.get(work).is_some_and(|(_, social)| *social);
+            let mut flags = 0u8;
+            if social {
+                flags |= FLAG_SOCIAL;
                 counts[2] += 1;
+            } else {
+                counts[1] += 1;
             }
             if matches!(kind, "model_changed" | "personal_trial_proposed") {
+                flags |= FLAG_CHARACTER;
                 counts[3] += 1;
             }
             if is_feedback_event(kind) {
+                flags |= FLAG_FEEDBACK;
                 counts[4] += 1;
             }
             if is_membership_event(kind) {
+                flags |= FLAG_MEMBERSHIP;
                 counts[5] += 1;
             }
+            entries.push(LifeBaseEntry { event_idx, flags });
         }
+        counts[0] = entries.len();
+
+        LifeBaseData {
+            activities,
+            stances,
+            candidate_intents,
+            entries,
+            counts,
+        }
+    }
+
+    fn filter_life_entries(
+        &self,
+        base: &LifeBaseData,
+        filter: usize,
+        needle: &str,
+    ) -> Vec<usize> {
+        let mut out = Vec::with_capacity(if needle.is_empty() && filter == 0 {
+            base.entries.len()
+        } else {
+            base.entries.len().min(64)
+        });
+        for entry in &base.entries {
+            let category_ok = match filter {
+                1 => (entry.flags & FLAG_SOCIAL) == 0,
+                2 => (entry.flags & FLAG_SOCIAL) != 0,
+                3 => (entry.flags & FLAG_CHARACTER) != 0,
+                4 => (entry.flags & FLAG_FEEDBACK) != 0,
+                5 => (entry.flags & FLAG_MEMBERSHIP) != 0,
+                _ => true,
+            };
+            if !category_ok {
+                continue;
+            }
+            if needle.is_empty() {
+                out.push(entry.event_idx);
+                continue;
+            }
+            let Some(e) = self.events.get(entry.event_idx) else {
+                continue;
+            };
+            let kind = s(e, "kind");
+            let work = s(e, "work");
+            let activity = base
+                .activities
+                .get(work)
+                .map(|(label, _)| label.as_str())
+                .unwrap_or(work);
+            let b = &e["body"];
+            let heading = life_event_heading(kind, b);
+            let body_text = self.life_event_body(kind, b, &base.candidate_intents);
+            let stance_quote = stance_for(base, e).unwrap_or("");
+            let route = self.life_event_route(e);
+            if heading.to_lowercase().contains(needle)
+                || body_text.to_lowercase().contains(needle)
+                || activity.to_lowercase().contains(needle)
+                || route.to_lowercase().contains(needle)
+                || stance_quote.to_lowercase().contains(needle)
+                || kind.to_lowercase().contains(needle)
+            {
+                out.push(entry.event_idx);
+            }
+        }
+        out
+    }
+
+    pub(super) fn life_history(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        let search_id = egui::Id::new(("persona-life-search", self.persona.as_str()));
+        let page_id = egui::Id::new(("persona-life-page", self.persona.as_str()));
+        let cache_id = egui::Id::new(("persona-life-cache", self.persona.as_str()));
+        let (mut search_query, mut page, cached) = ui.ctx().data(|d| {
+            (
+                d.get_temp::<String>(search_id).unwrap_or_default(),
+                d.get_temp::<usize>(page_id).unwrap_or(0),
+                d.get_temp::<LifeCache>(cache_id),
+            )
+        });
+
+        let generation = self.home_index.generation;
+        let events_len = self.events.len();
+        let first_event_seq = self.events.first().and_then(|e| e["event"].as_i64());
+        let last_event_seq = self.events.last().and_then(|e| e["event"].as_i64());
+        let cursor = self.cursor;
+        let decisions_len = self.character_decisions.len();
+        let last_decision_order = self
+            .character_decisions
+            .last()
+            .and_then(|d| d["order"].as_i64());
+
+        let fast_base_hit = cached.as_ref().is_some_and(|c| {
+            c.seen_generation == generation
+                && c.base_key.root == self.root
+                && c.base_key.persona == self.persona
+                && c.base_key.events_len == events_len
+                && c.base_key.first_event_seq == first_event_seq
+                && c.base_key.last_event_seq == last_event_seq
+                && c.base_key.cursor == cursor
+                && c.base_key.decisions_len == decisions_len
+                && c.base_key.last_decision_order == last_decision_order
+        });
+
+        let (base_key, base, base_reused, gen_updated) = if fast_base_hit {
+            let c = cached.as_ref().unwrap();
+            (c.base_key.clone(), Arc::clone(&c.base), true, false)
+        } else {
+            let key = LifeBaseKey {
+                root: self.root.clone(),
+                persona: self.persona.clone(),
+                events_len,
+                first_event_seq,
+                last_event_seq,
+                cursor,
+                decisions_len,
+                last_decision_order,
+                meta_sig: self.life_meta_sig(),
+            };
+            if let Some(c) = cached.as_ref().filter(|c| c.base_key == key) {
+                (key, Arc::clone(&c.base), true, c.seen_generation != generation)
+            } else {
+                (key, Arc::new(self.build_life_base()), false, true)
+            }
+        };
+
+        let counts = base.counts;
 
         let mut next_filter = self.life_filter;
         ui.horizontal_wrapped(|ui| {
@@ -133,48 +346,32 @@ impl App {
         }
 
         let needle = search_query.trim().to_lowercase();
-        let events: Vec<&Value> = base_events
-            .into_iter()
-            .filter(|e| {
-                let kind = s(e, "kind");
-                let work = s(e, "work");
-                let (activity, social) = activities
-                    .get(work)
-                    .map(|(label, s)| (label.as_str(), *s))
-                    .unwrap_or((work, false));
-                let category_ok = match next_filter {
-                    1 => !social,
-                    2 => social,
-                    3 => matches!(kind, "model_changed" | "personal_trial_proposed"),
-                    4 => is_feedback_event(kind),
-                    5 => is_membership_event(kind),
-                    _ => true,
-                };
-                if !category_ok {
-                    return false;
-                }
-                if needle.is_empty() {
-                    return true;
-                }
-                let b = &e["body"];
-                let heading = life_event_heading(kind, b);
-                let body_text = self.life_event_body(kind, b);
-                let stance_quote = e["invocation"]
-                    .as_str()
-                    .and_then(|inv| stances.get(&(inv, s(e, "actor"))).copied())
-                    .unwrap_or("");
-                let route = self.life_event_route(e);
-                heading.to_lowercase().contains(&needle)
-                    || body_text.to_lowercase().contains(&needle)
-                    || activity.to_lowercase().contains(&needle)
-                    || route.to_lowercase().contains(&needle)
-                    || stance_quote.to_lowercase().contains(&needle)
-                    || kind.to_lowercase().contains(&needle)
-            })
-            .collect();
+        let filter_hit = base_reused
+            && cached
+                .as_ref()
+                .is_some_and(|c| c.filter == next_filter && c.needle == needle);
+        let filtered_indices: Arc<Vec<usize>> = if filter_hit {
+            Arc::clone(&cached.as_ref().unwrap().filtered_indices)
+        } else {
+            Arc::new(self.filter_life_entries(&base, next_filter, &needle))
+        };
+        let cache_dirty = !base_reused || !filter_hit || gen_updated;
+        if cache_dirty {
+            let next_cache = LifeCache {
+                seen_generation: generation,
+                base_key,
+                base: Arc::clone(&base),
+                filter: next_filter,
+                needle: needle.clone(),
+                filtered_indices: Arc::clone(&filtered_indices),
+            };
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(cache_id, next_cache);
+            });
+        }
 
         ui.add_space(5.0_f32);
-        let total = events.len();
+        let total = filtered_indices.len();
         let is_filtered = next_filter != 0 || !needle.is_empty();
         if total == 0 {
             let (empty_title, empty_detail) = if is_filtered {
@@ -200,9 +397,6 @@ impl App {
                     page = 0;
                 }
             });
-            drop(events);
-            drop(stances);
-            drop(invitations);
             self.life_filter = next_filter;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(search_id, search_query);
@@ -215,7 +409,7 @@ impl App {
         page = page.min(last_page);
         let start = page * LIFE_PAGE_SIZE;
         let end = (start + LIFE_PAGE_SIZE).min(total);
-        let slice = &events[start..end];
+        let slice = &filtered_indices[start..end];
         let range_label = if total <= LIFE_PAGE_SIZE {
             counted(total as u64, "event", "events")
         } else if start + 1 == end {
@@ -268,14 +462,18 @@ impl App {
             .show(ui, |ui| {
                 let mut spine_nodes: Vec<(f32, f32, f32, f32, Color32)> =
                     Vec::with_capacity(slice.len());
-                for (row_idx, &e) in slice.iter().enumerate() {
+                for (row_idx, &event_idx) in slice.iter().enumerate() {
+                    let Some(e) = self.events.get(event_idx) else {
+                        continue;
+                    };
                     if row_idx > 0 {
                         ui.add_space(6.0_f32);
                     }
                     let b = &e["body"];
                     let work = s(e, "work");
                     let kind = s(e, "kind");
-                    let (activity, social) = activities
+                    let (activity, social) = base
+                        .activities
                         .get(work)
                         .map(|(label, s)| (label.as_str(), *s))
                         .unwrap_or((work, false));
@@ -298,10 +496,8 @@ impl App {
                     };
                     let ink = p.ink(color);
                     let heading = life_event_heading(kind, b);
-                    let text = self.life_event_body(kind, b);
-                    let stance_quote = e["invocation"]
-                        .as_str()
-                        .and_then(|inv| stances.get(&(inv, s(e, "actor"))).copied());
+                    let text = self.life_event_body(kind, b, &base.candidate_intents);
+                    let stance_quote = stance_for(&base, e);
                     let route = self.life_event_route(e);
                     let sequence = e["event"].as_i64().unwrap_or_default();
 
@@ -425,9 +621,6 @@ impl App {
                 }
             });
 
-        drop(events);
-        drop(stances);
-        drop(invitations);
         self.life_filter = next_filter;
         ui.ctx().data_mut(|d| {
             d.insert_temp(search_id, search_query);
@@ -438,7 +631,12 @@ impl App {
         }
     }
 
-    fn life_event_body(&self, kind: &str, b: &Value) -> String {
+    fn life_event_body(
+        &self,
+        kind: &str,
+        b: &Value,
+        candidate_intents: &HashMap<String, String>,
+    ) -> String {
         match kind {
             "invitation" | "contribution_proposal" => s(b, "contribution").into(),
             "invitation_response" => {
@@ -451,13 +649,7 @@ impl App {
             "model_changed" => format!("Epoch {} · {}", b["epoch"], s(&b["choice"], "reason")),
             "personal_trial_proposed" => {
                 let cand_ref = s(b, "candidate");
-                let intent = self
-                    .snapshot
-                    .candidates
-                    .iter()
-                    .find(|c| c["reference"] == cand_ref)
-                    .map(|c| s(&c["body"], "intent"))
-                    .filter(|v| !v.trim().is_empty());
+                let intent = candidate_intents.get(cand_ref).map(String::as_str);
                 let assess = if b["auto_assess"] == true {
                     " · auto-assessed"
                 } else {

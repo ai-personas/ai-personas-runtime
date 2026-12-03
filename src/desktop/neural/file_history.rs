@@ -1,8 +1,12 @@
 //! Read-only history of an exact retained file, with independent drill-downs.
 use super::*;
 use crate::desktop::renderers::{
-    diff::DiffView, ProvenanceBadge, RenderInput, RenderProfile, ViewerShell,
+    diff::DiffView, ProvenanceBadge, RenderInput, RenderOutcome, RenderProfile, RendererRegistry,
+    ViewerShell,
 };
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 mod compare;
@@ -10,6 +14,710 @@ mod deliveries;
 mod view;
 
 const PAGE: usize = 7;
+const INLINE_PREVIEW_MAX_BYTES: u64 = 24 * 1024 * 1024;
+const INLINE_PREVIEW_PROFILE: RenderProfile = RenderProfile::InlineBounded {
+    max_bytes: INLINE_PREVIEW_MAX_BYTES,
+};
+const PREVIEW_LRU_CAP: usize = 4;
+
+const PUBLIC_FIELDS: &[&str] = &[
+    "blob",
+    "created_by",
+    "cues",
+    "last_content_author",
+    "organization_reason",
+    "organized_by",
+    "organized_in_work",
+    "origin_decision",
+    "origin_operation",
+    "owner",
+    "path",
+    "previous_revision",
+    "qualifications",
+    "resource",
+    "retired",
+    "work",
+];
+
+pub(super) fn open_readonly(root: &Path) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(
+        root.join("neural.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "PRAGMA query_only=ON;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16384;
+         PRAGMA mmap_size=2147418112;",
+    )
+    .map_err(|e| e.to_string())?;
+    let format: String = db
+        .query_row("SELECT value FROM metadata WHERE key='format'", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    if format != "neural-runtime-v2" {
+        return Err("Unsupported workspace format".into());
+    }
+    Ok(db)
+}
+
+fn parse_asset_ref(reference: &str) -> Result<(&str, i64), String> {
+    let Some((id, rev)) = reference
+        .strip_prefix("asset:")
+        .and_then(|r| r.rsplit_once('@'))
+    else {
+        return Err("Select an exact shared asset revision".into());
+    };
+    let number: i64 = rev
+        .parse()
+        .map_err(|_| "Select a canonical shared asset revision".to_owned())?;
+    if id.is_empty() || number < 1 || number.to_string() != rev {
+        return Err("Select a canonical shared asset revision".into());
+    }
+    Ok((id, number))
+}
+
+fn decode_meta_json(digest: &str, bytes: Option<&[u8]>) -> Option<Value> {
+    let bytes = bytes?;
+    if ai_personas::store::sha256_bytes(bytes) != digest {
+        return None;
+    }
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .filter(Value::is_object)
+}
+
+struct VersionRow {
+    reference: String,
+    revision: i64,
+    created: i64,
+    created_utc: Option<String>,
+    body: Value,
+    call: Option<String>,
+    work: Option<String>,
+    actor: Option<String>,
+}
+
+struct InvocationWrite {
+    seq: i64,
+    tool: String,
+    result: Value,
+}
+
+struct ResolvedWrite {
+    tool: String,
+    participant: Value,
+}
+
+struct PageResolver<'a> {
+    db: &'a Connection,
+    id: &'a str,
+    versions: HashMap<i64, Option<VersionRow>>,
+    blobs: HashMap<String, Option<(u64, String)>>,
+    invocation_writes: HashMap<(String, String, String), Vec<InvocationWrite>>,
+    snapshots: HashMap<String, Option<Value>>,
+}
+
+impl<'a> PageResolver<'a> {
+    fn version(&mut self, rev: i64) -> Option<&VersionRow> {
+        if !self.versions.contains_key(&rev) {
+            let loaded = load_version_row(self.db, self.id, rev).ok().flatten();
+            self.versions.insert(rev, loaded);
+        }
+        self.versions.get(&rev).and_then(Option::as_ref)
+    }
+
+    fn blob_meta(&mut self, body: &Value) -> Option<(u64, String)> {
+        let digest = body["blob"].as_str()?;
+        if let Some(cached) = self.blobs.get(digest) {
+            return cached.clone();
+        }
+        let meta = self
+            .db
+            .prepare_cached("SELECT length(bytes), media FROM objects WHERE digest=?1")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row([digest], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .and_then(|(len, media)| u64::try_from(len).ok().map(|sz| (sz, media)));
+        self.blobs.insert(digest.to_owned(), meta.clone());
+        meta
+    }
+
+    fn load_invocation_writes(
+        &mut self,
+        call: &str,
+        actor: &str,
+        work: &str,
+    ) -> &[InvocationWrite] {
+        let key = (call.to_owned(), actor.to_owned(), work.to_owned());
+        if !self.invocation_writes.contains_key(&key) {
+            let mut found = Vec::new();
+            if let Ok(mut stmt) = self.db.prepare_cached(
+                "SELECT e.seq, o.bytes
+                 FROM events e
+                 JOIN objects o ON o.digest = e.digest
+                 WHERE e.invocation = ?1 AND e.kind = 'tool_result'
+                   AND e.actor = ?2 AND e.target = ?2 AND e.work = ?3",
+            ) {
+                if let Ok(mut rows) = stmt.query(rusqlite::params![call, actor, work]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        let Ok(seq) = row.get::<_, i64>(0) else {
+                            continue;
+                        };
+                        let Ok(ev_bytes) = row.get::<_, Vec<u8>>(1) else {
+                            continue;
+                        };
+                        let Ok(event) = serde_json::from_slice::<Value>(&ev_bytes) else {
+                            continue;
+                        };
+                        let Some(tool) = event["tool"].as_str() else {
+                            continue;
+                        };
+                        if !matches!(
+                            tool,
+                            "asset.save" | "asset.register" | "asset.import" | "asset.organize"
+                        ) {
+                            continue;
+                        }
+                        let Some(res_digest) = event["result"]
+                            .as_str()
+                            .and_then(|r| r.strip_prefix("object:"))
+                        else {
+                            continue;
+                        };
+                        let res_bytes: Option<Vec<u8>> = self
+                            .db
+                            .prepare_cached("SELECT bytes FROM objects WHERE digest=?1")
+                            .ok()
+                            .and_then(|mut s| {
+                                s.query_row([res_digest], |r| r.get::<_, Vec<u8>>(0))
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                            });
+                        let Some(result) = decode_meta_json(res_digest, res_bytes.as_deref())
+                        else {
+                            continue;
+                        };
+                        found.push(InvocationWrite {
+                            seq,
+                            tool: tool.to_owned(),
+                            result,
+                        });
+                    }
+                }
+            }
+            self.invocation_writes.insert(key.clone(), found);
+        }
+        self.invocation_writes
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn find_observed_capture(
+        &mut self,
+        call: &str,
+        actor: &str,
+        registered_from: &str,
+        expected_size: u64,
+    ) -> Option<Value> {
+        if !self.snapshots.contains_key(call) {
+            let snap = self
+                .db
+                .prepare_cached(
+                    "SELECT o.bytes
+                     FROM invocations i
+                     JOIN objects o ON o.digest = i.snapshot
+                     WHERE i.id = ?1",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row([call], |r| r.get::<_, Vec<u8>>(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            self.snapshots.insert(call.to_owned(), snap);
+        }
+        let snapshot = self.snapshots.get(call)?.as_ref()?;
+        if snapshot["model"].is_null() || !snapshot["data"]["context_recovery"].is_null() {
+            return None;
+        }
+        for e in snapshot["data"]["new_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let body = &e["body"];
+            let tool = body["tool"].as_str();
+            if e["kind"] != "tool_result"
+                || e["actor"] != actor
+                || e["target"] != actor
+                || body["context"] != "complete"
+                || !matches!(tool, Some("command.local" | "command.run"))
+            {
+                continue;
+            }
+            let supplied = &e["supplied_result"];
+            let Some((path, file)) = supplied["result"]["outputs"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .find(|(_, f)| f["object"] == registered_from)
+            else {
+                continue;
+            };
+            let Some(receipt) = supplied["receipt"].as_str() else {
+                continue;
+            };
+            if file["bytes"].as_u64() != Some(expected_size) {
+                continue;
+            }
+            return Some(json!({
+                "seen_in": format!("experience:{call}@1"),
+                "event": e["experience"],
+                "command_receipt": receipt,
+                "path": path,
+                "object": registered_from,
+                "bytes": expected_size,
+            }));
+        }
+        None
+    }
+
+    fn resolve_write_for_rev(&mut self, rev: i64, expected_size: u64) -> Option<ResolvedWrite> {
+        let (reference, call, work, actor, blob, body_ok) = {
+            let row = self.version(rev)?;
+            let call = row.call.clone()?;
+            let work = row.work.clone()?;
+            let actor = row.actor.clone()?;
+            let blob = row.body["blob"].as_str()?.to_owned();
+            if !row.body["path"].is_string() {
+                return None;
+            }
+            let body_ok = row.body["owner"].as_str() == Some(actor.as_str())
+                && row
+                    .body
+                    .get("origin_decision")
+                    .is_none_or(|v| v.as_str() == Some(call.as_str()))
+                && row
+                    .body
+                    .get("last_content_author")
+                    .is_none_or(|v| v.as_str() == Some(actor.as_str()))
+                && row
+                    .body
+                    .get("work")
+                    .is_none_or(|v| v.as_str() == Some(work.as_str()));
+            (row.reference.clone(), call, work, actor, blob, body_ok)
+        };
+
+        let matched = {
+            let writes = self.load_invocation_writes(&call, &actor, &work);
+            let mut found: Option<(i64, String, Value)> = None;
+            for w in writes {
+                if w.result["reference"].as_str() == Some(reference.as_str()) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((w.seq, w.tool.clone(), w.result.clone()));
+                }
+            }
+            found?
+        };
+        let (seq, tool, result) = matched;
+        if tool == "asset.organize" {
+            if rev <= 1 {
+                return None;
+            }
+        } else {
+            if !body_ok
+                || result["blob"].as_str() != Some(blob.as_str())
+                || result["bytes"].as_u64() != Some(expected_size)
+            {
+                return None;
+            }
+        }
+
+        let mut participant = json!({
+            "reference": reference,
+            "person": actor,
+            "work": work,
+            "decision": format!("experience:{call}@1"),
+            "receipt": format!("experience:event-{seq}@1"),
+            "tool": tool,
+        });
+        if tool == "asset.register" {
+            let capture = result
+                .get("previous_capture")
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| {
+                    let reg_from = result["registered_from"].as_str()?;
+                    self.find_observed_capture(&call, &actor, reg_from, expected_size)
+                });
+            if let Some(witness) = capture {
+                participant["command_capture"] = witness;
+            }
+        }
+        Some(ResolvedWrite { tool, participant })
+    }
+
+    fn walk_organize_origin(
+        &mut self,
+        start_rev: i64,
+        expected_blob: &str,
+        expected_size: u64,
+    ) -> Value {
+        for r in (1..=start_rev).rev() {
+            let matches_blob = self
+                .version(r)
+                .is_some_and(|v| v.body["blob"].as_str() == Some(expected_blob));
+            if !matches_blob {
+                return Value::Null;
+            }
+            let Some(write) = self.resolve_write_for_rev(r, expected_size) else {
+                return Value::Null;
+            };
+            if write.tool != "asset.organize" {
+                return write.participant;
+            }
+        }
+        Value::Null
+    }
+}
+
+fn load_version_row(db: &Connection, id: &str, rev: i64) -> Result<Option<VersionRow>, String> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT v.revision,
+                    v.digest,
+                    v.created,
+                    strftime('%Y-%m-%d %H:%M:%S UTC', v.created, 'unixepoch'),
+                    o.bytes,
+                    i.id,
+                    i.work,
+                    i.actor
+             FROM versions v
+             LEFT JOIN objects o ON o.digest = v.digest
+             LEFT JOIN invocations i ON i.id = v.invocation AND i.state = 'accepted'
+             WHERE v.kind = 'asset' AND v.id = ?1 AND v.revision = ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    stmt.query_row(rusqlite::params![id, rev], |r| {
+        let revision: i64 = r.get(0)?;
+        let digest: String = r.get(1)?;
+        let created: i64 = r.get(2)?;
+        let created_utc: Option<String> = r.get(3)?;
+        let bytes: Option<Vec<u8>> = r.get(4)?;
+        let call: Option<String> = r.get(5)?;
+        let work: Option<String> = r.get(6)?;
+        let actor: Option<String> = r.get(7)?;
+        let body = decode_meta_json(&digest, bytes.as_deref()).unwrap_or(Value::Null);
+        Ok(VersionRow {
+            reference: format!("asset:{id}@{revision}"),
+            revision,
+            created,
+            created_utc,
+            body,
+            call,
+            work,
+            actor,
+        })
+    })
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+fn read_history_page(
+    db: &Connection,
+    focus: &str,
+    offset: Option<usize>,
+    page_size: usize,
+) -> Result<Value, String> {
+    if page_size == 0 {
+        return Err("Use a positive file history page size".into());
+    }
+    let (id, focus_rev) = parse_asset_ref(focus)?;
+
+    // 1. Single upfront count + offset query (computes exact page_offset before fetching rows).
+    let (total, selected_offset, found): (i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*),
+                    count(CASE WHEN revision > ?2 THEN 1 END),
+                    coalesce(max(CASE WHEN revision = ?2 THEN 1 ELSE 0 END), 0)
+             FROM versions
+             WHERE kind = 'asset' AND id = ?1",
+            rusqlite::params![id, focus_rev],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    if found == 0 {
+        return Err("This exact shared file revision is unavailable".into());
+    }
+    let page_offset = match offset {
+        Some(o) => o,
+        None => (selected_offset.max(0) as usize / page_size) * page_size,
+    };
+
+    // 2. Single indexed PK head lookup.
+    let head: Option<String> = db
+        .query_row(
+            "SELECT h.revision, h.digest, o.bytes
+             FROM heads h
+             JOIN versions v
+               ON v.kind = h.kind AND v.id = h.id AND v.revision = h.revision AND v.digest = h.digest
+             LEFT JOIN objects o ON o.digest = h.digest
+             WHERE h.kind = 'asset' AND h.id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM versions newer
+                   WHERE newer.kind = h.kind AND newer.id = h.id AND newer.revision > v.revision
+               )",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .and_then(|(rev, digest, bytes)| {
+            decode_meta_json(&digest, bytes.as_deref()).map(|_| format!("asset:{id}@{rev}"))
+        });
+
+    // 3. Fetch the page rows (with UTC timestamp + accepted invocation) in ONE query.
+    let mut page_stmt = db
+        .prepare(
+            "SELECT v.revision,
+                    v.digest,
+                    v.created,
+                    strftime('%Y-%m-%d %H:%M:%S UTC', v.created, 'unixepoch'),
+                    o.bytes,
+                    i.id,
+                    i.work,
+                    i.actor
+             FROM versions v
+             LEFT JOIN objects o ON o.digest = v.digest
+             LEFT JOIN invocations i ON i.id = v.invocation AND i.state = 'accepted'
+             WHERE v.kind = 'asset' AND v.id = ?1
+             ORDER BY v.revision DESC
+             LIMIT ?2 OFFSET ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let fetched: Vec<VersionRow> = page_stmt
+        .query_map(
+            rusqlite::params![
+                id,
+                i64::try_from(page_size).unwrap_or(i64::MAX),
+                i64::try_from(page_offset).unwrap_or(i64::MAX),
+            ],
+            |r| {
+                let revision: i64 = r.get(0)?;
+                let digest: String = r.get(1)?;
+                let created: i64 = r.get(2)?;
+                let created_utc: Option<String> = r.get(3)?;
+                let bytes: Option<Vec<u8>> = r.get(4)?;
+                let call: Option<String> = r.get(5)?;
+                let work: Option<String> = r.get(6)?;
+                let actor: Option<String> = r.get(7)?;
+                let body = decode_meta_json(&digest, bytes.as_deref()).unwrap_or(Value::Null);
+                Ok(VersionRow {
+                    reference: format!("asset:{id}@{revision}"),
+                    revision,
+                    created,
+                    created_utc,
+                    body,
+                    call,
+                    work,
+                    actor,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())?;
+
+    let page_revs: Vec<i64> = fetched.iter().map(|r| r.revision).collect();
+    let min_rev = page_revs.last().copied();
+    let mut versions: HashMap<i64, Option<VersionRow>> = HashMap::with_capacity(fetched.len() + 1);
+    for row in fetched {
+        versions.insert(row.revision, Some(row));
+    }
+    if let Some(min_r) = min_rev.filter(|&r| r > 1) {
+        if !versions.contains_key(&(min_r - 1)) {
+            let pred = load_version_row(db, id, min_r - 1)?;
+            versions.insert(min_r - 1, pred);
+        }
+    }
+
+    let mut resolver = PageResolver {
+        db,
+        id,
+        versions,
+        blobs: HashMap::new(),
+        invocation_writes: HashMap::new(),
+        snapshots: HashMap::new(),
+    };
+
+    // Walk page ascending so contiguous asset.organize chains inherit content_origin in O(1).
+    let mut out_rows = Vec::with_capacity(page_revs.len());
+    let mut last_rev: Option<i64> = None;
+    let mut last_blob: Option<String> = None;
+    let mut last_origin = Value::Null;
+
+    for &rev in page_revs.iter().rev() {
+        let (
+            reference,
+            created,
+            created_utc,
+            body_is_object,
+            path,
+            retired,
+            blob,
+            blob_meta,
+            prior_ref,
+            prior_path,
+            prior_blob,
+            prior_size,
+            changed_fields,
+        ) = {
+            let _ = resolver.version(rev);
+            if rev > 1 {
+                let _ = resolver.version(rev - 1);
+            }
+            let file_body = resolver
+                .versions
+                .get(&rev)
+                .and_then(Option::as_ref)
+                .map(|f| f.body.clone())
+                .unwrap_or(Value::Null);
+            let blob_meta = resolver.blob_meta(&file_body);
+            let prior_body = (rev > 1)
+                .then(|| {
+                    resolver
+                        .versions
+                        .get(&(rev - 1))
+                        .and_then(Option::as_ref)
+                        .map(|p| p.body.clone())
+                })
+                .flatten();
+            let prior_size = prior_body
+                .as_ref()
+                .and_then(|pb| resolver.blob_meta(pb).map(|(sz, _)| sz));
+            let file = resolver.versions.get(&rev).and_then(Option::as_ref).unwrap();
+            let prior = (rev > 1)
+                .then(|| resolver.versions.get(&(rev - 1)).and_then(Option::as_ref))
+                .flatten();
+            let changed_fields: Vec<&'static str> = prior
+                .filter(|p| p.body.is_object() && file.body.is_object())
+                .map(|p| {
+                    PUBLIC_FIELDS
+                        .iter()
+                        .copied()
+                        .filter(|key| p.body.get(*key) != file.body.get(*key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                file.reference.clone(),
+                file.created,
+                file.created_utc.clone(),
+                file.body.is_object(),
+                file.body["path"].as_str().map(str::to_owned),
+                file.body["retired"].as_bool().unwrap_or(false),
+                file.body["blob"].as_str().map(str::to_owned),
+                blob_meta,
+                prior.map(|p| p.reference.clone()),
+                prior.and_then(|p| p.body["path"].as_str().map(str::to_owned)),
+                prior.and_then(|p| p.body["blob"].as_str().map(str::to_owned)),
+                prior_size,
+                changed_fields,
+            )
+        };
+
+        let size = blob_meta.as_ref().map(|(sz, _)| *sz);
+        let media = blob_meta.as_ref().map(|(_, m)| m.as_str());
+        let changes_content = match (size, prior_ref.is_some(), prior_size) {
+            (Some(_), false, _) if rev == 1 => "created",
+            (Some(_), true, Some(_)) if prior_blob.is_some() && prior_blob == blob => "unchanged",
+            (Some(_), true, Some(_)) => "changed",
+            _ => "unknown",
+        };
+
+        let mut editor = Value::Null;
+        let mut origin = Value::Null;
+        if let Some(sz) = size {
+            if let Some(write) = resolver.resolve_write_for_rev(rev, sz) {
+                if write.tool == "asset.organize" {
+                    editor = write.participant;
+                    let same_blob_as_last = last_rev == Some(rev - 1) && last_blob == blob;
+                    if same_blob_as_last {
+                        origin = last_origin.clone();
+                    } else if let Some(b) = blob.as_deref() {
+                        origin = resolver.walk_organize_origin(rev - 1, b, sz);
+                    }
+                } else {
+                    origin = write.participant;
+                    editor = origin.clone();
+                }
+            }
+        }
+        last_rev = Some(rev);
+        last_blob = blob.clone();
+        last_origin = origin.clone();
+
+        out_rows.push(json!({
+            "reference": reference,
+            "revision": rev,
+            "selected": rev == focus_rev,
+            "current": head.as_deref() == Some(reference.as_str()),
+            "current_reference": head,
+            "created": created,
+            "created_utc": created_utc,
+            "path": path,
+            "retired": retired,
+            "record_verified": body_is_object,
+            "bytes_verified": size.is_some(),
+            "bytes": size,
+            "sha256": size.and_then(|_| blob.as_deref()),
+            "media": media,
+            "tool": editor["tool"],
+            "editor": editor,
+            "content_origin": origin,
+            "previous": prior_ref,
+            "changes": {
+                "content": changes_content,
+                "previous_path": prior_path,
+                "fields": changed_fields,
+            },
+        }));
+    }
+    out_rows.reverse();
+
+    Ok(json!({
+        "reference": focus,
+        "current_reference": head,
+        "selected_offset": selected_offset,
+        "total": total,
+        "offset": page_offset,
+        "page_size": page_size,
+        "rows": out_rows,
+    }))
+}
 
 struct Read<T> {
     pending: Option<mpsc::Receiver<Result<T, String>>>,
@@ -84,6 +792,67 @@ enum PreviewSide {
     Previous,
 }
 
+struct PreparedPreview {
+    reference: String,
+    input: RenderInput,
+    rendered: Result<RenderOutcome, String>,
+    provenance: Option<ProvenanceBadge>,
+}
+
+struct CachedPreview {
+    input: RenderInput,
+    outcome: RenderOutcome,
+    provenance: Option<ProvenanceBadge>,
+}
+
+#[derive(Default)]
+struct PreviewSlot {
+    target_ref: String,
+    loaded_ref: String,
+    serial: u64,
+    pending: Option<(u64, mpsc::Receiver<(u64, Result<PreparedPreview, String>)>)>,
+    error: Option<String>,
+    lru: VecDeque<(String, CachedPreview)>,
+}
+
+impl PreviewSlot {
+    fn stash(&mut self, reference: String, cached: CachedPreview) {
+        if reference.is_empty() {
+            return;
+        }
+        self.lru.retain(|(k, _)| k != &reference);
+        while self.lru.len() >= PREVIEW_LRU_CAP {
+            self.lru.pop_front();
+        }
+        self.lru.push_back((reference, cached));
+    }
+
+    fn take_cached(&mut self, reference: &str) -> Option<CachedPreview> {
+        let pos = self.lru.iter().position(|(k, _)| k == reference)?;
+        self.lru.remove(pos).map(|(_, v)| v)
+    }
+
+    fn poll(&mut self) -> Option<Result<PreparedPreview, String>> {
+        let (expected_serial, rx) = self.pending.as_ref()?;
+        let expected_serial = *expected_serial;
+        match rx.try_recv() {
+            Ok((serial, res)) => {
+                self.pending = None;
+                if serial == expected_serial {
+                    Some(res)
+                } else {
+                    None
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                Some(Err("The inline preview worker stopped.".into()))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct History {
     visible: bool,
@@ -94,15 +863,12 @@ pub(super) struct History {
     target: Option<Target>,
     page: Read<Value>,
     generation: u64,
-    comparing: Option<(String, String)>,
-    comparison: Read<compare::Comparison>,
+    comparison: compare::ComparisonSlot,
     diff_view: Option<(String, String, DiffView)>,
     detail_tab: DetailTab,
     preview_side: PreviewSide,
-    preview_ref: String,
-    preview_read: Read<RenderInput>,
+    preview: PreviewSlot,
     preview_shell: ViewerShell,
-    preview_shell_loaded: String,
     show_list: bool,
     uses: deliveries::Uses,
 }
@@ -118,8 +884,12 @@ enum Action {
     RetryPreview,
 }
 
-fn load_revision_input(root: &Path, reference: &str) -> Result<RenderInput, String> {
-    let db = data::open(root).map_err(|e| e.to_string())?;
+fn load_and_render_revision(
+    root: &Path,
+    reference: &str,
+    preferred_id: Option<String>,
+) -> Result<PreparedPreview, String> {
+    let db = open_readonly(root)?;
     let record = ai_personas::neural::store::exact(&db, reference).map_err(|e| e.to_string())?;
     if record.reference.kind != "asset" || record.reference.handle() != reference {
         return Err("An exact retained file revision is required.".into());
@@ -128,21 +898,46 @@ fn load_revision_input(root: &Path, reference: &str) -> Result<RenderInput, Stri
     let digest = record.body["blob"]
         .as_str()
         .ok_or_else(|| "This revision has no retained byte reference.".to_owned())?;
+    let (byte_len, media): (i64, String) = db
+        .query_row(
+            "SELECT length(bytes), media FROM objects WHERE digest=?1",
+            [digest],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "The retained bytes for this revision are unavailable.".to_owned())?;
+    let byte_len = u64::try_from(byte_len).unwrap_or(0);
+    if byte_len > INLINE_PREVIEW_MAX_BYTES {
+        return Err(format!(
+            "This revision is {} (inline preview is bounded at {}). Open the exact file in the full viewer to inspect it.",
+            size(byte_len),
+            size(INLINE_PREVIEW_MAX_BYTES),
+        ));
+    }
     let (bytes, _projected) = data::preview_bytes(&db, digest).map_err(|e| e.to_string())?;
-    let media: String = db
-        .query_row("SELECT media FROM objects WHERE digest=?1", [digest], |r| r.get(0))
-        .unwrap_or_default();
     let display_name = Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .unwrap_or(path)
         .to_owned();
-    Ok(RenderInput::from_bytes(
+    let input = RenderInput::from_bytes(
         display_name,
         bytes,
         (!media.is_empty()).then_some(media.as_str()),
-    ))
+    );
+    let rendered = RendererRegistry::standard().render_with_fallback(
+        &input,
+        preferred_id.as_deref(),
+        INLINE_PREVIEW_PROFILE,
+    );
+    Ok(PreparedPreview {
+        reference: reference.to_owned(),
+        input,
+        rendered,
+        provenance: Some(ProvenanceBadge::verified(digest)),
+    })
 }
 
 impl History {
@@ -155,32 +950,8 @@ impl History {
         .clone();
         let root = root.to_owned();
         self.page.start(ctx, move || {
-            data::open(&root)
-                .and_then(|db| {
-                    use ai_personas::neural::asset_history::history;
-                    let mut page = history(&db, &focus, offset.unwrap_or(0), PAGE)?;
-                    if offset.is_none() {
-                        let start =
-                            page["selected_offset"].as_u64().unwrap_or(0) as usize / PAGE * PAGE;
-                        if start > 0 {
-                            page = history(&db, &focus, start, PAGE)?;
-                        }
-                    }
-                    for row in page["rows"].as_array_mut().into_iter().flatten() {
-                        if let Some(t) = row["created"].as_i64() {
-                            let (utc, media): (Option<String>, Option<String>) = db.query_row(
-                                "SELECT strftime('%Y-%m-%d %H:%M:%S UTC',?1,'unixepoch'),
-                                    (SELECT media FROM objects WHERE digest=?2)",
-                                rusqlite::params![t, row["sha256"].as_str()],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
-                            )?;
-                            row["created_utc"] = utc.into();
-                            row["media"] = media.into();
-                        }
-                    }
-                    Ok(page)
-                })
-                .map_err(|e| e.to_string())
+            let db = open_readonly(&root)?;
+            read_history_page(&db, &focus, offset, PAGE)
         });
     }
 
@@ -219,7 +990,31 @@ impl History {
         }
     }
 
+    fn poll_inline_preview(&mut self) {
+        let Some(res) = self.preview.poll() else {
+            return;
+        };
+        match res {
+            Ok(prepared) => {
+                self.preview_shell.open_prepared(
+                    prepared.input,
+                    prepared.rendered,
+                    INLINE_PREVIEW_PROFILE,
+                );
+                self.preview_shell.set_provenance(prepared.provenance);
+                self.preview.loaded_ref = prepared.reference;
+                self.preview.error = None;
+            }
+            Err(err) => {
+                self.preview_shell.clear();
+                self.preview.loaded_ref.clear();
+                self.preview.error = Some(err);
+            }
+        }
+    }
+
     fn sync_inline_preview(&mut self, ctx: &egui::Context, root: &Path) {
+        self.poll_inline_preview();
         if self.detail_tab != DetailTab::Preview {
             return;
         }
@@ -234,43 +1029,109 @@ impl History {
             PreviewSide::Previous => prev_ref.unwrap_or_else(|| self.selected.clone()),
             PreviewSide::Selected => self.selected.clone(),
         };
-        if !target_ref.is_empty()
-            && self.preview_ref != target_ref
-            && self.preview_read.pending.is_none()
-        {
-            self.preview_ref = target_ref.clone();
-            self.preview_read.result = None;
-            self.preview_shell.clear();
-            self.preview_shell_loaded.clear();
-            let root_owned = root.to_owned();
-            self.preview_read
-                .start(ctx, move || load_revision_input(&root_owned, &target_ref));
+        if target_ref.is_empty() || self.preview.target_ref == target_ref {
+            return;
         }
-        self.preview_read.poll();
-        if !self.preview_ref.is_empty() && self.preview_shell_loaded != self.preview_ref {
-            if let Some(Ok(input_arc)) = &self.preview_read.result {
-                let input = (**input_arc).clone();
-                self.preview_shell
-                    .open_input(input, None, RenderProfile::FullDesk);
-                let prov = self
-                    .page
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .and_then(|p| rows(p).iter().find(|r| r["reference"] == self.preview_ref))
-                    .and_then(|r| {
-                        let sha = r["sha256"].as_str()?;
-                        let verified = r["bytes_verified"] == true;
-                        Some(if verified {
-                            ProvenanceBadge::verified(sha)
-                        } else {
-                            ProvenanceBadge::unverified(sha)
-                        })
-                    });
-                self.preview_shell.set_provenance(prov);
-                self.preview_shell_loaded = self.preview_ref.clone();
+
+        if !self.preview.loaded_ref.is_empty() && self.preview.loaded_ref != target_ref {
+            if let Some((input, outcome, provenance)) = self.preview_shell.take_prepared() {
+                let old_ref = std::mem::take(&mut self.preview.loaded_ref);
+                self.preview.stash(
+                    old_ref,
+                    CachedPreview {
+                        input,
+                        outcome,
+                        provenance,
+                    },
+                );
+            } else {
+                self.preview.loaded_ref.clear();
             }
         }
+
+        if let Some(cached) = self.preview.take_cached(&target_ref) {
+            self.preview.serial = self.preview.serial.wrapping_add(1);
+            self.preview.pending = None;
+            self.preview.error = None;
+            self.preview.target_ref = target_ref.clone();
+            self.preview.loaded_ref = target_ref;
+            self.preview_shell.open_prepared(
+                cached.input,
+                Ok(cached.outcome),
+                INLINE_PREVIEW_PROFILE,
+            );
+            self.preview_shell.set_provenance(cached.provenance);
+            return;
+        }
+
+        self.preview.serial = self.preview.serial.wrapping_add(1);
+        let serial = self.preview.serial;
+        self.preview.target_ref = target_ref.clone();
+        self.preview.loaded_ref.clear();
+        self.preview.error = None;
+        self.preview_shell.clear();
+
+        let (tx, rx) = mpsc::channel();
+        self.preview.pending = Some((serial, rx));
+        let root_owned = root.to_owned();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = load_and_render_revision(&root_owned, &target_ref, None);
+            let _ = tx.send((serial, res));
+            ctx_clone.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn switch_inline_preview_renderer(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        renderer_id: String,
+    ) {
+        let target_ref = if !self.preview.target_ref.is_empty() {
+            self.preview.target_ref.clone()
+        } else {
+            self.selected.clone()
+        };
+        if target_ref.is_empty() {
+            return;
+        }
+        self.preview.lru.retain(|(k, _)| k != &target_ref);
+        let cached_input = self.preview_shell.input().cloned();
+        let cached_prov = self.preview_shell.provenance.clone();
+
+        self.preview.serial = self.preview.serial.wrapping_add(1);
+        let serial = self.preview.serial;
+        self.preview.target_ref = target_ref.clone();
+        self.preview.loaded_ref.clear();
+        self.preview.error = None;
+
+        let (tx, rx) = mpsc::channel();
+        self.preview.pending = Some((serial, rx));
+        let root_owned = root.to_owned();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let res = match cached_input {
+                Some(input) => {
+                    let rendered = RendererRegistry::standard().render_with_fallback(
+                        &input,
+                        Some(renderer_id.as_str()),
+                        INLINE_PREVIEW_PROFILE,
+                    );
+                    Ok(PreparedPreview {
+                        reference: target_ref,
+                        input,
+                        rendered,
+                        provenance: cached_prov,
+                    })
+                }
+                None => load_and_render_revision(&root_owned, &target_ref, Some(renderer_id)),
+            };
+            let _ = tx.send((serial, res));
+            ctx_clone.request_repaint();
+        });
+        ctx.request_repaint();
     }
 
     fn observe(&mut self, ctx: &egui::Context, root: &Path, assets: &[Value], generation: u64) {
@@ -320,23 +1181,15 @@ impl History {
             .and_then(|p| rows(p).iter().find(|r| r["reference"] == self.selected));
         let pair = row.and_then(|r| {
             Some((
-                s(r, "reference").to_owned(),
                 r["previous"].as_str()?.to_owned(),
+                s(r, "reference").to_owned(),
             ))
         });
-        if self.comparing != pair && self.comparison.pending.is_none() {
-            self.comparing = pair.clone();
-            self.comparison.result = None;
+        let change = row.map(|r| s(&r["changes"], "content").to_owned());
+        let prev_comparing = self.comparison.comparing.clone();
+        self.comparison.sync(ctx, root, pair, change);
+        if self.comparison.comparing != prev_comparing {
             self.diff_view = None;
-            if let Some((selected, previous)) = pair {
-                let change = s(&row.unwrap()["changes"], "content").to_owned();
-                let root = root.to_owned();
-                self.comparison.start(ctx, move || {
-                    data::open(&root)
-                        .and_then(|db| compare::read(&db, &previous, &selected, &change))
-                        .map_err(|e| e.to_string())
-                });
-            }
         }
         self.sync_diff_view();
         self.sync_inline_preview(ctx, root);
@@ -383,7 +1236,9 @@ impl App {
             selected: reference.into(),
             origin: Some(origin),
             generation: self.home_index.generation,
-            preview_shell: ViewerShell::new().with_id_salt("file-history-inline-preview"),
+            preview_shell: ViewerShell::new()
+                .with_id_salt("file-history-inline-preview")
+                .with_deferred_switch(true),
             ..Default::default()
         };
         self.file_history.read_page(ctx, &self.root, None);
@@ -526,7 +1381,10 @@ impl App {
                 self.file_history.show_list = false;
                 if !here {
                     self.file_history.read_page(ctx, &self.root, None);
+                } else if self.file_history.detail_tab == DetailTab::Preview {
+                    self.file_history.sync_inline_preview(ctx, &self.root);
                 }
+                ctx.request_repaint();
             }
             Some(Action::Page(offset)) => {
                 self.file_history.read_page(ctx, &self.root, Some(offset))
@@ -535,14 +1393,24 @@ impl App {
                 self.file_history.detail_tab = DetailTab::Preview;
                 self.file_history.preview_side = side;
                 self.file_history.sync_inline_preview(ctx, &self.root);
+                ctx.request_repaint();
             }
             Some(Action::RetryHistory) => self.file_history.read_page(ctx, &self.root, None),
-            Some(Action::RetryComparison) => self.file_history.comparing = None,
+            Some(Action::RetryComparison) => {
+                self.file_history.comparison.retry();
+                self.file_history.diff_view = None;
+                ctx.request_repaint();
+            }
             Some(Action::RetryPreview) => {
-                self.file_history.preview_ref.clear();
-                self.file_history.preview_read = Default::default();
+                let target = self.file_history.preview.target_ref.clone();
+                self.file_history.preview.lru.retain(|(k, _)| k != &target);
+                self.file_history.preview.serial =
+                    self.file_history.preview.serial.wrapping_add(1);
+                self.file_history.preview.target_ref.clear();
+                self.file_history.preview.loaded_ref.clear();
+                self.file_history.preview.pending = None;
+                self.file_history.preview.error = None;
                 self.file_history.preview_shell.clear();
-                self.file_history.preview_shell_loaded.clear();
                 self.file_history.sync_inline_preview(ctx, &self.root);
             }
             Some(Action::Print { reference, path }) => {

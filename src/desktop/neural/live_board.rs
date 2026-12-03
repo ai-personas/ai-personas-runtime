@@ -156,11 +156,16 @@ impl Filter {
     }
 }
 
+fn event_seq(event: &Value) -> Option<i64> {
+    event["event"].as_i64().or_else(|| event["seq"].as_i64())
+}
+
 #[derive(Default)]
 struct SwimlaneCache {
     work: String,
     cursor: i64,
     events_len: usize,
+    first_seq: Option<i64>,
     dialogue_n: u64,
     tool_n: u64,
     challenge_n: u64,
@@ -170,13 +175,19 @@ struct SwimlaneCache {
 
 impl SwimlaneCache {
     fn sync(&mut self, work: &str, cursor: i64, events: &[Value]) {
-        if self.work == work && self.cursor == cursor && self.events_len == events.len() {
+        let first_seq = events.first().and_then(event_seq);
+        if self.work == work
+            && self.cursor == cursor
+            && self.events_len == events.len()
+            && self.first_seq == first_seq
+        {
             return;
         }
         if self.work == work
             && self.events_len > 0
             && events.len() > self.events_len
             && cursor >= self.cursor
+            && self.first_seq == first_seq
         {
             for (idx, ev) in events.iter().enumerate().skip(self.events_len) {
                 if ev["work"] != work {
@@ -203,6 +214,7 @@ impl SwimlaneCache {
         self.work.push_str(work);
         self.cursor = cursor;
         self.events_len = events.len();
+        self.first_seq = first_seq;
         self.dialogue_n = 0;
         self.tool_n = 0;
         self.challenge_n = 0;
@@ -237,6 +249,7 @@ pub(super) struct Board {
     search: String,
     person_labels: BTreeMap<String, String>,
     labels_generation: u64,
+    first_seq: Option<i64>,
     indexed: usize,
     matches: Vec<usize>,
     broadcast_count: usize,
@@ -266,6 +279,7 @@ impl Default for Board {
             search: String::new(),
             person_labels: BTreeMap::new(),
             labels_generation: 0,
+            first_seq: None,
             indexed: 0,
             matches: Vec::new(),
             broadcast_count: 0,
@@ -341,21 +355,31 @@ impl Board {
         }
     }
 
-    fn reset_filter(&mut self) {
+    fn reset_index(&mut self) {
         self.indexed = 0;
         self.matches.clear();
         self.broadcast_count = 0;
         self.message_count = 0;
         self.file_count = 0;
         self.problem_count = 0;
+    }
+
+    fn reset_filter(&mut self) {
+        self.reset_index();
         self.expanded = None;
         self.limit = PAGE;
         self.jump_to_latest = true;
     }
 
     fn index(&mut self, events: &[Value]) {
-        if self.indexed > events.len() {
-            self.reset_filter();
+        let first_seq = events.first().and_then(event_seq);
+        if self.first_seq != first_seq || self.indexed > events.len() {
+            if self.indexed > events.len() {
+                self.reset_filter();
+            } else if self.indexed > 0 {
+                self.reset_index();
+            }
+            self.first_seq = first_seq;
         }
         if self.indexed == events.len() {
             return;
@@ -551,6 +575,7 @@ fn event_matches_search(
     if contains(s(body, "tool"))
         || contains(s(body, "title"))
         || contains(s(body, "delivery_title"))
+        || contains(s(outcome, "argv0"))
         || contains(s(outcome, "label"))
         || contains(s(outcome, "file_path"))
         || contains(s(outcome, "file_reference"))
@@ -628,17 +653,7 @@ fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardS
         return None;
     }
     let result = &event["tool_outcome"];
-    let full_program = result["program"]
-        .as_str()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            result["local_launcher"]["path"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or("");
+    let full_program = tool_result::command_program(result).unwrap_or("");
     let program_base = full_program.rsplit('/').next().unwrap_or(full_program);
     let program = if program_base.is_empty() {
         String::new()
@@ -657,17 +672,17 @@ fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardS
         (format!("Signal {sig}"), PEER_CONCERN_COLOR)
     } else if let Some(code) = result["exit_code"].as_i64() {
         if code == 0 && !problem && missing == 0 {
-            ("✓ exit 0".to_owned(), theme::GREEN)
+            ("✓ 0".to_owned(), theme::GREEN)
         } else if code == 0 && missing > 0 {
-            (format!("! exit 0 · {missing} missing"), theme::ACCENT)
+            (format!("! 0 · {missing} missing"), theme::ACCENT)
         } else {
-            (format!("× exit {code}"), PEER_CONCERN_COLOR)
+            (format!("✗ {code}"), PEER_CONCERN_COLOR)
         }
     } else if result["error"]
         .as_str()
         .is_some_and(|e| !e.trim().is_empty())
     {
-        ("× failed".to_owned(), PEER_CONCERN_COLOR)
+        ("✗ failed".to_owned(), PEER_CONCERN_COLOR)
     } else {
         let lbl = s(result, "label");
         (
@@ -3393,14 +3408,18 @@ impl App {
                                         if let Some(code) = result["exit_code"].as_i64() {
                                             compact_pill(
                                                 ui,
-                                                &format!("exit {code}"),
+                                                &if code == 0 {
+                                                    "✓ 0".to_owned()
+                                                } else {
+                                                    format!("✗ {code}")
+                                                },
                                                 if code == 0 {
-                                                    TEAL
+                                                    theme::GREEN
                                                 } else {
                                                     PEER_CONCERN_COLOR
                                                 },
                                                 true,
-                                                "",
+                                                &format!("Exited with code {code}"),
                                             );
                                         }
                                         if let Some(path) = result["file_path"]
@@ -3984,6 +4003,11 @@ impl App {
                 });
             }
         }
+        if kind == "tool_result" {
+            let tool = s(body, "tool");
+            let show_program_without_args = !matches!(tool, "command.local" | "command.run");
+            tool_result::show_command_snippet(ui, tool, result, p, show_program_without_args);
+        }
         if let Some(file) = result["file_reference"].as_str() {
             let path = result["file_path"].as_str().unwrap_or(file);
             let (tag, tag_color) = widgets::format_pill(path);
@@ -4322,10 +4346,9 @@ impl App {
                     .filter(|r| r.starts_with("command_run:"))
                 {
                     has_primary = true;
-                    let prog = result["program"]
-                        .as_str()
-                        .or_else(|| result["local_launcher"]["path"].as_str())
-                        .map(|v| v.trim().rsplit('/').next().unwrap_or(v.trim()))
+                    let full_prog = tool_result::command_program(result);
+                    let prog = full_prog
+                        .map(|v| v.rsplit('/').next().unwrap_or(v))
                         .filter(|v| !v.is_empty());
                     let out_n = result["outputs"].as_object().map_or(0, |m| m.len());
                     let link_label = match (prog, out_n) {
@@ -4341,10 +4364,7 @@ impl App {
                         ),
                         (None, _) => "Command receipt".to_owned(),
                     };
-                    let tip = result["program"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
+                    let tip = full_prog
                         .map_or_else(|| run.to_owned(), |v| format!("{v}\n{run}"));
                     if ui
                         .add_enabled(!self.busy, egui::Link::new(link_label))
@@ -4571,10 +4591,8 @@ impl App {
                     ("asset.import", true, _) => "imported a file".into(),
                     ("asset.organize", true, _) => "updated a file record".into(),
                     ("command.local" | "command.run", _, label) => {
-                        let prog = result["program"]
-                            .as_str()
-                            .or_else(|| result["local_launcher"]["path"].as_str())
-                            .map(|v| v.trim().rsplit('/').next().unwrap_or(v.trim()))
+                        let prog = tool_result::command_program(result)
+                            .map(|v| v.rsplit('/').next().unwrap_or(v))
                             .filter(|v| !v.is_empty());
                         let out_summary = result["outputs"].as_object().and_then(|m| {
                             let n = m.len();

@@ -41,7 +41,131 @@ fn mono_format_pill(ui: &mut Ui, text: &str, color: Color32) {
     let _ = design::pill_tag(ui, text, color, true, false);
 }
 
+#[derive(Clone)]
+struct PersonaWorkCountsCache {
+    generation: u64,
+    assets_len: usize,
+    decisions_len: usize,
+    development_len: usize,
+    active_library_files: usize,
+    disciplines: Arc<Vec<(&'static str, usize, Color32)>>,
+    total_questions: usize,
+    open_questions: usize,
+    trials_count: usize,
+    decisions_count: usize,
+}
+
+#[derive(Clone)]
+struct AssetPathsCache {
+    generation: u64,
+    assets_len: usize,
+    paths: Arc<BTreeMap<String, String>>,
+}
+
 impl App {
+    fn persona_work_counts(&self, ui: &Ui, id: &str) -> PersonaWorkCountsCache {
+        let cache_id = egui::Id::new(("profile-work-persona-counts", &self.root, id));
+        let generation = self.home_index.generation;
+        let assets_len = self.snapshot.assets.len();
+        let decisions_len = self.character_decisions.len();
+        let dev_records = self.records("development");
+        let development_len = dev_records.len();
+        if let Some(cached) = ui
+            .data(|d| d.get_temp::<PersonaWorkCountsCache>(cache_id))
+            .filter(|c| {
+                c.generation == generation
+                    && c.assets_len == assets_len
+                    && c.decisions_len == decisions_len
+                    && c.development_len == development_len
+            })
+        {
+            return cached;
+        }
+        let mut discipline_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+        let mut active_library_files = 0usize;
+        for asset in self.snapshot.assets.iter().filter(|a| {
+            a["current"] != false && a["body"]["retired"] != true && a["body"]["owner"] == id
+        }) {
+            active_library_files += 1;
+            let path = s(&asset["body"], "path");
+            let (tag, col) = widgets::format_pill(path);
+            discipline_counts.entry(tag).or_insert((0, col)).0 += 1;
+        }
+        let mut disciplines: Vec<(&'static str, usize, Color32)> = discipline_counts
+            .into_iter()
+            .map(|(tag, (count, col))| (tag, count, col))
+            .collect();
+        disciplines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+        let mut total_questions = 0usize;
+        let mut open_questions = 0usize;
+        for q in dev_records {
+            if s(&q["body"], "owner") == id {
+                total_questions += 1;
+                if !matches!(
+                    s(&q["body"]["interpretation"], "disposition"),
+                    "closed" | "rejected"
+                ) {
+                    open_questions += 1;
+                }
+            }
+        }
+        let mut trials_count = 0usize;
+        let mut decisions_count = 0usize;
+        for d in &self.character_decisions {
+            if d["actor"] == id {
+                decisions_count += 1;
+                if d["maintenance"]["kind"] == "trial" {
+                    trials_count += 1;
+                }
+            }
+        }
+        let built = PersonaWorkCountsCache {
+            generation,
+            assets_len,
+            decisions_len,
+            development_len,
+            active_library_files,
+            disciplines: Arc::new(disciplines),
+            total_questions,
+            open_questions,
+            trials_count,
+            decisions_count,
+        };
+        ui.data_mut(|d| d.insert_temp(cache_id, built.clone()));
+        built
+    }
+
+    fn cached_asset_paths(&self, ui: &Ui) -> Arc<BTreeMap<String, String>> {
+        let cache_id = egui::Id::new(("profile-work-asset-paths", &self.root));
+        let generation = self.home_index.generation;
+        let assets_len = self.snapshot.assets.len();
+        if let Some(cached) = ui
+            .data(|d| d.get_temp::<AssetPathsCache>(cache_id))
+            .filter(|c| c.generation == generation && c.assets_len == assets_len)
+        {
+            return cached.paths;
+        }
+        let paths: Arc<BTreeMap<String, String>> = Arc::new(
+            self.snapshot
+                .assets
+                .iter()
+                .map(|a| (s(a, "reference").to_owned(), s(&a["body"], "path").to_owned()))
+                .collect(),
+        );
+        ui.data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                AssetPathsCache {
+                    generation,
+                    assets_len,
+                    paths: Arc::clone(&paths),
+                },
+            )
+        });
+        paths
+    }
+
     pub(super) fn profile_telemetry_ribbon(&mut self, ui: &mut Ui, person: &Value) {
         let id = s(person, "id");
         let hue = self.color(id);
@@ -77,21 +201,9 @@ impl App {
         let total_activities = live_activities + other_count;
         let owned_deliveries = self.delivered_packages(|body| body["owner"] == id);
 
-        let mut discipline_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
-        let mut active_library_files = 0usize;
-        for asset in self.snapshot.assets.iter().filter(|a| {
-            a["current"] != false && a["body"]["retired"] != true && a["body"]["owner"] == id
-        }) {
-            active_library_files += 1;
-            let path = s(&asset["body"], "path");
-            let (tag, col) = widgets::format_pill(path);
-            discipline_counts.entry(tag).or_insert((0, col)).0 += 1;
-        }
-        let mut disciplines: Vec<(&'static str, usize, Color32)> = discipline_counts
-            .into_iter()
-            .map(|(tag, (count, col))| (tag, count, col))
-            .collect();
-        disciplines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let work_counts = self.persona_work_counts(ui, id);
+        let active_library_files = work_counts.active_library_files;
+        let disciplines = &work_counts.disciplines;
         let (files_val, files_sub, files_hover) = match self.profile_files.total() {
             Some(verified) => (
                 number(verified as u64),
@@ -214,29 +326,10 @@ impl App {
             p.muted
         };
 
-        let all_questions = self
-            .records("development")
-            .iter()
-            .filter(|q| s(&q["body"], "owner") == id);
-        let total_questions = all_questions.clone().count();
-        let open_questions = all_questions
-            .filter(|q| {
-                !matches!(
-                    s(&q["body"]["interpretation"], "disposition"),
-                    "closed" | "rejected"
-                )
-            })
-            .count();
-        let trials_count = self
-            .character_decisions
-            .iter()
-            .filter(|d| d["actor"] == id && d["maintenance"]["kind"] == "trial")
-            .count();
-        let decisions_count = self
-            .character_decisions
-            .iter()
-            .filter(|d| d["actor"] == id)
-            .count();
+        let total_questions = work_counts.total_questions;
+        let open_questions = work_counts.open_questions;
+        let trials_count = work_counts.trials_count;
+        let decisions_count = work_counts.decisions_count;
         let dev_val = format!("{open_questions}Q · {trials_count}T");
         let dev_sub = if decisions_count > 0 {
             counted(decisions_count as u64, "decision", "decisions")
@@ -857,12 +950,7 @@ impl App {
         design::divider_h(ui);
         ui.add_space(5.0_f32);
 
-        let asset_paths: BTreeMap<&str, &str> = self
-            .snapshot
-            .assets
-            .iter()
-            .map(|a| (s(a, "reference"), s(&a["body"], "path")))
-            .collect();
+        let asset_paths = self.cached_asset_paths(ui);
         let recent = &owned_deliveries[..owned_deliveries.len().min(2)];
         let avail = ui.available_width().floor().max(160.0_f32);
         let cols = if recent.len() >= 2 && avail >= 680.0_f32 {
@@ -904,7 +992,7 @@ impl App {
                 .collect();
             let mut counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
             for f in &files {
-                let path = asset_paths.get(f).copied().unwrap_or(f);
+                let path = asset_paths.get(*f).map(String::as_str).unwrap_or(f);
                 let (tag, col) = widgets::format_pill(path);
                 counts.entry(tag).or_insert((0, col)).0 += 1;
             }

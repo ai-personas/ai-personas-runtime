@@ -763,11 +763,7 @@ impl App {
                 );
             }
             ui.add_space(4.0_f32);
-            let pair_matches = self
-                .file_history
-                .comparing
-                .as_ref()
-                .is_some_and(|(a, b)| a == reference && b == previous);
+            let pair_matches = self.file_history.comparison.matches(previous, reference);
             let comp_result = self.file_history.comparison.result.clone();
             if !pair_matches || comp_result.is_none() {
                 design::state_card(
@@ -902,8 +898,8 @@ impl App {
             (PreviewSide::Previous, Some(prev)) => prev,
             _ => reference,
         };
-        let loading = self.file_history.preview_read.pending.is_some()
-            || self.file_history.preview_ref != target_ref;
+        let loading = self.file_history.preview.pending.is_some()
+            || self.file_history.preview.target_ref != target_ref;
         if loading {
             design::state_card(
                 ui,
@@ -914,7 +910,7 @@ impl App {
             );
             return;
         }
-        if let Some(Err(reason)) = self.file_history.preview_read.result.as_ref().cloned() {
+        if let Some(reason) = self.file_history.preview.error.clone() {
             design::state_card(
                 ui,
                 design::StateKind::Error,
@@ -948,10 +944,21 @@ impl App {
                 },
             )
             .inner;
+        let mut switch_renderer: Option<String> = None;
         for act in shell_actions {
-            if let ShellAction::CopyText(text) = act {
-                ui.ctx().copy_text(text);
+            match act {
+                ShellAction::CopyText(text) => {
+                    ui.ctx().copy_text(text);
+                }
+                ShellAction::SwitchRenderer(id) => {
+                    switch_renderer = Some(id);
+                }
+                _ => {}
             }
+        }
+        if let Some(renderer_id) = switch_renderer {
+            self.file_history
+                .switch_inline_preview_renderer(ui.ctx(), &self.root, renderer_id);
         }
     }
 

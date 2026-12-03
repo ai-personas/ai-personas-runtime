@@ -1,12 +1,18 @@
 use super::*;
 use ai_personas::{
-    neural::store,
     persona_model::{projection, Appraisal, Evaluation},
+    store::sha256_bytes,
 };
+use rusqlite::OptionalExtension;
 use std::sync::OnceLock;
 mod appraisal;
 mod follow_ups;
 use appraisal::Basis;
+
+fn fast_contract() -> &'static FeatureContract {
+    static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
+    CONTRACT.get_or_init(FeatureContract::standard)
+}
 
 const AMBER: Color32 = Color32::from_rgb(226, 174, 88);
 const GHOST_BRONZE: Color32 = Color32::from_rgb(196, 152, 108);
@@ -686,6 +692,86 @@ struct ShiftEntry {
     driven_by: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CharacterCountsKey {
+    root: PathBuf,
+    persona: String,
+    work: String,
+    events_len: usize,
+    first_event_seq: Option<i64>,
+    last_event_seq: Option<i64>,
+    cursor: i64,
+    decisions_len: usize,
+    last_decision_order: Option<i64>,
+    candidates_len: usize,
+    development_len: usize,
+    assessments_len: usize,
+    epoch: u64,
+}
+
+struct CharacterCountsData {
+    revision_count: usize,
+    dev_questions: usize,
+    dev_decisions_task: usize,
+    dev_decisions_all: usize,
+    comparison_count: usize,
+    task_has_evolution: bool,
+    any_task_has_evolution: bool,
+    latest_stance: Option<LatestStance>,
+    latest_char_use_decision: Option<Value>,
+    recent_history_refs: Vec<(String, Option<String>, String)>,
+    recent_activation_indices: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct CachedCharacterCounts {
+    key: CharacterCountsKey,
+    data: Arc<CharacterCountsData>,
+}
+
+#[derive(Clone)]
+struct CachedCharacterState {
+    root: PathBuf,
+    persona: String,
+    work: String,
+    input_view: InputView,
+    is_what_if: bool,
+    contextual: bool,
+    model_digest: String,
+    baseline_model_digest: String,
+    eval_model_digest: String,
+    eval_appraisal: Appraisal,
+    provenance_age: Option<u64>,
+    events_len: usize,
+    first_event_seq: Option<i64>,
+    last_event_seq: Option<i64>,
+    decisions_len: usize,
+    cursor: i64,
+    history: Option<Arc<CharacterHistory>>,
+    state: Option<Arc<Value>>,
+}
+
+fn parse_exact_handle(handle: &str) -> Option<(&str, &str, i64)> {
+    let (kind, rest) = handle.split_once(':')?;
+    let (id, rev) = rest.rsplit_once('@')?;
+    let revision: i64 = rev.parse().ok()?;
+    Some((kind, id, revision))
+}
+
+fn decode_eval_blob(eval_digest: Option<String>, eval_bytes: Option<Vec<u8>>) -> Option<Evaluation> {
+    let (digest, bytes) = (eval_digest?, eval_bytes?);
+    if sha256_bytes(&bytes) != digest {
+        return None;
+    }
+    serde_json::from_slice::<Evaluation>(&bytes).ok()
+}
+
+fn decode_state_json(state_json: Option<String>) -> Option<Value> {
+    state_json
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|v| v.is_object())
+}
+
 fn load_decision_eval_and_state(
     db: &rusqlite::Connection,
     character_use: Option<&str>,
@@ -693,45 +779,101 @@ fn load_decision_eval_and_state(
 ) -> (Option<Evaluation>, Option<Value>) {
     let mut eval = None;
     let mut state = None;
-    if let Some(handle) = character_use {
-        if let Ok(record) = store::exact(db, handle) {
-            state = record
-                .body
-                .get("character_state")
-                .filter(|v| v.is_object())
-                .cloned();
-            let eval_ref = if record.body["contextual"]["outputs"].is_object() {
-                record.body["contextual"]["reference"].as_str()
-            } else {
-                record.body["baseline"]["reference"].as_str()
-            };
-            if let Some(digest) = eval_ref.and_then(|r| r.strip_prefix("object:")) {
-                eval = store::object::<Evaluation>(db, digest).ok();
+    if let Some((kind, id, revision)) = character_use.and_then(parse_exact_handle) {
+        const CHAR_USE_SQL: &str = "WITH rec AS (
+                SELECT
+                    CASE
+                        WHEN json_type(CAST(o.bytes AS TEXT), '$.character_state') = 'object'
+                        THEN json_extract(CAST(o.bytes AS TEXT), '$.character_state')
+                    END AS state_json,
+                    CASE
+                        WHEN json_type(CAST(o.bytes AS TEXT), '$.contextual.outputs') = 'object'
+                        THEN json_extract(CAST(o.bytes AS TEXT), '$.contextual.reference')
+                        ELSE json_extract(CAST(o.bytes AS TEXT), '$.baseline.reference')
+                    END AS eval_ref
+                FROM versions v
+                JOIN objects o ON o.digest = v.digest
+                WHERE v.kind = ?1 AND v.id = ?2 AND v.revision = ?3
+                  AND json_valid(CAST(o.bytes AS TEXT))
+            ),
+            resolved AS (
+                SELECT
+                    state_json,
+                    CASE
+                        WHEN typeof(eval_ref) = 'text' AND eval_ref GLOB 'object:*'
+                        THEN substr(eval_ref, 8)
+                    END AS eval_digest
+                FROM rec
+            )
+            SELECT resolved.state_json, oe.digest, oe.bytes
+            FROM resolved
+            LEFT JOIN objects oe ON oe.digest = resolved.eval_digest";
+        if let Ok(mut stmt) = db.prepare_cached(CHAR_USE_SQL) {
+            if let Ok(Some((state_json, eval_digest, eval_bytes))) = stmt
+                .query_row(rusqlite::params![kind, id, revision], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                })
+                .optional()
+            {
+                state = decode_state_json(state_json);
+                eval = decode_eval_blob(eval_digest, eval_bytes);
             }
         }
     }
     if (eval.is_none() || state.is_none()) && !request.is_empty() {
         if let Some(digest) = request.strip_prefix("object:") {
-            if let Ok(snap) = store::object::<Value>(db, digest) {
-                if !snap["model"].is_null() {
-                    if state.is_none() {
-                        state = snap["data"]
-                            .get("character_state")
-                            .filter(|v| v.is_object())
-                            .cloned();
+            const SNAP_FALLBACK_SQL: &str = "WITH snap AS (
+                    SELECT
+                        CASE
+                            WHEN ?2 AND json_type(CAST(s.bytes AS TEXT), '$.data.character_state') = 'object'
+                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.character_state')
+                        END AS state_json,
+                        CASE
+                            WHEN ?3 AND json_type(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.outputs') = 'object'
+                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.last_contextual_evaluation.reference')
+                            WHEN ?3
+                            THEN json_extract(CAST(s.bytes AS TEXT), '$.data.baseline_character.reference')
+                        END AS eval_ref
+                    FROM objects s
+                    WHERE s.digest = ?1
+                      AND json_valid(CAST(s.bytes AS TEXT))
+                      AND json_type(CAST(s.bytes AS TEXT), '$.model') IS NOT NULL
+                      AND json_type(CAST(s.bytes AS TEXT), '$.model') != 'null'
+                ),
+                resolved AS (
+                    SELECT
+                        state_json,
+                        CASE
+                            WHEN typeof(eval_ref) = 'text' AND eval_ref GLOB 'object:*'
+                            THEN substr(eval_ref, 8)
+                        END AS eval_digest
+                    FROM snap
+                )
+                SELECT resolved.state_json, oe.digest, oe.bytes
+                FROM resolved
+                LEFT JOIN objects oe ON oe.digest = resolved.eval_digest";
+            if let Ok(mut stmt) = db.prepare_cached(SNAP_FALLBACK_SQL) {
+                let need_state = state.is_none();
+                let need_eval = eval.is_none();
+                if let Ok(Some((state_json, eval_digest, eval_bytes))) = stmt
+                    .query_row(rusqlite::params![digest, need_state, need_eval], |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<Vec<u8>>>(2)?,
+                        ))
+                    })
+                    .optional()
+                {
+                    if need_state {
+                        state = decode_state_json(state_json);
                     }
-                    if eval.is_none() {
-                        let eval_ref = if snap["data"]["last_contextual_evaluation"]["outputs"]
-                            .is_object()
-                        {
-                            snap["data"]["last_contextual_evaluation"]["reference"].as_str()
-                        } else {
-                            snap["data"]["baseline_character"]["reference"].as_str()
-                        };
-                        if let Some(eval_digest) = eval_ref.and_then(|r| r.strip_prefix("object:"))
-                        {
-                            eval = store::object::<Evaluation>(db, eval_digest).ok();
-                        }
+                    if need_eval {
+                        eval = decode_eval_blob(eval_digest, eval_bytes);
                     }
                 }
             }
@@ -749,6 +891,9 @@ fn spawn_character_history_load(
     let out = Arc::clone(&pending);
     std::thread::spawn(move || {
         let loaded = data::open(&root).ok().map(|db| {
+            let _ = db.execute_batch(
+                "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;",
+            );
             let mut history = CharacterHistory::default();
             let mut found_latest = false;
             for (char_use, req) in &recent_refs {
@@ -3241,16 +3386,297 @@ impl App {
         }
     }
 
-    fn character_history(&self, ui: &Ui) -> Option<Arc<CharacterHistory>> {
-        let recent: Vec<&Value> = self
-            .character_decisions
+    fn character_counts(&self, ui: &Ui, epoch: u64) -> Arc<CharacterCountsData> {
+        let key = CharacterCountsKey {
+            root: self.root.clone(),
+            persona: self.persona.clone(),
+            work: self.work.clone(),
+            events_len: self.events.len(),
+            first_event_seq: self.events.first().and_then(|e| e["event"].as_i64()),
+            last_event_seq: self.events.last().and_then(|e| e["event"].as_i64()),
+            cursor: self.cursor,
+            decisions_len: self.character_decisions.len(),
+            last_decision_order: self
+                .character_decisions
+                .last()
+                .and_then(|d| d["order"].as_i64()),
+            candidates_len: self.snapshot.candidates.len(),
+            development_len: self.records("development").len(),
+            assessments_len: self.snapshot.assessments.len(),
+            epoch,
+        };
+        let cache_id = egui::Id::new((
+            "character-lab-counts",
+            self.persona.as_str(),
+            self.work.as_str(),
+        ));
+        if let Some(cached) = ui
+            .ctx()
+            .data(|d| d.get_temp::<CachedCharacterCounts>(cache_id))
+        {
+            if cached.key == key {
+                return Arc::clone(&cached.data);
+            }
+        }
+
+        let mut revision_activations = 0usize;
+        let mut recent_activation_indices = Vec::with_capacity(3);
+        for (idx, e) in self.events.iter().enumerate().rev() {
+            if e["kind"] == "model_changed" && e["actor"] == self.persona {
+                revision_activations += 1;
+                if recent_activation_indices.len() < 3 {
+                    recent_activation_indices.push(idx);
+                }
+            }
+        }
+        let revision_count = if revision_activations > 0 {
+            revision_activations
+        } else {
+            self.snapshot
+                .candidates
+                .iter()
+                .filter(|c| c["body"]["owner"] == self.persona)
+                .count()
+        };
+        let dev_questions = self
+            .records("development")
             .iter()
-            .rev()
-            .filter(|d| d["actor"] == self.persona && d["work"] == self.work)
-            .filter(|d| d["character_use"].is_string() || !s(d, "request").is_empty())
-            .take(3)
-            .collect();
-        if recent.is_empty() {
+            .filter(|q| q["body"]["owner"] == self.persona)
+            .count();
+        let comparison_count = self
+            .snapshot
+            .assessments
+            .iter()
+            .filter(|r| r["owner"] == self.persona)
+            .count();
+
+        let mut dev_decisions_task = 0usize;
+        let mut dev_decisions_all = 0usize;
+        let mut task_has_evolution = false;
+        let mut any_task_has_evolution = epoch > 1;
+        let mut latest_stance: Option<LatestStance> = None;
+        let mut latest_char_use_decision: Option<Value> = None;
+        let mut recent_history_refs: Vec<(String, Option<String>, String)> = Vec::with_capacity(3);
+
+        for d in self.character_decisions.iter().rev() {
+            if d["actor"] != self.persona {
+                continue;
+            }
+            dev_decisions_all += 1;
+            let same_work = d["work"] == self.work;
+            if same_work {
+                dev_decisions_task += 1;
+                if latest_stance.is_none() {
+                    if let Some(stance) =
+                        d.get("character_stance").and_then(parse_behavioral_stance)
+                    {
+                        latest_stance = Some(LatestStance {
+                            stance,
+                            accepted_utc: s(d, "accepted_utc").to_owned(),
+                            basis: s(d, "basis").to_owned(),
+                            judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
+                            response_ref: s(d, "response").to_owned(),
+                            has_character_use: d["character_use"].is_string(),
+                            decision: d.clone(),
+                        });
+                    }
+                }
+                if latest_char_use_decision.is_none() && d["character_use"].is_string() {
+                    latest_char_use_decision = Some(d.clone());
+                }
+                if recent_history_refs.len() < 3
+                    && (d["character_use"].is_string() || !s(d, "request").is_empty())
+                {
+                    recent_history_refs.push((
+                        s(d, "invocation").to_owned(),
+                        d["character_use"].as_str().map(str::to_owned),
+                        s(d, "request").to_owned(),
+                    ));
+                }
+            }
+            if !task_has_evolution || !any_task_has_evolution {
+                let has_evo = matches!(
+                    d["next_model"]["kind"].as_str(),
+                    Some("activate" | "rollback")
+                ) || d["maintenance"]["kind"] == "trial"
+                    || d["operations"]
+                        .as_array()
+                        .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "persona.patch"));
+                if has_evo {
+                    any_task_has_evolution = true;
+                    if same_work {
+                        task_has_evolution = true;
+                    }
+                }
+            }
+        }
+
+        let data = Arc::new(CharacterCountsData {
+            revision_count,
+            dev_questions,
+            dev_decisions_task,
+            dev_decisions_all,
+            comparison_count,
+            task_has_evolution,
+            any_task_has_evolution,
+            latest_stance,
+            latest_char_use_decision,
+            recent_history_refs,
+            recent_activation_indices,
+        });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                CachedCharacterCounts {
+                    key,
+                    data: Arc::clone(&data),
+                },
+            );
+        });
+        data
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cached_character_state(
+        &self,
+        ui: &Ui,
+        character: &data::Character,
+        contract: &FeatureContract,
+        eval_pair: Option<&(Evaluation, bool)>,
+        is_what_if: bool,
+        history: Option<&Arc<CharacterHistory>>,
+        provenance_age: Option<u64>,
+    ) -> Option<Arc<Value>> {
+        let (evaluation, contextual) = eval_pair?;
+        let view = self.character_input;
+        let events_len = self.events.len();
+        let first_event_seq = self.events.first().and_then(|e| e["event"].as_i64());
+        let last_event_seq = self.events.last().and_then(|e| e["event"].as_i64());
+        let decisions_len = self.character_decisions.len();
+        let cursor = self.cursor;
+        let cache_id = egui::Id::new((
+            "character-lab-state",
+            self.persona.as_str(),
+            self.work.as_str(),
+        ));
+
+        if let Some(cached) = ui
+            .ctx()
+            .data(|d| d.get_temp::<CachedCharacterState>(cache_id))
+        {
+            let history_same = match (&cached.history, history) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if history_same
+                && cached.root == self.root
+                && cached.persona == self.persona
+                && cached.work == self.work
+                && cached.input_view == view
+                && cached.is_what_if == is_what_if
+                && cached.contextual == *contextual
+                && cached.model_digest == character.numerical
+                && cached.baseline_model_digest == character.baseline.model
+                && cached.eval_model_digest == evaluation.model
+                && cached.provenance_age == provenance_age
+                && cached.events_len == events_len
+                && cached.first_event_seq == first_event_seq
+                && cached.last_event_seq == last_event_seq
+                && cached.decisions_len == decisions_len
+                && cached.cursor == cursor
+                && cached.eval_appraisal == evaluation.appraisal
+            {
+                return cached.state.clone();
+            }
+        }
+
+        let same_model = evaluation.model == character.baseline.model;
+        let previous_eval = if is_what_if || view == InputView::Baseline {
+            None
+        } else if let Some(hist) = history {
+            if hist.latest_eval.as_ref() == Some(evaluation) {
+                hist.prior_eval.as_ref()
+            } else {
+                hist.latest_eval.as_ref()
+            }
+        } else {
+            None
+        };
+        let mut computed: Option<Value> = if same_model {
+            projection::character_state_with_history(
+                &character.model,
+                contract,
+                evaluation,
+                &character.baseline,
+                *contextual,
+                previous_eval,
+                if is_what_if || view == InputView::Baseline {
+                    None
+                } else {
+                    provenance_age
+                },
+            )
+            .ok()
+        } else {
+            history.and_then(|h| {
+                (h.latest_eval.as_ref() == Some(evaluation))
+                    .then(|| h.latest_state.clone())
+                    .flatten()
+            })
+        };
+        if !is_what_if {
+            if let (Some(state), Some(hist)) = (&mut computed, history) {
+                if view != InputView::Baseline
+                    && state.get("recent_shifts").is_none()
+                    && hist.latest_eval.as_ref() == Some(evaluation)
+                {
+                    if let Some(saved_recent) = hist
+                        .latest_state
+                        .as_ref()
+                        .and_then(|s| s.get("recent_shifts"))
+                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                    {
+                        state["recent_shifts"] = saved_recent.clone();
+                    }
+                }
+            }
+        }
+        let state = computed.map(Arc::new);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                CachedCharacterState {
+                    root: self.root.clone(),
+                    persona: self.persona.clone(),
+                    work: self.work.clone(),
+                    input_view: view,
+                    is_what_if,
+                    contextual: *contextual,
+                    model_digest: character.numerical.clone(),
+                    baseline_model_digest: character.baseline.model.clone(),
+                    eval_model_digest: evaluation.model.clone(),
+                    eval_appraisal: evaluation.appraisal.clone(),
+                    provenance_age,
+                    events_len,
+                    first_event_seq,
+                    last_event_seq,
+                    decisions_len,
+                    cursor,
+                    history: history.cloned(),
+                    state: state.clone(),
+                },
+            );
+        });
+        state
+    }
+
+    fn character_history_from_refs(
+        &self,
+        ui: &Ui,
+        recent_refs: &[(String, Option<String>, String)],
+    ) -> Option<Arc<CharacterHistory>> {
+        if recent_refs.is_empty() {
             return None;
         }
         let id = egui::Id::new((
@@ -3260,20 +3686,10 @@ impl App {
             &self.work,
         ));
         let owned_refs = || -> (Vec<String>, Vec<(Option<String>, String)>) {
-            let keys = recent
+            let keys = recent_refs.iter().map(|(inv, _, _)| inv.clone()).collect();
+            let refs = recent_refs
                 .iter()
-                .copied()
-                .map(|d| s(d, "invocation").to_owned())
-                .collect();
-            let refs = recent
-                .iter()
-                .copied()
-                .map(|d| {
-                    (
-                        d["character_use"].as_str().map(str::to_owned),
-                        s(d, "request").to_owned(),
-                    )
-                })
+                .map(|(_, char_use, req)| (char_use.clone(), req.clone()))
                 .collect();
             (keys, refs)
         };
@@ -3308,12 +3724,12 @@ impl App {
                 }
                 None => {}
             }
-            let keys_match = holder.keys.len() == recent.len()
+            let keys_match = holder.keys.len() == recent_refs.len()
                 && holder
                     .keys
                     .iter()
-                    .zip(recent.iter().copied())
-                    .all(|(k, d)| k.as_str() == s(d, "invocation"));
+                    .zip(recent_refs.iter())
+                    .all(|(k, (inv, _, _))| k == inv);
             let retry_due = matches!(holder.pending.get(), Some(None))
                 && holder.retry_after.is_some_and(|at| now >= at);
             if !keys_match || retry_due {
@@ -3718,51 +4134,29 @@ impl App {
         };
 
         let epoch = person["epoch"].as_u64().unwrap_or(0);
-        let revision_activations = self
-            .events
-            .iter()
-            .filter(|e| e["kind"] == "model_changed" && e["actor"] == self.persona)
-            .count();
-        let revision_candidates = self
-            .snapshot
-            .candidates
-            .iter()
-            .filter(|c| c["body"]["owner"] == self.persona)
-            .count();
-        let revision_count = if revision_activations > 0 {
-            revision_activations
-        } else {
-            revision_candidates
-        };
-        let dev_questions = self
-            .records("development")
-            .iter()
-            .filter(|q| q["body"]["owner"] == self.persona)
-            .count();
+        let counts = self.character_counts(ui, epoch);
+        let revision_count = counts.revision_count;
+        let dev_questions = counts.dev_questions;
 
         // Smart default: if evolved persona has 0 switches/proposals on selected task while
         // workspace-wide history has switches/proposals, default Development to Across all tasks.
-        self.sync_development_scope(ui, epoch);
+        self.sync_development_scope(
+            ui,
+            counts.task_has_evolution,
+            counts.any_task_has_evolution,
+        );
 
-        let dev_decisions = self
-            .character_decisions
-            .iter()
-            .filter(|d| {
-                d["actor"] == self.persona
-                    && (self.development_all_work || d["work"] == self.work)
-            })
-            .count();
+        let dev_decisions = if self.development_all_work {
+            counts.dev_decisions_all
+        } else {
+            counts.dev_decisions_task
+        };
         let development_count = if dev_decisions > 0 {
             dev_decisions
         } else {
             dev_questions
         };
-        let comparison_count = self
-            .snapshot
-            .assessments
-            .iter()
-            .filter(|r| r["owner"] == self.persona)
-            .count();
+        let comparison_count = counts.comparison_count;
 
         // Optional expandable Appraisal Provenance Drawer (0px tall when collapsed!)
         if drawer_open {
@@ -3838,12 +4232,18 @@ impl App {
         // Lens 2 (Synaptic Cathedral) gets 100% full width so all 18 inputs + VAD + H + 12 outputs
         // and the 2-pane Parameter Matrix + Heatmap shine unclipped above the fold!
         if matches!(self.character_tab, 1 | 2 | 9) {
-            self.character_cathedral_lens(ui, &person, &character, epoch);
+            self.character_cathedral_lens(
+                ui,
+                &person,
+                &character,
+                epoch,
+                counts.latest_char_use_decision.as_ref(),
+            );
             return;
         }
 
         // Compute canonical evaluation + live What-If override for the Persistent Left Mind Stage
-        let contract = FeatureContract::standard();
+        let contract = fast_contract();
         let synth_id = egui::Id::new(("what-if-synth-state", &self.root, &self.persona));
         let synth_state = ui
             .data(|d| d.get_temp::<WhatIfSynthState>(synth_id))
@@ -3854,7 +4254,7 @@ impl App {
             let is_ctx = !synth_state.values.is_empty();
             character
                 .model
-                .evaluate(&contract, &appraisal)
+                .evaluate(contract, &appraisal)
                 .ok()
                 .map(|ev| (ev, is_ctx))
         } else {
@@ -3863,6 +4263,31 @@ impl App {
 
         let base_eval_pair = self.evaluation(self.character_input);
         let stage_eval_pair = what_if_eval.as_ref().or(base_eval_pair.as_ref());
+        let stage_provenance_age = if !live_what_if
+            && stage_eval_pair.is_some_and(|(_, contextual)| *contextual)
+        {
+            let prov_key = (self.work.clone(), self.persona.clone());
+            self.snapshot
+                .appraisal_provenance
+                .get(&prov_key)
+                .and_then(|v| v["accepted_decisions_since"].as_u64())
+        } else {
+            None
+        };
+        let history = if live_what_if {
+            None
+        } else {
+            self.character_history_from_refs(ui, &counts.recent_history_refs)
+        };
+        let stage_character_state = self.cached_character_state(
+            ui,
+            &character,
+            contract,
+            stage_eval_pair,
+            live_what_if,
+            history.as_ref(),
+            stage_provenance_age,
+        );
 
         // --- PERSISTENT SPLIT-STAGE LIVING MIND STUDIO ---
         let avail_w = ui.available_width();
@@ -3887,9 +4312,11 @@ impl App {
                                     ui,
                                     &person,
                                     &character,
-                                    &contract,
+                                    contract,
                                     epoch,
                                     stage_eval_pair,
+                                    stage_character_state.as_deref(),
+                                    stage_provenance_age,
                                     live_what_if,
                                     synth_state.values.len(),
                                 );
@@ -3906,12 +4333,16 @@ impl App {
                             ui,
                             &person,
                             &character,
-                            &contract,
+                            contract,
                             epoch,
                             revision_count,
                             dev_questions,
                             development_count,
                             comparison_count,
+                            base_eval_pair.as_ref(),
+                            stage_character_state.as_deref(),
+                            counts.latest_stance.as_ref(),
+                            &counts.recent_activation_indices,
                             synth_id,
                             avail_h,
                         );
@@ -3926,9 +4357,11 @@ impl App {
                         ui,
                         &person,
                         &character,
-                        &contract,
+                        contract,
                         epoch,
                         stage_eval_pair,
+                        stage_character_state.as_deref(),
+                        stage_provenance_age,
                         live_what_if,
                         synth_state.values.len(),
                     );
@@ -3939,12 +4372,16 @@ impl App {
                         ui,
                         &person,
                         &character,
-                        &contract,
+                        contract,
                         epoch,
                         revision_count,
                         dev_questions,
                         development_count,
                         comparison_count,
+                        base_eval_pair.as_ref(),
+                        stage_character_state.as_deref(),
+                        counts.latest_stance.as_ref(),
+                        &counts.recent_activation_indices,
                         synth_id,
                         avail_h,
                     );
@@ -3952,7 +4389,12 @@ impl App {
         }
     }
 
-    fn sync_development_scope(&mut self, ui: &Ui, epoch: u64) {
+    fn sync_development_scope(
+        &mut self,
+        ui: &Ui,
+        task_has_evolution: bool,
+        any_task_has_evolution: bool,
+    ) {
         let manual_id = egui::Id::new((
             "dev-scope-manual",
             &self.root,
@@ -3965,28 +4407,7 @@ impl App {
         {
             return;
         }
-        let task_has_evolution = self.character_decisions.iter().any(|d| {
-            d["actor"] == self.persona
-                && d["work"] == self.work
-                && (matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback"))
-                    || d["maintenance"]["kind"] == "trial"
-                    || d["operations"]
-                        .as_array()
-                        .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "persona.patch")))
-        });
-        if task_has_evolution {
-            return;
-        }
-        let any_task_has_evolution = epoch > 1
-            || self.character_decisions.iter().any(|d| {
-                d["actor"] == self.persona
-                    && (matches!(d["next_model"]["kind"].as_str(), Some("activate" | "rollback"))
-                        || d["maintenance"]["kind"] == "trial"
-                        || d["operations"]
-                            .as_array()
-                            .is_some_and(|ops| ops.iter().any(|op| op["tool"] == "persona.patch")))
-            });
-        if any_task_has_evolution {
+        if !task_has_evolution && any_task_has_evolution {
             self.development_all_work = true;
         }
     }
@@ -4000,6 +4421,8 @@ impl App {
         contract: &FeatureContract,
         epoch: u64,
         eval_pair: Option<&(Evaluation, bool)>,
+        character_state: Option<&Value>,
+        provenance_age: Option<u64>,
         is_what_if: bool,
         what_if_known_count: usize,
     ) {
@@ -4110,50 +4533,7 @@ impl App {
         };
 
         let view = self.character_input;
-        let provenance_age = if *contextual && !is_what_if {
-            let key = (self.work.clone(), self.persona.clone());
-            self.snapshot
-                .appraisal_provenance
-                .get(&key)
-                .and_then(|v| v["accepted_decisions_since"].as_u64())
-        } else {
-            None
-        };
-        let history = self.character_history(ui);
         let same_model = evaluation.model == character.baseline.model;
-        let previous_eval = if is_what_if || view == InputView::Baseline {
-            None
-        } else if let Some(hist) = &history {
-            if hist.latest_eval.as_ref() == Some(evaluation) {
-                hist.prior_eval.as_ref()
-            } else {
-                hist.latest_eval.as_ref()
-            }
-        } else {
-            None
-        };
-        let character_state: Option<Value> = if same_model {
-            projection::character_state_with_history(
-                &character.model,
-                contract,
-                evaluation,
-                &character.baseline,
-                *contextual,
-                previous_eval,
-                if is_what_if || view == InputView::Baseline {
-                    None
-                } else {
-                    provenance_age
-                },
-            )
-            .ok()
-        } else {
-            history.as_ref().and_then(|h| {
-                (h.latest_eval.as_ref() == Some(evaluation))
-                    .then(|| h.latest_state.clone())
-                    .flatten()
-            })
-        };
 
         let e1_available = epoch > 1 && character.epoch1.is_some();
         let ghost_toggle_id = egui::Id::new((
@@ -4169,7 +4549,6 @@ impl App {
             &self.work,
         ));
         let state_summary = character_state
-            .as_ref()
             .and_then(|st| st.get("summary"))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
@@ -4289,7 +4668,7 @@ impl App {
                     hue,
                     p,
                 );
-                if let Some(state) = &character_state {
+                if let Some(state) = character_state {
                     show_poles_strip(ui, state, contract, hue, p);
                 }
             });
@@ -4300,7 +4679,7 @@ impl App {
         show_mind_stage_vad_meter(
             ui,
             evaluation,
-            character_state.as_ref(),
+            character_state,
             contract,
             is_what_if,
             p,
@@ -4312,7 +4691,6 @@ impl App {
                 None
             } else {
                 character_state
-                    .as_ref()
                     .and_then(|st| st.get("appraisal_age_decisions"))
                     .and_then(Value::as_u64)
                     .or(provenance_age)
@@ -4352,11 +4730,24 @@ impl App {
         dev_questions: usize,
         development_count: usize,
         comparison_count: usize,
+        base_eval_pair: Option<&(Evaluation, bool)>,
+        character_state: Option<&Value>,
+        latest_stance: Option<&LatestStance>,
+        recent_activation_indices: &[usize],
         synth_id: egui::Id,
         avail_h: f32,
     ) {
         match self.character_tab {
-            0 => self.character_stance_lens(ui, person, character, contract, avail_h),
+            0 => self.character_stance_lens(
+                ui,
+                person,
+                character,
+                contract,
+                base_eval_pair,
+                character_state,
+                latest_stance,
+                avail_h,
+            ),
             3 | 4 | 7 | 10 => self.character_evolution_lens(
                 ui,
                 character,
@@ -4365,29 +4756,43 @@ impl App {
                 dev_questions,
                 development_count,
                 comparison_count,
+                recent_activation_indices,
                 avail_h,
             ),
             5 => self.character_what_if_lens(ui, character, contract, synth_id, avail_h),
             6 | 8 => self.character_life_bonds_lens(ui),
-            _ => self.character_stance_lens(ui, person, character, contract, avail_h),
+            _ => self.character_stance_lens(
+                ui,
+                person,
+                character,
+                contract,
+                base_eval_pair,
+                character_state,
+                latest_stance,
+                avail_h,
+            ),
         }
     }
 
     /// Lens 1: `Stance & Voice` — Causal Voice Ribbon + inline auto-selected decision path
     /// decomposition + live situational & recent shifts + tensions + compact 2-col inclinations.
+    #[allow(clippy::too_many_arguments)]
     fn character_stance_lens(
         &mut self,
         ui: &mut Ui,
         person: &Value,
         character: &data::Character,
         contract: &FeatureContract,
+        base_eval_pair: Option<&(Evaluation, bool)>,
+        character_state: Option<&Value>,
+        latest_stance: Option<&LatestStance>,
         avail_h: f32,
     ) {
         egui::ScrollArea::vertical()
             .id_salt(("mind-lens-stance", &self.persona, &self.work))
             .max_height((avail_h - 4.0_f32).max(200.0_f32))
             .show(ui, |ui| {
-                let Some((evaluation, contextual)) = self.evaluation(self.character_input) else {
+                let Some((evaluation, contextual)) = base_eval_pair else {
                     let detail = if self.character_input == InputView::Recorded {
                         "A recorded evaluation is unavailable for this persona in this activity."
                     } else {
@@ -4419,74 +4824,15 @@ impl App {
                     }
                     return;
                 };
+                let contextual = *contextual;
                 let p = theme::palette(ui);
                 let hue = self.color(&self.persona);
-                let view = self.character_input;
-                let provenance_age = if contextual {
-                    let key = (self.work.clone(), self.persona.clone());
-                    self.snapshot
-                        .appraisal_provenance
-                        .get(&key)
-                        .and_then(|v| v["accepted_decisions_since"].as_u64())
-                } else {
-                    None
-                };
-                let history = self.character_history(ui);
                 let same_model = evaluation.model == character.baseline.model;
-                let previous_eval = if view == InputView::Baseline {
-                    None
-                } else if let Some(hist) = &history {
-                    if hist.latest_eval.as_ref() == Some(&evaluation) {
-                        hist.prior_eval.as_ref()
-                    } else {
-                        hist.latest_eval.as_ref()
-                    }
-                } else {
-                    None
-                };
-                let mut character_state: Option<Value> = if same_model {
-                    projection::character_state_with_history(
-                        &character.model,
-                        contract,
-                        &evaluation,
-                        &character.baseline,
-                        contextual,
-                        previous_eval,
-                        if view == InputView::Baseline {
-                            None
-                        } else {
-                            provenance_age
-                        },
-                    )
-                    .ok()
-                } else {
-                    history.as_ref().and_then(|h| {
-                        (h.latest_eval.as_ref() == Some(&evaluation))
-                            .then(|| h.latest_state.clone())
-                            .flatten()
-                    })
-                };
-                if let (Some(state), Some(hist)) = (&mut character_state, &history) {
-                    if view != InputView::Baseline
-                        && state.get("recent_shifts").is_none()
-                        && hist.latest_eval.as_ref() == Some(&evaluation)
-                    {
-                        if let Some(saved_recent) = hist
-                            .latest_state
-                            .as_ref()
-                            .and_then(|s| s.get("recent_shifts"))
-                            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-                        {
-                            state["recent_shifts"] = saved_recent.clone();
-                        }
-                    }
-                }
 
                 let recent_shifts: Vec<ShiftEntry> = character_state
-                    .as_ref()
                     .map(|st| parse_shifts(st, "recent_shifts", "previous", "reversed_from_previous"))
                     .unwrap_or_default();
-                let situational_shifts: Vec<ShiftEntry> = if let Some(st) = &character_state {
+                let situational_shifts: Vec<ShiftEntry> = if let Some(st) = character_state {
                     parse_shifts(
                         st,
                         "situational_shifts",
@@ -4522,24 +4868,6 @@ impl App {
                     Vec::new()
                 };
 
-                let latest_stance: Option<LatestStance> = self
-                    .character_decisions
-                    .iter()
-                    .rev()
-                    .filter(|d| d["actor"] == self.persona && d["work"] == self.work)
-                    .find_map(|d| {
-                        let stance = parse_behavioral_stance(d.get("character_stance")?)?;
-                        Some(LatestStance {
-                            stance,
-                            accepted_utc: s(d, "accepted_utc").to_owned(),
-                            basis: s(d, "basis").to_owned(),
-                            judgment_reason: s(&d["judgment"], "reason").trim().to_owned(),
-                            response_ref: s(d, "response").to_owned(),
-                            has_character_use: d["character_use"].is_string(),
-                            decision: (*d).clone(),
-                        })
-                    });
-
                 // Rank active inclination axes first so the top Causal Strip and inline Pathway focus stay synchronized
                 let mut ranked_axes: Vec<(&str, f64)> = contract
                     .outputs
@@ -4560,10 +4888,10 @@ impl App {
                 // 0. Compact Painted `Trait → Hidden → Stance → Action` Causal Chain Ribbon (~32px)
                 let mut causal_action = paint_stance_causal_strip(
                     ui,
-                    &evaluation,
+                    evaluation,
                     &ranked_axes,
                     character.model.hidden_units,
-                    latest_stance.as_ref(),
+                    latest_stance,
                     contextual,
                     contract,
                     hue,
@@ -4594,7 +4922,7 @@ impl App {
                     None
                 };
                 let mut stance_action = None;
-                if let Some(latest) = &latest_stance {
+                if let Some(latest) = latest_stance {
                     stance_action = show_latest_stance_card(
                         ui,
                         latest,
@@ -4732,7 +5060,7 @@ impl App {
                 ) {
                     ui.add_space(10.0_f32);
                 }
-                if let Some(state) = &character_state {
+                if let Some(state) = character_state {
                     if show_profile_tensions_card(ui, state, contract, hue, p) {
                         ui.add_space(10.0_f32);
                     }
@@ -4742,7 +5070,7 @@ impl App {
                 card(ui).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     section(ui, "Forward inclinations", "−1 … +1");
-                    self.output_bars_grid(ui, &evaluation, contract);
+                    self.output_bars_grid(ui, evaluation, contract);
                 });
                 ui.add_space(10.0_f32);
 
@@ -4852,7 +5180,7 @@ impl App {
                     );
                 });
 
-                if let (Some(action), Some(latest)) = (stance_action, &latest_stance) {
+                if let (Some(action), Some(latest)) = (stance_action, latest_stance) {
                     match action {
                         StanceAction::TracePaths => {
                             self.character_paths
@@ -4880,7 +5208,7 @@ impl App {
                             self.character_tab = 1;
                         }
                         CausalStripAction::TraceDecision => {
-                            if let Some(latest) = &latest_stance {
+                            if let Some(latest) = latest_stance {
                                 self.character_paths
                                     .open(ui.ctx(), &self.root, &latest.decision);
                             }
@@ -4904,6 +5232,7 @@ impl App {
         person: &Value,
         character: &data::Character,
         epoch: u64,
+        latest_char_use_decision: Option<&Value>,
     ) {
         let p = theme::palette(ui);
         let hue = self.color(&self.persona);
@@ -4942,12 +5271,13 @@ impl App {
                 theme::badge(ui, &format!("Epoch {epoch}"), hue);
             }
             design::pill_tag(ui, cathedral_basis_label, cathedral_basis_tone, false, true);
+            let contract = fast_contract();
             ui.label(
                 RichText::new(format!(
                     "{} → {} ReLU → {} · {} coeff",
-                    FeatureContract::standard().inputs.len(),
+                    contract.inputs.len(),
                     character.model.hidden_units,
-                    FeatureContract::standard().outputs.len(),
+                    contract.outputs.len(),
                     character.model.parameters.len(),
                 ))
                 .monospace()
@@ -4958,17 +5288,7 @@ impl App {
             ui.selectable_value(&mut self.character_tab, 1, "Live Graph");
             ui.selectable_value(&mut self.character_tab, 9, "Split Graph + Weights");
             ui.selectable_value(&mut self.character_tab, 2, "Parameter Matrix");
-            if let Some(decision) = self
-                .character_decisions
-                .iter()
-                .rev()
-                .find(|d| {
-                    d["actor"] == self.persona
-                        && d["work"] == self.work
-                        && d["character_use"].is_string()
-                })
-                .cloned()
-            {
+            if let Some(decision) = latest_char_use_decision {
                 ui.separator();
                 if ui
                     .small_button("Trace latest decision…")
@@ -4977,7 +5297,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.character_paths.open(ui.ctx(), &self.root, &decision);
+                    self.character_paths.open(ui.ctx(), &self.root, decision);
                 }
             }
         });
@@ -5099,6 +5419,7 @@ impl App {
         dev_questions: usize,
         development_count: usize,
         comparison_count: usize,
+        recent_activation_indices: &[usize],
         avail_h: f32,
     ) {
         let p = theme::palette(ui);
@@ -5231,15 +5552,7 @@ impl App {
                         ui.add_space(8.0_f32);
 
                         // 3. Epoch Activation Trail Summary
-                        let activations: Vec<Value> = self
-                            .events
-                            .iter()
-                            .rev()
-                            .filter(|e| e["kind"] == "model_changed" && e["actor"] == self.persona)
-                            .take(3)
-                            .cloned()
-                            .collect();
-                        if !activations.is_empty() {
+                        if !recent_activation_indices.is_empty() {
                             ui.horizontal(|ui| {
                                 eyebrow(ui, "Epoch activation trail");
                                 ui.with_layout(
@@ -5252,7 +5565,10 @@ impl App {
                                 );
                             });
                             ui.add_space(4.0_f32);
-                            for ev in activations {
+                            for &ev_idx in recent_activation_indices {
+                                let Some(ev) = self.events.get(ev_idx) else {
+                                    continue;
+                                };
                                 let b = &ev["body"];
                                 let reference = format!("experience:event-{}@1", ev["event"]);
                                 let kind_lbl = if b["choice"]["kind"] == "rollback" {
@@ -6761,7 +7077,7 @@ impl App {
             midpoint: egui::Pos2,
         }
 
-        let contract = FeatureContract::standard();
+        let contract = fast_contract();
         let palette = theme::palette(ui);
         let dark = palette.dark;
         let pos_ink = palette.ink(TEAL);
@@ -8389,7 +8705,7 @@ impl App {
         show_heatmap: bool,
     ) {
         let p = theme::palette(ui);
-        let contract = FeatureContract::standard();
+        let contract = fast_contract();
         let mut output_bias = 0usize;
         let mut hidden_bias = 0usize;
         let mut direct_count = 0usize;

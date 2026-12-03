@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -22,6 +23,18 @@ impl Kind {
         Self::File,
     ];
 
+    pub fn filter_index(self) -> Option<usize> {
+        match self {
+            Self::Person => Some(0),
+            Self::Activity => Some(1),
+            Self::TaskRole => Some(2),
+            Self::Request => Some(3),
+            Self::Delivery => Some(4),
+            Self::File => Some(5),
+            Self::Event => None,
+        }
+    }
+
     pub fn filter(self) -> &'static str {
         match self {
             Self::Person => "Personas",
@@ -31,6 +44,18 @@ impl Kind {
             Self::Request => "Requests",
             Self::Delivery => "Deliveries",
             Self::File => "Files",
+        }
+    }
+
+    fn filter_folded(self) -> &'static str {
+        match self {
+            Self::Person => "personas",
+            Self::TaskRole => "task roles",
+            Self::Activity => "activities",
+            Self::Event => "event",
+            Self::Request => "requests",
+            Self::Delivery => "deliveries",
+            Self::File => "files",
         }
     }
 
@@ -142,11 +167,36 @@ impl Entry {
         let reference_folded = reference.to_lowercase();
         let members_folded = members_extra.to_lowercase();
         let cues_folded = cues_extra.to_lowercase();
-        let search = format!(
-            "{}\n{title_folded}\n{subtitle_folded}\n{reference_folded}\n{work}\n{actor}\n{badge}\n{members_folded}\n{cues_folded}",
-            kind.filter()
-        )
-        .to_lowercase();
+        let filter_folded = kind.filter_folded();
+        let mut search = String::with_capacity(
+            filter_folded.len()
+                + title_folded.len()
+                + subtitle_folded.len()
+                + reference_folded.len()
+                + work.len()
+                + actor.len()
+                + badge.len()
+                + members_folded.len()
+                + cues_folded.len()
+                + 8,
+        );
+        search.push_str(filter_folded);
+        search.push('\n');
+        search.push_str(&title_folded);
+        search.push('\n');
+        search.push_str(&subtitle_folded);
+        search.push('\n');
+        search.push_str(&reference_folded);
+        search.push('\n');
+        push_lowercase(&mut search, work);
+        search.push('\n');
+        push_lowercase(&mut search, actor);
+        search.push('\n');
+        push_lowercase(&mut search, &badge);
+        search.push('\n');
+        search.push_str(&members_folded);
+        search.push('\n');
+        search.push_str(&cues_folded);
         Self {
             kind,
             reference: reference.into(),
@@ -172,24 +222,104 @@ struct EarlierFile {
     recorded_by: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogStamp {
+    status_loaded: bool,
+    assets_len: usize,
+    deliveries_len: usize,
+    requests_len: usize,
+    works_len: usize,
+    personas_len: usize,
+    roles_len: usize,
+    members_total: usize,
+    earlier_len: usize,
+    latest_asset_receipt: i64,
+    latest_asset_retire_seq: i64,
+    meta_revisions: u64,
+}
+
+impl CatalogStamp {
+    fn capture(app: &App, earlier_len: usize, latest_asset_retire_seq: i64) -> Self {
+        let rev_sum = |key: &str| -> u64 {
+            app.records(key).iter().fold(0u64, |acc, r| {
+                acc.wrapping_add(r["reference"]["revision"].as_u64().unwrap_or(0))
+            })
+        };
+        let request_updates = app.records("human_requests").iter().fold(0u64, |acc, r| {
+            acc.wrapping_add(r["body"]["updated"].as_i64().unwrap_or(0) as u64)
+        });
+        let meta_revisions = rev_sum("human_requests")
+            .wrapping_add(request_updates)
+            .wrapping_add(rev_sum("deliveries"))
+            .wrapping_add(rev_sum("work"))
+            .wrapping_add(rev_sum("personas"))
+            .wrapping_add(rev_sum("human_task_roles"));
+        let members_total = app
+            .home_index
+            .activities
+            .iter()
+            .map(|a| a.members.len())
+            .sum();
+        Self {
+            status_loaded: !app.snapshot.status.is_null(),
+            assets_len: app.snapshot.assets.len(),
+            deliveries_len: app.home_index.deliveries.len(),
+            requests_len: app.records("human_requests").len(),
+            works_len: app.home_index.activities.len(),
+            personas_len: app.records("personas").len(),
+            roles_len: app.records("human_task_roles").len(),
+            members_total,
+            earlier_len,
+            latest_asset_receipt: app.home_index.latest_asset_receipt,
+            latest_asset_retire_seq,
+            meta_revisions,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     pub generation: Option<u64>,
     pub entries: Vec<Entry>,
-    activity_titles: BTreeMap<String, String>,
+    activity_titles: HashMap<String, String>,
+    persona_ids: HashSet<String>,
     events_seen: usize,
+    events_first_seq: Option<i64>,
+    latest_asset_retire_seq: i64,
+    catalog_stamp: Option<CatalogStamp>,
     earlier: BTreeMap<String, EarlierFile>,
 }
 
 impl Index {
-    pub fn refresh(&mut self, app: &App) {
+    pub fn is_persona(&self, id: &str) -> bool {
+        !id.is_empty() && self.persona_ids.contains(id)
+    }
+
+    pub fn may_refresh(&self, app: &App) -> bool {
+        self.generation != Some(app.home_index.generation)
+            || app.events.len() != self.events_seen
+            || app.events.first().and_then(event_seq) != self.events_first_seq
+    }
+
+    pub fn refresh(&mut self, app: &App) -> bool {
+        let current_first_seq = app.events.first().and_then(event_seq);
+        let events_changed = app.events.len() != self.events_seen
+            || current_first_seq != self.events_first_seq;
+        let gen_changed = self.generation != Some(app.home_index.generation);
+        if !gen_changed && !events_changed {
+            return false;
+        }
         self.generation = Some(app.home_index.generation);
-        self.activity_titles = app
-            .home_index
-            .activities
-            .iter()
-            .map(|a| (a.id.clone(), a.title.to_lowercase()))
-            .collect();
+
+        // If Phase-2 historical backfill prepended older events (or the timeline reset),
+        // rescan from index 0 so earlier `file_reference` events are automatically indexed.
+        if current_first_seq != self.events_first_seq || app.events.len() < self.events_seen {
+            if app.events.len() < self.events_seen {
+                self.earlier.clear();
+                self.latest_asset_retire_seq = 0;
+            }
+            self.events_seen = 0;
+        }
         // Only committed and resolved file operations receive this projection.
         // Read each one once even if live calls keep refreshing the workspace.
         for e in &app.events[self.events_seen..] {
@@ -208,14 +338,30 @@ impl Index {
                         });
                 }
             }
+            if e["kind"] == "tool_result" && e["body"]["tool"] == "asset.retire" {
+                if let Some(seq) = event_seq(e) {
+                    self.latest_asset_retire_seq = self.latest_asset_retire_seq.max(seq);
+                }
+            }
         }
         self.events_seen = app.events.len();
-        let files: BTreeMap<_, _> = app
-            .snapshot
-            .assets
-            .iter()
-            .map(|a| (s(a, "reference"), s(&a["body"], "path")))
-            .collect();
+        self.events_first_seq = current_first_seq;
+
+        let stamp = CatalogStamp::capture(app, self.earlier.len(), self.latest_asset_retire_seq);
+        if self.catalog_stamp == Some(stamp) {
+            return false;
+        }
+        self.catalog_stamp = Some(stamp);
+
+        self.activity_titles.clear();
+        self.activity_titles.reserve(app.home_index.activities.len());
+        for a in &app.home_index.activities {
+            self.activity_titles.insert(a.id.clone(), a.title.to_lowercase());
+        }
+        let mut files: HashMap<&str, &str> = HashMap::with_capacity(app.snapshot.assets.len());
+        for a in &app.snapshot.assets {
+            files.insert(s(a, "reference"), s(&a["body"], "path"));
+        }
         let file_names = |body: &Value| {
             body["artifacts"]
                 .as_array()
@@ -226,9 +372,19 @@ impl Index {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        self.entries.clear();
-        let rows = &mut self.entries;
         let requests = app.records("human_requests");
+        let personas = app.records("personas");
+        self.entries.clear();
+        let estimated = requests.len()
+            + personas.len()
+            + app.home_index.deliveries.len()
+            + app.home_index.activities.len()
+            + app.snapshot.assets.len()
+            + self.earlier.len();
+        if self.entries.capacity() < estimated {
+            self.entries.reserve(estimated - self.entries.len());
+        }
+        let rows = &mut self.entries;
         let mut request_rows = requests
             .iter()
             .map(|r| {
@@ -275,9 +431,14 @@ impl Index {
                 rows.push(entry);
             }
         }
-        for r in app.records("personas") {
+        self.persona_ids.clear();
+        self.persona_ids.reserve(personas.len());
+        for r in personas {
             let body = &r["body"];
             let id = s(body, "id");
+            if !id.is_empty() {
+                self.persona_ids.insert(id.to_owned());
+            }
             let author = s(body, "seed_author");
             let epoch_tag = body["epoch"]
                 .as_u64()
@@ -360,7 +521,7 @@ impl Index {
             let persona_members: Vec<String> = activity
                 .members
                 .iter()
-                .filter(|id| app.is_persona(id))
+                .filter(|id| self.persona_ids.contains(id.as_str()))
                 .take(3)
                 .cloned()
                 .collect();
@@ -393,7 +554,8 @@ impl Index {
                 .unwrap_or_else(|| s(body, "owner"));
             let mut subtitle = format!("File  ·  {}  ·  {state}", edition(reference));
             if !author_id.is_empty() {
-                subtitle.push_str(&format!("  ·  By {}", app.label(author_id)));
+                subtitle.push_str("  ·  By ");
+                subtitle.push_str(app.label(author_id));
             }
             let path = files[reference];
             let cues_text = if body["cues"].is_null() {
@@ -437,45 +599,77 @@ impl Index {
             ));
         }
         rows.extend(requests.map(|(_, _, entry)| entry));
+        true
     }
 
     fn matches_query(&self, e: &Entry, query: &str, tokens: &[&str], exact: bool) -> bool {
         if exact {
-            e.reference.to_lowercase() == query
+            e.reference_folded == query
+        } else if tokens.is_empty() {
+            true
         } else {
-            let activity = self.activity_titles.get(&e.work);
-            tokens
-                .iter()
-                .all(|t| e.search.contains(t) || activity.is_some_and(|a| a.contains(t)))
+            let mut activity: Option<Option<&str>> = None;
+            tokens.iter().all(|t| {
+                e.search.contains(t)
+                    || (!e.work.is_empty()
+                        && activity
+                            .get_or_insert_with(|| {
+                                self.activity_titles.get(&e.work).map(String::as_str)
+                            })
+                            .is_some_and(|a| a.contains(t)))
+            })
         }
     }
 
-    pub fn kind_counts(&self, query: &str) -> (usize, [usize; 6]) {
+    pub fn search_and_counts(
+        &self,
+        query: &str,
+        kind: Option<Kind>,
+    ) -> (usize, [usize; 6], Vec<usize>) {
         let query = query.trim().to_lowercase();
-        let tokens = query.split_whitespace().collect::<Vec<_>>();
+        let tokens: Vec<&str> = query.split_whitespace().collect();
         let exact = is_exact_reference(&query, &tokens);
+        let rank_hits = !tokens.is_empty() && !exact;
         let mut total = 0usize;
         let mut counts = [0usize; 6];
-        for e in &self.entries {
+        let mut buckets: [Vec<usize>; 4] = Default::default();
+        let mut plain_hits: Vec<usize> = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
             if !self.matches_query(e, &query, &tokens, exact) {
                 continue;
             }
             total += 1;
-            if let Some(pos) = Kind::FILTERS.iter().position(|&k| k == e.kind) {
+            if let Some(pos) = e.kind.filter_index() {
                 counts[pos] += 1;
             }
+            if kind.is_none_or(|k| k == e.kind) {
+                if rank_hits {
+                    let rank = title_rank(&e.title_folded, &query, &tokens);
+                    buckets[rank as usize].push(i);
+                } else {
+                    plain_hits.push(i);
+                }
+            }
         }
-        (total, counts)
+        let hits = if rank_hits {
+            flatten_buckets(buckets)
+        } else {
+            plain_hits
+        };
+        (total, counts, hits)
     }
 
-    pub fn match_reason(&self, entry_idx: usize, query: &str) -> Option<MatchReason> {
-        let query = query.trim().to_lowercase();
-        let tokens = query.split_whitespace().collect::<Vec<_>>();
+    pub fn match_reason(
+        &self,
+        entry_idx: usize,
+        tokens: &[&str],
+        exact: bool,
+    ) -> Option<MatchReason> {
         if tokens.is_empty() {
             return None;
         }
         let e = self.entries.get(entry_idx)?;
-        if is_exact_reference(&query, &tokens) {
+        if exact {
             return Some(MatchReason::Reference);
         }
         if tokens.iter().all(|t| e.title_folded.contains(t)) {
@@ -494,7 +688,9 @@ impl Index {
         if tokens.iter().all(|t| e.reference_folded.contains(t)) {
             return Some(MatchReason::Reference);
         }
-        let activity = self.activity_titles.get(&e.work);
+        let activity = (!e.work.is_empty())
+            .then(|| self.activity_titles.get(&e.work))
+            .flatten();
         if activity.is_some_and(|a| tokens.iter().all(|t| a.contains(t))) {
             return Some(MatchReason::Activity);
         }
@@ -530,35 +726,76 @@ impl Index {
 
     pub fn search(&self, query: &str, kind: Option<Kind>) -> Vec<usize> {
         let query = query.trim().to_lowercase();
-        let tokens = query.split_whitespace().collect::<Vec<_>>();
+        let tokens: Vec<&str> = query.split_whitespace().collect();
         let exact = is_exact_reference(&query, &tokens);
-        let mut hits: Vec<_> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| kind.is_none_or(|k| k == e.kind))
-            .filter(|(_, e)| self.matches_query(e, &query, &tokens, exact))
-            .map(|(i, _)| i)
-            .collect();
-        if !tokens.is_empty() && !exact {
-            hits.sort_by_key(|&i| {
-                let e = &self.entries[i];
-                if e.title_folded == query {
-                    0
-                } else if e.title_folded.starts_with(&query) {
-                    1
-                } else if tokens.iter().all(|t| e.title_folded.contains(t)) {
-                    2
-                } else {
-                    3
-                }
-            });
+        let rank_hits = !tokens.is_empty() && !exact;
+        if !rank_hits {
+            return self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| kind.is_none_or(|k| k == e.kind))
+                .filter(|(_, e)| self.matches_query(e, &query, &tokens, exact))
+                .map(|(i, _)| i)
+                .collect();
         }
-        hits
+        let mut buckets: [Vec<usize>; 4] = Default::default();
+        for (i, e) in self.entries.iter().enumerate() {
+            if kind.is_some_and(|k| k != e.kind) {
+                continue;
+            }
+            if !self.matches_query(e, &query, &tokens, exact) {
+                continue;
+            }
+            let rank = title_rank(&e.title_folded, &query, &tokens);
+            buckets[rank as usize].push(i);
+        }
+        flatten_buckets(buckets)
     }
 }
 
-fn is_exact_reference(query: &str, tokens: &[&str]) -> bool {
+fn event_seq(event: &Value) -> Option<i64> {
+    event["event"].as_i64().or_else(|| event["seq"].as_i64())
+}
+
+fn push_lowercase(out: &mut String, text: &str) {
+    if text.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
+        out.push_str(text);
+    } else if text.is_ascii() {
+        for b in text.bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in text.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+fn title_rank(title_folded: &str, query: &str, tokens: &[&str]) -> u8 {
+    if title_folded == query {
+        0
+    } else if title_folded.starts_with(query) {
+        1
+    } else if tokens.iter().all(|t| title_folded.contains(t)) {
+        2
+    } else {
+        3
+    }
+}
+
+fn flatten_buckets(buckets: [Vec<usize>; 4]) -> Vec<usize> {
+    let len: usize = buckets.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(len);
+    for bucket in buckets {
+        out.extend(bucket);
+    }
+    out
+}
+
+pub(super) fn is_exact_reference(query: &str, tokens: &[&str]) -> bool {
     tokens.len() == 1
         && query.split_once(':').is_some_and(|(kind, id)| {
             matches!(

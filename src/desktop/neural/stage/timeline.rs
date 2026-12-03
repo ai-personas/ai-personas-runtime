@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 use std::{
     collections::BTreeSet,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -114,6 +115,7 @@ impl CacheKey {
 struct ExpandedCache {
     key: CacheKey,
     scoped_total: usize,
+    truncated: bool,
     rows: Vec<usize>,
     t_min: i64,
     t_max: i64,
@@ -142,6 +144,7 @@ impl CollapsedKey {
 struct CollapsedCache {
     key: CollapsedKey,
     scoped_total: usize,
+    truncated: bool,
     latest_idx: Option<usize>,
     sparkline: Vec<Bucket>,
 }
@@ -211,7 +214,8 @@ impl State {
         }
 
         let mut scoped_total = 0usize;
-        let mut rows: Vec<usize> = Vec::new();
+        let mut truncated = false;
+        let mut rows: Vec<usize> = Vec::with_capacity(model.timeline.len().min(MAX_ROWS));
         let mut t_min = i64::MAX;
         let mut t_max = i64::MIN;
         for (idx, e) in model.timeline.iter().enumerate().rev() {
@@ -221,9 +225,12 @@ impl State {
             if !self.quiet && e.is_quiet() {
                 continue;
             }
+            if rows.len() == MAX_ROWS {
+                truncated = true;
+                break;
+            }
             scoped_total += 1;
-            if rows.len() < MAX_ROWS
-                && self.filter.matches(e.kind_group)
+            if self.filter.matches(e.kind_group)
                 && (!self.follow_focus || focus_node.is_none_or(|n| e.touches(n)))
             {
                 t_min = t_min.min(e.created);
@@ -249,6 +256,7 @@ impl State {
                 bucket_count,
             },
             scoped_total,
+            truncated,
             rows,
             t_min,
             t_max,
@@ -286,7 +294,7 @@ fn scrubber_bucket_count(available_width: f32) -> usize {
     ((inner_width / 5.0_f32).floor() as usize).clamp(16, MAX_BUCKETS)
 }
 
-fn find_row_pos(timeline: &[Entry], rows: &[usize], seq: i64) -> Option<usize> {
+fn find_row_pos(timeline: &[Arc<Entry>], rows: &[usize], seq: i64) -> Option<usize> {
     rows.binary_search_by(|&idx| {
         timeline
             .get(idx)
@@ -454,9 +462,9 @@ fn show_expanded_body(
     let has_focus = state.pinned_focus.is_some() || has_focus_node(focus, model);
     let bucket_count = scrubber_bucket_count(ui.available_width());
     state.ensure_expanded_cache(model, view.scope_work, focus, bucket_count);
-    let (rows_len, scoped_total) = match state.cache.as_ref() {
-        Some(c) => (c.rows.len(), c.scoped_total),
-        None => (0, 0),
+    let (rows_len, scoped_total, truncated) = match state.cache.as_ref() {
+        Some(c) => (c.rows.len(), c.scoped_total, c.truncated),
+        None => (0, 0, false),
     };
 
     let live_personas = live_scoped_personas(view);
@@ -467,17 +475,27 @@ fn show_expanded_body(
 
     // Header bar: filter pills + right-aligned toggles (height-bounded Sides when wide, wrapped when compact).
     let mut filter_changed = false;
-    let count_text = if rows_len == scoped_total {
+    let known_unfiltered_total = if active_quiet
+        && active_filter == KindFilter::All
+        && !active_follow_focus
+    {
+        match view.scope_work {
+            None => Some(model.timeline.len()).filter(|&n| n > rows_len),
+            Some(wid) => model.work(wid).map(|w| w.events).filter(|&n| n > rows_len),
+        }
+    } else {
+        None
+    };
+    let count_text = if truncated {
+        match known_unfiltered_total {
+            Some(total) => format!("latest {} of {}", fmt_count(rows_len), fmt_count(total)),
+            None => format!("latest {}+", fmt_count(rows_len)),
+        }
+    } else if rows_len == scoped_total {
         format!(
             "{} {}",
             fmt_count(rows_len),
             if rows_len == 1 { "event" } else { "events" }
-        )
-    } else if scoped_total > rows_len && rows_len == MAX_ROWS {
-        format!(
-            "latest {} of {}",
-            fmt_count(rows_len),
-            fmt_count(scoped_total)
         )
     } else {
         format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
@@ -1011,17 +1029,21 @@ fn collapsed_bar(
             if toggle_heading(ui, true, p).clicked() {
                 expand = true;
             }
-            let count_label = format!(
-                "{} {}",
-                fmt_count(cache.scoped_total),
-                if cache.scoped_total == 1 {
-                    "event"
-                } else {
-                    "events"
-                }
-            );
+            let count_label = if cache.truncated {
+                format!("{}+ events", fmt_count(cache.scoped_total))
+            } else {
+                format!(
+                    "{} {}",
+                    fmt_count(cache.scoped_total),
+                    if cache.scoped_total == 1 {
+                        "event"
+                    } else {
+                        "events"
+                    }
+                )
+            };
             ui.label(RichText::new(count_label).monospace().size(10.5_f32).color(p.muted));
-            if mini_sparkline(ui, view, &cache.sparkline, cache.scoped_total, p) {
+            if mini_sparkline(ui, view, &cache.sparkline, cache.scoped_total, cache.truncated, p) {
                 expand = true;
             }
 
@@ -1113,6 +1135,7 @@ fn mini_sparkline(
     view: &View,
     buckets: &[Bucket],
     total_events: usize,
+    truncated: bool,
     p: theme::Palette,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0_f32, 18.0_f32), egui::Sense::click());
@@ -1154,11 +1177,18 @@ fn mini_sparkline(
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "{} {} · click to expand activity timeline",
-            fmt_count(total_events),
-            if total_events == 1 { "event" } else { "events" }
-        ))
+        .on_hover_text(if truncated {
+            format!(
+                "Latest {}+ events · click to expand activity timeline",
+                fmt_count(total_events)
+            )
+        } else {
+            format!(
+                "{} {} · click to expand activity timeline",
+                fmt_count(total_events),
+                if total_events == 1 { "event" } else { "events" }
+            )
+        })
         .clicked()
 }
 
@@ -1287,7 +1317,7 @@ fn bucket_index(
 }
 
 fn build_buckets(
-    timeline: &[Entry],
+    timeline: &[Arc<Entry>],
     rows_newest_first: &[usize],
     n_buckets: usize,
     t_min: i64,
@@ -1326,51 +1356,28 @@ fn build_buckets(
 }
 
 fn build_collapsed_cache(model: &StageModel, scope_work: Option<&str>) -> CollapsedCache {
-    let mut scoped_total = 0usize;
-    let mut latest_idx: Option<usize> = None;
+    let mut rows: Vec<usize> = Vec::with_capacity(model.timeline.len().min(MAX_ROWS));
+    let mut truncated = false;
     let mut t_min = i64::MAX;
     let mut t_max = i64::MIN;
-    for (idx, e) in model.timeline.iter().enumerate() {
+    for (idx, e) in model.timeline.iter().enumerate().rev() {
         if !scope_work.is_none_or(|w| e.work == w) || e.is_quiet() {
             continue;
         }
-        scoped_total += 1;
-        latest_idx = Some(idx);
+        if rows.len() == MAX_ROWS {
+            truncated = true;
+            break;
+        }
         t_min = t_min.min(e.created);
         t_max = t_max.max(e.created);
+        rows.push(idx);
     }
-    let sparkline = if scoped_total == 0 {
+    let scoped_total = rows.len();
+    let latest_idx = rows.first().copied();
+    let sparkline = if rows.is_empty() {
         Vec::new()
     } else {
-        let mut counts = [0usize; SPARKLINE_BARS];
-        let mut latest = [None::<usize>; SPARKLINE_BARS];
-        let mut actors: [Vec<(&str, usize)>; SPARKLINE_BARS] =
-            std::array::from_fn(|_| Vec::new());
-        let mut chron_idx = 0usize;
-        for (idx, e) in model.timeline.iter().enumerate() {
-            if !scope_work.is_none_or(|w| e.work == w) || e.is_quiet() {
-                continue;
-            }
-            let bucket_idx =
-                bucket_index(e.created, chron_idx, scoped_total, t_min, t_max, SPARKLINE_BARS);
-            chron_idx += 1;
-            counts[bucket_idx] += 1;
-            latest[bucket_idx] = Some(idx);
-            let actor = e.actor.as_str();
-            let bucket_actors = &mut actors[bucket_idx];
-            if let Some((_, count)) = bucket_actors.iter_mut().find(|(a, _)| *a == actor) {
-                *count += 1;
-            } else {
-                bucket_actors.push((actor, 1));
-            }
-        }
-        (0..SPARKLINE_BARS)
-            .map(|i| Bucket {
-                count: counts[i],
-                latest_idx: latest[i],
-                dominant_actor: pick_dominant_actor(&actors[i]),
-            })
-            .collect()
+        build_buckets(&model.timeline, &rows, SPARKLINE_BARS, t_min, t_max)
     };
     CollapsedCache {
         key: CollapsedKey {
@@ -1379,13 +1386,14 @@ fn build_collapsed_cache(model: &StageModel, scope_work: Option<&str>) -> Collap
             scope_work: scope_work.map(str::to_owned),
         },
         scoped_total,
+        truncated,
         latest_idx,
         sparkline,
     }
 }
 
 fn focused_bucket_index(
-    timeline: &[Entry],
+    timeline: &[Arc<Entry>],
     rows: &[usize],
     t_min: i64,
     t_max: i64,

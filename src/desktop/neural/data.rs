@@ -17,6 +17,112 @@ use std::{
     },
 };
 
+/// Cheaply cloneable (`O(1)` `Arc`) read-only vector wrapper preserving
+/// `Deref<Target = Vec<T>>`, `AsRef<[T]>`, and `&SharedVec<T>: IntoIterator`.
+#[derive(Debug)]
+pub(crate) struct SharedVec<T>(Arc<Vec<T>>);
+
+impl<T> SharedVec<T> {
+    pub(crate) fn from_vec(v: Vec<T>) -> Self {
+        Self(Arc::new(v))
+    }
+}
+
+impl<T> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+
+impl<T> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> AsRef<[T]> for SharedVec<T> {
+    fn as_ref(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HydrationState {
+    pub status_complete: bool,
+    pub assets_complete: bool,
+    pub characters_complete: bool,
+    pub decisions_complete: bool,
+    pub events_complete: bool,
+    pub loaded_events: usize,
+    pub total_events: usize,
+    pub oldest_loaded_seq: i64,
+}
+
+impl Default for HydrationState {
+    fn default() -> Self {
+        Self::complete()
+    }
+}
+
+impl HydrationState {
+    pub(crate) fn complete() -> Self {
+        Self {
+            status_complete: true,
+            assets_complete: true,
+            characters_complete: true,
+            decisions_complete: true,
+            events_complete: true,
+            loaded_events: 0,
+            total_events: 0,
+            oldest_loaded_seq: 0,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.status_complete
+            && self.assets_complete
+            && self.characters_complete
+            && self.decisions_complete
+            && self.events_complete
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct EventSeeds {
+    pub work_agg: BTreeMap<String, (usize, i64, i64)>,
+    pub actor_agg: BTreeMap<String, (usize, i64, i64)>,
+    pub delivery_events: Vec<Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackfillPriority {
+    Assets,
+    FullStatus,
+    Decisions,
+    Events,
+}
+
+const INITIAL_EVENT_WINDOW: i64 = 300;
+const BACKFILL_EVENT_CHUNK: i64 = 800;
+const BACKFILL_DECISION_CHUNK: i64 = 300;
+
 #[derive(Clone)]
 pub(super) struct Character {
     pub model: ModelPackage,
@@ -30,8 +136,19 @@ pub(super) struct Character {
 pub(super) struct Snapshot {
     pub status: Value,
     pub events: Vec<Value>,
+    #[allow(dead_code)]
+    pub older_events: Vec<Value>,
+    #[allow(dead_code)]
+    pub event_seeds: Option<EventSeeds>,
+    #[allow(dead_code)]
+    pub hydration: HydrationState,
+    #[allow(dead_code)]
+    pub is_backfill_only: bool,
+    #[allow(dead_code)]
+    pub assets_replaced: bool,
     pub cursor: i64,
-    pub assets: Vec<Value>,
+    pub assets: SharedVec<Value>,
+    pub assets_version: u64,
     pub characters: BTreeMap<String, Character>,
     pub evaluations: BTreeMap<String, Evaluation>,
     pub appraisal_provenance: BTreeMap<(String, String), Value>,
@@ -58,6 +175,28 @@ struct CachedAssetMeta {
     created: i64,
 }
 
+#[derive(Clone)]
+struct CachedCharacterEntry {
+    character: Character,
+    full: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AssetsSignature {
+    complete: bool,
+    heads: Vec<(String, i64, String)>,
+    historical_refs: BTreeSet<String>,
+    blob_meta: Vec<(Option<i64>, Option<String>)>,
+}
+
+impl AssetsSignature {
+    fn has_missing_blob(&self) -> bool {
+        self.blob_meta
+            .iter()
+            .any(|(size, media)| size.is_none() || media.is_none())
+    }
+}
+
 const MAX_ACTIVE_SNAP_META: usize = 64;
 
 #[derive(Clone)]
@@ -69,11 +208,15 @@ struct CachedActiveSnapMeta {
 
 #[derive(Default)]
 struct SnapshotCache {
-    characters: BTreeMap<(String, String), Character>,
+    characters: BTreeMap<(String, String), CachedCharacterEntry>,
     evaluations: BTreeMap<String, Evaluation>,
     assets: BTreeMap<(String, i64), CachedAssetMeta>,
     asset_heads: BTreeMap<(String, i64, String), Value>,
+    asset_heads_complete: bool,
     historical_assets: BTreeMap<String, store::Record>,
+    cached_assets: SharedVec<Value>,
+    assets_version: u64,
+    assets_signature: Option<AssetsSignature>,
     assessments: BTreeMap<(String, i64, String), Value>,
     active_snap_meta: HashMap<(String, String), CachedActiveSnapMeta>,
 }
@@ -520,6 +663,319 @@ impl<'de> serde::Deserialize<'de> for SnapPayloadMeta {
     }
 }
 
+struct NonEmptySeq(bool);
+
+impl<'de> serde::Deserialize<'de> for NonEmptySeq {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = NonEmptySeq;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let non_empty = seq.next_element::<serde::de::IgnoredAny>()?.is_some();
+                if non_empty {
+                    drain_seq(seq)?;
+                }
+                Ok(NonEmptySeq(non_empty))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptySeq(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(NonEmptySeq(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsBeforeAction(bool);
+
+impl<'de> serde::Deserialize<'de> for IsBeforeAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsBeforeAction;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(v == "before_action"))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(v == "before_action"))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(IsBeforeAction(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_map(map)?;
+                Ok(IsBeforeAction(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ProvenanceMethodMeta(bool);
+
+impl<'de> serde::Deserialize<'de> for ProvenanceMethodMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProvenanceMethodMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut before_action = false;
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.as_ref() == "method" {
+                        before_action = map.next_value::<IsBeforeAction>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ProvenanceMethodMeta(before_action))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ProvenanceMethodMeta(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(ProvenanceMethodMeta(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ContextualMeta {
+    is_object: bool,
+    is_before_action: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ContextualMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ContextualMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut is_before_action = false;
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    if key.as_ref() == "provenance" {
+                        is_before_action = map.next_value::<ProvenanceMethodMeta>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ContextualMeta {
+                    is_object: true,
+                    is_before_action,
+                })
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ContextualMeta::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(ContextualMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Streaming projection of `character_use` receipts skipping the large
+/// `character_state` / `baseline` / `route_responses` blobs via `IgnoredAny`.
+#[derive(Default)]
+struct CharacterUseMeta {
+    contextual_is_object: bool,
+    is_before_action: bool,
+    has_image_inputs: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for CharacterUseMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = CharacterUseMeta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("character_use payload")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut meta = CharacterUseMeta::default();
+                while let Some(BorrowedKey(key)) = map.next_key::<BorrowedKey<'de>>()? {
+                    match key.as_ref() {
+                        "contextual" => {
+                            let ctx = map.next_value::<ContextualMeta>()?;
+                            meta.contextual_is_object = ctx.is_object;
+                            meta.is_before_action = ctx.is_before_action;
+                        }
+                        "image_inputs" => {
+                            meta.has_image_inputs = map.next_value::<NonEmptySeq>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(meta)
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CharacterUseMeta::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                drain_seq(seq)?;
+                Ok(CharacterUseMeta::default())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn clip_arguments(input: &Value) -> Option<Vec<String>> {
+    let list = input
+        .get("arguments")
+        .or_else(|| input.get("args"))
+        .and_then(Value::as_array)?;
+    let clipped: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|arg| clip_target(arg, 48))
+        .take(6)
+        .collect();
+    (!clipped.is_empty()).then_some(clipped)
+}
+
 fn clip_target(raw: &str, max_chars: usize) -> Option<String> {
     let mut cleaned = String::new();
     let mut prev_ws = false;
@@ -724,40 +1180,6 @@ fn read_exact_record(db: &Connection, handle: &str) -> neural::Result<store::Rec
     })
 }
 
-fn read_head_record(
-    db: &Connection,
-    kind: &str,
-    id: &str,
-) -> neural::Result<Option<store::Record>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT h.revision,h.digest,o.bytes
-         FROM heads h LEFT JOIN objects o ON o.digest=h.digest
-         WHERE h.kind=?1 AND h.id=?2",
-    )?;
-    let row = stmt
-        .query_row(rusqlite::params![kind, id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<Vec<u8>>>(2)?,
-            ))
-        })
-        .optional()?;
-    row.map(|(revision, digest, bytes)| -> neural::Result<store::Record> {
-        let body = decode_verified_json(&digest, bytes)?;
-        Ok(store::Record {
-            reference: store::Reference {
-                kind: kind.into(),
-                id: id.into(),
-                revision,
-                digest,
-            },
-            body,
-        })
-    })
-    .transpose()
-}
-
 fn standard_contract() -> &'static FeatureContract {
     static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
     CONTRACT.get_or_init(FeatureContract::standard)
@@ -782,18 +1204,21 @@ fn resolve_epoch1(
     if prev_digest == model_digest {
         return (None, None);
     }
-    if let Some(prev_cached) = cache
+    if let Some(prev_entry) = cache
         .characters
         .get(&(actor.to_owned(), prev_digest.to_owned()))
     {
+        let prev_cached = &prev_entry.character;
         if prev_cached.model.predecessor.is_none() {
             return (
                 Some(prev_cached.model.clone()),
                 Some(prev_cached.baseline.clone()),
             );
         }
-        if let (Some(e1), Some(e1_base)) = (&prev_cached.epoch1, &prev_cached.epoch1_baseline) {
-            return (Some(e1.clone()), Some(e1_base.clone()));
+        if prev_entry.full {
+            if let (Some(e1), Some(e1_base)) = (&prev_cached.epoch1, &prev_cached.epoch1_baseline) {
+                return (Some(e1.clone()), Some(e1_base.clone()));
+            }
         }
     }
     const MAX_PREDECESSOR_HOPS: usize = 64;
@@ -812,15 +1237,18 @@ fn resolve_epoch1(
         if !visited.insert(next_digest.to_owned()) {
             return (None, None);
         }
-        if let Some(cached) = cache
+        if let Some(entry) = cache
             .characters
             .get(&(actor.to_owned(), next_digest.to_owned()))
         {
+            let cached = &entry.character;
             if cached.model.predecessor.is_none() {
                 return (Some(cached.model.clone()), Some(cached.baseline.clone()));
             }
-            if let (Some(e1), Some(e1_base)) = (&cached.epoch1, &cached.epoch1_baseline) {
-                return (Some(e1.clone()), Some(e1_base.clone()));
+            if entry.full {
+                if let (Some(e1), Some(e1_base)) = (&cached.epoch1, &cached.epoch1_baseline) {
+                    return (Some(e1.clone()), Some(e1_base.clone()));
+                }
             }
             current = cached.model.clone();
             continue;
@@ -845,14 +1273,37 @@ fn resolve_epoch1(
     (None, None)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BackfillPhase {
+    #[default]
+    InitialFast,
+    HeavyMetadata,
+    EventsAndDecisions,
+    Complete,
+}
+
 /// data_version changes when another connection commits. Keep this observer
 /// outside the read transaction so quiet workspaces can stay open cheaply.
 #[derive(Default)]
 pub(super) struct Monitor {
+    root: PathBuf,
     connection: Option<Connection>,
     version: Option<i64>,
     appraisal_deadline: Option<i64>,
     cache: SnapshotCache,
+    phase: BackfillPhase,
+    priority: Option<BackfillPriority>,
+    hydration: HydrationState,
+    total_events: usize,
+    loaded_events: usize,
+    backfill_before_seq: i64,
+    decisions_before_rowid: Option<i64>,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    live_preemptions: u8,
+    last_cursor: i64,
+    last_active: Vec<Value>,
+    last_active_effects: Vec<Value>,
     working_directory: PathBuf,
     last_toolchain_scan: Option<std::time::Instant>,
     last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
@@ -869,13 +1320,78 @@ pub(super) struct Refresh {
     pub toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
     /// Stage projection, filled in by the monitor thread after a change.
     pub stage: Option<Arc<super::stage::StageModel>>,
+    /// Home index projection, filled in by the monitor thread after a change.
+    #[allow(dead_code)]
+    pub home_index: Option<Arc<super::home_index::Index>>,
 }
 
 impl Monitor {
+    #[allow(dead_code)]
+    pub fn has_pending_backfill(&self) -> bool {
+        self.phase != BackfillPhase::Complete
+    }
+
+    #[allow(dead_code)]
+    pub fn prioritize(&mut self, prio: BackfillPriority) {
+        let pending = match prio {
+            BackfillPriority::Assets => {
+                self.phase == BackfillPhase::InitialFast || !self.hydration.assets_complete
+            }
+            BackfillPriority::FullStatus => {
+                self.phase == BackfillPhase::InitialFast || !self.hydration.status_complete
+            }
+            BackfillPriority::Decisions => {
+                self.phase == BackfillPhase::InitialFast || !self.hydration.decisions_complete
+            }
+            BackfillPriority::Events => {
+                self.phase == BackfillPhase::InitialFast || !self.hydration.events_complete
+            }
+        };
+        if pending {
+            self.priority = Some(prio);
+        }
+    }
+
+    fn reset_workspace_state(&mut self, root: &Path) {
+        self.root = root.to_path_buf();
+        self.connection = None;
+        self.version = None;
+        self.appraisal_deadline = None;
+        self.cache = SnapshotCache::default();
+        self.phase = BackfillPhase::InitialFast;
+        self.priority = None;
+        self.hydration = HydrationState::default();
+        self.total_events = 0;
+        self.loaded_events = 0;
+        self.backfill_before_seq = 0;
+        self.decisions_before_rowid = None;
+        self.decision_live_after_updated = 0;
+        self.decision_live_after_rowid = 0;
+        self.live_preemptions = 0;
+        self.last_cursor = 0;
+        self.last_active.clear();
+        self.last_active_effects.clear();
+        self.working_directory.clear();
+        self.last_toolchain_scan = None;
+        self.last_toolchain = None;
+        self.toolchain_dirty = false;
+    }
+
     pub fn refresh(&mut self, root: &Path, after: i64, known: &BTreeSet<String>, active: &[Value]) -> neural::Result<Refresh> {
+        if self.root.as_os_str().is_empty() {
+            self.root = root.to_path_buf();
+        } else if self.root != root {
+            self.reset_workspace_state(root);
+        }
         if self.connection.is_none() {
             let db = Connection::open_with_flags(root.join("neural.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let _ = db.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA cache_size = -65536;
+                 PRAGMA mmap_size = 2147418112;",
+            );
             let format: String = db.query_row(
                 "SELECT value FROM metadata WHERE key='format'",
                 [],
@@ -901,28 +1417,324 @@ impl Monitor {
         let version_changed = self.version != Some(version);
         let deadline_reached = self.appraisal_deadline.is_some_and(|time| neural::now() >= time);
         let mut dir_changed = false;
-        let snapshot = if !version_changed && !deadline_reached {
-            None
-        } else {
-            let db = self.connection.as_ref().unwrap();
-            let fresh = match snapshot_with_cache(db, after, known, &mut self.cache) {
-                Ok(fresh) => fresh,
-                Err(err) => {
-                    self.connection = None;
-                    return Err(err);
+        let snapshot = match self.phase {
+            BackfillPhase::InitialFast if after == 0 => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match phase0_initial_fast(db, &mut self.cache) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.total_events = outcome.total_events;
+                self.loaded_events = outcome.loaded_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.decisions_before_rowid = None;
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.hydration = outcome.snapshot.hydration.clone();
+                self.phase = BackfillPhase::HeavyMetadata;
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
                 }
-            };
-            self.appraisal_deadline = fresh.appraisal_provenance.values()
-                .map(|provenance| &provenance["reconsideration"])
-                .filter(|review| review["time_reached"] == false)
-                .filter_map(|review| review["at_unix"].as_i64())
-                .min();
-            self.version = Some(version);
-            if self.working_directory != fresh.directory {
-                self.working_directory = fresh.directory.clone();
-                dir_changed = true;
+                Some(outcome.snapshot)
             }
-            Some(fresh)
+            BackfillPhase::InitialFast => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match steady_state_snapshot(
+                    db,
+                    after,
+                    known,
+                    &mut self.cache,
+                    DecisionScanMode::AllUnknown,
+                    &HydrationState::complete(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    false,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.total_events = outcome.total_events;
+                self.loaded_events = outcome.loaded_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.hydration = outcome.snapshot.hydration.clone();
+                self.phase = BackfillPhase::Complete;
+                self.priority = None;
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
+                }
+                Some(outcome.snapshot)
+            }
+            BackfillPhase::HeavyMetadata => {
+                let db = self.connection.as_ref().unwrap();
+                let outcome = match phase1_heavy_metadata(
+                    db,
+                    after,
+                    known,
+                    version_changed,
+                    self.decision_live_after_updated,
+                    self.decision_live_after_rowid,
+                    &self.hydration,
+                    self.loaded_events,
+                    self.total_events,
+                    self.backfill_before_seq,
+                    &mut self.cache,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.connection = None;
+                        return Err(err);
+                    }
+                };
+                self.decision_live_after_updated = outcome.decision_live_after_updated;
+                self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                self.loaded_events = outcome.loaded_events;
+                self.total_events = outcome.total_events;
+                self.backfill_before_seq = outcome.backfill_before_seq;
+                self.hydration = outcome.snapshot.hydration.clone();
+                if matches!(
+                    self.priority,
+                    Some(BackfillPriority::Assets | BackfillPriority::FullStatus)
+                ) {
+                    self.priority = None;
+                }
+                self.phase = if self.hydration.is_complete() {
+                    self.priority = None;
+                    BackfillPhase::Complete
+                } else {
+                    BackfillPhase::EventsAndDecisions
+                };
+                self.live_preemptions = 0;
+                self.appraisal_deadline =
+                    next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                self.version = Some(version);
+                self.last_cursor = outcome.snapshot.cursor;
+                self.last_active = outcome.snapshot.active.clone();
+                self.last_active_effects = outcome.snapshot.active_effects.clone();
+                if self.working_directory != outcome.snapshot.directory {
+                    self.working_directory = outcome.snapshot.directory.clone();
+                    dir_changed = true;
+                }
+                Some(outcome.snapshot)
+            }
+            BackfillPhase::EventsAndDecisions => {
+                if self.hydration.is_complete() {
+                    self.phase = BackfillPhase::Complete;
+                    self.priority = None;
+                    if !version_changed && !deadline_reached {
+                        None
+                    } else {
+                        let db = self.connection.as_ref().unwrap();
+                        let outcome = match steady_state_snapshot(
+                            db,
+                            after,
+                            known,
+                            &mut self.cache,
+                            DecisionScanMode::Incremental {
+                                after_updated: self.decision_live_after_updated,
+                                after_rowid: self.decision_live_after_rowid,
+                            },
+                            &self.hydration,
+                            self.loaded_events,
+                            self.total_events,
+                            self.backfill_before_seq,
+                            self.decisions_before_rowid,
+                            self.priority,
+                            false,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                self.connection = None;
+                                return Err(err);
+                            }
+                        };
+                        self.decision_live_after_updated = outcome.decision_live_after_updated;
+                        self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                        self.loaded_events = outcome.loaded_events;
+                        self.total_events = outcome.total_events;
+                        self.backfill_before_seq = outcome.backfill_before_seq;
+                        self.hydration = outcome.snapshot.hydration.clone();
+                        self.appraisal_deadline =
+                            next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                        self.version = Some(version);
+                        self.last_cursor = outcome.snapshot.cursor;
+                        self.last_active = outcome.snapshot.active.clone();
+                        self.last_active_effects = outcome.snapshot.active_effects.clone();
+                        if self.working_directory != outcome.snapshot.directory {
+                            self.working_directory = outcome.snapshot.directory.clone();
+                            dir_changed = true;
+                        }
+                        Some(outcome.snapshot)
+                    }
+                } else if version_changed || deadline_reached {
+                    let also_backfill = self.live_preemptions >= 4;
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match steady_state_snapshot(
+                        db,
+                        after,
+                        known,
+                        &mut self.cache,
+                        DecisionScanMode::Incremental {
+                            after_updated: self.decision_live_after_updated,
+                            after_rowid: self.decision_live_after_rowid,
+                        },
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        self.priority,
+                        also_backfill,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.decision_live_after_updated = outcome.decision_live_after_updated;
+                    self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.decisions_before_rowid = outcome.decisions_before_rowid;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    if outcome.clear_priority {
+                        self.priority = None;
+                    }
+                    if also_backfill {
+                        self.live_preemptions = 0;
+                    } else {
+                        self.live_preemptions = self.live_preemptions.saturating_add(1);
+                    }
+                    if self.hydration.is_complete() {
+                        self.phase = BackfillPhase::Complete;
+                        self.priority = None;
+                    }
+                    self.appraisal_deadline =
+                        next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                    self.version = Some(version);
+                    self.last_cursor = outcome.snapshot.cursor;
+                    self.last_active = outcome.snapshot.active.clone();
+                    self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    if self.working_directory != outcome.snapshot.directory {
+                        self.working_directory = outcome.snapshot.directory.clone();
+                        dir_changed = true;
+                    }
+                    Some(outcome.snapshot)
+                } else {
+                    self.live_preemptions = 0;
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match phase2_backfill_chunk(
+                        db,
+                        known,
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        self.priority,
+                        self.last_cursor,
+                        &self.cache.cached_assets,
+                        self.cache.assets_version,
+                        &self.last_active,
+                        &self.last_active_effects,
+                        &self.working_directory,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.decisions_before_rowid = outcome.decisions_before_rowid;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    if outcome.clear_priority {
+                        self.priority = None;
+                    }
+                    if self.hydration.is_complete() {
+                        self.phase = BackfillPhase::Complete;
+                        self.priority = None;
+                    }
+                    Some(outcome.snapshot)
+                }
+            }
+            BackfillPhase::Complete => {
+                if !version_changed && !deadline_reached {
+                    None
+                } else {
+                    let db = self.connection.as_ref().unwrap();
+                    let outcome = match steady_state_snapshot(
+                        db,
+                        after,
+                        known,
+                        &mut self.cache,
+                        DecisionScanMode::Incremental {
+                            after_updated: self.decision_live_after_updated,
+                            after_rowid: self.decision_live_after_rowid,
+                        },
+                        &self.hydration,
+                        self.loaded_events,
+                        self.total_events,
+                        self.backfill_before_seq,
+                        self.decisions_before_rowid,
+                        None,
+                        false,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            self.connection = None;
+                            return Err(err);
+                        }
+                    };
+                    self.decision_live_after_updated = outcome.decision_live_after_updated;
+                    self.decision_live_after_rowid = outcome.decision_live_after_rowid;
+                    self.loaded_events = outcome.loaded_events;
+                    self.total_events = outcome.total_events;
+                    self.backfill_before_seq = outcome.backfill_before_seq;
+                    self.hydration = outcome.snapshot.hydration.clone();
+                    self.appraisal_deadline =
+                        next_appraisal_deadline(&outcome.snapshot.appraisal_provenance);
+                    self.version = Some(version);
+                    self.last_cursor = outcome.snapshot.cursor;
+                    self.last_active = outcome.snapshot.active.clone();
+                    self.last_active_effects = outcome.snapshot.active_effects.clone();
+                    if self.working_directory != outcome.snapshot.directory {
+                        self.working_directory = outcome.snapshot.directory.clone();
+                        dir_changed = true;
+                    }
+                    Some(outcome.snapshot)
+                }
+            }
         };
         if version_changed || dir_changed {
             self.toolchain_dirty = true;
@@ -1002,12 +1814,32 @@ impl Monitor {
                 }
                 Some((id.to_owned(), progress))
             }).collect();
-        Ok(Refresh { snapshot, streams, runner, toolchain, stage: None })
+        Ok(Refresh { snapshot, streams, runner, toolchain, stage: None, home_index: None })
     }
 }
 
 pub(crate) fn open(root: &Path) -> neural::Result<Connection> {
-    store::open_inspection(root)
+    let db = Connection::open_with_flags(
+        root.join("neural.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let _ = db.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 2147418112;",
+    );
+    db.execute_batch("BEGIN DEFERRED")?;
+    let format: String = db.query_row(
+        "SELECT value FROM metadata WHERE key='format'",
+        [],
+        |row| row.get(0),
+    )?;
+    if format != "neural-runtime-v2" {
+        return Err(neural::failure("Unsupported workspace format"));
+    }
+    Ok(db)
 }
 fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
     let part: neural::protocol::Participation = serde_json::from_value(body.clone())?;
@@ -1026,25 +1858,34 @@ fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
     Ok(json!({"matched":source.is_some(), "source":source, "entry":entry}))
 }
 
-fn snapshot_with_cache(
-    db: &Connection,
-    after: i64,
-    known_decisions: &BTreeSet<String>,
-    cache: &mut SnapshotCache,
-) -> neural::Result<Snapshot> {
-    let tx = ReadTxGuard::begin(db)?;
-    let mut status = store::status(db)?;
-    provider_failures::for_holds(db, &mut status)?;
+fn next_appraisal_deadline(provenance: &BTreeMap<(String, String), Value>) -> Option<i64> {
+    provenance
+        .values()
+        .map(|p| &p["reconsideration"])
+        .filter(|review| review["time_reached"] == false)
+        .filter_map(|review| review["at_unix"].as_i64())
+        .min()
+}
+
+fn enrich_status(db: &Connection, status: &mut Value) -> neural::Result<()> {
+    provider_failures::for_holds(db, status)?;
     // Enrich the local inspector, not the participation body or the runner.
     // Use its actual arrival predicate at this same read transaction. Timers
     // and controls are independent; a match does not assert admission.
     for r in status["participation"].as_array_mut().into_iter().flatten() {
-        if r["body"]["continuation"]["kind"] == "wait" && r["body"]["departure"].is_null()
-            && r["body"]["closed_by_activity"].is_null() && r["body"]["declined"] == false {
-            r["wake_check"] = wake_check(db, &r["body"]).unwrap_or_else(|error| json!({"error":error.to_string()}));
+        if r["body"]["continuation"]["kind"] == "wait"
+            && r["body"]["departure"].is_null()
+            && r["body"]["closed_by_activity"].is_null()
+            && r["body"]["declined"] == false
+        {
+            r["wake_check"] = wake_check(db, &r["body"])
+                .unwrap_or_else(|error| json!({"error":error.to_string()}));
         }
     }
-    if let Some(parts) = status["participation"].as_array_mut().filter(|parts| parts.len() > 1) {
+    if let Some(parts) = status["participation"]
+        .as_array_mut()
+        .filter(|parts| parts.len() > 1)
+    {
         // A workspace-wide control can append events to every activity without
         // changing any person's participation. Read the committed revisions'
         // order once, starting from the current heads, in the same snapshot.
@@ -1052,24 +1893,483 @@ fn snapshot_with_cache(
             "SELECT h.id,v.rowid FROM heads h LEFT JOIN versions v USING(kind,id,revision,digest)
              WHERE h.kind='participation'",
         )?;
-        let order = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        let order = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<String, Option<i64>>>>()?;
         for part in parts {
-            if let Some(sequence) = part["reference"]["id"].as_str().and_then(|id| order.get(id)) {
+            if let Some(sequence) = part["reference"]["id"]
+                .as_str()
+                .and_then(|id| order.get(id))
+            {
                 part["write_order"] = Value::from(*sequence);
             }
         }
     }
-    let mut events = Vec::new();
-    // Each new tool result is verified once, then reduced to outcome metadata.
-    // Keep commands, log bodies and provider payloads out of the activity feed.
+    Ok(())
+}
+
+/// Phase 0 fast status projection: one bulk `heads JOIN objects` read for core
+/// operational records + in-memory `outcome_ownership`/`handoffs`/`controls` +
+/// tiny `delivery_reviews` + index-only counts + unfinished jobs, deferring
+/// heavy `delivery_mandates`, `question_applications`, `delivery_package_reviews`,
+/// `development`, and `installations` until Phase 1.
+fn fast_status(db: &Connection) -> neural::Result<(Value, PathBuf)> {
+    let mut personas: Vec<store::Record> = Vec::new();
+    let mut work: Vec<store::Record> = Vec::new();
+    let mut participation: Vec<store::Record> = Vec::new();
+    let mut outcomes: Vec<store::Record> = Vec::new();
+    let mut deliveries: Vec<store::Record> = Vec::new();
+    let mut handoffs_raw: Vec<store::Record> = Vec::new();
+    let mut control_heads: BTreeMap<String, store::Record> = BTreeMap::new();
+    let mut human_requests: Vec<store::Record> = Vec::new();
+    let mut human_task_roles: Vec<store::Record> = Vec::new();
+    let mut acceptances: Vec<store::Record> = Vec::new();
+    let mut directory = PathBuf::new();
+
     {
         let mut q = db.prepare(
-            "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),e.invocation,o.bytes
-             FROM events e LEFT JOIN objects o ON o.digest=e.digest
-             WHERE e.seq>?1 ORDER BY e.seq",
+            "SELECT h.kind,h.id,h.revision,h.digest,o.bytes
+             FROM heads h LEFT JOIN objects o ON o.digest=h.digest
+             WHERE h.kind IN (
+                 'persona','work','participation','outcome','delivery',
+                 'handoff','control','human_request','human_task_role',
+                 'acceptance','config'
+             )
+             ORDER BY h.kind,h.id",
         )?;
-        let mut rows = q.query([after])?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(0)?;
+            let id: String = r.get(1)?;
+            let revision: i64 = r.get(2)?;
+            let digest: String = r.get(3)?;
+            let bytes: Option<Vec<u8>> = r.get(4)?;
+            let body = decode_verified_json(&digest, bytes)?;
+            if kind == "config" {
+                if id == "runtime" {
+                    if let Some(dir) = body["working_directory"].as_str() {
+                        directory = PathBuf::from(dir);
+                    }
+                }
+                continue;
+            }
+            let record = store::Record {
+                reference: store::Reference {
+                    kind: kind.clone(),
+                    id: id.clone(),
+                    revision,
+                    digest,
+                },
+                body,
+            };
+            match kind.as_str() {
+                "persona" => personas.push(record),
+                "work" => work.push(record),
+                "participation" => participation.push(record),
+                "outcome" => outcomes.push(record),
+                "delivery" => deliveries.push(record),
+                "handoff" => handoffs_raw.push(record),
+                "control" => {
+                    control_heads.insert(id, record);
+                }
+                "human_request" => human_requests.push(record),
+                "human_task_role" => human_task_roles.push(record),
+                "acceptance" => acceptances.push(record),
+                _ => {}
+            }
+        }
+    }
+
+    let mut controls = Vec::new();
+    {
+        let mut q = db.prepare(
+            "SELECT scope,state,revision,reason,updated FROM controls ORDER BY scope",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let scope: String = r.get(0)?;
+            let state: String = r.get(1)?;
+            let revision: i64 = r.get(2)?;
+            let reason: String = r.get(3)?;
+            let updated: i64 = r.get(4)?;
+            let mut value = json!({
+                "scope": scope,
+                "state": state,
+                "revision": revision,
+                "reason": reason,
+                "updated": updated,
+                "record": Value::Null,
+                "origin": Value::Null,
+            });
+            if let Some(record) = control_heads.get(value["scope"].as_str().unwrap_or("")) {
+                if ["scope", "state", "revision", "reason", "updated"]
+                    .iter()
+                    .all(|field| record.body[*field] == value[*field])
+                {
+                    value["record"] = json!(record.reference.handle());
+                    value["origin"] = record.body["origin"].clone();
+                }
+            }
+            controls.push(value);
+        }
+    }
+
+    let counts = {
+        let mut q = db.prepare("SELECT state,COUNT(*) FROM invocations GROUP BY state")?;
+        let map = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        map
+    };
+    let effect_counts = {
+        let mut q = db.prepare("SELECT state,COUNT(*) FROM outbox GROUP BY state")?;
+        let map = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        map
+    };
+
+    let mut jobs = Vec::new();
+    {
+        let mut q = db.prepare(
+            "SELECT h.id,h.revision,h.digest,o.bytes
+             FROM heads h LEFT JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='job'
+               AND o.bytes IS NOT NULL
+               AND json_valid(CAST(o.bytes AS TEXT))
+               AND json_extract(CAST(o.bytes AS TEXT),'$.state') IN ('running','submitted','uncertain')
+             ORDER BY h.id",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let revision: i64 = r.get(1)?;
+            let digest: String = r.get(2)?;
+            let bytes: Option<Vec<u8>> = r.get(3)?;
+            let mut body = decode_verified_json(&digest, bytes)?;
+            body["reference"] = json!(format!("job:{id}@{revision}"));
+            jobs.push(body);
+        }
+    }
+
+    let parts_by_id: HashMap<&str, &store::Record> = participation
+        .iter()
+        .map(|r| (r.reference.id.as_str(), r))
+        .collect();
+    let mut outcome_ownership = BTreeMap::new();
+    for o in &outcomes {
+        let b = &o.body;
+        if b["owner"].is_null()
+            && (b["released_by_departure"].is_string()
+                || b["released_by_dissolution"].is_string())
+        {
+            outcome_ownership.insert(
+                o.reference.handle(),
+                json!({
+                    "state": "unowned",
+                    "follow_through_gap": false,
+                    "responsible": null,
+                    "original_author": b["original_author"],
+                    "departure": b["released_by_departure"],
+                    "dissolution": b["released_by_dissolution"],
+                    "accepted_handoff": null,
+                    "accepted_responsibility": null,
+                }),
+            );
+            continue;
+        }
+        let (Some(w), Some(owner)) = (b["work"].as_str(), b["owner"].as_str()) else {
+            return Err(neural::failure("Incomplete outcome ownership"));
+        };
+        let part_key = format!("{w}/{owner}");
+        let member = parts_by_id.get(part_key.as_str()).copied();
+        let continuation = member.and_then(|r| r.body["continuation"]["kind"].as_str());
+        let unfinished = b["state"] != "claimed_complete"
+            || b["remaining"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
+        let state = if !unfinished {
+            "claimed_complete"
+        } else if member.is_none_or(|r| {
+            r.body["accepted"] != true
+                || r.body["declined"] == true
+                || r.body["departure"].is_string()
+                || r.body["closed_by_activity"].is_string()
+        }) || continuation == Some("stop")
+        {
+            "follow_through_gap"
+        } else if continuation == Some("wait") {
+            "waiting_owner"
+        } else if continuation == Some("ready") {
+            "ready_owner"
+        } else {
+            "follow_through_gap"
+        };
+        outcome_ownership.insert(
+            o.reference.handle(),
+            json!({
+                "state": state,
+                "follow_through_gap": state == "follow_through_gap",
+                "responsible": owner,
+                "continuation": continuation,
+                "original_author": b.get("original_author").unwrap_or(&b["owner"]),
+                "accepted_handoff": b["accepted_handoff"],
+                "accepted_responsibility": b["accepted_responsibility"],
+                "departure": b["released_by_departure"],
+                "dissolution": b["released_by_dissolution"],
+            }),
+        );
+    }
+
+    let outcomes_by_id: HashMap<&str, &store::Record> = outcomes
+        .iter()
+        .map(|r| (r.reference.id.as_str(), r))
+        .collect();
+    let works_by_id: HashMap<&str, &store::Record> =
+        work.iter().map(|r| (r.reference.id.as_str(), r)).collect();
+    let mut handoffs = Vec::with_capacity(handoffs_raw.len());
+    for record in handoffs_raw {
+        let mut body = record.body;
+        if body["state"] == "offered" {
+            let outcome_id = body["outcome_id"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Missing offered outcome"))?;
+            let work_id = body["work"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Missing handoff activity"))?;
+            let head = outcomes_by_id
+                .get(outcome_id)
+                .ok_or_else(|| neural::failure(format!("missing outcome:{outcome_id}")))?;
+            let brief = works_by_id
+                .get(work_id)
+                .ok_or_else(|| neural::failure(format!("missing work:{work_id}")))?;
+            body["basis_current"] = json!(
+                head.reference.handle() == body["outcome"]
+                    && head.body["owner"] == body["from"]
+                    && brief.reference.handle() == body["brief"]
+            );
+        }
+        body["reference"] = json!(record.reference.handle());
+        handoffs.push(body);
+    }
+
+    let mut delivery_reviews = BTreeMap::<String, Value>::new();
+    {
+        let mut q = db.prepare(
+            "SELECT v.id,v.revision,v.digest,v.created,o.bytes
+             FROM versions v LEFT JOIN objects o ON o.digest=v.digest
+             WHERE v.kind='acceptance' ORDER BY v.rowid",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let revision: i64 = r.get(1)?;
+            let digest: String = r.get(2)?;
+            let created: i64 = r.get(3)?;
+            let bytes: Option<Vec<u8>> = r.get(4)?;
+            let review = decode_verified_json(&digest, bytes)?;
+            let delivery = review["delivery"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Review is missing its exact delivery"))?;
+            let count = delivery_reviews
+                .get(delivery)
+                .and_then(|v| v["decision_count"].as_u64())
+                .unwrap_or(0);
+            delivery_reviews.insert(
+                delivery.to_owned(),
+                json!({
+                    "reference": format!("acceptance:{id}@{revision}"),
+                    "reviewer": review["user"],
+                    "accepted": review["accepted"],
+                    "reason": review["reason"],
+                    "created": created,
+                    "reviewed_brief": review["reviewed_brief"],
+                    "brief_at_review": review["brief_at_review"],
+                    "decision_count": count + 1,
+                }),
+            );
+        }
+    }
+
+    let mut status = json!({
+        "format": "neural-runtime-v2",
+        "personas": personas,
+        "work": work,
+        "participation": participation,
+        "human_task_roles": human_task_roles,
+        "installations": [],
+        "development": [],
+        "question_applications": [],
+        "acceptances": acceptances,
+        "delivery_reviews": delivery_reviews,
+        "delivery_package_reviews": {},
+        "delivery_mandates": {},
+        "outcomes": outcomes,
+        "outcome_ownership": outcome_ownership,
+        "handoffs": handoffs,
+        "deliveries": deliveries,
+        "human_requests": human_requests,
+        "jobs": jobs,
+        "invocations": counts,
+        "operations": effect_counts,
+        "controls": controls,
+        "meaning": "Stored activity, authored judgments and retained deliveries; not an independent quality verdict.",
+    });
+    enrich_status(db, &mut status)?;
+    Ok((status, directory))
+}
+
+fn decode_event_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Result<Value> {
+    let seq: i64 = r.get(0)?;
+    let work: String = r.get(1)?;
+    let actor: String = r.get(2)?;
+    let target: String = r.get(3)?;
+    let kind: String = r.get(4)?;
+    let digest: String = r.get(5)?;
+    let created: i64 = r.get(6)?;
+    let created_utc: Option<String> = r.get(7)?;
+    let invocation: Option<String> = r.get(8)?;
+    let bytes: Option<Vec<u8>> = r.get(9)?;
+    let body = decode_verified_json(&digest, bytes)?;
+    let outcome = if kind == "tool_result" && body["tool"] == "document.print_html" {
+        print_outcome(db, seq, &body)
+    } else if kind == "tool_result" && body["tool"] == "human.requests" {
+        super::outside_lookup::outcome(db, &work, &body)
+    } else if kind == "tool_result" || kind == "operator_render" {
+        tool_outcome(db, &body)?
+    } else {
+        Value::Null
+    };
+    let mut event = json!({
+        "event": seq,
+        "work": work,
+        "actor": actor,
+        "target": target,
+        "kind": kind,
+        "body": body,
+        "tool_outcome": outcome,
+        "digest": digest,
+        "created": created,
+        "created_utc": created_utc,
+        "invocation": invocation,
+    });
+    if kind == "provider_failure" {
+        event["failed_call"] = provider_failures::for_event(
+            db,
+            &actor,
+            &work,
+            &target,
+            invocation.as_deref(),
+            &body,
+        )?;
+    }
+    Ok(event)
+}
+
+fn load_events_newest(db: &Connection, limit: i64) -> neural::Result<Vec<Value>> {
+    let mut events = Vec::new();
+    let mut q = db.prepare(
+        "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
+                strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
+                e.invocation,o.bytes
+         FROM events e LEFT JOIN objects o ON o.digest=e.digest
+         ORDER BY e.seq DESC LIMIT ?1",
+    )?;
+    let mut rows = q.query([limit])?;
+    while let Some(r) = rows.next()? {
+        events.push(decode_event_row(db, r)?);
+    }
+    events.reverse();
+    Ok(events)
+}
+
+fn load_events_after(db: &Connection, after: i64) -> neural::Result<Vec<Value>> {
+    let mut events = Vec::new();
+    let mut q = db.prepare(
+        "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
+                strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
+                e.invocation,o.bytes
+         FROM events e LEFT JOIN objects o ON o.digest=e.digest
+         WHERE e.seq>?1 ORDER BY e.seq",
+    )?;
+    let mut rows = q.query([after])?;
+    while let Some(r) = rows.next()? {
+        events.push(decode_event_row(db, r)?);
+    }
+    Ok(events)
+}
+
+fn load_events_before(
+    db: &Connection,
+    before_seq: i64,
+    limit: i64,
+) -> neural::Result<(Vec<Value>, bool)> {
+    if before_seq <= 1 {
+        return Ok((Vec::new(), false));
+    }
+    let cap = usize::try_from(limit.max(0)).unwrap_or(0);
+    let mut events = Vec::with_capacity(cap);
+    let mut has_more = false;
+    let mut q = db.prepare(
+        "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
+                strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
+                e.invocation,o.bytes
+         FROM events e LEFT JOIN objects o ON o.digest=e.digest
+         WHERE e.seq<?1 ORDER BY e.seq DESC LIMIT ?2",
+    )?;
+    let mut rows = q.query(rusqlite::params![before_seq, limit + 1])?;
+    while let Some(r) = rows.next()? {
+        if events.len() >= cap {
+            has_more = true;
+            break;
+        }
+        events.push(decode_event_row(db, r)?);
+    }
+    events.reverse();
+    Ok((events, has_more))
+}
+
+fn load_event_seeds(db: &Connection) -> neural::Result<EventSeeds> {
+    let mut work_agg = BTreeMap::new();
+    {
+        let mut q =
+            db.prepare("SELECT work,COUNT(*),MAX(seq),created FROM events GROUP BY work")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let work: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            let max_seq: i64 = r.get(2)?;
+            let max_created: i64 = r.get(3)?;
+            work_agg.insert(work, (count.max(0) as usize, max_seq, max_created));
+        }
+    }
+    let mut actor_agg = BTreeMap::new();
+    {
+        let mut q = db.prepare(
+            "SELECT actor,COUNT(*),MAX(seq),created FROM events
+             WHERE invocation IS NOT NULL AND kind!='appraisal_selected'
+             GROUP BY actor",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let actor: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            let max_seq: i64 = r.get(2)?;
+            let max_created: i64 = r.get(3)?;
+            actor_agg.insert(actor, (count.max(0) as usize, max_seq, max_created));
+        }
+    }
+    let mut delivery_events = Vec::new();
+    {
+        let mut q = db.prepare(
+            "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,
+                    strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),
+                    e.invocation,o.bytes
+             FROM events e LEFT JOIN objects o ON o.digest=e.digest
+             WHERE e.kind IN ('delivery','delivery_check')
+             ORDER BY e.seq",
+        )?;
+        let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let seq: i64 = r.get(0)?;
             let work: String = r.get(1)?;
@@ -1082,31 +2382,516 @@ fn snapshot_with_cache(
             let invocation: Option<String> = r.get(8)?;
             let bytes: Option<Vec<u8>> = r.get(9)?;
             let body = decode_verified_json(&digest, bytes)?;
-            let outcome = if kind == "tool_result" && body["tool"] == "document.print_html" {
-                print_outcome(&db, seq, &body)
-            } else if kind == "tool_result" && body["tool"] == "human.requests" {
-                super::outside_lookup::outcome(&db, &work, &body)
-            } else if kind == "tool_result" || kind == "operator_render" {
-                tool_outcome(&db, &body)?
-            } else {
-                Value::Null
-            };
-            let mut event = json!({"event":seq,"work":work,"actor":actor,"target":target,"kind":kind,"body":body,"tool_outcome":outcome,"digest":digest,"created":created,"created_utc":created_utc,"invocation":invocation});
-            if kind == "provider_failure" {
-                event["failed_call"] = provider_failures::for_event(&db, &actor, &work, &target, invocation.as_deref(), &body)?;
-            }
-            events.push(event);
+            delivery_events.push(json!({
+                "event": seq,
+                "work": work,
+                "actor": actor,
+                "target": target,
+                "kind": kind,
+                "body": body,
+                "tool_outcome": Value::Null,
+                "digest": digest,
+                "created": created,
+                "created_utc": created_utc,
+                "invocation": invocation,
+            }));
         }
     }
-    let cursor = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    Ok(EventSeeds {
+        work_agg,
+        actor_agg,
+        delivery_events,
+    })
+}
+
+fn read_exact_asset_joined(
+    db: &Connection,
+    handle: &str,
+) -> neural::Result<(store::Record, i64, Option<i64>, Option<String>, bool)> {
+    let (kind, rest) = handle
+        .split_once(':')
+        .ok_or_else(|| neural::failure("reference requires kind:id@revision"))?;
+    let (id, revision) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| neural::failure("reference requires an exact revision"))?;
+    let revision: i64 = revision.parse()?;
+    let mut stmt = db.prepare_cached(
+        "SELECT v.digest,o.bytes,v.created,length(bo.bytes),bo.media,
+                EXISTS(
+                    SELECT 1 FROM heads h
+                    WHERE h.kind=v.kind AND h.id=v.id
+                      AND h.revision=v.revision AND h.digest=v.digest
+                )
+         FROM versions v
+         LEFT JOIN objects o ON o.digest=v.digest
+         LEFT JOIN objects bo ON bo.digest=CASE
+             WHEN o.bytes IS NOT NULL
+              AND json_valid(CAST(o.bytes AS TEXT))
+              AND json_type(CAST(o.bytes AS TEXT),'$.blob')='text'
+             THEN json_extract(CAST(o.bytes AS TEXT),'$.blob')
+         END
+         WHERE v.kind=?1 AND v.id=?2 AND v.revision=?3",
+    )?;
+    let (digest, bytes, created, size, media, is_current) = stmt
+        .query_row(rusqlite::params![kind, id, revision], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })
+        .optional()?
+        .ok_or_else(|| {
+            neural::failure(format!(
+                "No retained version matches exact reference {handle}; copy its observed handle or search its path/cues"
+            ))
+        })?;
+    let body = decode_verified_json(&digest, bytes)?;
+    let _ = body["blob"]
+        .as_str()
+        .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+    Ok((
+        store::Record {
+            reference: store::Reference {
+                kind: kind.into(),
+                id: id.into(),
+                revision,
+                digest,
+            },
+            body,
+        },
+        created,
+        size,
+        media,
+        is_current,
+    ))
+}
+
+fn collect_cited_asset_refs(status: &Value) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    for delivery in ["deliveries", "human_requests"]
+        .iter()
+        .flat_map(|key| status[*key].as_array().into_iter().flatten())
+    {
+        for reference in delivery["body"]["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            refs.insert(reference.to_owned());
+        }
+    }
+    refs
+}
+
+/// Phase 0 asset load: resolve only artifacts cited by deliveries and
+/// human_requests via a single joined query per cited ref so Stage Delivery
+/// cards show accurate names/sizes/media on Frame 1 without loading 2,000+
+/// library assets yet.
+fn load_assets_delivery_only(
+    db: &Connection,
+    status: &Value,
+    cache: &mut SnapshotCache,
+) -> neural::Result<(SharedVec<Value>, u64, bool, bool)> {
+    let total_asset_heads: i64 =
+        db.query_row("SELECT COUNT(*) FROM heads WHERE kind='asset'", [], |r| {
+            r.get(0)
+        })?;
+    let mut delivery_refs = BTreeSet::new();
+    for delivery in status["deliveries"].as_array().into_iter().flatten() {
+        for reference in delivery["body"]["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            delivery_refs.insert(reference.to_owned());
+        }
+    }
+    let mut request_refs = BTreeSet::new();
+    for req in status["human_requests"].as_array().into_iter().flatten() {
+        for reference in req["body"]["artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !delivery_refs.contains(reference) {
+                request_refs.insert(reference.to_owned());
+            }
+        }
+    }
+
+    let mut assets = Vec::with_capacity(delivery_refs.len() + request_refs.len());
+    let mut head_keys = Vec::new();
+    let mut historical_refs = BTreeSet::new();
+    let mut blob_meta = Vec::new();
+
+    for reference in &delivery_refs {
+        let (record, created, size, media, is_current) = read_exact_asset_joined(db, reference)?;
+        let blob = record.body["blob"].as_str().unwrap_or("");
+        if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+            cache.assets.insert(
+                (record.reference.id.clone(), record.reference.revision),
+                CachedAssetMeta {
+                    blob: blob.to_owned(),
+                    size: sz,
+                    media: med.clone(),
+                    created,
+                },
+            );
+        }
+        if is_current {
+            head_keys.push((
+                record.reference.id.clone(),
+                record.reference.revision,
+                record.reference.digest.clone(),
+            ));
+        } else {
+            historical_refs.insert(reference.clone());
+            cache
+                .historical_assets
+                .insert(reference.clone(), record.clone());
+        }
+        blob_meta.push((size, media.clone()));
+        let handle = record.reference.handle();
+        assets.push(json!({
+            "reference": handle,
+            "body": record.body,
+            "size": size,
+            "media": media,
+            "created": created,
+            "revision": record.reference.revision,
+            "current": is_current,
+        }));
+    }
+    for reference in &request_refs {
+        // Phase 0 reads raw unverified human_request heads; tolerate broken refs
+        // here and let Phase 1's canonical `human_requests::register::workspace`
+        // report unavailable requests cleanly.
+        let Ok((record, created, size, media, is_current)) = read_exact_asset_joined(db, reference)
+        else {
+            continue;
+        };
+        let blob = record.body["blob"].as_str().unwrap_or("");
+        if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+            cache.assets.insert(
+                (record.reference.id.clone(), record.reference.revision),
+                CachedAssetMeta {
+                    blob: blob.to_owned(),
+                    size: sz,
+                    media: med.clone(),
+                    created,
+                },
+            );
+        }
+        if is_current {
+            head_keys.push((
+                record.reference.id.clone(),
+                record.reference.revision,
+                record.reference.digest.clone(),
+            ));
+        } else {
+            historical_refs.insert(reference.clone());
+            cache
+                .historical_assets
+                .insert(reference.clone(), record.clone());
+        }
+        blob_meta.push((size, media.clone()));
+        let handle = record.reference.handle();
+        assets.push(json!({
+            "reference": handle,
+            "body": record.body,
+            "size": size,
+            "media": media,
+            "created": created,
+            "revision": record.reference.revision,
+            "current": is_current,
+        }));
+    }
+
+    assets.sort_by_key(|a| std::cmp::Reverse(a["created"].as_i64().unwrap_or(0)));
+    let complete = total_asset_heads == 0;
+    if complete {
+        cache.asset_heads_complete = true;
+    }
+    let sig = AssetsSignature {
+        complete,
+        heads: head_keys,
+        historical_refs,
+        blob_meta,
+    };
+    cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+    cache.cached_assets = SharedVec::from_vec(assets);
+    cache.assets_signature = Some(sig);
+    Ok((
+        cache.cached_assets.clone(),
+        cache.assets_version,
+        complete,
+        true,
+    ))
+}
+
+/// Phase 1 / steady-state full asset load with single-JOIN cold path,
+/// signature-based `Arc::clone` memoization on unchanged commits, and
+/// single-JOIN incremental fetch for changed heads/blobs.
+fn load_assets_full(
+    db: &Connection,
+    status: &Value,
+    cache: &mut SnapshotCache,
+) -> neural::Result<(SharedVec<Value>, u64, bool)> {
+    let cited_refs = collect_cited_asset_refs(status);
+
+    if cache.asset_heads_complete {
+        let mut head_keys = Vec::new();
+        let mut current_handles = HashSet::new();
+        {
+            let mut q = db.prepare(
+                "SELECT id,revision,digest FROM heads WHERE kind='asset' ORDER BY id",
+            )?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let revision: i64 = r.get(1)?;
+                let digest: String = r.get(2)?;
+                current_handles.insert(format!("asset:{id}@{revision}"));
+                head_keys.push((id, revision, digest));
+            }
+        }
+        let historical_only: BTreeSet<String> = cited_refs
+            .into_iter()
+            .filter(|r| !current_handles.contains(r))
+            .collect();
+
+        if let Some(sig) = cache.assets_signature.as_ref() {
+            if sig.complete
+                && sig.heads == head_keys
+                && sig.historical_refs == historical_only
+                && !sig.has_missing_blob()
+            {
+                return Ok((cache.cached_assets.clone(), cache.assets_version, false));
+            }
+        }
+
+        let mut assets = Vec::with_capacity(head_keys.len() + historical_only.len());
+        let mut blob_meta = Vec::with_capacity(head_keys.len() + historical_only.len());
+        let mut active_asset_head_keys = BTreeSet::new();
+        let mut active_asset_keys = BTreeSet::new();
+        let mut active_historical_assets = BTreeSet::new();
+
+        for (id, revision, digest) in &head_keys {
+            let head_key = (id.clone(), *revision, digest.clone());
+            let asset_key = (id.clone(), *revision);
+            let (body, size, media, created) = if let Some(cached_body) =
+                cache.asset_heads.get(&head_key).cloned()
+            {
+                let blob = cached_body["blob"]
+                    .as_str()
+                    .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+                if let Some(meta) = cache
+                    .assets
+                    .get(&asset_key)
+                    .filter(|entry| entry.blob == blob)
+                {
+                    (
+                        cached_body,
+                        Some(meta.size),
+                        Some(meta.media.clone()),
+                        meta.created,
+                    )
+                } else {
+                    let mut stmt = db.prepare_cached(
+                        "SELECT v.created,length(bo.bytes),bo.media
+                         FROM versions v
+                         LEFT JOIN objects bo ON bo.digest=?3
+                         WHERE v.kind='asset' AND v.id=?1 AND v.revision=?2",
+                    )?;
+                    let (created, size, media): (i64, Option<i64>, Option<String>) = stmt
+                        .query_row(rusqlite::params![id, revision, blob], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })?;
+                    if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                        cache.assets.insert(
+                            asset_key.clone(),
+                            CachedAssetMeta {
+                                blob: blob.to_owned(),
+                                size: sz,
+                                media: med.clone(),
+                                created,
+                            },
+                        );
+                    }
+                    (cached_body, size, media, created)
+                }
+            } else {
+                let mut stmt = db.prepare_cached(
+                    "SELECT o.bytes,v.created,length(bo.bytes),bo.media
+                     FROM versions v
+                     LEFT JOIN objects o ON o.digest=?3
+                     LEFT JOIN objects bo ON bo.digest=CASE
+                         WHEN o.bytes IS NOT NULL
+                          AND json_valid(CAST(o.bytes AS TEXT))
+                          AND json_type(CAST(o.bytes AS TEXT),'$.blob')='text'
+                         THEN json_extract(CAST(o.bytes AS TEXT),'$.blob')
+                     END
+                     WHERE v.kind='asset' AND v.id=?1 AND v.revision=?2",
+                )?;
+                let (bytes, created, size, media): (
+                    Option<Vec<u8>>,
+                    i64,
+                    Option<i64>,
+                    Option<String>,
+                ) = stmt.query_row(rusqlite::params![id, revision, digest], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                let body = decode_verified_json(digest, bytes)?;
+                let blob = body["blob"]
+                    .as_str()
+                    .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+                cache.asset_heads.insert(head_key.clone(), body.clone());
+                if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                    cache.assets.insert(
+                        asset_key.clone(),
+                        CachedAssetMeta {
+                            blob: blob.to_owned(),
+                            size: sz,
+                            media: med.clone(),
+                            created,
+                        },
+                    );
+                }
+                (body, size, media, created)
+            };
+            active_asset_head_keys.insert(head_key);
+            active_asset_keys.insert(asset_key);
+            blob_meta.push((size, media.clone()));
+            let handle = format!("asset:{id}@{revision}");
+            assets.push(json!({
+                "reference": handle,
+                "body": body,
+                "size": size,
+                "media": media,
+                "created": created,
+                "revision": revision,
+                "current": true,
+            }));
+        }
+
+        for reference in &historical_only {
+            let (record, size, media, created) = if let Some(cached_rec) =
+                cache.historical_assets.get(reference).cloned()
+            {
+                let blob = cached_rec.body["blob"]
+                    .as_str()
+                    .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+                let key = (cached_rec.reference.id.clone(), cached_rec.reference.revision);
+                if let Some(meta) = cache.assets.get(&key).filter(|entry| entry.blob == blob) {
+                    (
+                        cached_rec,
+                        Some(meta.size),
+                        Some(meta.media.clone()),
+                        meta.created,
+                    )
+                } else {
+                    let (rec, created, size, media, _) = read_exact_asset_joined(db, reference)?;
+                    let blob = rec.body["blob"].as_str().unwrap_or("");
+                    if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                        cache.assets.insert(
+                            (rec.reference.id.clone(), rec.reference.revision),
+                            CachedAssetMeta {
+                                blob: blob.to_owned(),
+                                size: sz,
+                                media: med.clone(),
+                                created,
+                            },
+                        );
+                    }
+                    (rec, size, media, created)
+                }
+            } else {
+                let (rec, created, size, media, _) = read_exact_asset_joined(db, reference)?;
+                let blob = rec.body["blob"].as_str().unwrap_or("");
+                cache
+                    .historical_assets
+                    .insert(reference.clone(), rec.clone());
+                if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                    cache.assets.insert(
+                        (rec.reference.id.clone(), rec.reference.revision),
+                        CachedAssetMeta {
+                            blob: blob.to_owned(),
+                            size: sz,
+                            media: med.clone(),
+                            created,
+                        },
+                    );
+                }
+                (rec, size, media, created)
+            };
+            active_historical_assets.insert(reference.clone());
+            active_asset_keys.insert((record.reference.id.clone(), record.reference.revision));
+            blob_meta.push((size, media.clone()));
+            let handle = record.reference.handle();
+            assets.push(json!({
+                "reference": handle,
+                "body": record.body,
+                "size": size,
+                "media": media,
+                "created": created,
+                "revision": record.reference.revision,
+                "current": false,
+            }));
+        }
+
+        cache
+            .asset_heads
+            .retain(|key, _| active_asset_head_keys.contains(key));
+        cache
+            .historical_assets
+            .retain(|reference, _| active_historical_assets.contains(reference));
+        cache
+            .assets
+            .retain(|key, _| active_asset_keys.contains(key));
+        assets.sort_by_key(|a| std::cmp::Reverse(a["created"].as_i64().unwrap_or(0)));
+        let new_sig = AssetsSignature {
+            complete: true,
+            heads: head_keys,
+            historical_refs: historical_only,
+            blob_meta,
+        };
+        if cache.assets_signature.as_ref() == Some(&new_sig) {
+            return Ok((cache.cached_assets.clone(), cache.assets_version, false));
+        }
+        cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+        cache.cached_assets = SharedVec::from_vec(assets);
+        cache.assets_signature = Some(new_sig);
+        return Ok((cache.cached_assets.clone(), cache.assets_version, true));
+    }
+
+    // Cold single-JOIN bulk load (Phase 1): replaces 4,000+ N+1 queries with 1 query.
+    let mut head_keys = Vec::new();
+    let mut current_handles = HashSet::new();
     let mut assets = Vec::new();
-    let mut heads = Vec::new();
+    let mut blob_meta = Vec::new();
     let mut active_asset_head_keys = BTreeSet::new();
-    if cache.asset_heads.is_empty() {
+    let mut active_asset_keys = BTreeSet::new();
+    {
         let mut q = db.prepare(
-            "SELECT h.id,h.revision,h.digest,o.bytes
-             FROM heads h LEFT JOIN objects o ON o.digest=h.digest
-             WHERE h.kind='asset' ORDER BY h.id",
+            "SELECT h.id,h.revision,h.digest,o.bytes,v.created,length(bo.bytes),bo.media
+             FROM heads h
+             LEFT JOIN objects o ON o.digest=h.digest
+             LEFT JOIN versions v ON v.kind=h.kind AND v.id=h.id AND v.revision=h.revision
+             LEFT JOIN objects bo ON bo.digest=CASE
+                 WHEN o.bytes IS NOT NULL
+                  AND json_valid(CAST(o.bytes AS TEXT))
+                  AND json_type(CAST(o.bytes AS TEXT),'$.blob')='text'
+                 THEN json_extract(CAST(o.bytes AS TEXT),'$.blob')
+             END
+             WHERE h.kind='asset'
+             ORDER BY h.id",
         )?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
@@ -1114,115 +2899,21 @@ fn snapshot_with_cache(
             let revision: i64 = r.get(1)?;
             let digest: String = r.get(2)?;
             let bytes: Option<Vec<u8>> = r.get(3)?;
+            let created: i64 = r
+                .get::<_, Option<i64>>(4)?
+                .ok_or_else(|| neural::failure("Asset head is missing its version record"))?;
+            let size: Option<i64> = r.get(5)?;
+            let media: Option<String> = r.get(6)?;
             let body = decode_verified_json(&digest, bytes)?;
-            let key = (id.clone(), revision, digest.clone());
-            cache.asset_heads.insert(key.clone(), body.clone());
-            active_asset_head_keys.insert(key);
-            heads.push(store::Record {
-                reference: store::Reference {
-                    kind: "asset".into(),
-                    id,
-                    revision,
-                    digest,
-                },
-                body,
-            });
-        }
-    } else {
-        let mut q = db.prepare(
-            "SELECT id,revision,digest FROM heads WHERE kind='asset' ORDER BY id",
-        )?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let revision: i64 = r.get(1)?;
-            let digest: String = r.get(2)?;
-            let key = (id.clone(), revision, digest.clone());
-            let body = if let Some(cached) = cache.asset_heads.get(&key) {
-                cached.clone()
-            } else {
-                let loaded = read_verified_json(&db, &digest)?;
-                cache.asset_heads.insert(key.clone(), loaded.clone());
-                loaded
-            };
-            active_asset_head_keys.insert(key);
-            heads.push(store::Record {
-                reference: store::Reference {
-                    kind: "asset".into(),
-                    id,
-                    revision,
-                    digest,
-                },
-                body,
-            });
-        }
-    }
-    cache
-        .asset_heads
-        .retain(|key, _| active_asset_head_keys.contains(key));
-    let current: BTreeSet<_> = heads.iter().map(|a| a.reference.handle()).collect();
-    let mut retained = heads;
-    let mut included = current.clone();
-    let mut active_historical_assets = BTreeSet::new();
-    for delivery in ["deliveries", "human_requests"].iter().flat_map(|key| status[*key].as_array().into_iter().flatten()) {
-        for reference in delivery["body"]["artifacts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if included.insert(reference.to_owned()) {
-                let record = if let Some(cached) = cache.historical_assets.get(reference) {
-                    cached.clone()
-                } else {
-                    let loaded = read_exact_record(&db, reference)?;
-                    cache
-                        .historical_assets
-                        .insert(reference.to_owned(), loaded.clone());
-                    loaded
-                };
-                active_historical_assets.insert(reference.to_owned());
-                retained.push(record);
-            }
-        }
-    }
-    cache
-        .historical_assets
-        .retain(|reference, _| active_historical_assets.contains(reference));
-    let mut active_asset_keys = BTreeSet::new();
-    let mut asset_queries: Option<(rusqlite::Statement<'_>, rusqlite::Statement<'_>)> = None;
-    for asset in retained {
-        let blob = asset.body["blob"]
-            .as_str()
-            .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
-        let key = (asset.reference.id.clone(), asset.reference.revision);
-        let (size, media, created) = if let Some(cached) = cache
-            .assets
-            .get(&key)
-            .filter(|entry| entry.blob == blob)
-        {
-            (Some(cached.size), Some(cached.media.clone()), cached.created)
-        } else {
-            let (obj_q, ver_q) = match &mut asset_queries {
-                Some(pair) => pair,
-                None => asset_queries.insert((
-                    db.prepare("SELECT length(bytes),media FROM objects WHERE digest=?1")?,
-                    db.prepare("SELECT created FROM versions WHERE kind='asset' AND id=?1 AND revision=?2")?,
-                )),
-            };
-            // The registration still exists if its file is missing. Don't lose the
-            // rest of the workspace (including runner observations) with that file.
-            let (size, media) = obj_q
-                .query_row([blob], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                .optional()?
-                .unzip();
-            let created: i64 = ver_q.query_row(
-                rusqlite::params![&asset.reference.id, asset.reference.revision],
-                |r| r.get(0),
-            )?;
+            let blob = body["blob"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+            let head_key = (id.clone(), revision, digest.clone());
+            let asset_key = (id.clone(), revision);
+            cache.asset_heads.insert(head_key.clone(), body.clone());
             if let (Some(sz), Some(med)) = (size, media.as_ref()) {
                 cache.assets.insert(
-                    key.clone(),
+                    asset_key.clone(),
                     CachedAssetMeta {
                         blob: blob.to_owned(),
                         size: sz,
@@ -1231,50 +2922,259 @@ fn snapshot_with_cache(
                     },
                 );
             }
-            (size, media, created)
-        };
-        active_asset_keys.insert(key);
-        let handle = asset.reference.handle();
-        let is_current = current.contains(&handle);
-        assets.push(json!({"reference":handle,"body":asset.body,"size":size,"media":media,"created":created,"revision":asset.reference.revision,"current":is_current}));
+            active_asset_head_keys.insert(head_key.clone());
+            active_asset_keys.insert(asset_key);
+            let handle = format!("asset:{id}@{revision}");
+            current_handles.insert(handle.clone());
+            head_keys.push(head_key);
+            blob_meta.push((size, media.clone()));
+            assets.push(json!({
+                "reference": handle,
+                "body": body,
+                "size": size,
+                "media": media,
+                "created": created,
+                "revision": revision,
+                "current": true,
+            }));
+        }
     }
-    drop(asset_queries);
-    cache.assets.retain(|key, _| active_asset_keys.contains(key));
+
+    let historical_only: BTreeSet<String> = cited_refs
+        .into_iter()
+        .filter(|r| !current_handles.contains(r))
+        .collect();
+    let mut active_historical_assets = BTreeSet::new();
+    for reference in &historical_only {
+        let (record, size, media, created) = if let Some(cached_rec) =
+            cache.historical_assets.get(reference).cloned()
+        {
+            let blob = cached_rec.body["blob"]
+                .as_str()
+                .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
+            let key = (cached_rec.reference.id.clone(), cached_rec.reference.revision);
+            if let Some(meta) = cache.assets.get(&key).filter(|entry| entry.blob == blob) {
+                (
+                    cached_rec,
+                    Some(meta.size),
+                    Some(meta.media.clone()),
+                    meta.created,
+                )
+            } else {
+                let (rec, created, size, media, _) = read_exact_asset_joined(db, reference)?;
+                let blob = rec.body["blob"].as_str().unwrap_or("");
+                if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                    cache.assets.insert(
+                        (rec.reference.id.clone(), rec.reference.revision),
+                        CachedAssetMeta {
+                            blob: blob.to_owned(),
+                            size: sz,
+                            media: med.clone(),
+                            created,
+                        },
+                    );
+                }
+                (rec, size, media, created)
+            }
+        } else {
+            let (rec, created, size, media, _) = read_exact_asset_joined(db, reference)?;
+            let blob = rec.body["blob"].as_str().unwrap_or("");
+            cache
+                .historical_assets
+                .insert(reference.clone(), rec.clone());
+            if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                cache.assets.insert(
+                    (rec.reference.id.clone(), rec.reference.revision),
+                    CachedAssetMeta {
+                        blob: blob.to_owned(),
+                        size: sz,
+                        media: med.clone(),
+                        created,
+                    },
+                );
+            }
+            (rec, size, media, created)
+        };
+        active_historical_assets.insert(reference.clone());
+        active_asset_keys.insert((record.reference.id.clone(), record.reference.revision));
+        blob_meta.push((size, media.clone()));
+        let handle = record.reference.handle();
+        assets.push(json!({
+            "reference": handle,
+            "body": record.body,
+            "size": size,
+            "media": media,
+            "created": created,
+            "revision": record.reference.revision,
+            "current": false,
+        }));
+    }
+
+    cache.asset_heads_complete = true;
+    cache
+        .asset_heads
+        .retain(|key, _| active_asset_head_keys.contains(key));
+    cache
+        .historical_assets
+        .retain(|reference, _| active_historical_assets.contains(reference));
+    cache
+        .assets
+        .retain(|key, _| active_asset_keys.contains(key));
     assets.sort_by_key(|a| std::cmp::Reverse(a["created"].as_i64().unwrap_or(0)));
+    let new_sig = AssetsSignature {
+        complete: true,
+        heads: head_keys,
+        historical_refs: historical_only,
+        blob_meta,
+    };
+    if cache.assets_signature.as_ref() == Some(&new_sig) {
+        return Ok((cache.cached_assets.clone(), cache.assets_version, false));
+    }
+    cache.assets_version = cache.assets_version.wrapping_add(1).max(1);
+    cache.cached_assets = SharedVec::from_vec(assets);
+    cache.assets_signature = Some(new_sig);
+    Ok((cache.cached_assets.clone(), cache.assets_version, true))
+}
+
+fn open_work_ids(status: &Value) -> HashSet<&str> {
+    status["work"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["body"]["phase"] != "dissolved")
+        .filter_map(|w| w["body"]["id"].as_str())
+        .collect()
+}
+
+fn load_characters_and_recovery(
+    db: &Connection,
+    status: &Value,
+    cache: &mut SnapshotCache,
+    fast_only: bool,
+) -> neural::Result<(BTreeMap<String, Character>, BTreeMap<String, Value>, bool)> {
     let mut characters = BTreeMap::new();
     let mut active_character_keys = BTreeSet::new();
     let mut inference_recovery = BTreeMap::new();
-    for p in status["personas"].as_array().into_iter().flatten() {
+    let personas = status["personas"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let active_personas: Option<HashSet<&str>> = if fast_only && personas.len() > 24 {
+        let open_works = open_work_ids(status);
+        let set: HashSet<&str> = status["participation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| {
+                p["body"]["work"]
+                    .as_str()
+                    .is_some_and(|w| open_works.contains(w))
+            })
+            .filter_map(|p| p["body"]["persona"].as_str())
+            .collect();
+        (!set.is_empty()).then_some(set)
+    } else {
+        None
+    };
+
+    let mut all_complete = true;
+    for p in personas {
         let actor = p["body"]["id"].as_str().unwrap_or("");
-        if let Some(recovery) = neural::recovery::pending(&db, actor)? {
+        if let Some(recovery) = neural::recovery::pending(db, actor)? {
             inference_recovery.insert(actor.to_owned(), recovery);
         }
         if let Some(digest) = p["body"]["model"].as_str() {
+            if let Some(filter) = active_personas.as_ref() {
+                if !filter.contains(actor) {
+                    all_complete = false;
+                    continue;
+                }
+            }
             let key = (actor.to_owned(), digest.to_owned());
-            let character = if let Some(cached) = cache.characters.get(&key) {
-                cached.clone()
+            let character = if fast_only {
+                if let Some(cached) = cache.characters.get(&key) {
+                    if !cached.full {
+                        all_complete = false;
+                    }
+                    cached.character.clone()
+                } else {
+                    all_complete = false;
+                    let contract = standard_contract();
+                    let model: ModelPackage = store::object(db, digest)?;
+                    let baseline = model
+                        .evaluate(contract, &Appraisal::default())
+                        .map_err(neural::failure)?;
+                    if model.persona != actor {
+                        return Err(neural::failure(
+                            "Character package owner or fingerprint differs",
+                        ));
+                    }
+                    let built = Character {
+                        model,
+                        previous: None,
+                        numerical: String::new(),
+                        baseline,
+                        epoch1: None,
+                        epoch1_baseline: None,
+                    };
+                    cache.characters.insert(
+                        key.clone(),
+                        CachedCharacterEntry {
+                            character: built.clone(),
+                            full: false,
+                        },
+                    );
+                    built
+                }
+            } else if let Some(cached) = cache.characters.get(&key).filter(|entry| entry.full) {
+                cached.character.clone()
             } else {
                 let contract = standard_contract();
-                let model: ModelPackage = store::object(&db, digest)?;
-                let baseline = model
-                    .evaluate(contract, &Appraisal::default())
-                    .map_err(neural::failure)?;
-                if model.persona != actor || model.digest().map_err(neural::failure)? != digest {
-                    return Err(neural::failure("Character package owner or fingerprint differs"));
-                }
-                let previous = model.predecessor.as_deref().map(|prev_digest| -> neural::Result<_> {
-                    if let Some(prev_cached) = cache.characters.get(&(actor.to_owned(), prev_digest.to_owned())) {
-                        return Ok(prev_cached.model.clone());
+                let (model, baseline) = if let Some(partial) = cache.characters.get(&key) {
+                    let m = partial.character.model.clone();
+                    let b = partial.character.baseline.clone();
+                    if m.persona != actor || m.digest().map_err(neural::failure)? != digest {
+                        return Err(neural::failure(
+                            "Character package owner or fingerprint differs",
+                        ));
                     }
-                    let package: ModelPackage = store::object(&db, prev_digest)?;
-                    package.validate(contract).map_err(neural::failure)?;
-                    if package.persona != actor || package.digest().map_err(neural::failure)? != prev_digest {
-                        return Err(neural::failure("Predecessor is not an exact model of this persona"));
+                    (m, b)
+                } else {
+                    let model: ModelPackage = store::object(db, digest)?;
+                    let baseline = model
+                        .evaluate(contract, &Appraisal::default())
+                        .map_err(neural::failure)?;
+                    if model.persona != actor || model.digest().map_err(neural::failure)? != digest
+                    {
+                        return Err(neural::failure(
+                            "Character package owner or fingerprint differs",
+                        ));
                     }
-                    Ok(package)
-                }).transpose()?;
+                    (model, baseline)
+                };
+                let previous = model
+                    .predecessor
+                    .as_deref()
+                    .map(|prev_digest| -> neural::Result<_> {
+                        if let Some(prev_cached) =
+                            cache.characters.get(&(actor.to_owned(), prev_digest.to_owned()))
+                        {
+                            return Ok(prev_cached.character.model.clone());
+                        }
+                        let package: ModelPackage = store::object(db, prev_digest)?;
+                        package.validate(contract).map_err(neural::failure)?;
+                        if package.persona != actor
+                            || package.digest().map_err(neural::failure)? != prev_digest
+                        {
+                            return Err(neural::failure(
+                                "Predecessor is not an exact model of this persona",
+                            ));
+                        }
+                        Ok(package)
+                    })
+                    .transpose()?;
                 let (epoch1, epoch1_baseline) = resolve_epoch1(
-                    &db,
+                    db,
                     contract,
                     cache,
                     actor,
@@ -1291,49 +3191,98 @@ fn snapshot_with_cache(
                     epoch1,
                     epoch1_baseline,
                 };
-                cache.characters.insert(key.clone(), built.clone());
+                cache.characters.insert(
+                    key.clone(),
+                    CachedCharacterEntry {
+                        character: built.clone(),
+                        full: true,
+                    },
+                );
                 built
             };
             active_character_keys.insert(key);
             characters.insert(actor.to_owned(), character);
         }
     }
-    cache.characters.retain(|key, _| active_character_keys.contains(key));
+    if !fast_only {
+        cache
+            .characters
+            .retain(|key, _| active_character_keys.contains(key));
+        all_complete = true;
+    }
+    Ok((characters, inference_recovery, all_complete))
+}
+
+fn load_evaluations(
+    db: &Connection,
+    status: &Value,
+    cache: &mut SnapshotCache,
+    open_works_only: bool,
+) -> neural::Result<(BTreeMap<String, Evaluation>, BTreeMap<(String, String), Value>)> {
+    let open_works = open_works_only.then(|| open_work_ids(status));
     let mut evaluations = BTreeMap::new();
     let mut appraisal_provenance = BTreeMap::new();
     for p in status["participation"].as_array().into_iter().flatten() {
+        if let Some(open) = open_works.as_ref() {
+            if !p["body"]["work"]
+                .as_str()
+                .is_some_and(|w| open.contains(w))
+            {
+                continue;
+            }
+        }
         if let Some(reference) = p["body"]["last_evaluation"].as_str() {
             if let Some(digest) = reference.strip_prefix("object:") {
                 let evaluation = if let Some(cached) = cache.evaluations.get(reference) {
                     cached.clone()
                 } else {
-                    let loaded: Evaluation = store::object(&db, digest)?;
-                    cache.evaluations.insert(reference.to_owned(), loaded.clone());
+                    let loaded: Evaluation = store::object(db, digest)?;
+                    cache
+                        .evaluations
+                        .insert(reference.to_owned(), loaded.clone());
                     loaded
                 };
                 let participation: neural::protocol::Participation =
                     serde_json::from_value(p["body"].clone())?;
-                let observed=neural::context::appraisal_context(&db,&participation)?;
-                let selected=&observed["contextual"];
-                let origin=if selected["provenance"].is_object() {Some(selected["provenance"].clone())}
-                    else {neural::context::appraisal_provenance(&db,&participation.work,&participation.persona,reference,participation.turn)?};
-                if let Some(mut provenance)=origin {
-                    provenance["basis"]=observed["basis"].clone();
-                    provenance["correspondence"]=selected["correspondence"].clone();
-                    provenance["changed_dependencies"]=selected["changed_dependencies"].clone();
+                let observed = neural::context::appraisal_context(db, &participation)?;
+                let selected = &observed["contextual"];
+                let origin = if selected["provenance"].is_object() {
+                    Some(selected["provenance"].clone())
+                } else {
+                    neural::context::appraisal_provenance(
+                        db,
+                        &participation.work,
+                        &participation.persona,
+                        reference,
+                        participation.turn,
+                    )?
+                };
+                if let Some(mut provenance) = origin {
+                    provenance["basis"] = observed["basis"].clone();
+                    provenance["correspondence"] = selected["correspondence"].clone();
+                    provenance["changed_dependencies"] = selected["changed_dependencies"].clone();
                     let review = match selected.get("reconsideration") {
                         Some(current) => Some(("reconsideration", current.clone())),
-                        None => evaluation.appraisal.reconsideration.as_ref()
-                            .map(|rule| serde_json::to_value(rule).map(|v| ("recorded_reconsideration", v)))
+                        None => evaluation
+                            .appraisal
+                            .reconsideration
+                            .as_ref()
+                            .map(|rule| {
+                                serde_json::to_value(rule)
+                                    .map(|v| ("recorded_reconsideration", v))
+                            })
                             .transpose()?,
                     };
                     if let Some((key, mut review)) = review {
                         if let Some(deadline) = review["at_unix"].as_i64() {
                             let utc: Option<String> = db.query_row(
                                 "SELECT strftime('%Y-%m-%d %H:%M:%S UTC',?1,'unixepoch')",
-                                [deadline], |r| r.get(0),
+                                [deadline],
+                                |r| r.get(0),
                             )?;
-                            if let Some(utc) = utc { review["at_utc"] = json!(utc); }
+                            if let Some(utc) = utc {
+                                review["at_utc"] = json!(utc);
+                            }
                         }
                         provenance[key] = review;
                     }
@@ -1344,56 +3293,106 @@ fn snapshot_with_cache(
             }
         }
     }
-    cache.evaluations.retain(|reference, _| evaluations.contains_key(reference));
-    let candidates = store::list(&db, "candidate")?
+    if !open_works_only {
+        cache
+            .evaluations
+            .retain(|reference, _| evaluations.contains_key(reference));
+    }
+    Ok((evaluations, appraisal_provenance))
+}
+
+fn load_candidates_and_assessments(
+    db: &Connection,
+    cache: &mut SnapshotCache,
+) -> neural::Result<(Vec<Value>, Vec<Value>)> {
+    let candidates = store::list(db, "candidate")?
         .into_iter()
         .map(|r| json!({"reference":r.reference.handle(),"body":r.body}))
         .collect();
     let mut assessments = Vec::new();
     let mut active_assessment_keys = BTreeSet::new();
     {
-        let mut assessment_heads = db.prepare("SELECT h.id,h.revision,h.digest FROM heads h JOIN versions v
-            ON (h.kind,h.id,h.revision)=(v.kind,v.id,v.revision) WHERE h.kind='assessment' ORDER BY v.created DESC,v.rowid DESC")?;
-        for row in assessment_heads.query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))? {
-            let (id,revision,digest) = row?;
+        let mut assessment_heads = db.prepare(
+            "SELECT h.id,h.revision,h.digest FROM heads h JOIN versions v
+             ON (h.kind,h.id,h.revision)=(v.kind,v.id,v.revision)
+             WHERE h.kind='assessment' ORDER BY v.created DESC,v.rowid DESC",
+        )?;
+        for row in assessment_heads.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (id, revision, digest) = row?;
             let key = (id.clone(), revision, digest.clone());
             let entry = if let Some(cached) = cache.assessments.get(&key) {
                 cached.clone()
             } else {
-                let body = read_verified_json(&db, &digest)?;
+                let body = read_verified_json(db, &digest)?;
                 let mut cases = Vec::new();
                 let mut max_projection: Option<u64> = None;
                 for case in body["observations"].as_array().into_iter().flatten() {
-                    let arms=case["arms"].as_array().into_iter().flatten().map(|arm|{
-                        let outputs=arm["evaluation"]["outputs"].as_object().map(|axes|axes.iter()
-                            .map(|(name,axis)|(name.clone(),axis["value"].clone())).collect::<serde_json::Map<_,_>>());
-                        json!({"arm":arm["arm"],"response":arm["response"],"state":arm["state"],"error":arm["error"],
-                            "outputs":outputs,"option_inclinations":arm["option_inclinations"],"receipt":arm["receipt"]})
-                    }).collect::<Vec<_>>();
+                    let arms = case["arms"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|arm| {
+                            let outputs = arm["evaluation"]["outputs"].as_object().map(|axes| {
+                                axes.iter()
+                                    .map(|(name, axis)| (name.clone(), axis["value"].clone()))
+                                    .collect::<serde_json::Map<_, _>>()
+                            });
+                            json!({
+                                "arm": arm["arm"],
+                                "response": arm["response"],
+                                "state": arm["state"],
+                                "error": arm["error"],
+                                "outputs": outputs,
+                                "option_inclinations": arm["option_inclinations"],
+                                "receipt": arm["receipt"],
+                            })
+                        })
+                        .collect::<Vec<_>>();
                     let case_projection = case["replay_projection"]
                         .as_u64()
                         .or_else(|| case["origin"]["replay_projection"].as_u64())
-                        .or_else(|| matched_replay_projection(&db, &case["matched_input"]))
+                        .or_else(|| matched_replay_projection(db, &case["matched_input"]))
                         .or_else(|| {
                             case["arms"]
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .find_map(|arm| matched_replay_projection(&db, &arm["matched_input"]))
+                                .find_map(|arm| {
+                                    matched_replay_projection(db, &arm["matched_input"])
+                                })
                         });
                     if let Some(proj) = case_projection {
                         max_projection = Some(max_projection.map_or(proj, |cur| cur.max(proj)));
                     }
-                    cases.push(json!({"origin":case["origin"],"situation":case["probe"]["situation"],"matched_input":case["matched_input"],
-                        "replay_projection":case_projection,"image_count":case["image_count"],"arms":arms}));
+                    cases.push(json!({
+                        "origin": case["origin"],
+                        "situation": case["probe"]["situation"],
+                        "matched_input": case["matched_input"],
+                        "replay_projection": case_projection,
+                        "image_count": case["image_count"],
+                        "arms": arms,
+                    }));
                 }
                 let replay_projection = body["replay_projection"]
                     .as_u64()
-                    .or_else(|| matched_replay_projection(&db, &body["matched_input"]))
+                    .or_else(|| matched_replay_projection(db, &body["matched_input"]))
                     .or(max_projection);
-                let built = json!({"reference":format!("assessment:{id}@{revision}"),"owner":body["owner"],"kind":body["comparison_kind"],
-                    "candidate":body["candidate"],"completed":body["completed"],"interruption":body["interruption"],
-                    "replay_projection":replay_projection,"cases":cases});
+                let built = json!({
+                    "reference": format!("assessment:{id}@{revision}"),
+                    "owner": body["owner"],
+                    "kind": body["comparison_kind"],
+                    "candidate": body["candidate"],
+                    "completed": body["completed"],
+                    "interruption": body["interruption"],
+                    "replay_projection": replay_projection,
+                    "cases": cases,
+                });
                 cache.assessments.insert(key.clone(), built.clone());
                 built
             };
@@ -1404,60 +3403,268 @@ fn snapshot_with_cache(
     cache
         .assessments
         .retain(|key, _| active_assessment_keys.contains(key));
-    // Completion can arrive out of dispatch order, including decisions that
-    // emit no events. Inspect accepted headers and project each unseen response
-    // once; an event or dispatch cursor would lose late/tool-free decisions.
-    let mut character_decisions = Vec::new();
-    let mut decisions = db.prepare(
-        "SELECT id,actor,work,response,snapshot,updated,rowid,strftime('%Y-%m-%d %H:%M:%S UTC',updated,'unixepoch') FROM invocations WHERE state='accepted' ORDER BY updated,rowid",
-    )?;
-    let rows = decisions.query_map([], |row| Ok((
-        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?,
-        row.get::<_, i64>(6)?, row.get::<_, Option<String>>(7)?,
-    )))?;
-    for row in rows {
-        let (invocation, actor, work, response, request, accepted, order, accepted_utc) = row?;
-        if known_decisions.contains(&invocation) { continue; }
-        let decision = read_verified_json(&db, &response)?;
-        let operations: Vec<Value> = decision["operations"].as_array().into_iter().flatten()
-            .filter(|op| matches!(op["tool"].as_str(), Some("development.update" | "development.close" | "persona.initialize" | "persona.evaluate" | "persona.paths" | "persona.replay_input" | "persona.patch" | "persona.assess")))
-            .map(|op| json!({"id":op["id"],"tool":op["tool"]})).collect();
-        let usage = read_head_record(&db, "character_use", &invocation)?;
-        // Screen on the cheap, already-loaded receipt. Do not identify a
-        // follow-up from this pointer alone or assume it is the next row.
-        let pre_action = if usage.as_ref().is_some_and(|r| r.body["contextual"]["provenance"]["method"] == "before_action") {
-            match neural::character_paths::pre_action_source(&db, &actor, &work, &invocation) {
-                Ok(Some(source)) => json!({"source":source}),
-                Ok(None) => Value::Null,
-                Err(error) => json!({"error":error.to_string()}),
+    Ok((candidates, assessments))
+}
+
+fn project_decision_row(db: &Connection, r: &rusqlite::Row<'_>) -> neural::Result<Value> {
+    let invocation: String = r.get(0)?;
+    let actor: String = r.get(1)?;
+    let work: String = r.get(2)?;
+    let response: String = r.get(3)?;
+    let request: String = r.get(4)?;
+    let accepted: i64 = r.get(5)?;
+    let order: i64 = r.get(6)?;
+    let accepted_utc: Option<String> = r.get(7)?;
+    let response_bytes: Option<Vec<u8>> = r.get(8)?;
+    let cu_rev: Option<i64> = r.get(9)?;
+    let cu_digest: Option<String> = r.get(10)?;
+    let cu_bytes: Option<Vec<u8>> = r.get(11)?;
+
+    let decision = decode_verified_json(&response, response_bytes)?;
+    let operations: Vec<Value> = decision["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|op| {
+            matches!(
+                op["tool"].as_str(),
+                Some(
+                    "development.update"
+                        | "development.close"
+                        | "persona.initialize"
+                        | "persona.evaluate"
+                        | "persona.paths"
+                        | "persona.replay_input"
+                        | "persona.patch"
+                        | "persona.assess"
+                )
+            )
+        })
+        .map(|op| json!({"id":op["id"],"tool":op["tool"]}))
+        .collect();
+
+    let (character_use, basis, has_image_inputs, is_before_action) =
+        if let (Some(rev), Some(digest)) = (cu_rev, cu_digest) {
+            let bytes = cu_bytes.ok_or_else(|| {
+                neural::failure(format!("Missing retained object: object:{digest}"))
+            })?;
+            if ai_personas::store::sha256_bytes(&bytes) != digest {
+                return Err(neural::failure("retained object digest mismatch"));
             }
-        } else { Value::Null };
-        let has_image_inputs = usage.as_ref().is_some_and(|r| r.body["image_inputs"].as_array().is_some_and(|v| !v.is_empty()));
-        let basis = usage.as_ref().map(|r| if r.body["contextual"].is_object() { "contextual" } else { "baseline" });
-        let character_use = usage.map(|r|r.reference.handle());
-        let deferred_questions = if decision["persona_maintenance"]["kind"] == "defer" {
-            neural::development::deferred_revisions(&db,&invocation)?
-        } else { Vec::new() };
-        let trial: Option<Value> = if decision["persona_maintenance"]["kind"] == "trial" {
-            let digest: Option<String> = db.query_row("SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'", rusqlite::params![invocation,work,actor], |r| r.get(0)).optional()?;
-            digest.map(|d| store::object(&db,&d)).transpose()?
-        } else { None };
-        let character_stance = decision
-            .get("character_stance")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or(Value::Null);
-        let entry = json!({"character_use":character_use,"basis":basis,"has_image_inputs":has_image_inputs,"deferred_questions":deferred_questions,"trial":trial,
-            "invocation":invocation,"actor":actor,"work":work,"accepted":accepted,"accepted_utc":accepted_utc,"order":order,
-            "response":format!("object:{response}"),"request":format!("object:{request}"),
-            "judgment":decision["work"],"continuation":decision["continuation"],
-            "maintenance":decision["persona_maintenance"],"behavior":decision["behavior"],"next_model":decision["next_model"],
-            "next_appraisal":decision["next_context"]["appraisal"],"pre_action":pre_action,
-            "operations":operations,"character_stance":character_stance,
-        });
-        character_decisions.push(entry);
+            let meta: CharacterUseMeta = serde_json::from_slice(&bytes)?;
+            (
+                Some(format!("character_use:{invocation}@{rev}")),
+                Some(if meta.contextual_is_object {
+                    "contextual"
+                } else {
+                    "baseline"
+                }),
+                meta.has_image_inputs,
+                meta.is_before_action,
+            )
+        } else {
+            (None, None, false, false)
+        };
+
+    // Screen on the cheap, already-loaded receipt. Do not identify a
+    // follow-up from this pointer alone or assume it is the next row.
+    let pre_action = if is_before_action {
+        match neural::character_paths::pre_action_source(db, &actor, &work, &invocation) {
+            Ok(Some(source)) => json!({"source":source}),
+            Ok(None) => Value::Null,
+            Err(error) => json!({"error":error.to_string()}),
+        }
+    } else {
+        Value::Null
+    };
+    let deferred_questions = if decision["persona_maintenance"]["kind"] == "defer" {
+        neural::development::deferred_revisions(db, &invocation)?
+    } else {
+        Vec::new()
+    };
+    let trial: Option<Value> = if decision["persona_maintenance"]["kind"] == "trial" {
+        let digest: Option<String> = db
+            .query_row(
+                "SELECT digest FROM events WHERE invocation=?1 AND work=?2 AND actor=?3 AND target=actor AND kind='personal_trial_proposed'",
+                rusqlite::params![invocation, work, actor],
+                |r| r.get(0),
+            )
+            .optional()?;
+        digest.map(|d| store::object(db, &d)).transpose()?
+    } else {
+        None
+    };
+    let character_stance = decision
+        .get("character_stance")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    Ok(json!({
+        "character_use": character_use,
+        "basis": basis,
+        "has_image_inputs": has_image_inputs,
+        "deferred_questions": deferred_questions,
+        "trial": trial,
+        "invocation": invocation,
+        "actor": actor,
+        "work": work,
+        "accepted": accepted,
+        "accepted_utc": accepted_utc,
+        "order": order,
+        "response": format!("object:{response}"),
+        "request": format!("object:{request}"),
+        "judgment": decision["work"],
+        "continuation": decision["continuation"],
+        "maintenance": decision["persona_maintenance"],
+        "behavior": decision["behavior"],
+        "next_model": decision["next_model"],
+        "next_appraisal": decision["next_context"]["appraisal"],
+        "pre_action": pre_action,
+        "operations": operations,
+        "character_stance": character_stance,
+    }))
+}
+
+fn load_decisions_chunk(
+    db: &Connection,
+    before_rowid: Option<i64>,
+    limit: i64,
+    known_decisions: &BTreeSet<String>,
+    extra_seen: Option<&HashSet<String>>,
+) -> neural::Result<(Vec<Value>, Option<i64>, bool)> {
+    if before_rowid.is_some_and(|r| r <= 1) {
+        return Ok((Vec::new(), before_rowid, false));
     }
+    let cap = usize::try_from(limit.max(0)).unwrap_or(0);
+    let mut decisions = Vec::new();
+    let mut min_rowid: Option<i64> = None;
+    let mut has_more = false;
+    let mut scanned = 0usize;
+
+    let sql = if before_rowid.is_some() {
+        "SELECT i.id,i.actor,i.work,i.response,i.snapshot,i.updated,i.rowid,
+                strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch'),
+                ro.bytes,cu.revision,cu.digest,cuo.bytes
+         FROM invocations i
+         LEFT JOIN objects ro ON ro.digest=i.response
+         LEFT JOIN heads cu ON cu.kind='character_use' AND cu.id=i.id
+         LEFT JOIN objects cuo ON cuo.digest=cu.digest
+         WHERE i.state='accepted' AND i.rowid<?1
+         ORDER BY i.rowid DESC LIMIT ?2"
+    } else {
+        "SELECT i.id,i.actor,i.work,i.response,i.snapshot,i.updated,i.rowid,
+                strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch'),
+                ro.bytes,cu.revision,cu.digest,cuo.bytes
+         FROM invocations i
+         LEFT JOIN objects ro ON ro.digest=i.response
+         LEFT JOIN heads cu ON cu.kind='character_use' AND cu.id=i.id
+         LEFT JOIN objects cuo ON cuo.digest=cu.digest
+         WHERE i.state='accepted'
+         ORDER BY i.rowid DESC LIMIT ?1"
+    };
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = if let Some(before) = before_rowid {
+        stmt.query(rusqlite::params![before, limit + 1])?
+    } else {
+        stmt.query(rusqlite::params![limit + 1])?
+    };
+    while let Some(r) = rows.next()? {
+        if scanned >= cap {
+            has_more = true;
+            break;
+        }
+        scanned += 1;
+        let invocation: String = r.get(0)?;
+        let order: i64 = r.get(6)?;
+        min_rowid = Some(min_rowid.map_or(order, |cur| cur.min(order)));
+        if known_decisions.contains(&invocation)
+            || extra_seen.is_some_and(|seen| seen.contains(&invocation))
+        {
+            continue;
+        }
+        decisions.push(project_decision_row(db, r)?);
+    }
+    decisions.reverse();
+    Ok((decisions, min_rowid, has_more))
+}
+
+fn load_decisions_live(
+    db: &Connection,
+    after_updated: i64,
+    after_rowid: i64,
+    known_decisions: &BTreeSet<String>,
+) -> neural::Result<(Vec<Value>, i64, i64)> {
+    let mut max_updated = after_updated;
+    let mut max_rowid = after_rowid;
+    let mut decisions = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT i.id,i.actor,i.work,i.response,i.snapshot,i.updated,i.rowid,
+                strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch'),
+                ro.bytes,cu.revision,cu.digest,cuo.bytes
+         FROM invocations i
+         LEFT JOIN objects ro ON ro.digest=i.response
+         LEFT JOIN heads cu ON cu.kind='character_use' AND cu.id=i.id
+         LEFT JOIN objects cuo ON cuo.digest=cu.digest
+         WHERE i.rowid IN (
+             SELECT rowid FROM invocations WHERE state='accepted' AND updated>=?1
+             UNION
+             SELECT rowid FROM invocations WHERE state='accepted' AND rowid>?2
+         )
+         ORDER BY i.updated,i.rowid",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![after_updated, after_rowid])?;
+    while let Some(r) = rows.next()? {
+        let invocation: String = r.get(0)?;
+        let accepted: i64 = r.get(5)?;
+        let order: i64 = r.get(6)?;
+        max_updated = max_updated.max(accepted);
+        max_rowid = max_rowid.max(order);
+        if known_decisions.contains(&invocation) {
+            continue;
+        }
+        decisions.push(project_decision_row(db, r)?);
+    }
+    Ok((decisions, max_updated, max_rowid))
+}
+
+fn load_decisions_all_unknown(
+    db: &Connection,
+    known_decisions: &BTreeSet<String>,
+) -> neural::Result<(Vec<Value>, i64, i64)> {
+    let mut max_updated = 0_i64;
+    let mut max_rowid = 0_i64;
+    let mut decisions = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT i.id,i.actor,i.work,i.response,i.snapshot,i.updated,i.rowid,
+                strftime('%Y-%m-%d %H:%M:%S UTC',i.updated,'unixepoch'),
+                ro.bytes,cu.revision,cu.digest,cuo.bytes
+         FROM invocations i
+         LEFT JOIN objects ro ON ro.digest=i.response
+         LEFT JOIN heads cu ON cu.kind='character_use' AND cu.id=i.id
+         LEFT JOIN objects cuo ON cuo.digest=cu.digest
+         WHERE i.state='accepted'
+         ORDER BY i.updated,i.rowid",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let invocation: String = r.get(0)?;
+        let accepted: i64 = r.get(5)?;
+        let order: i64 = r.get(6)?;
+        max_updated = max_updated.max(accepted);
+        max_rowid = max_rowid.max(order);
+        if known_decisions.contains(&invocation) {
+            continue;
+        }
+        decisions.push(project_decision_row(db, r)?);
+    }
+    Ok((decisions, max_updated, max_rowid))
+}
+
+fn load_active_calls(
+    db: &Connection,
+    cache: &mut SnapshotCache,
+) -> neural::Result<(Vec<Value>, Vec<Value>)> {
     let mut q = db.prepare(
         "SELECT i.id,i.actor,i.work,i.state,i.created,i.updated,i.snapshot
         FROM invocations i
@@ -1588,8 +3795,12 @@ fn snapshot_with_cache(
             }
         }
     }
+    Ok((active, uncertain_calls))
+}
+
+fn load_active_effects(db: &Connection, status: &Value) -> neural::Result<Vec<Value>> {
     let mut q = db.prepare(
-        "SELECT o.id,o.actor,o.work,o.state,o.operation,o.ordinal,i.id,i.updated FROM outbox o
+        "SELECT o.id,o.actor,o.work,o.state,o.operation,o.ordinal,o.invocation,i.id,i.updated FROM outbox o
          LEFT JOIN invocations i ON i.id=o.invocation AND i.actor=o.actor AND i.work=o.work AND i.state='accepted'
          WHERE o.state IN ('pending','dispatched','uncertain') ORDER BY o.rowid",
     )?;
@@ -1602,13 +3813,14 @@ fn snapshot_with_cache(
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut active_effects = Vec::new();
-    for (id, actor, work, state, digest, ordinal, choice, accepted) in effects {
+    for (id, actor, work, state, digest, ordinal, invocation, choice, accepted) in effects {
         let operation = read_verified_json(db, &digest)?;
         let tool = operation["tool"].as_str().unwrap_or("");
         let input = &operation["input"];
@@ -1620,20 +3832,30 @@ fn snapshot_with_cache(
             "tool": operation["tool"],
             "operation": format!("object:{digest}"),
             "ordinal": ordinal,
+            "invocation": invocation,
         });
         if let Some(target) = extract_effect_target(tool, input) {
             effect["target"] = json!(target);
+        }
+        if let Some(arguments) = clip_arguments(input) {
+            effect["arguments"] = json!(arguments);
         }
         if let Some(at) = accepted {
             effect["accepted_at"] = json!(at);
         }
         if tool == "command.local" {
-            if let (Some(call), Some(at), Some(program)) = (choice, accepted, input["program"].as_str()) {
+            if let (Some(call), Some(at), Some(program)) =
+                (choice, accepted, input["program"].as_str())
+            {
                 // This is the persona's accepted request. It may be queued behind
                 // another effect; the decision time is not the process start time.
-                effect["foreground"] = json!({"decision":format!("experience:{call}@1"),"accepted_at":at,
-                    "program":program,"directory":input["directory"].as_str().unwrap_or("scratch"),
-                    "timeout_seconds":input["timeout_seconds"]});
+                effect["foreground"] = json!({
+                    "decision": format!("experience:{call}@1"),
+                    "accepted_at": at,
+                    "program": program,
+                    "directory": input["directory"].as_str().unwrap_or("scratch"),
+                    "timeout_seconds": input["timeout_seconds"],
+                });
             }
         }
         active_effects.push(effect);
@@ -1645,39 +3867,531 @@ fn snapshot_with_cache(
             Some("uncertain") => "uncertain",
             _ => continue,
         };
-        let mut effect = json!({"id":job["reference"],"actor":job["owner"],"work":job["work"],
-            "state":state,"tool":"host.start (background)","operation":job["input"],
-            "job":job["reference"],"started":job["started"],"cancellation":job["cancellation"]});
+        let mut effect = json!({
+            "id": job["reference"],
+            "actor": job["owner"],
+            "work": job["work"],
+            "state": state,
+            "tool": "host.start (background)",
+            "operation": job["input"],
+            "job": job["reference"],
+            "started": job["started"],
+            "cancellation": job["cancellation"],
+        });
+        if let Some(inv) = job.get("invocation").filter(|v| !v.is_null()) {
+            effect["invocation"] = inv.clone();
+        }
         let target = extract_effect_target("host.start", &job["input"])
             .or_else(|| extract_effect_target("host.start", job));
         if let Some(target) = target {
             effect["target"] = json!(target);
+        }
+        if let Some(arguments) =
+            clip_arguments(&job["input"]).or_else(|| clip_arguments(job))
+        {
+            effect["arguments"] = json!(arguments);
         }
         if let Some(started) = job["started"].as_i64() {
             effect["accepted_at"] = json!(started);
         }
         active_effects.push(effect);
     }
+    Ok(active_effects)
+}
+
+struct Phase0Outcome {
+    snapshot: Snapshot,
+    total_events: usize,
+    loaded_events: usize,
+    backfill_before_seq: i64,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+}
+
+fn phase0_initial_fast(
+    db: &Connection,
+    cache: &mut SnapshotCache,
+) -> neural::Result<Phase0Outcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let (status, directory) = fast_status(db)?;
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let total_events: usize = db
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?
+        .max(0) as usize;
+    let events = load_events_newest(db, INITIAL_EVENT_WINDOW)?;
+    let loaded_events = events.len();
+    let oldest_loaded_seq = events
+        .first()
+        .and_then(|e| e["event"].as_i64())
+        .unwrap_or(0);
+    let events_complete = loaded_events >= total_events || oldest_loaded_seq <= 1;
+    let seeds = load_event_seeds(db)?;
+    let (assets, assets_version, assets_complete, assets_replaced) =
+        load_assets_delivery_only(db, &status, cache)?;
+    let (characters, inference_recovery, characters_complete) =
+        load_characters_and_recovery(db, &status, cache, true)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, true)?;
+    let has_any_accepted: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invocations WHERE state='accepted')",
+        [],
+        |r| r.get(0),
+    )?;
+    let decision_live_after_updated: i64 = db.query_row(
+        "SELECT COALESCE(MAX(updated),0) FROM invocations WHERE state='accepted'",
+        [],
+        |r| r.get(0),
+    )?;
+    let decision_live_after_rowid: i64 = db.query_row(
+        "SELECT COALESCE(MAX(rowid),0) FROM invocations",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+
+    let hydration = HydrationState {
+        status_complete: false,
+        assets_complete,
+        characters_complete,
+        decisions_complete: !has_any_accepted,
+        events_complete,
+        loaded_events,
+        total_events,
+        oldest_loaded_seq,
+    };
+    Ok(Phase0Outcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events: Vec::new(),
+            event_seeds: Some(seeds),
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            character_decisions: Vec::new(),
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        total_events,
+        loaded_events,
+        backfill_before_seq: oldest_loaded_seq,
+        decision_live_after_updated,
+        decision_live_after_rowid,
+    })
+}
+
+struct Phase1Outcome {
+    snapshot: Snapshot,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase1_heavy_metadata(
+    db: &Connection,
+    after: i64,
+    known_decisions: &BTreeSet<String>,
+    version_changed: bool,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    cache: &mut SnapshotCache,
+) -> neural::Result<Phase1Outcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let mut status = store::status(db)?;
+    enrich_status(db, &mut status)?;
+    let events = load_events_after(db, after)?;
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (characters, inference_recovery, _) =
+        load_characters_and_recovery(db, &status, cache, false)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
+    let (candidates, assessments) = load_candidates_and_assessments(db, cache)?;
+    let (character_decisions, next_updated, next_rowid) = if version_changed {
+        load_decisions_live(
+            db,
+            decision_live_after_updated,
+            decision_live_after_rowid,
+            known_decisions,
+        )?
+    } else {
+        (
+            Vec::new(),
+            decision_live_after_updated,
+            decision_live_after_rowid,
+        )
+    };
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
     let directory = store::head(db, "config", "runtime")?
         .and_then(|r| r.body["working_directory"].as_str().map(PathBuf::from))
         .unwrap_or_default();
     tx.commit()?;
-    Ok(Snapshot {
-        status,
-        events,
-        cursor,
-        assets,
-        characters,
-        evaluations,
-        appraisal_provenance,
-        candidates,
-        assessments,
-        character_decisions,
-        active,
-        uncertain_calls,
-        inference_recovery,
-        active_effects,
-        directory,
+
+    let loaded_events = prior_loaded_events + events.len();
+    let total_events = (prior_total_events + events.len()).max(loaded_events);
+    let backfill_before_seq = if prior_before_seq == 0 {
+        events
+            .first()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0)
+    } else {
+        prior_before_seq
+    };
+    let hydration = HydrationState {
+        status_complete: true,
+        assets_complete: true,
+        characters_complete: true,
+        decisions_complete: prior_hydration.decisions_complete,
+        events_complete: prior_hydration.events_complete,
+        loaded_events,
+        total_events,
+        oldest_loaded_seq: backfill_before_seq,
+    };
+
+    Ok(Phase1Outcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events: Vec::new(),
+            event_seeds: None,
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates,
+            assessments,
+            character_decisions,
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        decision_live_after_updated: next_updated,
+        decision_live_after_rowid: next_rowid,
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+    })
+}
+
+struct BackfillChunkOutcome {
+    snapshot: Snapshot,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+    decisions_before_rowid: Option<i64>,
+    clear_priority: bool,
+}
+
+fn choose_backfill_decisions(
+    hydration: &HydrationState,
+    priority: Option<BackfillPriority>,
+) -> bool {
+    match priority {
+        Some(BackfillPriority::Decisions) if !hydration.decisions_complete => true,
+        Some(BackfillPriority::Events) if !hydration.events_complete => false,
+        _ => hydration.events_complete && !hydration.decisions_complete,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase2_backfill_chunk(
+    db: &Connection,
+    known_decisions: &BTreeSet<String>,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    prior_decisions_before_rowid: Option<i64>,
+    priority: Option<BackfillPriority>,
+    last_cursor: i64,
+    cached_assets: &SharedVec<Value>,
+    assets_version: u64,
+    last_active: &[Value],
+    last_active_effects: &[Value],
+    working_directory: &Path,
+) -> neural::Result<BackfillChunkOutcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let mut hydration = prior_hydration.clone();
+    let mut loaded_events = prior_loaded_events;
+    let mut total_events = prior_total_events;
+    let mut backfill_before_seq = prior_before_seq;
+    let mut decisions_before_rowid = prior_decisions_before_rowid;
+    let mut older_events = Vec::new();
+    let mut character_decisions = Vec::new();
+    let mut clear_priority = false;
+
+    if choose_backfill_decisions(&hydration, priority) {
+        let (chunk, min_rowid, has_more) = load_decisions_chunk(
+            db,
+            decisions_before_rowid,
+            BACKFILL_DECISION_CHUNK,
+            known_decisions,
+            None,
+        )?;
+        character_decisions = chunk;
+        if let Some(min_id) = min_rowid {
+            decisions_before_rowid = Some(min_id);
+        }
+        if !has_more || min_rowid.is_none_or(|id| id <= 1) {
+            hydration.decisions_complete = true;
+            if priority == Some(BackfillPriority::Decisions) {
+                clear_priority = true;
+            }
+        }
+    } else if !hydration.events_complete {
+        let (chunk, has_more) = load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK)?;
+        let oldest = chunk
+            .first()
+            .and_then(|e| e["event"].as_i64())
+            .unwrap_or(0);
+        loaded_events += chunk.len();
+        total_events = total_events.max(loaded_events);
+        if oldest > 0 {
+            backfill_before_seq = oldest;
+        }
+        if !has_more || oldest <= 1 || chunk.is_empty() {
+            hydration.events_complete = true;
+            if priority == Some(BackfillPriority::Events) {
+                clear_priority = true;
+            }
+        }
+        older_events = chunk;
+    }
+    tx.commit()?;
+
+    hydration.loaded_events = loaded_events;
+    hydration.total_events = total_events;
+    hydration.oldest_loaded_seq = backfill_before_seq;
+
+    Ok(BackfillChunkOutcome {
+        snapshot: Snapshot {
+            status: Value::Null,
+            events: Vec::new(),
+            older_events,
+            event_seeds: None,
+            hydration,
+            is_backfill_only: true,
+            assets_replaced: false,
+            cursor: last_cursor,
+            assets: cached_assets.clone(),
+            assets_version,
+            characters: BTreeMap::new(),
+            evaluations: BTreeMap::new(),
+            appraisal_provenance: BTreeMap::new(),
+            candidates: Vec::new(),
+            assessments: Vec::new(),
+            character_decisions,
+            active: last_active.to_vec(),
+            uncertain_calls: Vec::new(),
+            inference_recovery: BTreeMap::new(),
+            active_effects: last_active_effects.to_vec(),
+            directory: working_directory.to_path_buf(),
+        },
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+        decisions_before_rowid,
+        clear_priority,
+    })
+}
+
+enum DecisionScanMode {
+    AllUnknown,
+    Incremental { after_updated: i64, after_rowid: i64 },
+}
+
+struct SteadyOutcome {
+    snapshot: Snapshot,
+    decision_live_after_updated: i64,
+    decision_live_after_rowid: i64,
+    loaded_events: usize,
+    total_events: usize,
+    backfill_before_seq: i64,
+    decisions_before_rowid: Option<i64>,
+    clear_priority: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steady_state_snapshot(
+    db: &Connection,
+    after: i64,
+    known_decisions: &BTreeSet<String>,
+    cache: &mut SnapshotCache,
+    decision_mode: DecisionScanMode,
+    prior_hydration: &HydrationState,
+    prior_loaded_events: usize,
+    prior_total_events: usize,
+    prior_before_seq: i64,
+    prior_decisions_before_rowid: Option<i64>,
+    priority: Option<BackfillPriority>,
+    also_backfill: bool,
+) -> neural::Result<SteadyOutcome> {
+    let tx = ReadTxGuard::begin(db)?;
+    let mut status = store::status(db)?;
+    enrich_status(db, &mut status)?;
+    // Each new tool result is verified once, then reduced to outcome metadata.
+    // Keep commands, log bodies and provider payloads out of the activity feed.
+    let events = load_events_after(db, after)?;
+    let cursor: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
+    let (assets, assets_version, assets_replaced) = load_assets_full(db, &status, cache)?;
+    let (characters, inference_recovery, _) =
+        load_characters_and_recovery(db, &status, cache, false)?;
+    let (evaluations, appraisal_provenance) = load_evaluations(db, &status, cache, false)?;
+    let (candidates, assessments) = load_candidates_and_assessments(db, cache)?;
+
+    let (mut character_decisions, next_updated, next_rowid) = match decision_mode {
+        DecisionScanMode::AllUnknown => load_decisions_all_unknown(db, known_decisions)?,
+        DecisionScanMode::Incremental {
+            after_updated,
+            after_rowid,
+        } => load_decisions_live(db, after_updated, after_rowid, known_decisions)?,
+    };
+
+    let mut hydration = prior_hydration.clone();
+    hydration.status_complete = true;
+    hydration.assets_complete = true;
+    hydration.characters_complete = true;
+
+    let (mut loaded_events, mut total_events, mut backfill_before_seq) =
+        if matches!(decision_mode, DecisionScanMode::AllUnknown) {
+            let total: usize = db
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?
+                .max(0) as usize;
+            let oldest: i64 =
+                db.query_row("SELECT COALESCE(MIN(seq),0) FROM events", [], |r| r.get(0))?;
+            hydration.decisions_complete = true;
+            hydration.events_complete = true;
+            (total, total, oldest)
+        } else {
+            let loaded = prior_loaded_events + events.len();
+            let total = (prior_total_events + events.len()).max(loaded);
+            let before = if prior_before_seq == 0 {
+                events
+                    .first()
+                    .and_then(|e| e["event"].as_i64())
+                    .unwrap_or(0)
+            } else {
+                prior_before_seq
+            };
+            (loaded, total, before)
+        };
+
+    let mut decisions_before_rowid = prior_decisions_before_rowid;
+    let mut older_events = Vec::new();
+    let mut clear_priority = false;
+    if also_backfill && !hydration.is_complete() {
+        if choose_backfill_decisions(&hydration, priority) {
+            let live_seen: HashSet<String> = character_decisions
+                .iter()
+                .filter_map(|d| d["invocation"].as_str().map(str::to_owned))
+                .collect();
+            let (mut chunk, min_rowid, has_more) = load_decisions_chunk(
+                db,
+                decisions_before_rowid,
+                BACKFILL_DECISION_CHUNK,
+                known_decisions,
+                Some(&live_seen),
+            )?;
+            character_decisions.append(&mut chunk);
+            if let Some(min_id) = min_rowid {
+                decisions_before_rowid = Some(min_id);
+            }
+            if !has_more || min_rowid.is_none_or(|id| id <= 1) {
+                hydration.decisions_complete = true;
+                if priority == Some(BackfillPriority::Decisions) {
+                    clear_priority = true;
+                }
+            }
+        } else if !hydration.events_complete {
+            let (chunk, has_more) =
+                load_events_before(db, backfill_before_seq, BACKFILL_EVENT_CHUNK)?;
+            let oldest = chunk
+                .first()
+                .and_then(|e| e["event"].as_i64())
+                .unwrap_or(0);
+            loaded_events += chunk.len();
+            total_events = total_events.max(loaded_events);
+            if oldest > 0 {
+                backfill_before_seq = oldest;
+            }
+            if !has_more || oldest <= 1 || chunk.is_empty() {
+                hydration.events_complete = true;
+                if priority == Some(BackfillPriority::Events) {
+                    clear_priority = true;
+                }
+            }
+            older_events = chunk;
+        }
+    }
+
+    let (active, uncertain_calls) = load_active_calls(db, cache)?;
+    let active_effects = load_active_effects(db, &status)?;
+    let directory = store::head(db, "config", "runtime")?
+        .and_then(|r| r.body["working_directory"].as_str().map(PathBuf::from))
+        .unwrap_or_default();
+    tx.commit()?;
+
+    hydration.loaded_events = loaded_events;
+    hydration.total_events = total_events;
+    hydration.oldest_loaded_seq = backfill_before_seq;
+
+    Ok(SteadyOutcome {
+        snapshot: Snapshot {
+            status,
+            events,
+            older_events,
+            event_seeds: None,
+            hydration,
+            is_backfill_only: false,
+            assets_replaced,
+            cursor,
+            assets,
+            assets_version,
+            characters,
+            evaluations,
+            appraisal_provenance,
+            candidates,
+            assessments,
+            character_decisions,
+            active,
+            uncertain_calls,
+            inference_recovery,
+            active_effects,
+            directory,
+        },
+        decision_live_after_updated: next_updated,
+        decision_live_after_rowid: next_rowid,
+        loaded_events,
+        total_events,
+        backfill_before_seq,
+        decisions_before_rowid,
+        clear_priority,
     })
 }
 
@@ -1898,15 +4612,125 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
         }
     }
     if matches!(body["tool"].as_str(), Some("command.run" | "command.local")) {
-        projection["receipt"]=result["receipt"].clone();
-        if let Some(launcher) = result["result"]["host"].get("launcher") {
+        let run = &result["result"];
+        projection["receipt"] = result["receipt"].clone();
+        if let Some(launcher) = run["host"].get("launcher") {
             projection["local_launcher"] = launcher.clone();
         }
-        if result["result"]["host"]["directory_mode"] == "workspace" && result["result"]["files_supplied"].as_object().is_some_and(|m| !m.is_empty()) {
-            projection["project_inputs"] = result["result"]["files_supplied"].clone();
+        if let Some(mode) = run["host"].get("directory_mode") {
+            projection["directory_mode"] = mode.clone();
         }
-        for key in ["installation","program","exit_code","signal","timed_out","cancelled","process_started","error","stdout","stderr","outputs","missing_outputs"] {
-            projection[key]=result["result"][key].clone();
+        if run["host"]["directory_mode"] == "workspace"
+            && run["files_supplied"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        {
+            projection["project_inputs"] = run["files_supplied"].clone();
+        }
+        for key in [
+            "installation",
+            "argv0",
+            "arguments",
+            "started",
+            "finished",
+            "success",
+            "receiving",
+            "exit_code",
+            "signal",
+            "timed_out",
+            "cancelled",
+            "process_started",
+            "error",
+            "stdout",
+            "stderr",
+            "outputs",
+            "missing_outputs",
+        ] {
+            projection[key] = run[key].clone();
+        }
+        projection["program"] = run["argv0"].clone();
+        if projection["elapsed_milliseconds"].is_null() {
+            if let (Some(started), Some(finished)) =
+                (run["started"].as_i64(), run["finished"].as_i64())
+            {
+                projection["elapsed_milliseconds"] =
+                    json!(((finished - started).max(0) * 1000) as u64);
+            }
+        }
+    } else if body["tool"] == "host.command"
+        || (body["tool"] == "host.start" && body["phase"] == "terminal")
+    {
+        for key in ["exit_code", "signal", "timed_out", "process_started"] {
+            if !outcome[key].is_null() {
+                projection[key] = outcome[key].clone();
+            }
+        }
+        if !outcome["succeeded"].is_null() {
+            projection["success"] = outcome["succeeded"].clone();
+        }
+        if let Some(dir) = outcome
+            .get("working_directory")
+            .filter(|v| !v.is_null())
+            .or_else(|| result.get("working_directory").filter(|v| !v.is_null()))
+        {
+            projection["working_directory"] = dir.clone();
+        }
+        let input = &result["input"];
+        if let Some(cmd) = result
+            .get("command")
+            .filter(|v| !v.is_null())
+            .or_else(|| input.get("command").filter(|v| !v.is_null()))
+        {
+            projection["command"] = cmd.clone();
+        }
+        if let Some(argv0) = result
+            .get("argv0")
+            .filter(|v| !v.is_null())
+            .or_else(|| input.get("argv0").filter(|v| !v.is_null()))
+            .or_else(|| result.get("program").filter(|v| !v.is_null()))
+            .or_else(|| input.get("program").filter(|v| !v.is_null()))
+        {
+            projection["argv0"] = argv0.clone();
+            if projection["program"].is_null() {
+                projection["program"] = argv0.clone();
+            }
+        }
+        if let Some(args) = result
+            .get("arguments")
+            .filter(|v| !v.is_null())
+            .or_else(|| input.get("arguments").filter(|v| !v.is_null()))
+            .or_else(|| result.get("args").filter(|v| !v.is_null()))
+            .or_else(|| input.get("args").filter(|v| !v.is_null()))
+        {
+            projection["arguments"] = args.clone();
+        }
+        for stream in ["stdout", "stderr"] {
+            let cap = &outcome[stream];
+            let raw = &result["raw_logs"][stream];
+            if cap.is_object() || raw.is_object() {
+                let mut summary = serde_json::Map::new();
+                if let Some(bytes) = cap
+                    .get("bytes_observed")
+                    .and_then(Value::as_u64)
+                    .or_else(|| raw.get("bytes").and_then(Value::as_u64))
+                {
+                    summary.insert("bytes".into(), json!(bytes));
+                    summary.insert("bytes_observed".into(), json!(bytes));
+                }
+                if let Some(complete) = cap.get("capture_complete").and_then(Value::as_bool) {
+                    summary.insert("capture_complete".into(), json!(complete));
+                }
+                if let Some(obj) = raw
+                    .get("reference")
+                    .or_else(|| raw.get("object"))
+                    .and_then(Value::as_str)
+                {
+                    summary.insert("object".into(), json!(obj));
+                }
+                if !summary.is_empty() {
+                    projection[stream] = Value::Object(summary);
+                }
+            }
         }
     }
     if body["tool"]=="geometry.render" {

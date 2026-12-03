@@ -74,12 +74,12 @@ struct VisualRow {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct JobCacheKey {
+struct GalleyCacheKey {
     dark: bool,
     wrap_cols: usize,
     query_rev: u64,
     active_match: usize,
-    focused_line: Option<usize>,
+    ppp_bits: u32,
 }
 
 /// Reusable cached, virtualized syntax-highlighted source code viewer.
@@ -114,8 +114,14 @@ pub struct CodeView {
     syntax_cache_order: VecDeque<usize>,
     cached_wrap_cols: Option<usize>,
     visual_rows: Vec<VisualRow>,
-    job_cache_key: Option<JobCacheKey>,
-    job_cache: HashMap<usize, egui::text::LayoutJob>,
+    galley_cache_key: Option<GalleyCacheKey>,
+    galley_cache: HashMap<usize, Arc<egui::Galley>>,
+    galley_cache_order: VecDeque<usize>,
+    gutter_galley_ppp: Option<u32>,
+    gutter_galleys: HashMap<usize, Arc<egui::Galley>>,
+    gutter_galley_order: VecDeque<usize>,
+    wrap_dot_galley: Option<Arc<egui::Galley>>,
+    cached_char_w: Option<(u32, f32)>,
 }
 
 impl CodeView {
@@ -155,8 +161,14 @@ impl CodeView {
             syntax_cache_order: VecDeque::new(),
             cached_wrap_cols: None,
             visual_rows: Vec::new(),
-            job_cache_key: None,
-            job_cache: HashMap::new(),
+            galley_cache_key: None,
+            galley_cache: HashMap::new(),
+            galley_cache_order: VecDeque::new(),
+            gutter_galley_ppp: None,
+            gutter_galleys: HashMap::new(),
+            gutter_galley_order: VecDeque::new(),
+            wrap_dot_galley: None,
+            cached_char_w: None,
         }
     }
 
@@ -181,8 +193,7 @@ impl CodeView {
 
     pub fn with_wrap(mut self, wrap: bool) -> Self {
         self.wrap = wrap;
-        self.job_cache.clear();
-        self.job_cache_key = None;
+        self.clear_galley_cache();
         self
     }
 
@@ -236,8 +247,7 @@ impl CodeView {
         } else {
             self.active_match = 0;
         }
-        self.job_cache.clear();
-        self.job_cache_key = None;
+        self.clear_galley_cache();
     }
 
     pub fn query(&self) -> &str {
@@ -247,8 +257,7 @@ impl CodeView {
     pub fn set_wrap(&mut self, wrap: bool) {
         if self.wrap != wrap {
             self.wrap = wrap;
-            self.job_cache.clear();
-            self.job_cache_key = None;
+            self.clear_galley_cache();
         }
     }
 
@@ -270,8 +279,6 @@ impl CodeView {
             .min(self.lines.len().saturating_sub(1));
         self.focused_line = Some(idx);
         self.pending_scroll_line = Some(idx);
-        self.job_cache.clear();
-        self.job_cache_key = None;
     }
 
     pub fn next_match(&mut self) {
@@ -282,8 +289,7 @@ impl CodeView {
         let line = self.matches[self.active_match].line;
         self.focused_line = Some(line);
         self.pending_scroll_line = Some(line);
-        self.job_cache.clear();
-        self.job_cache_key = None;
+        self.clear_galley_cache();
     }
 
     pub fn prev_match(&mut self) {
@@ -298,8 +304,7 @@ impl CodeView {
         let line = self.matches[self.active_match].line;
         self.focused_line = Some(line);
         self.pending_scroll_line = Some(line);
-        self.job_cache.clear();
-        self.job_cache_key = None;
+        self.clear_galley_cache();
     }
 
     pub fn match_count(&self) -> usize {
@@ -343,8 +348,7 @@ impl CodeView {
             self.syntax_cache.clear();
             self.syntax_cache_order.clear();
             self.syntax_cache_dark = Some(dark);
-            self.job_cache.clear();
-            self.job_cache_key = None;
+            self.clear_galley_cache();
         }
 
         let plate = egui::Frame::new()
@@ -393,14 +397,19 @@ impl CodeView {
         }
     }
 
+    fn clear_galley_cache(&mut self) {
+        self.galley_cache.clear();
+        self.galley_cache_order.clear();
+        self.galley_cache_key = None;
+    }
+
     fn clear_caches(&mut self) {
         self.syntax_cache.clear();
         self.syntax_cache_order.clear();
         self.syntax_cache_dark = None;
         self.cached_wrap_cols = None;
         self.visual_rows.clear();
-        self.job_cache.clear();
-        self.job_cache_key = None;
+        self.clear_galley_cache();
     }
 
     fn recompute_matches(&mut self) {
@@ -926,12 +935,20 @@ impl CodeView {
 
     fn render_code_body(&mut self, ui: &mut Ui, p: theme::Palette, dark: bool) {
         let mono_font = FontId::monospace(theme::MONO_TEXT);
-        let char_w = ui
-            .painter()
-            .layout_no_wrap("0".to_owned(), mono_font.clone(), p.muted)
-            .size()
-            .x
-            .max(7.5_f32);
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let char_w = match self.cached_char_w {
+            Some((bits, w)) if bits == ppp_bits => w,
+            _ => {
+                let w = ui
+                    .painter()
+                    .layout_no_wrap("0".to_owned(), mono_font.clone(), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+                    .max(7.5_f32);
+                self.cached_char_w = Some((ppp_bits, w));
+                w
+            }
+        };
         let row_h = (ui.text_style_height(&egui::TextStyle::Monospace).max(17.0_f32) + 3.0_f32).round();
         let avail_w = ui.available_width().max(120.0_f32);
 
@@ -939,7 +956,7 @@ impl CodeView {
             .start_line
             .saturating_add(self.lines.len().saturating_sub(1))
             .max(1);
-        let digits = max_line.to_string().len().max(2);
+        let digits = (max_line.checked_ilog10().unwrap_or(0) as usize + 1).max(2);
         let gutter_w = ((digits as f32) * char_w + 18.0_f32).max(40.0_f32);
 
         let wrap_cols = if self.wrap {
@@ -950,16 +967,23 @@ impl CodeView {
             0
         };
 
-        let key = JobCacheKey {
+        let key = GalleyCacheKey {
             dark,
             wrap_cols,
             query_rev: self.query_rev,
             active_match: self.active_match,
-            focused_line: self.focused_line,
+            ppp_bits,
         };
-        if self.job_cache_key != Some(key) {
-            self.job_cache.clear();
-            self.job_cache_key = Some(key);
+        if self.galley_cache_key != Some(key) {
+            self.galley_cache.clear();
+            self.galley_cache_order.clear();
+            self.galley_cache_key = Some(key);
+        }
+        if self.gutter_galley_ppp != Some(ppp_bits) {
+            self.gutter_galleys.clear();
+            self.gutter_galley_order.clear();
+            self.wrap_dot_galley = None;
+            self.gutter_galley_ppp = Some(ppp_bits);
         }
 
         let total_rows = if self.wrap {
@@ -1029,7 +1053,7 @@ impl CodeView {
                 };
                 self.ensure_lines_highlighted(&ctx, &style, p, dark, needed_lines);
 
-                for row_idx in row_range {
+                for row_idx in row_range.clone() {
                     let (line_idx, slice_range, is_first) = if self.wrap {
                         if let Some(vr) = self.visual_rows.get(row_idx) {
                             (vr.line, vr.byte_range.clone(), vr.is_first)
@@ -1041,20 +1065,68 @@ impl CodeView {
                         (row_idx, 0..len, true)
                     };
 
-                    if !self.job_cache.contains_key(&row_idx) {
-                        if self.job_cache.len() >= MAX_JOB_CACHE_ROWS {
-                            self.job_cache.clear();
-                        }
+                    let galley = if let Some(cached) = self.galley_cache.get(&row_idx) {
+                        Arc::clone(cached)
+                    } else {
                         let built = self.build_row_job(line_idx, slice_range, p, dark);
-                        self.job_cache.insert(row_idx, built);
-                    }
-                    let job = self
-                        .job_cache
-                        .get(&row_idx)
-                        .cloned()
-                        .unwrap_or_default();
+                        let shaped = ui.fonts_mut(|fonts| fonts.layout_job(built));
+                        let mut scanned = 0_usize;
+                        let max_scan = self.galley_cache_order.len();
+                        while self.galley_cache.len() >= MAX_JOB_CACHE_ROWS && scanned < max_scan {
+                            scanned += 1;
+                            if let Some(evict) = self.galley_cache_order.pop_front() {
+                                if row_range.contains(&evict) {
+                                    self.galley_cache_order.push_back(evict);
+                                } else {
+                                    self.galley_cache.remove(&evict);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        self.galley_cache_order.push_back(row_idx);
+                        self.galley_cache.insert(row_idx, Arc::clone(&shaped));
+                        shaped
+                    };
 
                     let is_focused = self.focused_line == Some(line_idx);
+                    let (num_galley, num_color) = if is_first {
+                        let line_no = self.start_line.saturating_add(line_idx);
+                        let g = if let Some(cached) = self.gutter_galleys.get(&line_no) {
+                            Arc::clone(cached)
+                        } else {
+                            let shaped = ui.painter().layout_no_wrap(
+                                line_no.to_string(),
+                                mono_font.clone(),
+                                Color32::PLACEHOLDER,
+                            );
+                            while self.gutter_galleys.len() >= MAX_JOB_CACHE_ROWS {
+                                if let Some(evict) = self.gutter_galley_order.pop_front() {
+                                    self.gutter_galleys.remove(&evict);
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.gutter_galley_order.push_back(line_no);
+                            self.gutter_galleys.insert(line_no, Arc::clone(&shaped));
+                            shaped
+                        };
+                        (g, if is_focused { p.accent } else { gutter_fg })
+                    } else {
+                        let g = match &self.wrap_dot_galley {
+                            Some(cached) => Arc::clone(cached),
+                            None => {
+                                let shaped = ui.painter().layout_no_wrap(
+                                    "·".to_owned(),
+                                    mono_font.clone(),
+                                    Color32::PLACEHOLDER,
+                                );
+                                self.wrap_dot_galley = Some(Arc::clone(&shaped));
+                                shaped
+                            }
+                        };
+                        (g, wrap_dot_fg)
+                    };
                     let row_w = ui.available_width().max(content_w);
 
                     ui.allocate_ui_with_layout(
@@ -1101,25 +1173,17 @@ impl CodeView {
                                 );
                             }
 
-                            let (num_str, num_color) = if is_first {
-                                (
-                                    self.start_line.saturating_add(line_idx).to_string(),
-                                    if is_focused { p.accent } else { gutter_fg },
+                            let num_pos = egui::Align2::RIGHT_CENTER
+                                .anchor_size(
+                                    egui::pos2(gutter_rect.right() - 8.0_f32, gutter_rect.center().y),
+                                    num_galley.size(),
                                 )
-                            } else {
-                                ("·".to_owned(), wrap_dot_fg)
-                            };
-                            ui.painter().text(
-                                egui::pos2(gutter_rect.right() - 8.0_f32, gutter_rect.center().y),
-                                egui::Align2::RIGHT_CENTER,
-                                num_str,
-                                mono_font.clone(),
-                                num_color,
-                            );
+                                .min;
+                            ui.painter().galley(num_pos, num_galley, num_color);
 
                             ui.add_space(9.0_f32);
                             ui.add(
-                                egui::Label::new(job)
+                                egui::Label::new(galley)
                                     .wrap_mode(egui::TextWrapMode::Extend)
                                     .selectable(true),
                             );

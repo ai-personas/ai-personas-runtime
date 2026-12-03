@@ -1,10 +1,30 @@
 use super::*;
 use ai_personas::neural::live::{RunScope, RunnerObservation};
+use std::fmt::Write as _;
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
 
 #[derive(Default)]
 pub(in crate::desktop::neural) struct Roster {
     pub(super) selected: BTreeSet<String>,
     query: String,
+    query_lower: String,
+    matched: Vec<usize>,
+    count_pill_key: (usize, usize),
+    count_pill: String,
+    tag_buf: String,
     focus_search: bool,
 }
 
@@ -16,11 +36,13 @@ impl Roster {
         ui.horizontal(|ui| {
             ui.strong("Invite personas");
             if !self.selected.is_empty() {
-                modal_pill(
-                    ui,
-                    &format!("{}/{} selected", self.selected.len(), all_personas.len()),
-                    TEAL,
-                );
+                let key = (self.selected.len(), all_personas.len());
+                if self.count_pill_key != key {
+                    self.count_pill_key = key;
+                    self.count_pill.clear();
+                    let _ = write!(&mut self.count_pill, "{}/{} selected", key.0, key.1);
+                }
+                modal_pill(ui, &self.count_pill, TEAL);
             }
         });
         let search = ui.add(
@@ -28,37 +50,53 @@ impl Roster {
                 .hint_text("Find a name or starting profile…")
                 .desired_width(f32::INFINITY),
         );
+        if search.changed() {
+            self.query_lower.clear();
+            let trimmed = self.query.trim();
+            if trimmed.is_ascii() {
+                self.query_lower.push_str(trimmed);
+                self.query_lower.make_ascii_lowercase();
+            } else {
+                self.query_lower.extend(trimmed.chars().flat_map(char::to_lowercase));
+            }
+        }
         if std::mem::take(&mut self.focus_search) {
             search.request_focus();
             search.scroll_to_me(Some(egui::Align::Min));
         }
-        let query = self.query.trim().to_lowercase();
-        let people: Vec<_> = all_personas
-            .iter()
-            .map(|r| &r["body"])
-            .filter(|person| {
-                query.is_empty()
-                    || ["id", "label", "seed"]
-                        .iter()
-                        .any(|k| s(person, k).to_lowercase().contains(&query))
-            })
-            .collect();
+        self.matched.clear();
+        for (idx, record) in all_personas.iter().enumerate() {
+            let person = &record["body"];
+            if self.query_lower.is_empty()
+                || ["id", "label", "seed"]
+                    .iter()
+                    .any(|k| contains_ignore_case(s(person, k), &self.query_lower))
+            {
+                self.matched.push(idx);
+            }
+        }
+        let has_query = !self.query_lower.is_empty();
         ui.horizontal_wrapped(|ui| {
-            let add = if query.is_empty() {
+            let add = if !has_query {
                 "Select all"
             } else {
                 "Select matches"
             };
+            let has_unselected = self
+                .matched
+                .iter()
+                .any(|&idx| !self.selected.contains(s(&all_personas[idx]["body"], "id")));
             if ui
-                .add_enabled(
-                    people.iter().any(|person| !self.selected.contains(s(person, "id"))),
-                    egui::Button::new(add).small(),
-                )
+                .add_enabled(has_unselected, egui::Button::new(add).small())
                 .clicked()
             {
                 // A concrete set of IDs at click time, never a live invitation rule.
-                self.selected
-                    .extend(people.iter().map(|person| s(person, "id").to_owned()));
+                for &idx in &self.matched {
+                    let id = s(&all_personas[idx]["body"], "id");
+                    if !self.selected.contains(id) {
+                        self.selected.insert(id.to_owned());
+                    }
+                }
             }
             if ui
                 .add_enabled(
@@ -69,17 +107,20 @@ impl Roster {
             {
                 self.selected.clear();
             }
-            if !query.is_empty() && ui.small_button("Show everyone").clicked() {
+            if has_query && ui.small_button("Show everyone").clicked() {
                 self.query.clear();
+                self.query_lower.clear();
             }
         });
-        if people.is_empty() {
+        if self.matched.is_empty() {
             ui.weak("No matching personas.");
         }
-        for person in people {
+        for i in 0..self.matched.len() {
+            let person = &all_personas[self.matched[i]]["body"];
             let id = s(person, "id");
             let label = s(person, "label");
-            let mut chosen = self.selected.contains(id);
+            let was_chosen = self.selected.contains(id);
+            let mut chosen = was_chosen;
             let hue = persona_color(id);
             let ink = p.ink(hue);
             let epoch = person["epoch"].as_u64().unwrap_or(0);
@@ -93,6 +134,13 @@ impl Roster {
                 ink.gamma_multiply(if dark { 0.55_f32 } else { 0.45_f32 })
             } else {
                 p.border
+            };
+            let (tag, tag_tone) = if epoch == 0 {
+                ("Starting profile", p.muted)
+            } else {
+                self.tag_buf.clear();
+                let _ = write!(&mut self.tag_buf, "Epoch {epoch}");
+                (self.tag_buf.as_str(), ink)
             };
             ui.push_id(id, |ui| {
                 egui::Frame::new()
@@ -124,13 +172,8 @@ impl Roster {
                                 &mut chosen,
                                 RichText::new(label).strong().color(label_color),
                             );
-                            let (tag, tag_tone) = if epoch == 0 {
-                                ("Starting profile".to_owned(), p.muted)
-                            } else {
-                                (format!("Epoch {epoch}"), ink)
-                            };
                             ui.scope(|ui| {
-                                modal_pill(ui, &tag, tag_tone);
+                                modal_pill(ui, tag, tag_tone);
                             })
                             .response
                             .on_hover_ui(|ui| {
@@ -140,34 +183,43 @@ impl Roster {
                         });
                     });
             });
-            if chosen {
-                self.selected.insert(id.to_owned());
-            } else {
-                self.selected.remove(id);
+            if chosen != was_chosen {
+                if chosen {
+                    self.selected.insert(id.to_owned());
+                } else {
+                    self.selected.remove(id);
+                }
             }
         }
     }
 
     pub(super) fn address_line(&mut self, ui: &mut Ui, app: &App) {
-        let names: Vec<_> = self.selected.iter().map(|id| app.label(id)).collect();
-        let summary = match names.as_slice() {
-            [] => "No invitees yet".to_owned(),
-            [one] => (*one).to_owned(),
-            _ => format!("{} invitees · {}", names.len(), names.join(", ")),
-        };
-        let detail = if names.is_empty() {
-            "Choose who receives this invitation.".to_owned()
-        } else {
-            self.selected
-                .iter()
-                .map(|id| format!("{} · {id}", app.label(id)))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let selected_count = self.selected.len();
+        let summary = match selected_count {
+            0 => RichText::new("No invitees yet"),
+            1 => RichText::new(
+                self.selected
+                    .iter()
+                    .next()
+                    .map_or("", |id| app.label(id)),
+            ),
+            _ => {
+                let mut text = String::new();
+                let _ = write!(&mut text, "{selected_count} invitees · ");
+                for (i, id) in self.selected.iter().enumerate() {
+                    if i > 0 {
+                        text.push_str(", ");
+                    }
+                    text.push_str(app.label(id));
+                }
+                RichText::new(text)
+            }
+        }
+        .strong();
         ui.horizontal(|ui| {
             eyebrow(ui, "To");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let edit = if names.is_empty() {
+                let edit = if selected_count == 0 {
                     "Choose invitees…"
                 } else {
                     "Edit invitees…"
@@ -177,8 +229,22 @@ impl Roster {
                     ui.ctx().request_repaint();
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(summary).strong()).truncate())
-                        .on_hover_text(detail);
+                    ui.add(egui::Label::new(summary).truncate())
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width(ui.spacing().tooltip_width);
+                            if self.selected.is_empty() {
+                                ui.label("Choose who receives this invitation.");
+                            } else {
+                                let mut detail = String::new();
+                                for (i, id) in self.selected.iter().enumerate() {
+                                    if i > 0 {
+                                        detail.push('\n');
+                                    }
+                                    let _ = write!(&mut detail, "{} · {id}", app.label(id));
+                                }
+                                ui.label(detail);
+                            }
+                        });
                 });
             });
         });

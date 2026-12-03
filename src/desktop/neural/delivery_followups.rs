@@ -5,31 +5,193 @@ use std::path::Path;
 
 const PAGE: usize = 4;
 
-fn message_preview(ui: &mut Ui, reference: &str, event: i64, text: &str) {
+fn hover_str(resp: egui::Response, text: &str) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
+    })
+}
+
+fn lazy_hover_text(resp: egui::Response, text: impl FnOnce() -> String) -> egui::Response {
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text()));
+    })
+}
+
+fn compute_preview(text: &str) -> Option<String> {
     let long = text.chars().nth(360).is_some() || text.lines().nth(5).is_some();
-    let expand_id = egui::Id::new(("edition-message-expand", reference, event));
-    let expanded = !long
-        || ui
-            .ctx()
-            .data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
+    long.then(|| document::excerpt(text, 360))
+}
+
+fn message_preview(
+    ui: &mut Ui,
+    event: i64,
+    text: &str,
+    preview: Option<&str>,
+    expanded_set: &BTreeSet<i64>,
+    toggle_expand: &mut Option<i64>,
+) {
+    let Some(short) = preview else {
+        ui.add(egui::Label::new(text).wrap().selectable(true));
+        return;
+    };
+    let expanded = expanded_set.contains(&event);
     if expanded {
         ui.add(egui::Label::new(text).wrap().selectable(true));
     } else {
-        let key = egui::Id::new(("edition-message-preview", reference, event));
-        let preview = ui.ctx().data_mut(|cache| {
-            cache
-                .get_temp_mut_or_insert_with(key, || document::excerpt(text, 360))
-                .clone()
-        });
-        ui.add(egui::Label::new(preview).wrap().selectable(true));
+        ui.add(egui::Label::new(short).wrap().selectable(true));
     }
-    if long {
-        let toggle = if expanded { "Show less" } else { "Read more" };
-        if ui
-            .link(RichText::new(toggle).size(theme::SMALL_TEXT))
-            .clicked()
-        {
-            ui.ctx().data_mut(|d| d.insert_temp(expand_id, !expanded));
+    let toggle = if expanded { "Show less" } else { "Read more" };
+    if ui
+        .link(RichText::new(toggle).size(theme::SMALL_TEXT))
+        .clicked()
+    {
+        *toggle_expand = Some(event);
+    }
+}
+
+struct CachedAttachment {
+    name: String,
+    reference: String,
+    tag: &'static str,
+    tag_color: Color32,
+    size_label: Option<String>,
+    bytes: Option<u64>,
+    repeated_digest: Option<String>,
+}
+
+struct CachedReply {
+    event: i64,
+    sender: String,
+    hue: Color32,
+    utc: String,
+    text: String,
+    preview: Option<String>,
+}
+
+struct CachedMessage {
+    event: i64,
+    experience: String,
+    sender: String,
+    utc: String,
+    text: String,
+    preview: Option<String>,
+    attachments: Vec<CachedAttachment>,
+    replies: Vec<CachedReply>,
+}
+
+struct PageReport {
+    work: String,
+    recipient: String,
+    total: usize,
+    range_label: String,
+    messages: Vec<CachedMessage>,
+}
+
+impl PageReport {
+    fn from_value(report: Value, offset: usize) -> Self {
+        let total = report["total"].as_u64().unwrap_or(0) as usize;
+        let range_label = if total > PAGE {
+            format!("{}–{} of {total}", offset + 1, total.min(offset + PAGE))
+        } else {
+            String::new()
+        };
+        let work = s(&report, "work").to_owned();
+        let recipient = s(&report, "recipient").to_owned();
+        let raw_messages = report["messages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut messages = Vec::with_capacity(raw_messages.len());
+        for message in raw_messages {
+            let Some(event) = message["event"].as_i64() else {
+                continue;
+            };
+            let text = s(message, "text").to_owned();
+            let preview = if text.is_empty() {
+                None
+            } else {
+                compute_preview(&text)
+            };
+            let raw_atts = message["attachments"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut attachments = Vec::with_capacity(raw_atts.len());
+            if !raw_atts.is_empty() {
+                let repeated = overview::repeated_file_names(raw_atts);
+                for file in raw_atts {
+                    let (Some(name), Some(att_ref)) =
+                        (file["name"].as_str(), file["reference"].as_str())
+                    else {
+                        continue;
+                    };
+                    let (tag, tag_color) = widgets::format_pill(name);
+                    let bytes = file["bytes"].as_u64();
+                    let size_label = bytes.map(size);
+                    let repeated_digest = if repeated.contains(name) {
+                        att_ref
+                            .strip_prefix("object:")
+                            .and_then(|d| d.get(..10))
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    attachments.push(CachedAttachment {
+                        name: name.to_owned(),
+                        reference: att_ref.to_owned(),
+                        tag,
+                        tag_color,
+                        size_label,
+                        bytes,
+                        repeated_digest,
+                    });
+                }
+            }
+            let raw_replies = message["replies"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut replies = Vec::with_capacity(raw_replies.len());
+            for reply in raw_replies {
+                let Some(reply_event) = reply["event"].as_i64() else {
+                    continue;
+                };
+                let sender = s(reply, "sender").to_owned();
+                let hue = persona_color(&sender);
+                let rtext = s(reply, "text").to_owned();
+                let rpreview = if rtext.is_empty() {
+                    None
+                } else {
+                    compute_preview(&rtext)
+                };
+                replies.push(CachedReply {
+                    event: reply_event,
+                    sender,
+                    hue,
+                    utc: s(reply, "utc").to_owned(),
+                    text: rtext,
+                    preview: rpreview,
+                });
+            }
+            messages.push(CachedMessage {
+                event,
+                experience: s(message, "experience").to_owned(),
+                sender: s(message, "sender").to_owned(),
+                utc: s(message, "utc").to_owned(),
+                text,
+                preview,
+                attachments,
+                replies,
+            });
+        }
+        Self {
+            work,
+            recipient,
+            total,
+            range_label,
+            messages,
         }
     }
 }
@@ -39,8 +201,9 @@ pub(super) struct Panel {
     reference: String,
     offset: usize,
     sequence: Option<i64>,
-    reader: Option<mpsc::Receiver<Result<Value, String>>>,
-    report: Option<Result<Value, String>>,
+    reader: Option<mpsc::Receiver<Result<PageReport, String>>>,
+    report: Option<Result<PageReport, String>>,
+    expanded: BTreeSet<i64>,
 }
 
 impl Panel {
@@ -56,19 +219,14 @@ impl Panel {
         );
         std::thread::spawn(move || {
             let result = data::open(&root)
-                .and_then(|db| delivery_feedback::history(&db, &reference, offset, PAGE));
+                .and_then(|db| delivery_feedback::history(&db, &reference, offset, PAGE))
+                .map(|raw| PageReport::from_value(raw, offset));
             let _ = tx.send(result.map_err(|e| e.to_string()));
             ctx.request_repaint();
         });
     }
 
-    fn update(&mut self, ctx: &egui::Context, root: &Path, reference: &str, sequence: Option<i64>) {
-        if self.reference != reference {
-            *self = Self {
-                reference: reference.into(),
-                ..Self::default()
-            };
-        }
+    fn poll(&mut self) {
         if let Some(rx) = &self.reader {
             match rx.try_recv() {
                 Ok(page) => {
@@ -82,17 +240,94 @@ impl Panel {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.reader.is_none() && (self.report.is_none() || self.sequence != sequence) {
-            self.read(ctx, root, sequence);
-        }
     }
 }
 
 impl App {
+    fn followups_affected_since(
+        &self,
+        page: &PageReport,
+        reference: &str,
+        seen: Option<i64>,
+        current: Option<i64>,
+    ) -> bool {
+        let (Some(prev), Some(next)) = (seen, current) else {
+            return true;
+        };
+        if prev <= 0 || next < prev || page.work != self.work {
+            return true;
+        }
+        let (Some(first), Some(last)) = (
+            self.events.first().and_then(|e| e["event"].as_i64()),
+            self.events.last().and_then(|e| e["event"].as_i64()),
+        ) else {
+            return true;
+        };
+        if first > prev + 1 || last < next {
+            return true;
+        }
+        let start = self
+            .events
+            .partition_point(|e| e["event"].as_i64().unwrap_or_default() <= prev);
+        for e in &self.events[start..] {
+            let Some(seq) = e["event"].as_i64() else {
+                continue;
+            };
+            if seq > next {
+                break;
+            }
+            if s(e, "work") != page.work {
+                continue;
+            }
+            let kind = s(e, "kind");
+            if kind == "user_message"
+                && e["invocation"].is_null()
+                && s(e, "target") == page.recipient
+                && e["body"]["delivery"].as_str() == Some(reference)
+            {
+                return true;
+            }
+            if matches!(kind, "reply" | "message")
+                && s(e, "actor") == page.recipient
+                && s(e, "target") == "user"
+                && e["invocation"].is_string()
+                && e["body"]["reply_to"]
+                    .as_str()
+                    .is_some_and(|parent| page.messages.iter().any(|m| m.experience == parent))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn delivery_followup_summary(&mut self, ui: &mut Ui, reference: &str) {
         let sequence = self.home_index.latest_event(&self.work);
-        self.delivery_followups
-            .update(ui.ctx(), &self.root, reference, sequence);
+        if self.delivery_followups.reference != reference {
+            self.delivery_followups = Panel {
+                reference: reference.into(),
+                ..Panel::default()
+            };
+        }
+        self.delivery_followups.poll();
+        if self.delivery_followups.reader.is_none() {
+            let needs_read = match (&self.delivery_followups.report, self.delivery_followups.sequence) {
+                (None, _) => true,
+                (Some(Err(_)), seen) => seen != sequence,
+                (Some(Ok(page)), seen) if seen != sequence => {
+                    if self.followups_affected_since(page, reference, seen, sequence) {
+                        true
+                    } else {
+                        self.delivery_followups.sequence = sequence;
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if needs_read {
+                self.delivery_followups.read(ui.ctx(), &self.root, sequence);
+            }
+        }
         let panel = &self.delivery_followups;
         let Some(result) = &panel.report else {
             ui.horizontal(|ui| {
@@ -111,7 +346,7 @@ impl App {
                 return;
             }
         };
-        let total = report["total"].as_u64().unwrap_or(0) as usize;
+        let total = report.total;
         if total == 0 {
             ui.weak("No feedback messages to the issuer on this edition.");
             return;
@@ -119,12 +354,12 @@ impl App {
         let mut receipt = None;
         let mut open = None;
         let mut file = None;
+        let mut toggle_expand = None;
         let p = theme::palette(ui);
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
-        for message in report["messages"].as_array().into_iter().flatten() {
-            let Some(event) = message["event"].as_i64() else {
-                continue;
-            };
+        let mut cached_sigil: Option<(&str, design::PersonaSigilSpec)> = None;
+        for message in &report.messages {
+            let event = message.event;
             ui.push_id(("delivery-feedback", event), |ui| {
                 let msg_resp = egui::Frame::new()
                     .fill(p.panel)
@@ -154,19 +389,55 @@ impl App {
                                 Icon::People,
                                 p.ink(theme::ACCENT),
                             );
-                            ui.strong(s(message, "sender"));
-                            ui.small(RichText::new(s(message, "utc")).color(p.muted));
+                            ui.strong(&message.sender);
+                            ui.small(RichText::new(&message.utc).color(p.muted));
                         });
-                        let text = s(message, "text");
-                        if !text.is_empty() {
+                        if !message.text.is_empty() {
                             ui.add_space(3.0_f32);
-                            message_preview(ui, reference, event, text);
+                            message_preview(
+                                ui,
+                                event,
+                                &message.text,
+                                message.preview.as_deref(),
+                                &panel.expanded,
+                                &mut toggle_expand,
+                            );
                         }
-                        let source = s(message, "experience");
-                        if let Some((r, name)) =
-                            overview::source_file_links(ui, &message["attachments"], source)
-                        {
-                            file = Some((r, (source.to_owned(), name)));
+                        if !message.attachments.is_empty() {
+                            for (index, att) in message.attachments.iter().enumerate() {
+                                ui.push_id((&message.experience, index), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        theme::glyph(ui, Icon::Files, p.ink(att.tag_color));
+                                        theme::badge(ui, att.tag, att.tag_color);
+                                        let prev_wrap = ui.style().wrap_mode;
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        let link = lazy_hover_text(ui.link(&att.name), || {
+                                            format!(
+                                                "{}\n{}\n{}",
+                                                att.name, att.reference, message.experience
+                                            )
+                                        });
+                                        ui.style_mut().wrap_mode = prev_wrap;
+                                        if let (Some(size_label), Some(bytes)) =
+                                            (&att.size_label, att.bytes)
+                                        {
+                                            lazy_hover_text(ui.small(size_label), || {
+                                                counted(bytes, "byte", "bytes")
+                                            });
+                                        }
+                                        if let Some(digest) = &att.repeated_digest {
+                                            hover_str(ui.weak(digest), &att.reference);
+                                        }
+                                        if link.clicked() {
+                                            file = Some((
+                                                att.reference.clone(),
+                                                (message.experience.clone(), att.name.clone()),
+                                            ));
+                                        }
+                                    });
+                                });
+                            }
                         }
                         ui.add_space(3.0_f32);
                         ui.horizontal_wrapped(|ui| {
@@ -177,13 +448,10 @@ impl App {
                                 receipt = Some(event);
                             }
                         });
-                        for reply in message["replies"].as_array().into_iter().flatten() {
-                            let Some(reply_event) = reply["event"].as_i64() else {
-                                continue;
-                            };
-                            let reply_sender = s(reply, "sender");
-                            let reply_hue = persona_color(reply_sender);
-                            let reply_ink = p.ink(reply_hue);
+                        for reply in &message.replies {
+                            let reply_event = reply.event;
+                            let reply_sender = reply.sender.as_str();
+                            let reply_ink = p.ink(reply.hue);
                             ui.push_id(("delivery-reply", reply_event), |ui| {
                                 ui.add_space(5.0_f32);
                                 let reply_resp = egui::Frame::new()
@@ -209,32 +477,56 @@ impl App {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing =
                                                 egui::vec2(6.0_f32, 3.0_f32);
+                                            let reply_label = self.label(reply_sender);
                                             if !reply_sender.is_empty() {
                                                 let (sig_rect, _) = ui.allocate_exact_size(
                                                     egui::Vec2::splat(20.0_f32),
                                                     egui::Sense::hover(),
                                                 );
-                                                self.paint_persona_sigil(
-                                                    ui,
-                                                    sig_rect,
-                                                    reply_sender,
-                                                    work_filter,
-                                                );
+                                                if ui.is_rect_visible(sig_rect) {
+                                                    let spec = match &cached_sigil {
+                                                        Some((id, spec)) if *id == reply_sender => {
+                                                            spec
+                                                        }
+                                                        _ => {
+                                                            let spec = self.persona_sigil_spec(
+                                                                reply_sender,
+                                                                work_filter,
+                                                            );
+                                                            &cached_sigil
+                                                                .insert((reply_sender, spec))
+                                                                .1
+                                                        }
+                                                    };
+                                                    design::persona_sigil(
+                                                        ui,
+                                                        sig_rect,
+                                                        reply_label,
+                                                        reply.hue,
+                                                        spec,
+                                                    );
+                                                }
                                             }
-                                            ui.label(
-                                                RichText::new(self.label(reply_sender))
-                                                    .strong()
-                                                    .color(reply_ink),
-                                            )
-                                            .on_hover_text(reply_sender);
-                                            ui.small(
-                                                RichText::new(s(reply, "utc")).color(p.muted),
+                                            hover_str(
+                                                ui.label(
+                                                    RichText::new(reply_label)
+                                                        .strong()
+                                                        .color(reply_ink),
+                                                ),
+                                                reply_sender,
                                             );
+                                            ui.small(RichText::new(&reply.utc).color(p.muted));
                                         });
-                                        let rtext = s(reply, "text");
-                                        if !rtext.is_empty() {
+                                        if !reply.text.is_empty() {
                                             ui.add_space(3.0_f32);
-                                            message_preview(ui, reference, reply_event, rtext);
+                                            message_preview(
+                                                ui,
+                                                reply_event,
+                                                &reply.text,
+                                                reply.preview.as_deref(),
+                                                &panel.expanded,
+                                                &mut toggle_expand,
+                                            );
                                         }
                                         ui.add_space(2.0_f32);
                                         if ui.link("Open reply").clicked() {
@@ -271,23 +563,28 @@ impl App {
                 ui.add_space(6.0_f32);
             });
         }
-        let mut offset = panel.offset;
+        let prev_offset = panel.offset;
+        let mut offset = prev_offset;
         if total > PAGE {
-            let range = format!(
-                "{}–{} of {total}",
-                panel.offset + 1,
-                total.min(panel.offset + PAGE)
+            let (prev, next) = design::editorial_pager(
+                ui,
+                &report.range_label,
+                offset > 0,
+                prev_offset + PAGE < total,
             );
-            let (prev, next) =
-                design::editorial_pager(ui, &range, offset > 0, panel.offset + PAGE < total);
             if prev {
                 offset = offset.saturating_sub(PAGE);
             }
             if next {
-                offset = panel.offset + PAGE;
+                offset = prev_offset + PAGE;
             }
         }
-        if offset != panel.offset {
+        if let Some(ev) = toggle_expand {
+            if !self.delivery_followups.expanded.remove(&ev) {
+                self.delivery_followups.expanded.insert(ev);
+            }
+        }
+        if offset != prev_offset {
             self.delivery_followups.offset = offset;
             self.delivery_followups.report = None;
             self.delivery_followups.read(ui.ctx(), &self.root, sequence);
