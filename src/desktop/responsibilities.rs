@@ -149,7 +149,11 @@ impl App {
                         self.persona_link(ui, owner);
                     });
                 } else if let Some(gap) = dependency["accountability"]["Gap"].as_str() {
-                    ui.colored_label(theme::ACCENT, format!("Accountability gap: {gap}"));
+                    let p = theme::palette(ui);
+                    ui.colored_label(
+                        p.ink_on(theme::ACCENT, p.panel),
+                        format!("Accountability gap: {gap}"),
+                    );
                 } else {
                     ui.weak("Accountability is unavailable in this record.");
                 }

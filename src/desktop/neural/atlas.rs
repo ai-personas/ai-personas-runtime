@@ -3672,6 +3672,8 @@ fn paint_tension_matrix_panel(
 
                 let row_lbl_w = if m <= 3 {
                     52.0_f32.min(inner_w * 0.24_f32)
+                } else if m == 4 {
+                    48.0_f32.min(inner_w * 0.24_f32)
                 } else {
                     44.0_f32.min(inner_w * 0.22_f32)
                 };
@@ -3733,12 +3735,14 @@ fn paint_tension_matrix_panel(
 
                 let max_col_chars = if cell_w >= 76.0_f32 {
                     10
-                } else if cell_w >= 52.0_f32 {
+                } else if cell_w >= 48.0_f32 {
+                    8
+                } else if cell_w >= 36.0_f32 {
                     6
                 } else {
                     4
                 };
-                let max_row_chars = if row_lbl_w >= 50.0_f32 { 7 } else { 5 };
+                let max_row_chars = if row_lbl_w >= 44.0_f32 { 8 } else { 6 };
 
                 // Column headers
                 for (c, &ci) in matrix_indices.iter().enumerate() {

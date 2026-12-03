@@ -1241,6 +1241,7 @@ impl App {
             |ui| {
                 ui.set_clip_rect(inner.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                ui.spacing_mut().interact_size.y = 0.0_f32;
 
                 let title_h = ui
                     .text_style_height(&egui::TextStyle::Body)
@@ -1499,6 +1500,7 @@ impl App {
             |ui| {
                 ui.set_clip_rect(inner.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                ui.spacing_mut().interact_size.y = 0.0_f32;
 
                 let title_h = ui
                     .text_style_height(&egui::TextStyle::Body)
@@ -2062,8 +2064,12 @@ impl App {
             let body_h = ui.text_style_height(&egui::TextStyle::Body).max(18.0_f32);
             let small_h = ui.text_style_height(&egui::TextStyle::Small).max(15.0_f32);
             let sub_h = if three_lines { small_h + 3.0_f32 } else { 0.0_f32 };
-            let desired_card_h =
-                2.0_f32 * f32::from(CARD_PADDING_V) + body_h + 3.0_f32 + sub_h + 19.0_f32.max(small_h);
+            let desired_card_h = 2.0_f32 * f32::from(CARD_PADDING_V)
+                + body_h
+                + 3.0_f32
+                + sub_h
+                + 19.0_f32.max(small_h)
+                + 2.0_f32;
             // Honor shared compact row cadence floor while staying crisp and dense
             let shared_floor = self.compact_artifact_height(ui, three_lines) * 0.72_f32;
             let row_stride = (desired_card_h + CARD_GAP).max(shared_floor);

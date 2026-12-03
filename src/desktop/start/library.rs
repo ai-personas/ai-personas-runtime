@@ -411,14 +411,14 @@ impl App {
             }
         });
         let (toggle_label, toggle_hover) = if dark {
-            ("Paper", "Switch Workspace library to Paper light theme")
+            ("Graphite", "Current theme: Graphite dark — click to switch to Paper light")
         } else {
-            ("Graphite", "Switch Workspace library to Graphite dark theme")
+            ("Paper", "Current theme: Paper light — click to switch to Graphite dark")
         };
-        let accent_ink = p.ink(p.accent);
         let pill_fill = p
             .panel
             .lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 });
+        let accent_ink = p.ink_on(p.accent, pill_fill);
         let pill_stroke = Stroke::new(
             1.0_f32,
             if dark {
