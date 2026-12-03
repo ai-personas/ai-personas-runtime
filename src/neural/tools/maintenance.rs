@@ -21,10 +21,10 @@ fn rule(tool: &str) -> Option<(Channel, OperationId)> {
     use Channel::{AssetMaintenance, PersonaMaintenance};
     use OperationId::{Optional, Required};
     Some(match tool {
-        "persona.initialize" | "persona.patch" | "development.update" | "development.close" => {
-            (PersonaMaintenance, Required)
+        "persona.initialize" | "persona.patch" => (PersonaMaintenance, Required),
+        "persona.evaluate" | "persona.assess" | "development.update" | "development.close" => {
+            (PersonaMaintenance, Optional)
         }
-        "persona.evaluate" | "persona.assess" => (PersonaMaintenance, Optional),
         "relationship.record"
         | "relationship.retire"
         | "asset.save"

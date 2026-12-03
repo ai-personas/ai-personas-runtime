@@ -21,9 +21,37 @@ fn current<'a>(app: &'a App, work: &str) -> Option<&'a Value> {
     })
 }
 
-fn latest_change(ui: &mut Ui, change: &Value) {
-    ui.strong(format!("Latest amendment · {}", s(change, "author")));
-    ui.label(excerpt(s(change, "text"), 240));
+fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value) {
+    let author = s(change, "author");
+    let is_ai = app.is_persona(author);
+    let accent = if is_ai {
+        Some(persona_color(author))
+    } else {
+        None
+    };
+    modal_plate(ui, accent, |ui| {
+        let p = theme::palette(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(design::caption("Latest amendment", p.muted));
+            if is_ai {
+                let (sig_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                app.paint_persona_sigil(ui, sig_rect, author, Some(work));
+                ui.label(
+                    RichText::new(app.label(author))
+                        .strong()
+                        .color(p.ink(persona_color(author))),
+                );
+            } else {
+                human_crest(ui, 18.0_f32);
+                ui.label(RichText::new(author).strong().color(p.text));
+                modal_pill(ui, "OPERATOR", theme::ACCENT);
+            }
+        });
+        ui.add_space(3.0_f32);
+        ui.add(egui::Label::new(excerpt(s(change, "text"), 240)).wrap());
+    });
 }
 
 impl Form {
@@ -43,27 +71,53 @@ impl Form {
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
         let brief = inbox::handle(&self.basis);
+        let work_id = self.work().to_owned();
         let body = &self.basis["body"];
         let n = self.basis["reference"]["revision"].as_i64()?;
         let mut inspect = None;
-        eyebrow(ui, "Activity  /  Change of terms");
         let need = s(body, "original_need");
-        ui.strong(if need.is_empty() {
-            "Open conversation".into()
-        } else {
-            home::short_text(need, 80)
+        modal_plate(ui, Some(theme::ACCENT), |ui| {
+            let p = theme::palette(ui);
+            eyebrow(ui, "Activity  /  Change of terms");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if need.is_empty() {
+                        "Open conversation".to_owned()
+                    } else {
+                        home::short_text(need, 80)
+                    })
+                    .strong()
+                    .color(p.text),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                human_crest(ui, 18.0_f32);
+                ui.label(
+                    RichText::new(format!("Writing as {}", app.operator))
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                );
+                modal_pill(ui, "OPERATOR", theme::ACCENT);
+                modal_pill(ui, &format!("brief {n}"), theme::ACCENT);
+            });
         });
-        ui.small(format!("Writing as {}", app.operator));
+        ui.add_space(5.0_f32);
         brief_terms::show(ui, &brief, body, "Draft basis", &mut inspect);
 
         let mut ready = false;
-        let accent = theme::palette(ui).ink(theme::ACCENT);
-        match current(app, self.work()) {
+        let mut rebase_to: Option<Value> = None;
+        match current(app, &work_id) {
             Some(now) if now["body"]["phase"] == "dissolved" => {
-                ui.colored_label(
-                    accent,
+                ui.add_space(5.0_f32);
+                modal_notice(
+                    ui,
+                    theme::ACCENT,
                     "This activity has ended. Your draft has not been sent.",
                 );
+                ui.add_space(4.0_f32);
                 brief_terms::show(
                     ui,
                     &inbox::handle(now),
@@ -76,14 +130,18 @@ impl Form {
                 let latest = &now["reference"];
                 if latest == &self.basis["reference"] {
                     if let Some(last) = body["amendments"].as_array().and_then(|a| a.last()) {
-                        latest_change(ui, last);
+                        ui.add_space(5.0_f32);
+                        latest_change(ui, app, &work_id, last);
                     }
                     ready = true;
                 } else if let Some(next) = latest["revision"].as_i64().filter(|next| *next > n) {
-                    ui.separator();
-                    ui.colored_label(
-                        accent,
-                        format!("Brief {next} is current. Your draft is still based on brief {n}."),
+                    ui.add_space(6.0_f32);
+                    modal_notice(
+                        ui,
+                        theme::ACCENT,
+                        &format!(
+                            "Brief {next} is current. Your draft is still based on brief {n}."
+                        ),
                     );
                     let prior = body["amendments"].as_array()?;
                     let changes = now["body"]["amendments"].as_array()?;
@@ -91,8 +149,10 @@ impl Form {
                         .strip_prefix(prior.as_slice())
                         .and_then(|added| added.last())
                     {
-                        latest_change(ui, last);
+                        ui.add_space(5.0_f32);
+                        latest_change(ui, app, &work_id, last);
                     }
+                    ui.add_space(4.0_f32);
                     brief_terms::show(
                         ui,
                         &inbox::handle(now),
@@ -100,34 +160,50 @@ impl Form {
                         "Current terms",
                         &mut inspect,
                     );
+                    ui.add_space(4.0_f32);
                     if ui
                         .button(format!("Use brief {next} for this draft"))
                         .clicked()
                     {
-                        self.basis = now.clone();
-                        app.error = None;
+                        rebase_to = Some(now.clone());
                     }
                 } else {
-                    ui.colored_label(accent, "The stored revision no longer matches the draft basis. Inspect the workspace before starting a new amendment.");
+                    ui.add_space(5.0_f32);
+                    modal_notice(
+                        ui,
+                        theme::ACCENT,
+                        "The stored revision no longer matches the draft basis. Inspect the workspace before starting a new amendment.",
+                    );
                 }
             }
             _ => {
-                ui.colored_label(
-                    accent,
+                ui.add_space(5.0_f32);
+                modal_notice(
+                    ui,
+                    theme::ACCENT,
                     "The current brief is unavailable. Your draft is kept.",
                 );
             }
         }
+        if let Some(next_basis) = rebase_to {
+            self.basis = next_basis;
+            app.error = None;
+        }
         if let Some(link) = inspect {
             link.open(app, ui.ctx());
         }
-        ui.separator();
+        ui.add_space(8.0_f32);
         ui.strong("Your amendment");
         multiline(ui, &mut self.text, "What should change?");
         self.sources.picker.show(ui, &mut self.sources.files);
-        ui.small(
-            "Adds to the brief. Does not replace the original request or resume a stopped persona.",
+        ui.label(
+            RichText::new(
+                "Adds to the brief. Does not replace the original request or resume a stopped persona.",
+            )
+            .size(theme::SMALL_TEXT)
+            .color(theme::palette(ui).muted),
         );
+        ui.add_space(6.0_f32);
         let enabled = ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
         ui.add_enabled(enabled, theme::primary("Save amendment"))
             .clicked()

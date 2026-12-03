@@ -112,7 +112,7 @@ pub(super) fn backup(store: &Store, path: &Path) -> Result<Value> {
     #[cfg(unix)]
     File::open(parent(path))?.sync_all()?;
     Ok(
-        json!({"archive":path,"sha256":sha256,"format":"neural-runtime-v2","execution_started":false}),
+        json!({"archive":path.to_string_lossy(),"sha256":sha256,"format":"neural-runtime-v2","execution_started":false}),
     )
 }
 
@@ -151,7 +151,7 @@ fn select_project(db: &Connection, directory: &Path, root: &Path, archive: &Path
         cfg.working_directory = next.clone();
         super::store::write(db, "config", "runtime", current.reference.revision, &cfg, None)?
     };
-    Ok(json!({"previous_directory":previous,"working_directory":next,"previous_config":current.reference.handle(),
+    Ok(json!({"previous_directory":previous.to_string_lossy(),"working_directory":next.to_string_lossy(),"previous_config":current.reference.handle(),
         "config":config.handle(),"files_copied":false}))
 }
 
@@ -162,6 +162,28 @@ pub(super) fn restore(
     working_directory: Option<&Path>,
     operator: &str,
 ) -> Result<Value> {
+    let expected = expected
+        .map(|value| {
+            let normalized = value.trim().to_ascii_lowercase();
+            if normalized.len() != 64
+                || !normalized
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(failure(
+                    "Supply a 64-character hexadecimal SHA-256 fingerprint",
+                ));
+            }
+            Ok(normalized)
+        })
+        .transpose()?;
+    if root.join("neural.sqlite").try_exists()? {
+        return Err(failure(format!(
+            "A workspace already exists at {}; restore into a new folder",
+            root.display()
+        )));
+    }
+    let mut source = File::open(path)?;
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
@@ -174,9 +196,9 @@ pub(super) fn restore(
         .prefix(".personas-restore-")
         .tempdir_in(root)?;
     let mut file = tempfile::NamedTempFile::new_in(stage.path())?;
-    std::io::copy(&mut File::open(path)?, file.as_file_mut())?;
+    std::io::copy(&mut source, file.as_file_mut())?;
     let sha256 = digest(file.as_file_mut())?;
-    if expected.is_some_and(|value| value != sha256) {
+    if expected.as_deref().is_some_and(|value| value != sha256) {
         return Err(failure(
             "Archive SHA-256 differs from the supplied fingerprint",
         ));
@@ -192,6 +214,16 @@ pub(super) fn restore(
         if let Some(project) = &selected { record["selected_project"] = project.clone(); }
         super::store::write(&tx, "restoration", &super::id("restore")?, 0, &record, None)?;
         tx.commit()?;
+        // Flush every WAL frame into the single main file and clear -wal/-shm
+        // sidecars before persisting only the main database file.
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(failure(
+                "Could not flush staged restore database before publish",
+            ));
+        }
+        db.execute_batch("PRAGMA journal_mode=DELETE;")?;
+        db.close().map_err(|(_, error)| error)?;
         selected
     };
     file.as_file().sync_all()?;
@@ -199,7 +231,7 @@ pub(super) fn restore(
         .map_err(|e| e.error)?;
     #[cfg(unix)]
     File::open(root)?.sync_all()?;
-    let mut result = json!({"workspace":root,"archive_sha256":sha256,"format":"neural-runtime-v2","execution_started":false,
+    let mut result = json!({"workspace":root.to_string_lossy(),"archive_sha256":sha256,"format":"neural-runtime-v2","execution_started":false,
         "provider_files_and_shared_directory":"existing local configuration references","source_activity_after_snapshot":"unknown"});
     if let Some(project) = selected_project {
         result["provider_files_and_shared_directory"] = json!("existing provider references; operator-selected project folder");

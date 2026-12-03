@@ -313,13 +313,28 @@ impl Draft {
                 self.picker.details(ui, &mut self.input.files);
             },
         );
+        let id =
+            ui.make_persistent_id(("operator-message", work, &person.id, &destination.delivery));
+        let has_focus = ui.memory(|memory| memory.has_focus(id));
+        if self.input.reply.is_some()
+            && has_focus
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.input.reply = None;
+            self.focus = true;
+        }
         if let Some((reference, quote)) = &self.input.reply {
             let clear = ui
                 .allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), 22.0_f32),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        let clear = ui.small_button("Clear reply").clicked();
+                        let clear = ui
+                            .small_button("Clear reply")
+                            .on_hover_text("Clear reply target (Esc)")
+                            .clicked();
                         ui.allocate_ui_with_layout(
                             egui::vec2(ui.available_width().max(0.0_f32), 22.0_f32),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -344,12 +359,9 @@ impl Draft {
                 self.focus = true;
             }
         }
-        let id =
-            ui.make_persistent_id(("operator-message", work, &person.id, &destination.delivery));
         let focus = std::mem::take(&mut self.focus);
         let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Enter);
-        let enter = ui.memory(|memory| memory.has_focus(id))
-            && ui.input_mut(|input| input.consume_shortcut(&shortcut));
+        let enter = has_focus && ui.input_mut(|input| input.consume_shortcut(&shortcut));
         let stacked = ui.available_width() < 270.0_f32;
         let width = if stacked {
             ui.available_width()
@@ -761,14 +773,31 @@ impl App {
                                         .get(&to)
                                         .and_then(Draft::status)
                                         .map(|status| format!("{} · {status}", person.name));
-                                    if ui
-                                        .selectable_label(
-                                            activity.selected == to,
-                                            label.as_deref().unwrap_or(&person.name),
-                                        )
-                                        .on_hover_text(&person.id)
-                                        .clicked()
-                                    {
+                                    let chosen = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                            if let Some(spec) = sigil_specs.get(&person.id) {
+                                                let (sig_r, _) = ui.allocate_exact_size(
+                                                    egui::Vec2::splat(16.0_f32),
+                                                    egui::Sense::hover(),
+                                                );
+                                                design::persona_sigil(
+                                                    ui,
+                                                    sig_r,
+                                                    &person.name,
+                                                    persona_color(&person.id),
+                                                    spec,
+                                                );
+                                            }
+                                            ui.selectable_label(
+                                                activity.selected == to,
+                                                label.as_deref().unwrap_or(&person.name),
+                                            )
+                                            .on_hover_text(&person.id)
+                                            .clicked()
+                                        })
+                                        .inner;
+                                    if chosen {
                                         activity.select(to);
                                         ui.close();
                                     }
@@ -803,6 +832,15 @@ impl App {
                                 receipt = Some(event);
                             }
                         }
+                    }
+                    if !members.is_empty() && ui.available_width() >= 210.0_f32 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Ctrl+Enter to send · Enter for newline")
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
+                        });
                     }
                 });
                 if members.is_empty() {

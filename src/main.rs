@@ -12,10 +12,11 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "ai-personas",
+    version,
     about = "Explicit, transactional local AI Personas application"
 )]
 struct Cli {
-    /// State directory. Relative paths and symlinks resolve to the actual directory.
+    /// State directory (required for neural subcommands). Relative paths and symlinks resolve to the actual directory.
     #[arg(long, global = true)]
     state_root: Option<PathBuf>,
     /// Operator attribution, never persona authorship or proof of external authentication.
@@ -815,16 +816,37 @@ fn argument(name: &str) -> runtime::RuntimeError {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = run(Cli::parse()).await {
-        eprintln!(
-            "{}",
-            serde_json::json!({"status":"error","error":error.to_string(),"automatic_retry":false})
-        );
-        std::process::exit(1);
+    match run(Cli::parse()).await {
+        Ok(()) => {
+            if let Some(code) = ai_personas::process_control::exit_code() {
+                std::process::exit(code);
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"status":"error","error":error.to_string(),"automatic_retry":false})
+            );
+            std::process::exit(ai_personas::process_control::exit_code().unwrap_or(1));
+        }
     }
 }
 async fn run(cli: Cli) -> runtime::Result<()> {
-    let _signals = if matches!(&cli.command, Command::Run { .. } | Command::Neural { .. }) {
+    let _signals = if matches!(
+        &cli.command,
+        Command::Run { .. }
+            | Command::Step { .. }
+            | Command::Neural {
+                command: ai_personas::neural::cli::Command::Run { .. }
+                    | ai_personas::neural::cli::Command::Init { .. }
+                    | ai_personas::neural::cli::Command::ConnectCodex(_)
+                    | ai_personas::neural::cli::Command::InstallOpenscad { .. }
+                    | ai_personas::neural::cli::Command::RenderScad { .. }
+                    | ai_personas::neural::cli::Command::InstallCommand { .. }
+                    | ai_personas::neural::cli::Command::RunCommand { .. },
+                ..
+            }
+    ) {
         Some(ai_personas::process_control::install()?)
     } else {
         None

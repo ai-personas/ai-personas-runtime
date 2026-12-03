@@ -233,14 +233,29 @@ impl Drop for RunningCommand {
 
 /// Snapshot the environment once so the receipt describes the exact command input.
 pub(crate) fn command_environment() -> Vec<(OsString, OsString)> {
-    let mut environment: Vec<_> = std::env::vars_os().filter(|(name, _)| {
-        !matches!(name.to_str(), Some(
-            "PERSONAS_OPENAI_API_KEY" | "PERSONAS_OPENAI_BINDING"
-            | "PERSONAS_OPENROUTER_API_KEY" | "PERSONAS_OPENROUTER_BINDING"
-            | "PERSONAS_ANTHROPIC_API_KEY" | "PERSONAS_ANTHROPIC_BINDING"
-            | "PERSONAS_OPENCODE_API_KEY" | "PERSONAS_OPENCODE_BINDING"
-        ))
-    }).collect();
+    let mut environment: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let Some(key) = name.to_str() else {
+                return true;
+            };
+            if key.starts_with("PERSONAS_SIWC_") {
+                return false;
+            }
+            !matches!(
+                key,
+                "PERSONAS_OPENAI_API_KEY"
+                    | "PERSONAS_OPENAI_BINDING"
+                    | "PERSONAS_OPENROUTER_API_KEY"
+                    | "PERSONAS_OPENROUTER_BINDING"
+                    | "PERSONAS_ANTHROPIC_API_KEY"
+                    | "PERSONAS_ANTHROPIC_BINDING"
+                    | "PERSONAS_OPENCODE_API_KEY"
+                    | "PERSONAS_OPENCODE_BINDING"
+                    | "OPENAI_API_KEY"
+                    | "ANTHROPIC_API_KEY"
+            )
+        })
+        .collect();
     environment.sort();
     environment
 }

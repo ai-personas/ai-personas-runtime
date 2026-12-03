@@ -87,20 +87,35 @@ fn on_desk(data: &Value) -> impl Iterator<Item = &Value> {
 /// Expose the separate scope choice on a material return, not every search,
 /// every N calls, or because the host deemed the feedback positive or negative.
 pub(in crate::neural) fn scope(data: &Value) -> Option<Value> {
+    let failed_receiving_check = |outcome: &str| {
+        data["new_events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| {
+                e["experience"] == outcome
+                    && e["kind"] == "delivery_check"
+                    && e["body"]["success"] != json!(true)
+            })
+    };
     let mut outcomes = std::collections::BTreeSet::new();
     for v in on_desk(data) {
-        if matches!(v["relation"].as_str(), Some("direct_reply" | "peer_package_review" | "operator_package_review"))
-            || v["return_kind"] == "dispatched_result"
+        let outcome = v["outcome"].as_str();
+        let material = matches!(
+            v["relation"].as_str(),
+            Some("direct_reply" | "peer_package_review" | "operator_package_review" | "outside_report")
+        ) || (v["relation"] == "receiving_check"
+            && outcome.is_some_and(failed_receiving_check))
             || v["forecasts_before_action"]
                 .as_array()
-                .is_some_and(|a| !a.is_empty())
-        {
-            if let Some(r) = v["outcome"].as_str() {
+                .is_some_and(|a| !a.is_empty());
+        if material {
+            if let Some(r) = outcome {
                 outcomes.insert(r);
             }
         }
     }
-    (!outcomes.is_empty()).then(||json!({"outcomes":outcomes}))
+    (!outcomes.is_empty()).then(|| json!({"outcomes": outcomes}))
 }
 
 pub(in crate::neural) fn receipt<'a>(s: &'a Snapshot, reference: &str) -> Option<&'a Value> {
@@ -133,14 +148,6 @@ pub(in crate::neural) fn consider(
         Some(AppraisalChoice::BeforeAction { .. })
     );
     let Some(choice) = &d.behavior else {
-        // Older requests explicitly asked for this additional scope judgment.
-        // A newly observed return is evidence, not a command to generalize it.
-        if s.development_version >= 9
-            && s.data["development"]["behavior_after_result"]["choice"].is_string()
-            && !orient
-        {
-            return Err(failure("The consequence of an actual choice is on your desk. Separately from any numerical change, choose behavior: {kind:local,reason}, {kind:undecided,reason}, {kind:next_time,plan} or {kind:practice,plan,action}. No duty to generalize or edit."));
-        }
         return Ok(());
     };
     if s.development_version < 9 || s.model.is_none() || !s.data["context_recovery"].is_null() {

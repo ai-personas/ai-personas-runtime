@@ -14,10 +14,10 @@ if [ "${1-}" = "--neural" ]; then
         editable_bin=$PERSONAS_BIN
     elif [ -f "$editable_dir/ai-personas" ] && [ -x "$editable_dir/ai-personas" ]; then
         editable_bin=$editable_dir/ai-personas
-    elif [ -x "$editable_dir/target/debug/ai-personas" ]; then
-        editable_bin=$editable_dir/target/debug/ai-personas
-    elif [ -x "$editable_dir/target/release/ai-personas" ]; then
+    elif [ -f "$editable_dir/target/release/ai-personas" ] && [ -x "$editable_dir/target/release/ai-personas" ]; then
         editable_bin=$editable_dir/target/release/ai-personas
+    elif [ -f "$editable_dir/target/debug/ai-personas" ] && [ -x "$editable_dir/target/debug/ai-personas" ]; then
+        editable_bin=$editable_dir/target/debug/ai-personas
     else
         editable_bin=$(command -v ai-personas) || { printf '%s\n' 'Build the runtime with cargo build --locked --bins.' >&2; exit 127; }
     fi
@@ -78,7 +78,7 @@ fi
 
 usage() {
     printf '%s\n' 'Usage: ./personas --neural [OPTIONS] COMMAND
-       ./personas --gui [--progress PATH] [--helpers PATH] [--open-file FILE] [FILE…]
+       ./personas --gui [--state-root|--progress PATH] [--operator NAME] [--helpers PATH] [--open-file FILE] [FILE…]
        ./personas --terminal [--progress PATH]
        ./personas --journal-terminal
        ./personas [OPTIONS] "Your need"
@@ -90,9 +90,10 @@ usage() {
        ./personas [OPTIONS] --questions WORK
        ./personas [OPTIONS] --answer-question FILE.json
 
-Editable numerical characters: use --neural init, request, social, add-persona, invite,
-run, status, read, audit, control, resume, message, amend, accept or export. Run ./personas --neural --help
-for native command help; see docs/editable-persona-models.md for setup.
+Editable numerical characters: use --neural init, configure, connect-codex, connect-platform,
+request, social, add-persona, invite, run, runner-status, finish-run, status, read, usage,
+audit, control, resume, message, amend, accept, export, backup or restore. Run
+./personas --neural --help for native command help; see docs/editable-persona-models.md for setup.
 New desktop workspaces use the editable-character runtime. Existing journals can
 still be opened explicitly. No arguments choose desktop in a graphical session,
 or the numerical terminal otherwise. Use --journal-terminal for earlier journals.
@@ -127,7 +128,7 @@ A bad explicit path fails; no fallback. Nothing is installed automatically.
 Missing setup or access? See docs/launcher.md and docs/direct-provider.md.
 Prepare DirectSettings with the selected account, access route, model and effort,
 then explicitly run ai-personas --operator OP setup --provider-config FILE
---working-directory DIR --destination DEST.
+--persona-seeds FILE --working-directory DIR --destination DEST.
 Select host-accessible state and credential locations. For existing SIWC accounts
 use --vault, --state-root and --operator; see docs/activation.md.
 Sign-in alone does not create saved provider settings. Capability observations

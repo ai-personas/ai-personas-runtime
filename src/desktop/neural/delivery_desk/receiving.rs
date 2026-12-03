@@ -5,6 +5,197 @@ use std::sync::OnceLock;
 
 type Linked = Arc<OnceLock<Result<Value, String>>>;
 
+#[derive(Clone)]
+struct ReceiptMeta {
+    command: String,
+    full_command: String,
+    elapsed_secs: Option<i64>,
+}
+
+type CachedReceiptMeta = Arc<OnceLock<Option<ReceiptMeta>>>;
+
+fn format_elapsed_secs(secs: i64) -> String {
+    if secs <= 0 {
+        "<1s".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hrs = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        format!("{hrs}h {mins}m")
+    }
+}
+
+fn cached_receipt_meta(ui: &mut Ui, root: &std::path::Path, receipt: &str) -> Option<ReceiptMeta> {
+    if receipt.is_empty() {
+        return None;
+    }
+    let id = ui.make_persistent_id(("receiving-receipt-meta", root, receipt));
+    let slot: CachedReceiptMeta = ui.data_mut(|d| {
+        d.get_temp_mut_or_insert_with(id, || {
+            let cell = Arc::new(OnceLock::new());
+            let writer = Arc::clone(&cell);
+            let root = root.to_path_buf();
+            let receipt = receipt.to_owned();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let meta = data::open(&root)
+                    .and_then(|db| ai_personas::neural::store::exact(&db, &receipt))
+                    .ok()
+                    .map(|record| {
+                        let body = &record.body;
+                        let argv0 = body["argv0"].as_str().unwrap_or("").trim();
+                        let bin = argv0.rsplit('/').next().unwrap_or(argv0);
+                        let args: Vec<&str> = body["arguments"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        let mut full = argv0.to_owned();
+                        for arg in &args {
+                            if !full.is_empty() {
+                                full.push(' ');
+                            }
+                            full.push_str(arg);
+                        }
+                        let mut compact = bin.to_owned();
+                        for arg in args.iter().take(2) {
+                            let short_arg = arg.rsplit('/').next().unwrap_or(arg);
+                            if !compact.is_empty() {
+                                compact.push(' ');
+                            }
+                            compact.push_str(short_arg);
+                        }
+                        if args.len() > 2 {
+                            compact.push_str(" …");
+                        }
+                        let elapsed_secs = match (body["started"].as_i64(), body["finished"].as_i64()) {
+                            (Some(start), Some(end)) if end >= start => Some(end - start),
+                            _ => None,
+                        };
+                        ReceiptMeta {
+                            command: compact,
+                            full_command: full,
+                            elapsed_secs,
+                        }
+                    });
+                let _ = writer.set(meta);
+                ctx.request_repaint();
+            });
+            cell
+        })
+        .clone()
+    });
+    slot.get().and_then(Clone::clone)
+}
+
+fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let (raw_status, passed) = classify_receiving_check(check);
+    let accent = if passed {
+        theme::GREEN
+    } else {
+        deliveries_hub::PEER_CONCERN_COLOR
+    };
+    let ink = p.ink(accent);
+    let verdict_label = if passed {
+        "✓ PASS · exit 0".to_owned()
+    } else if let Some(code) = check["exit_code"].as_i64() {
+        let suffix = raw_status
+            .split_once(" · ")
+            .map(|(_, rest)| format!(" · {rest}"))
+            .unwrap_or_default();
+        format!("× FAIL · exit {code}{suffix}")
+    } else {
+        format!("× FAIL · {raw_status}")
+    };
+    let cmd_text = meta
+        .map(|m| m.command.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| {
+            let prog = s(check, "program");
+            prog.rsplit('/').next().unwrap_or(prog)
+        });
+    let cmd_hover = meta
+        .map(|m| m.full_command.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| s(check, "program"));
+    let elapsed_label = meta
+        .and_then(|m| m.elapsed_secs)
+        .map(format_elapsed_secs);
+
+    let resp = egui::Frame::new()
+        .fill(deliveries_hub::dual_wash(p, dark, accent))
+        .stroke(Stroke::new(0.85_f32, deliveries_hub::dual_border(p, dark, accent)))
+        .corner_radius(5)
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 7,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(ref elapsed) = elapsed_label {
+                        egui::Frame::new()
+                            .fill(p.panel.lerp_to_gamma(p.header, 0.55_f32))
+                            .stroke(Stroke::new(0.75_f32, p.border))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(elapsed)
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted),
+                                );
+                            })
+                            .response
+                            .on_hover_text("Recorded wall-clock duration from command receipt");
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(
+                            RichText::new(&verdict_label)
+                                .monospace()
+                                .size(10.5_f32)
+                                .strong()
+                                .color(ink),
+                        );
+                        if !cmd_text.is_empty() {
+                            ui.label(RichText::new("·").small().color(p.muted));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(cmd_text)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(cmd_hover);
+                        }
+                    });
+                });
+            });
+        })
+        .response;
+    paint_left_stripe(ui, resp.rect, 2.5_f32, 3.0_f32, 3.0_f32, ink);
+}
+
 /// The two ends can belong to the same decision, different people, or even
 /// different activities. Only offer decision links after checking their origin.
 fn issue_and_check(ui: &mut Ui, app: &App, package: &Package, seq: i64, checker: &str) -> Option<String> {
@@ -105,7 +296,14 @@ pub(super) fn classify_receiving_check(check: &Value) -> (String, bool) {
 
 fn observed(check: &Value) -> (String, Color32) {
     let (status, passed) = classify_receiving_check(check);
-    (status, if passed { TEAL } else { theme::ACCENT })
+    (
+        status,
+        if passed {
+            theme::GREEN
+        } else {
+            deliveries_hub::PEER_CONCERN_COLOR
+        },
+    )
 }
 
 fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String> {
@@ -218,7 +416,7 @@ impl App {
         let mut inspect = None;
         let mut record = None;
         let mut activity = None;
-        ui.add_space(8.);
+        ui.add_space(8.0_f32);
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -251,7 +449,8 @@ impl App {
                 .as_u64()
                 .and_then(|n| n.checked_sub(1))
                 .and_then(|i| package.body["dispatches"].get(i as usize));
-            ui.add_space(4.);
+            let receipt_meta = cached_receipt_meta(ui, &self.root, s(check, "receipt"));
+            ui.add_space(4.0_f32);
             ui.horizontal_wrapped(|ui| {
                 let (av, _) = ui.allocate_exact_size(
                     egui::vec2(23.0_f32, 23.0_f32),
@@ -273,23 +472,24 @@ impl App {
                     s["recipient"].as_str().unwrap_or("Dispatch")
                 });
                 ui.label(format!("→ {scope}"));
-                let (status, tint) = observed(check);
-                theme::badge(ui, &status, tint);
+                ui.weak(RichText::new(short_utc(s(event, "created_utc"))).small())
+                    .on_hover_text(s(event, "created_utc"));
             });
+            ui.add_space(3.0_f32);
+            receipt_status_bar(ui, check, receipt_meta.as_ref());
+            ui.add_space(2.0_f32);
             ui.add(egui::Label::new(s(check, "purpose")).wrap());
             ui.horizontal_wrapped(|ui| {
                 let count = check["files_staged"].as_u64().unwrap_or(0);
                 ui.small(format!(
-                    "{} staged · {}",
+                    "{} staged",
                     counted(count, "file", "files"),
-                    s(check, "program")
                 ));
                 match s(check, "receiving_environment") {
                     "receiving_launcher" => { ui.small("· Receiving toolchain").on_hover_text("A receiving launcher was selected. Inspect the run for its identity and result."); }
                     "local_toolchain" => { ui.small("· Local toolchain").on_hover_text("Fresh files with the ordinary local toolchain."); }
                     _ => {}
                 }
-                ui.weak(RichText::new(s(event, "created_utc")).small());
                 if ui
                     .add_enabled(!self.busy, egui::Link::new("Inspect run"))
                     .on_hover_text("Open the command, staged files, output and diagnostics")

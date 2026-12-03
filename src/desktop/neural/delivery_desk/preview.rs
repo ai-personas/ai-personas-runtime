@@ -1125,13 +1125,23 @@ fn cam_preview_header(ui: &mut Ui, cam: &CamMeta) {
                     theme::badge(ui, "Negative film", theme::ACCENT);
                 }
                 ui.label(RichText::new("·").small().color(p.muted));
+                let is_outline = cam.role == "Board Outline";
+                let extent_prefix = if is_outline { "Outline" } else { "Extent" };
+                let extent_hover = if is_outline {
+                    "Board-outline layer extent (including stroke widths)"
+                } else {
+                    "Plotted layer extent including stroke widths (not physical board dimensions unless viewing an outline layer)"
+                };
                 ui.label(
-                    RichText::new(format!("{:.2} × {:.2} mm", cam.width_mm, cam.height_mm))
-                        .monospace()
-                        .small()
-                        .color(p.text),
+                    RichText::new(format!(
+                        "{extent_prefix} {:.2} × {:.2} mm",
+                        cam.width_mm, cam.height_mm
+                    ))
+                    .monospace()
+                    .small()
+                    .color(p.text),
                 )
-                .on_hover_text("Plotted extent including stroke widths");
+                .on_hover_text(extent_hover);
                 ui.label(RichText::new("·").small().color(p.muted));
                 ui.label(
                     RichText::new(counted(cam.objects as u64, "object", "objects"))

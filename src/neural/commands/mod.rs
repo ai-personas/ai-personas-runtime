@@ -96,8 +96,10 @@ fn check_run_paths(arguments: &[String], inputs: &BTreeMap<String, String>, outp
             return Err(failure("A project file cannot also be a directory"));
         }
     }
-    if arguments.iter().any(|s| s.contains('\0')) {
-        return Err(failure("Command arguments cannot contain null bytes"));
+    if let Some(index) = arguments.iter().position(|s| s.contains('\0')) {
+        return Err(failure(format!(
+            "Command arguments[{index}] contains a NUL (\\0) byte, which OS argv cannot pass; pass binary or NUL-containing data via stdin_text or a file instead"
+        )));
     }
     Ok(())
 }

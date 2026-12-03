@@ -155,12 +155,16 @@ pub async fn invoke(
     let mut store = Store::open(root)?;
     let cfg = config(&store)?;
     let call_id = request.invocation_id.clone();
-    let (prepared, intent) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let provider = connect(settings, &cfg)?;
-        let intent = provider.intent();
-        Ok((provider.prepare(request)?, intent))
-    })
-    .await??;
+    let (prepared, intent) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let provider = connect(settings, &cfg)?;
+            let intent = provider.intent();
+            Ok((provider.prepare(request)?, intent))
+        }),
+    )
+    .await
+    .map_err(|_| failure("provider credential/request preparation timed out after 30s"))???;
     let audit = prepared.audit().clone();
     let is_appraisal = store.transaction(|db|{
         if store::stopped(db,work,actor)?.is_some()||crate::process_control::signal().is_some(){return Err(failure("control stopped before provider dispatch"));}
@@ -173,7 +177,8 @@ pub async fn invoke(
                 super::appraisal_phase::check_authority(db, &prepared)?;
             } else {
                 let original=prepared["source_invocation"].as_str().ok_or_else(||failure("Comparison lacks its authorizing decision"))?;
-                assessment_authority(db,&source_snapshot(db,original)?)?;
+                let ignore_work_revision = prepared["source_operation"] == "trial_auto_assess";
+                assessment_authority(db,&source_snapshot(db,original)?,ignore_work_revision)?;
             }
         } else {
             let current = store::required(db,"work",work)?;
@@ -364,12 +369,23 @@ async fn decision(root: &Path, work: &str, actor: &str, session: Option<&str>) -
     Ok(())
 }
 
-fn assessment_authority(db: &rusqlite::Connection, source: &Snapshot) -> Result<()> {
+fn assessment_authority(
+    db: &rusqlite::Connection,
+    source: &Snapshot,
+    ignore_work_revision: bool,
+) -> Result<()> {
     let persona = store::required(db, "persona", &source.actor)?;
     let work = store::required(db, "work", &source.work)?;
-    if persona.reference.revision != source.persona_revision
-        || source.data["work"]["reference"] != work.reference.handle()
-    {
+    let work_changed = if ignore_work_revision {
+        work.body["last_dissolution"].is_string()
+            && source.data["work"]["reference"]
+                .as_str()
+                .and_then(|prior| store::exact(db, prior).ok())
+                .is_none_or(|prior| prior.body["last_dissolution"] != work.body["last_dissolution"])
+    } else {
+        source.data["work"]["reference"] != work.reference.handle()
+    };
+    if persona.reference.revision != source.persona_revision || work_changed {
         return Err(failure(
             "The activity or character configuration changed during this comparison",
         ));
@@ -393,6 +409,7 @@ async fn assess(
     let source = super::assessment::dispatch_source(&store.db, actor, work, invocation, op)?;
     let input: tools::AssessModel = serde_json::from_value(op.input.clone())?;
     let operation = &op.id;
+    let ignore_work_revision = operation.as_str() == "trial_auto_assess";
     let persona = source_persona(&store.db, &source)?;
     let subject = super::assessment::Subject::resolve(&store.db, &persona, &input, source.development_version)?;
     let old = context::model(&store.db, &persona)?;
@@ -428,7 +445,7 @@ async fn assess(
         for &condition in subject.arms(probe.include_no_character)? {
             let name = condition.name();
             let package = condition.package(&old, new.as_ref())?;
-            if let Err(error) = assessment_authority(&store.db, &source) {
+            if let Err(error) = assessment_authority(&store.db, &source, ignore_work_revision) {
                 interrupted = Some(error.to_string());
                 break;
             }
@@ -512,7 +529,7 @@ async fn assess(
     }
     store.transaction(|db| {
         if interrupted.is_none() {
-            interrupted=assessment_authority(db,&source).err().map(|e|e.to_string());
+            interrupted=assessment_authority(db,&source,ignore_work_revision).err().map(|e|e.to_string());
         }
         let completed=interrupted.is_none() && observations.len()==input.probes.len();
         let body=json!({"owner":actor,"candidate":input.candidate,"predecessor":persona.model,"completed":completed,
@@ -679,7 +696,11 @@ async fn external(
         }
         "asset.import" => {
             let input: tools::Import = serde_json::from_value(op.input.clone())?;
-            let (path, bytes) = super::workspace::read_file(&cfg.working_directory, &input.host_path)?;
+            let directory = source_snapshot(&store.db, invocation)
+                .ok()
+                .and_then(|s| s.data["host_working_directory"].as_str().map(PathBuf::from))
+                .unwrap_or_else(|| cfg.working_directory.clone());
+            let (path, bytes) = super::workspace::read_file(&directory, &input.host_path)?;
             store.transaction(|db|{
                 let blob=store::put_bytes(db,"application/octet-stream",&bytes)?;
                 db.execute_batch("SAVEPOINT import_metadata")?;
@@ -715,7 +736,11 @@ async fn external(
         }
         "image.read" => {
             let input: tools::ImageRead = serde_json::from_value(op.input.clone())?;
-            let (path, bytes) = super::workspace::read_file(&cfg.working_directory, &input.path)?;
+            let directory = source_snapshot(&store.db, invocation)
+                .ok()
+                .and_then(|s| s.data["host_working_directory"].as_str().map(PathBuf::from))
+                .unwrap_or_else(|| cfg.working_directory.clone());
+            let (path, bytes) = super::workspace::read_file(&directory, &input.path)?;
             let mime = context::image_media(&bytes).ok_or_else(|| {
                 failure("unsupported image bytes: PNG, JPEG, GIF or WebP required")
             })?;
@@ -774,7 +799,23 @@ async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
             let source = source_snapshot(db, &invocation)?;
             let current = store::required(db, "persona", actor)?;
             let mandate = store::required(db, "work", &work)?;
-            if current.reference.revision != source.persona_revision || source.data["work"]["reference"] != mandate.reference.handle() {
+            let is_trial_auto_assess = op.id == "trial_auto_assess" && op.tool == "persona.assess";
+            let persona_changed = current.reference.revision != source.persona_revision
+                && !(op.tool != "persona.assess"
+                    && source.persona_revision.checked_add(1) == Some(current.reference.revision)
+                    && store::written_by(db, &current, &invocation)?);
+            let work_changed = if is_trial_auto_assess {
+                mandate.body["last_dissolution"].is_string()
+                    && source.data["work"]["reference"]
+                        .as_str()
+                        .and_then(|prior| store::exact(db, prior).ok())
+                        .is_none_or(|prior| {
+                            prior.body["last_dissolution"] != mandate.body["last_dissolution"]
+                        })
+            } else {
+                source.data["work"]["reference"] != mandate.reference.handle()
+            };
+            if persona_changed || work_changed {
                 let result = store::put(db, &json!({"dispatched":false,"success":false,
                     "reason":"The mandate or the persona configuration changed before dispatch. Reconsider the effect in a fresh decision.",
                     "current_persona":current.reference.handle(),"current_work":mandate.reference.handle()}))?;
@@ -805,17 +846,49 @@ async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
                 (json!({"error":error.to_string(),"success":false,"automatic_retry":false}), None)
             }
         };
-        store.transaction(|db|{
+        store.transaction(|db| {
             if let Some(file) = file {
-                file.retain(db, &mut value)?;
+                if let Err(retain_err) = file.retain(db, &mut value) {
+                    let prior = std::mem::take(&mut value);
+                    value = json!({
+                        "error": format!("Host output retention failed after execution: {retain_err}"),
+                        "success": false,
+                        "automatic_retry": false,
+                        "execution_observed": prior,
+                    });
+                }
             }
-            let digest=store::put(db,&value)?;
-            if db.execute("UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",params![effect,digest])? != 1 {
+            let digest = store::put(db, &value)?;
+            if db.execute(
+                "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
+                params![effect, digest],
+            )? != 1
+            {
                 return Err(failure("Effect completion lost its dispatched outbox entry"));
             }
-            store::event(db,&work,actor,actor,"tool_result",&json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),Some(&invocation))?;
+            store::event(
+                db,
+                &work,
+                actor,
+                actor,
+                "tool_result",
+                &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
+                Some(&invocation),
+            )?;
             if op.tool == "command.local" {
-                super::commands::local::publish_receiving_check(db, actor, &invocation, &effect, &value, &digest)?;
+                if let Err(check_err) = super::commands::local::publish_receiving_check(
+                    db,
+                    actor,
+                    &invocation,
+                    &effect,
+                    &value,
+                    &digest,
+                ) {
+                    eprintln!(
+                        "{}",
+                        json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()})
+                    );
+                }
             }
             Ok(())
         })?;
@@ -824,6 +897,114 @@ async fn effects(root: &Path, actor: &str, selected_work:&str) -> Result<()> {
             json!({"event":"effect_completed","actor":actor,"tool":op.tool,"effect":effect,"result_digest":crate::store::sha256_bytes(&serde_json::to_vec(&value)?)})
         );
     }
+}
+
+/// Reconcile any `state='dispatched'` outbox rows for the given filter:
+/// if a deterministic `command_run` receipt (`local-` or `command-`) was already
+/// committed, complete the outbox row cleanly (and publish any receiving check);
+/// otherwise transition `dispatched -> uncertain` and emit `uncertain_effect`.
+fn reconcile_dispatched_outbox(
+    db: &rusqlite::Connection,
+    work_filter: Option<&str>,
+    actor_filter: Option<&str>,
+    pause_on_uncertain: bool,
+) -> Result<()> {
+    let mut statement = db.prepare(
+        "SELECT id,work,actor,invocation,operation FROM outbox
+         WHERE state='dispatched'
+           AND (?1 IS NULL OR work=?1)
+           AND (?2 IS NULL OR actor=?2)",
+    )?;
+    let rows = statement
+        .query_map(params![work_filter, actor_filter], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (effect, work, actor, call, op_digest) in rows {
+        let op: Option<Operation> = store::object(db, &op_digest).ok();
+        let deterministic_run = op.as_ref().and_then(|op| {
+            let prefix = match op.tool.as_str() {
+                "command.local" => "local-",
+                "command.run" => "command-",
+                _ => return None,
+            };
+            let origin = super::commands::Origin {
+                actor: &actor,
+                work: Some(&work),
+                invocation: Some(&call),
+                operation: Some(&op.id),
+            };
+            let bytes = serde_json::to_vec(&origin).ok()?;
+            let run_id = format!("{prefix}{}", crate::store::sha256_bytes(&bytes));
+            store::head(db, "command_run", &run_id)
+                .ok()
+                .flatten()
+                .map(|r| (op, r))
+        });
+        if let Some((op, record)) = deterministic_run {
+            let value = json!({"receipt": record.reference.handle(), "result": record.body});
+            let digest = store::put(db, &value)?;
+            if db.execute(
+                "UPDATE outbox SET state='completed',result=?2 WHERE id=?1 AND state='dispatched'",
+                params![effect, digest],
+            )? == 1
+            {
+                store::event(
+                    db,
+                    &work,
+                    &actor,
+                    &actor,
+                    "tool_result",
+                    &json!({"operation":op.id,"tool":op.tool,"effect":effect,"result":format!("object:{digest}"),"context":"complete"}),
+                    Some(&call),
+                )?;
+                if op.tool == "command.local" {
+                    if let Err(check_err) = super::commands::local::publish_receiving_check(
+                        db,
+                        &actor,
+                        &call,
+                        &effect,
+                        &value,
+                        &digest,
+                    ) {
+                        eprintln!(
+                            "{}",
+                            json!({"event":"receiving_check_publish_error","work":work,"actor":actor,"effect":effect,"error":check_err.to_string()})
+                        );
+                    }
+                }
+                continue;
+            }
+        }
+        db.execute(
+            "UPDATE outbox SET state='uncertain' WHERE id=?1 AND state='dispatched'",
+            [&effect],
+        )?;
+        store::event(
+            db,
+            &work,
+            "runtime",
+            &actor,
+            "uncertain_effect",
+            &json!({"effect":effect,"automatic_retry":false,"action":"Inspect the actual host state before deciding any new action"}),
+            Some(&call),
+        )?;
+        if pause_on_uncertain {
+            pause(
+                db,
+                &actor,
+                "Interrupted host dispatch requires reconciliation; it is never replayed automatically",
+                Some(&call),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()> {
@@ -838,13 +1019,8 @@ fn recover(store: &mut Store,work:Option<&str>,actor:Option<&str>) -> Result<()>
             if uncertain{pause(db,&actor,"Interrupted provider dispatch requires explicit review/resume; remote effects or charges may remain",Some(&call))?;}
             interrupted.push(call);
         }
-        let mut statement=db.prepare("SELECT id,work,actor,invocation FROM outbox WHERE state='dispatched' AND (?1 IS NULL OR work=?1) AND (?2 IS NULL OR actor=?2)")?;
-        let rows=statement.query_map(params![work,actor],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        for (effect,work,actor,call) in rows {
-            db.execute("UPDATE outbox SET state='uncertain' WHERE id=?1",[&effect])?;
-            store::event(db,&work,"runtime",&actor,"uncertain_effect",&json!({"effect":effect,"automatic_retry":false,"action":"Inspect the actual host state before deciding any new action"}),Some(&call))?;
-            pause(db,&actor,"Interrupted host dispatch requires reconciliation; it is never replayed automatically",Some(&call))?;
-        }Ok(interrupted)
+        reconcile_dispatched_outbox(db, work, actor, true)?;
+        Ok(interrupted)
     })?;
     for call in interrupted {
         super::live::remove(&store.root, &call);
@@ -895,23 +1071,6 @@ fn data_version(db: &rusqlite::Connection) -> Result<i64> {
     Ok(db.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
-fn is_explicit_external_wait_event(event: &str) -> bool {
-    event.starts_with("human_request:")
-        || matches!(
-            event,
-            "human_request_progress"
-                | "request_return"
-                | "request_status"
-                | "request_reply"
-                | "request_delivery"
-                | "request_joined"
-                | "request_declined"
-                | "request_left"
-                | "requester_message"
-                | "requester_review"
-        )
-}
-
 fn is_human_operator_wait_event(event: &str) -> bool {
     matches!(
         event,
@@ -919,14 +1078,14 @@ fn is_human_operator_wait_event(event: &str) -> bool {
     )
 }
 
-/// Detect a per-activity quiescent stall (symmetric mutual-wait or asymmetric
-/// Stop/Paused+Wait, or a solo/abandoned wait) in an open task activity that has no
-/// active worker, occupied invocation/outbox, ready/resumed peer, pending
-/// outbox op, per-work timer/recovery, or open human/sub-activity wait while
-/// work remains open (unfinished outcomes, an open human request, or an
-/// unstarted negotiation with zero outcomes and zero deliveries), and emit at
-/// most one deduplicated `room_quiescent_wake` event per substantive progress
-/// cycle so waiting participant(s) can act or honestly Stop.
+/// Detect a per-activity quiescent stall (symmetric mutual-wait, asymmetric
+/// Stop/Paused+Wait, or solo/abandoned wait) in an open task activity that has
+/// no active producer while work remains unfinished. Separates room-wide
+/// producers from per-waiter human/uncertain exclusions, resets wake
+/// generations on fresh stimulus/progress (including `explicit_resume`,
+/// `package_review`, `delivery_check`, `outcome_changed`, and any completed
+/// `outbox` `tool_result`), and backs off across up to 3 attempts (`0s -> 60s
+/// -> 300s`) per generation. Returns `(woke_any, earliest_reconsider_unix)`.
 fn detect_and_break_mutual_wait(
     store: &mut Store,
     work_filter: Option<&str>,
@@ -935,12 +1094,13 @@ fn detect_and_break_mutual_wait(
     busy: &BTreeMap<String, String>,
     occupied: &BTreeSet<String>,
     occupied_works: &BTreeSet<String>,
-) -> Result<bool> {
+) -> Result<(bool, Option<i64>)> {
     if actor_filter.is_some() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let busy_works: BTreeSet<&str> = busy.values().map(String::as_str).collect();
     let mut woke_any = false;
+    let mut earliest_reconsider: Option<i64> = None;
     let works = store::list(&store.db, "work")?;
     let all_parts = store::list(&store.db, "participation")?;
     for w_rec in works {
@@ -954,9 +1114,16 @@ fn detect_and_break_mutual_wait(
         {
             continue;
         }
+        let observed_head: i64 = store.db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1",
+            [wid],
+            |r| r.get(0),
+        )?;
         let mut waiting_parts = Vec::new();
-        let mut has_blocker = false;
+        let mut room_has_producer = false;
         let mut open_human_request: Option<bool> = None;
+        let mut open_child_activity: Option<bool> = None;
+        let mut open_parent_activity: Option<bool> = None;
         for p_rec in &all_parts {
             if p_rec.body["work"] != wid {
                 continue;
@@ -969,18 +1136,27 @@ fn detect_and_break_mutual_wait(
                 continue;
             }
             if !part.accepted || part.pending_resume.is_some() {
-                // An invited-but-not-yet-accepted or explicitly resumed peer is still pending unless stopped.
-                has_blocker = true;
+                room_has_producer = true;
                 break;
             }
-            let pending_ops: i64 = store.db.query_row(
-                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched','uncertain')",
+            let active_ops: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state IN ('pending','dispatched')",
                 params![wid, part.persona],
                 |r| r.get(0),
             )?;
-            if pending_ops > 0 {
-                has_blocker = true;
+            if active_ops > 0 {
+                room_has_producer = true;
                 break;
+            }
+            let uncertain_ops: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE work=?1 AND actor=?2 AND state='uncertain'",
+                params![wid, part.persona],
+                |r| r.get(0),
+            )?;
+            if uncertain_ops > 0 {
+                // An uncertain effect needs manual reconciliation for THIS actor only;
+                // it will never run automatically and must not silence other peers.
+                continue;
             }
             if let Some(rec) = recovery::pending(&store.db, &part.persona)? {
                 let rec_in_this_work = rec["failed_invocation"]
@@ -999,13 +1175,13 @@ fn detect_and_break_mutual_wait(
                         .as_i64()
                         .is_some_and(|not_before| now() < not_before)
                 {
-                    has_blocker = true;
+                    room_has_producer = true;
                     break;
                 }
             }
             match &part.continuation {
                 Continuation::Ready { .. } => {
-                    has_blocker = true;
+                    room_has_producer = true;
                     break;
                 }
                 Continuation::Stop { .. } => {}
@@ -1014,18 +1190,47 @@ fn detect_and_break_mutual_wait(
                     on_events,
                     ..
                 } => {
-                    let has_explicit_external_blocker =
-                        on_events.iter().any(|e| is_explicit_external_wait_event(e));
-                    if wake_at_unix.is_some()
-                        || has_explicit_external_blocker
-                        || store::waiting_arrival(&store.db, &part)?
-                    {
-                        has_blocker = true;
+                    if wake_at_unix.is_some() || store::waiting_arrival(&store.db, &part)? {
+                        room_has_producer = true;
                         break;
                     }
-                    if on_events.iter().any(|e| is_human_operator_wait_event(e)) {
-                        // A human/operator wait blocks only while this work has an
-                        // outstanding human request; otherwise no one is obliged to end it.
+                    if on_events.iter().any(|e| e.starts_with("request_")) {
+                        let has_child = match open_child_activity {
+                            Some(open) => open,
+                            None => {
+                                let open =
+                                    super::activity_requests::has_open_child_activity(&store.db, wid)?;
+                                open_child_activity = Some(open);
+                                open
+                            }
+                        };
+                        if has_child {
+                            room_has_producer = true;
+                            break;
+                        }
+                    }
+                    if on_events.iter().any(|e| e.starts_with("requester_")) {
+                        let has_parent = match open_parent_activity {
+                            Some(open) => open,
+                            None => {
+                                let open = super::activity_requests::has_open_parent_activity(
+                                    &store.db, wid,
+                                )?;
+                                open_parent_activity = Some(open);
+                                open
+                            }
+                        };
+                        if has_parent {
+                            room_has_producer = true;
+                            break;
+                        }
+                    }
+                    let wants_human = on_events.iter().any(|e| {
+                        e.starts_with("human_request:")
+                            || e == "human_request_progress"
+                            || is_human_operator_wait_event(e)
+                    });
+                    if wants_human {
                         let human_blocker = match open_human_request {
                             Some(open) => open,
                             None => {
@@ -1042,8 +1247,9 @@ fn detect_and_break_mutual_wait(
                             }
                         };
                         if human_blocker {
-                            has_blocker = true;
-                            break;
+                            // Keep THIS participant waiting on the human without
+                            // vetoing independent peers who have autonomous work.
+                            continue;
                         }
                     }
                     waiting_parts.push(part.persona);
@@ -1053,10 +1259,7 @@ fn detect_and_break_mutual_wait(
         let has_schedulable_waiter = waiting_parts
             .iter()
             .any(|p| !busy.contains_key(p) && !occupied.contains(p));
-        if has_blocker
-            || waiting_parts.is_empty()
-            || !has_schedulable_waiter
-        {
+        if room_has_producer || waiting_parts.is_empty() || !has_schedulable_waiter {
             continue;
         }
         let has_open_human_request = match open_human_request {
@@ -1076,31 +1279,62 @@ fn detect_and_break_mutual_wait(
             .iter()
             .filter(|o| o.body["state"] != "claimed_complete")
             .count();
-        let total_deliveries: i64 = store.db.query_row(
-            "SELECT COUNT(*) FROM heads h JOIN objects o ON h.digest = o.digest \
+        let (total_deliveries, claimed_complete_deliveries): (i64, i64) = store.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN json_extract(CAST(o.bytes AS TEXT), '$.scope') = 'claimed_complete' THEN 1 ELSE 0 END), 0)
+             FROM heads h JOIN objects o ON h.digest = o.digest
              WHERE h.kind = 'delivery' AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1",
             [wid],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let needs_progress = has_open_human_request
             || unfinished_outcomes > 0
-            || (total_outcomes == 0 && total_deliveries == 0);
+            || (total_outcomes == 0 && claimed_complete_deliveries == 0);
         if !needs_progress {
             continue;
         }
-        // Prevent infinite wake loops: if a room_quiescent_wake already fired and
-        // no substantive mutation (asset/outcome/delivery/agreement version,
-        // substantive coordination/user event, or successful mutating external
-        // outbox effect) happened since, stop breaking.
-        let last_wake: Option<(i64, i64)> = store
-            .db
-            .query_row(
-                "SELECT seq, created FROM events WHERE work=?1 AND kind='room_quiescent_wake' ORDER BY seq DESC LIMIT 1",
-                [wid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((wake_seq, wake_created)) = last_wake {
+        // Reset wake generation whenever fresh stimulus/progress occurred
+        // (including explicit_resume, reviews, checks, outcome updates, or any
+        // completed external outbox op) and back off across at most 3 wakes
+        // (0s -> 60s -> 300s) per quiescent generation.
+        let last_reset_event_seq: i64 = store.db.query_row(
+            "SELECT COALESCE(MAX(e.seq), 0) FROM events e
+             WHERE e.work = ?1
+               AND (
+                 e.kind IN (
+                   'explicit_resume', 'user_message', 'requirements_amended',
+                   'delivery', 'package_review', 'delivery_check',
+                   'agreement_proposed', 'agreement_response',
+                   'handoff_resolved', 'outcome_changed'
+                 )
+                 OR (
+                   e.kind = 'tool_result'
+                   AND e.invocation IS NOT NULL
+                   AND EXISTS(
+                     SELECT 1 FROM outbox o
+                     WHERE o.work = ?1
+                       AND o.invocation = e.invocation
+                       AND o.state = 'completed'
+                       AND o.id = (SELECT json_extract(CAST(bytes AS TEXT), '$.effect') FROM objects WHERE digest = e.digest)
+                   )
+                 )
+               )",
+            [wid],
+            |r| r.get(0),
+        )?;
+        let mut wake_stmt = store.db.prepare(
+            "SELECT seq, created FROM events
+             WHERE work=?1 AND kind='room_quiescent_wake' AND seq>?2
+             ORDER BY seq ASC",
+        )?;
+        let wakes: Vec<(i64, i64)> = wake_stmt
+            .query_map(params![wid, last_reset_event_seq], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(wake_stmt);
+        let mut consecutive_wakes = wakes.len() as i64;
+        let mut last_wake_created = wakes.last().map(|w| w.1);
+        if let Some(&(wake_seq, wake_created)) = wakes.last() {
             let versions_since: bool = store.db.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM versions v
@@ -1118,58 +1352,28 @@ fn detect_and_break_mutual_wait(
                 params![wid, wake_created, wake_seq],
                 |r| r.get(0),
             )?;
-            let events_or_outbox_since: bool = if versions_since {
-                true
-            } else {
-                store.db.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM events e
-                        WHERE e.work = ?1 AND e.seq > ?2 AND (
-                            e.kind IN (
-                                'delivery',
-                                'agreement_proposed',
-                                'agreement_response',
-                                'handoff_resolved',
-                                'user_message',
-                                'requirements_amended'
-                            )
-                            OR (
-                                e.kind = 'tool_result'
-                                AND e.invocation IS NOT NULL
-                                AND EXISTS(
-                                    SELECT 1 FROM outbox o
-                                    JOIN objects op ON op.digest = o.operation
-                                    JOIN objects ro ON ro.digest = o.result
-                                    WHERE o.work = ?1
-                                      AND o.invocation = e.invocation
-                                      AND o.state = 'completed'
-                                      AND o.id = (SELECT json_extract(CAST(bytes AS TEXT), '$.effect') FROM objects WHERE digest = e.digest)
-                                      AND json_extract(CAST(op.bytes AS TEXT), '$.tool') IN (
-                                          'command.local',
-                                          'command.install',
-                                          'workspace.write',
-                                          'workspace.edit'
-                                      )
-                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.error'), '') = ''
-                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.result.error'), '') = ''
-                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.success'), 1) != 0
-                                      AND COALESCE(json_extract(CAST(ro.bytes AS TEXT), '$.result.success'), 1) != 0
-                                )
-                            )
-                        )
-                    )",
-                    params![wid, wake_seq],
-                    |r| r.get(0),
-                )?
-            };
-            if !events_or_outbox_since {
+            if versions_since {
+                consecutive_wakes = 0;
+                last_wake_created = None;
+            }
+        }
+        let delay = match consecutive_wakes {
+            0 => 0_i64,
+            1 => 60_i64,
+            2 => 300_i64,
+            _ => continue,
+        };
+        if delay > 0 {
+            let due = last_wake_created.unwrap_or(0).saturating_add(delay);
+            if now() < due {
+                earliest_reconsider = Some(earliest_reconsider.map_or(due, |p| p.min(due)));
                 continue;
             }
         }
         let reason = match (
             waiting_parts.len() >= 2,
             unfinished_outcomes > 0,
-            total_outcomes == 0 && total_deliveries == 0,
+            total_outcomes == 0 && claimed_complete_deliveries == 0,
         ) {
             (true, true, _) => {
                 "All active participants are waiting with no timer or pending outside request while unfinished outcomes remain."
@@ -1178,10 +1382,10 @@ fn detect_and_break_mutual_wait(
                 "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while unfinished outcomes remain."
             }
             (true, false, true) => {
-                "All active participants are waiting with no timer or pending outside request while no outcomes or deliveries have been recorded yet."
+                "All active participants are waiting with no timer or pending outside request while no completed delivery or outcomes have been recorded yet."
             }
             (false, false, true) => {
-                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no outcomes or deliveries have been recorded yet."
+                "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while no completed delivery or outcomes have been recorded yet."
             }
             (true, false, false) => {
                 "All active participants are waiting with no timer or pending outside request while an open human request remains."
@@ -1190,7 +1394,16 @@ fn detect_and_break_mutual_wait(
                 "No other participant is active (none joined, or peers have stopped, departed, or are paused), and you are waiting with no timer or pending outside request while an open human request remains."
             }
         };
-        store.transaction(|db| {
+        let wake_attempt = consecutive_wakes + 1;
+        let emitted = store.transaction(|db| {
+            let current_head: i64 = db.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE work=?1",
+                [wid],
+                |r| r.get(0),
+            )?;
+            if current_head != observed_head {
+                return Ok(false);
+            }
             store::event(
                 db,
                 wid,
@@ -1203,27 +1416,33 @@ fn detect_and_break_mutual_wait(
                     "unfinished_outcomes_count": unfinished_outcomes,
                     "total_outcomes_count": total_outcomes,
                     "total_deliveries_count": total_deliveries,
+                    "claimed_complete_deliveries_count": claimed_complete_deliveries,
                     "has_open_human_request": has_open_human_request,
+                    "wake_attempt": wake_attempt,
                 }),
                 None,
             )?;
-            Ok(())
+            Ok(true)
         })?;
-        eprintln!(
-            "{}",
-            json!({
-                "event": "room_quiescent_wake",
-                "work": wid,
-                "waiting_participants": waiting_parts,
-                "unfinished_outcomes_count": unfinished_outcomes,
-                "total_outcomes_count": total_outcomes,
-                "total_deliveries_count": total_deliveries,
-                "has_open_human_request": has_open_human_request
-            })
-        );
-        woke_any = true;
+        if emitted {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "room_quiescent_wake",
+                    "work": wid,
+                    "waiting_participants": waiting_parts,
+                    "unfinished_outcomes_count": unfinished_outcomes,
+                    "total_outcomes_count": total_outcomes,
+                    "total_deliveries_count": total_deliveries,
+                    "claimed_complete_deliveries_count": claimed_complete_deliveries,
+                    "has_open_human_request": has_open_human_request,
+                    "wake_attempt": wake_attempt
+                })
+            );
+            woke_any = true;
+        }
     }
-    Ok(woke_any)
+    Ok((woke_any, earliest_reconsider))
 }
 
 async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_activity:Option<&str>,finish:Option<&std::sync::atomic::AtomicBool>)->Result<Value> {
@@ -1245,6 +1464,8 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
     let root = store.root.clone();
     let mut busy = std::collections::BTreeMap::new();
     let mut tasks = tokio::task::JoinSet::new();
+    let mut task_owners: std::collections::HashMap<tokio::task::Id, (String, String, Value)> =
+        std::collections::HashMap::new();
     let mut served = std::collections::BTreeMap::new();
     let mut scheduling_order = 0u64;
     let mut observed_signal = None;
@@ -1346,9 +1567,10 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 .ok_or_else(|| failure("scheduler order overflow"))?;
             served.insert((actor.clone(), work.clone()), scheduling_order);
             let prior_closure = store::required(&store.db, "work", &work)?.body["last_dissolution"].clone();
+            let owner_entry = (actor.clone(), work.clone(), prior_closure.clone());
             let root = root.clone();
             let session = session.map(str::to_owned);
-            tasks.spawn(async move {
+            let handle = tasks.spawn(async move {
                 let result = async {
                     if ready {
                         decision(&root, &work, &actor,session.as_deref()).await?;
@@ -1359,11 +1581,12 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 .await;
                 (actor, work, prior_closure, result)
             });
+            task_owners.insert(handle.id(), owner_entry);
         }
         if let Some(owner) = &mut owner { owner.update_workers(&busy); }
         let finish_now = finish.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         if !draining && !shutting_down && !finish_now {
-            if detect_and_break_mutual_wait(
+            let (woke_any, next_reconsider) = detect_and_break_mutual_wait(
                 &mut store,
                 work,
                 tree.as_ref(),
@@ -1371,12 +1594,16 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
                 &busy,
                 &occupied,
                 &occupied_works,
-            )? {
+            )?;
+            if let Some(t) = next_reconsider {
+                next_wake = Some(next_wake.map_or(t, |prior| prior.min(t)));
+            }
+            if woke_any {
                 continue;
             }
         }
         if tasks.is_empty()
-            && (draining || !watch && next_wake.is_none() || shutting_down)
+            && ((draining && !watch) || (!watch && next_wake.is_none()) || shutting_down)
         {
             break;
         }
@@ -1393,21 +1620,52 @@ async fn drive(root:&Path,watch:bool,work:Option<&str>,actor:Option<&str>,from_a
             continue;
         }
         tokio::select! {
-            Some(joined)=tasks.join_next(),if !tasks.is_empty()=>{
-                let (actor,work,prior_closure,result)=joined?;busy.remove(&actor);
-                if let Err(error)=result {
-                    let event=store.transaction(|db|{
-                        let activity=store::required(db,"work",&work)?;
-                        let ended=activity.body["phase"]=="dissolved" || activity.body["last_dissolution"]!=prior_closure;
-                        let event=if ended {"activity_execution_ended"} else {
-                            pause(db,&actor,&error.to_string(),None)?;
+            Some(joined)=tasks.join_next_with_id(),if !tasks.is_empty()=>{
+                let failed: Option<(String, String, Value, String)> = match joined {
+                    Ok((id, (actor, work, prior_closure, result))) => {
+                        task_owners.remove(&id);
+                        busy.remove(&actor);
+                        result.err().map(|e| (actor, work, prior_closure, e.to_string()))
+                    }
+                    Err(join_err) => {
+                        let id = join_err.id();
+                        task_owners.remove(&id).map(|(actor, work, prior_closure)| {
+                            busy.remove(&actor);
+                            (actor, work, prior_closure, format!("worker task panicked or aborted: {join_err}"))
+                        })
+                    }
+                };
+                if let Some((actor, work, prior_closure, error_msg)) = failed {
+                    let event = store.transaction(|db| {
+                        let activity = store::required(db, "work", &work)?;
+                        let ended = activity.body["phase"] == "dissolved"
+                            || activity.body["last_dissolution"] != prior_closure;
+                        let event = if ended {
+                            "activity_execution_ended"
+                        } else {
+                            pause(db, &actor, &error_msg, None)?;
                             "runner_failure"
                         };
-                        db.execute("UPDATE invocations SET state='interrupted',updated=?2 WHERE actor=?1 AND work=?3 AND state IN ('prepared','dispatched','responded')",params![actor,now(),work])?;
-                        store::event(db,&work,"runtime",&actor,event,&json!({"error":error.to_string(),"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),None)?;
+                        db.execute(
+                            "UPDATE invocations SET state='interrupted',updated=?2 WHERE actor=?1 AND work=?3 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched')",
+                            params![actor, now(), work],
+                        )?;
+                        reconcile_dispatched_outbox(db, Some(&work), Some(&actor), false)?;
+                        store::event(
+                            db,
+                            &work,
+                            "runtime",
+                            &actor,
+                            event,
+                            &json!({"error":error_msg,"automatic_retry":false,"dissolution":activity.body["last_dissolution"]}),
+                            None,
+                        )?;
                         Ok(event)
                     })?;
-                    eprintln!("{}",json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"event":if event=="runner_failure" {"persona_paused"} else {event},"work":work,"actor":actor,"reason":error_msg})
+                    );
                 }
             },
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>{},

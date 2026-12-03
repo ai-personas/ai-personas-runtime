@@ -983,6 +983,129 @@ impl App {
                                             .color(accent_ink),
                                     );
                                 });
+                            // Compact Ensemble Chemistry Preview Strip: live 22px Optical Astrolabe crystals
+                            // for every drafted persona, right in the pinned Atelier Launch Bar.
+                            if !self.personas.is_empty() && (wide || ui.available_width() >= 220.0_f32) {
+                                let route_label = match self.provider_route {
+                                    0 => {
+                                        let m = self.model.trim();
+                                        let e = self.effort.trim();
+                                        if m.is_empty() {
+                                            "Codex account".to_owned()
+                                        } else if e.is_empty() {
+                                            format!("Codex · {m}")
+                                        } else {
+                                            format!("Codex · {m} ({e})")
+                                        }
+                                    }
+                                    1 => {
+                                        let m = self.model.trim();
+                                        let e = self.effort.trim();
+                                        if m.is_empty() {
+                                            "API key".to_owned()
+                                        } else if e.is_empty() {
+                                            format!("API key · {m}")
+                                        } else {
+                                            format!("API key · {m} ({e})")
+                                        }
+                                    }
+                                    _ => {
+                                        let f = self.provider_file.trim();
+                                        if f.is_empty() {
+                                            "Custom provider config".to_owned()
+                                        } else {
+                                            format!("Provider · {f}")
+                                        }
+                                    }
+                                };
+                                let max_shown = if wide { 8 } else { 5 };
+                                let shown_count = self.personas.len().min(max_shown);
+                                let overflow = self.personas.len().saturating_sub(shown_count);
+                                egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(egui::Stroke::new(0.85_f32, p.border))
+                                    .corner_radius(7)
+                                    .inner_margin(egui::Margin::symmetric(7, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                            ui.label(
+                                                RichText::new("ENSEMBLE")
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .extra_letter_spacing(0.6_f32)
+                                                    .color(p.muted),
+                                            );
+                                            for (i, persona) in
+                                                self.personas.iter().take(shown_count).enumerate()
+                                            {
+                                                if i > 0 {
+                                                    let (dot_r, _) = ui.allocate_exact_size(
+                                                        egui::vec2(4.0_f32, 22.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().circle_filled(
+                                                        dot_r.center(),
+                                                        1.3_f32,
+                                                        p.border.lerp_to_gamma(p.muted, 0.55_f32),
+                                                    );
+                                                }
+                                                let color =
+                                                    neural::persona_color(&format!("persona-{}", i + 1));
+                                                let (crystal_rect, crystal_resp) = ui
+                                                    .allocate_exact_size(
+                                                        egui::Vec2::splat(22.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                let crystal_spec = seeded_crystal_spec(
+                                                    &format!("draft-{}-{}", i + 1, persona.name.trim()),
+                                                    persona.profile.trim(),
+                                                    1,
+                                                );
+                                                design::persona_sigil(
+                                                    ui,
+                                                    crystal_rect,
+                                                    &persona.name,
+                                                    color,
+                                                    &crystal_spec,
+                                                );
+                                                let trimmed_name = persona.name.trim();
+                                                let display_name = if trimmed_name.is_empty() {
+                                                    format!("Persona {}", i + 1)
+                                                } else {
+                                                    trimmed_name.to_owned()
+                                                };
+                                                let trimmed_profile = persona.profile.trim();
+                                                let hover = if trimmed_profile.is_empty() {
+                                                    format!("{display_name}\n{route_label}")
+                                                } else {
+                                                    let snippet: String = trimmed_profile
+                                                        .chars()
+                                                        .take(110)
+                                                        .collect();
+                                                    let ell = if trimmed_profile.chars().count() > 110 {
+                                                        "…"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    format!(
+                                                        "{display_name}\n{route_label}\n{snippet}{ell}"
+                                                    )
+                                                };
+                                                crystal_resp.on_hover_text(hover);
+                                            }
+                                            if overflow > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("+{overflow}"))
+                                                        .monospace()
+                                                        .size(10.0_f32)
+                                                        .strong()
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
                             if valid {
                                 ui.add(
                                     egui::Label::new(

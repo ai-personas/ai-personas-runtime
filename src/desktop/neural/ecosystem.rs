@@ -168,6 +168,7 @@ enum FocalTab {
 pub(super) struct Ecosystem {
     selected_person: String,
     hovered_person: Option<String>,
+    focused_resonance: Option<(String, String)>,
     activity_filter: Option<String>,
     selected_activity: Option<String>,
     focal_tab: Option<FocalTab>,
@@ -2091,7 +2092,7 @@ fn ui_mind_vad_strip(ui: &mut Ui, vad: ContextualVad, p: theme::Palette, dark: b
                         RichText::new("Recorded appraisal")
                             .monospace()
                             .size(9.0_f32)
-                            .color(p.muted.gamma_multiply(0.85_f32)),
+                            .color(p.muted),
                     );
                 });
             });
@@ -3666,21 +3667,44 @@ impl App {
         let all_deliveries = self.records("deliveries");
         let deliveries_count = self.home_index.deliveries.len();
         let mut verified_deliveries = 0usize;
+        let mut verified_reviewed = 0usize;
+        let mut verified_unreviewed = 0usize;
         let mut check_issue_deliveries = 0usize;
         let mut unreviewed_deliveries = 0usize;
+        let mut claimed_complete_deliveries = 0usize;
         for d in all_deliveries {
             let href = inbox::handle(d);
-            if self.ecosystem_delivery_unreviewed(&href) {
+            let is_unreviewed = self.ecosystem_delivery_unreviewed(&href);
+            if is_unreviewed {
                 unreviewed_deliveries += 1;
+            }
+            if s(&d["body"], "scope") == "claimed_complete" {
+                claimed_complete_deliveries += 1;
             }
             if let Some(cs) = self.ecosystem_delivery_checks(&href) {
                 if cs.all_passed() {
                     verified_deliveries += 1;
+                    if is_unreviewed {
+                        verified_unreviewed += 1;
+                    } else {
+                        verified_reviewed += 1;
+                    }
                 } else if cs.failed > 0 {
                     check_issue_deliveries += 1;
                 }
             }
         }
+        let pending_check_deliveries = deliveries_count
+            .saturating_sub(verified_deliveries + check_issue_deliveries);
+        let readiness = ReadinessSpineCounts {
+            total: deliveries_count,
+            verified_reviewed,
+            verified_unreviewed,
+            pending_check: pending_check_deliveries,
+            check_issues: check_issue_deliveries,
+            claimed_complete: claimed_complete_deliveries,
+            open_requests: self.home_index.requests.len(),
+        };
 
         let open_requests = self.home_index.requests.len();
         let urgent_count = paused_controls + open_requests;
@@ -3890,6 +3914,7 @@ impl App {
                     );
                 };
                 if wide {
+                    let show_readiness = ui.available_width() >= 1040.0_f32;
                     ui.horizontal(|ui| {
                         paint_chips(ui, action);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3909,6 +3934,12 @@ impl App {
                                 .clicked()
                             {
                                 *action = Some(EcoAction::OpenAtlas);
+                            }
+                            if show_readiness {
+                                telemetry_sep(ui, p);
+                                if paint_readiness_spine(ui, readiness, p, dark).clicked() {
+                                    *action = Some(EcoAction::OpenDeliveries);
+                                }
                             }
                         });
                     });
@@ -4089,7 +4120,49 @@ impl App {
         let mut picked_person: Option<String> = None;
         let mut hovered_person_id: Option<String> = None;
         let mut toggled_activity: Option<Option<String>> = None;
+        let mut toggled_resonance: Option<Option<(String, String)>> = None;
         let mut clear_activity_from_bg = false;
+
+        // Compute real pairwise L1 trait resonances from live runtime inclinations (zero fabricated data)
+        let eval_scope_global = scope
+            .as_deref()
+            .or_else(|| active_selected_act_idx.map(|ai| activities[ai].id.as_str()));
+        let persona_evals: Vec<Option<&Evaluation>> = personas
+            .iter()
+            .map(|pr| {
+                let pid = s(&pr["body"], "id");
+                let res = persona_live_eval(self, pid, eval_scope_global);
+                if res.2 == "contextual" || eval_scope_global == scope.as_deref() {
+                    res.0
+                } else {
+                    persona_live_eval(self, pid, scope.as_deref()).0
+                }
+            })
+            .collect();
+        let resonances = compute_trait_resonances(&persona_evals);
+        let pinned_resonance_idx: Option<usize> = self
+            .home
+            .ecosystem
+            .focused_resonance
+            .as_ref()
+            .and_then(|(fa, fb)| {
+                resonances.iter().position(|rp| {
+                    let ida = s(&personas[rp.a]["body"], "id");
+                    let idb = s(&personas[rp.b]["body"], "id");
+                    (ida == fa && idb == fb) || (ida == fb && idb == fa)
+                })
+            });
+        let selected_person_idx: Option<usize> = personas
+            .iter()
+            .position(|pr| s(&pr["body"], "id") == self.home.ecosystem.selected_person);
+        let header_resonance_idx: Option<usize> = pinned_resonance_idx
+            .or_else(|| {
+                selected_person_idx.and_then(|sp| {
+                    resonances.iter().position(|rp| rp.a == sp || rp.b == sp)
+                })
+            })
+            .or_else(|| (!resonances.is_empty()).then_some(0));
+        let mut hovered_resonance_chip = false;
 
         let outer_shadow = if dark {
             egui::Shadow::NONE
@@ -4109,16 +4182,125 @@ impl App {
             .inner_margin(egui::Margin::symmetric(11, 10))
             .show(ui, |ui| {
                 let header_w = ui.available_width();
-                let canvas_hint =
-                    "Hover persona to preview · Click to pin · Double-click for Mind Lab";
-                let single_row_header = if active_selected_act_idx.is_some() {
-                    header_w >= 660.0_f32
+                let has_res_chip = header_resonance_idx.is_some() && header_w >= 620.0_f32;
+                let canvas_hint = if has_res_chip {
+                    "Hover preview · Click pin · Double-click Mind Lab"
                 } else {
-                    header_w >= 720.0_f32
+                    "Hover persona to preview · Click to pin · Double-click for Mind Lab"
                 };
+                let single_row_header = header_w >= 660.0_f32;
                 if single_row_header {
                     ui.horizontal(|ui| {
                         eyebrow(ui, "LIVING ECOSYSTEM  /  MINDS · WORK · FOLIOS");
+                        if has_res_chip {
+                            if let Some(ri) = header_resonance_idx {
+                                let rp = &resonances[ri];
+                                let ida = s(&personas[rp.a]["body"], "id");
+                                let idb = s(&personas[rp.b]["body"], "id");
+                                let is_pinned = pinned_resonance_idx == Some(ri);
+                                let chip_tint = if rp.mean_l1 >= 0.45_f64 {
+                                    PURPLE
+                                } else {
+                                    TEAL
+                                };
+                                let chip_ink = p.ink(chip_tint);
+                                let chip_lbl = format!(
+                                    "◆ Δ{:.2} {} ↔ {}",
+                                    rp.mean_l1,
+                                    self.label(ida),
+                                    self.label(idb),
+                                );
+                                let btn = egui::Button::new(
+                                    RichText::new(chip_lbl)
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(chip_ink),
+                                )
+                                .fill(chip_ink.gamma_multiply(if is_pinned {
+                                    if dark { 0.22_f32 } else { 0.16_f32 }
+                                } else if dark {
+                                    0.11_f32
+                                } else {
+                                    0.08_f32
+                                }))
+                                .stroke(Stroke::new(
+                                    if is_pinned { 1.1_f32 } else { 0.8_f32 },
+                                    chip_ink.gamma_multiply(if is_pinned {
+                                        0.72_f32
+                                    } else {
+                                        0.34_f32
+                                    }),
+                                ))
+                                .corner_radius(5)
+                                .min_size(vec2(0.0_f32, 18.0_f32));
+                                let resp = ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_ui(|ui| {
+                                        ui.set_max_width(320.0_f32);
+                                        ui.strong("Live Trait-Resonance Field (mean L1 / axis)");
+                                        for top_r in resonances.iter().take(3) {
+                                            let a_id = s(&personas[top_r.a]["body"], "id");
+                                            let b_id = s(&personas[top_r.b]["body"], "id");
+                                            let mode = if top_r.mean_l1 >= 0.45_f64 {
+                                                "strong contrast"
+                                            } else if top_r.mean_l1 >= 0.25_f64 {
+                                                "complementary"
+                                            } else {
+                                                "aligned"
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} ↔ {} · L1 {:.2} ({mode})",
+                                                    self.label(a_id),
+                                                    self.label(b_id),
+                                                    top_r.mean_l1
+                                                ))
+                                                .size(11.5_f32)
+                                                .strong(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Peak divergence: {} ({:+.2} vs {:+.2})",
+                                                    title(&top_r.peak_diff_axis),
+                                                    top_r.peak_a,
+                                                    top_r.peak_b
+                                                ))
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                            );
+                                            if let Some((ref sh_ax, va, vb)) = top_r.shared_axis {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Shared pole: {} ({:+.2} & {:+.2})",
+                                                        title(sh_ax),
+                                                        va,
+                                                        vb
+                                                    ))
+                                                    .size(11.0_f32)
+                                                    .color(p.ink(TEAL)),
+                                                );
+                                            }
+                                            ui.add_space(3.0_f32);
+                                        }
+                                        ui.small(if is_pinned {
+                                            "Click to clear Trait-Resonance spotlight"
+                                        } else {
+                                            "Click to spotlight this pair's Trait-Resonance Field"
+                                        });
+                                    });
+                                if resp.hovered() {
+                                    hovered_resonance_chip = true;
+                                }
+                                if resp.clicked() {
+                                    toggled_resonance = Some(if is_pinned {
+                                        None
+                                    } else {
+                                        Some((ida.to_owned(), idb.to_owned()))
+                                    });
+                                }
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(ai) = active_selected_act_idx {
                                 let act = activities[ai];
@@ -4270,7 +4452,7 @@ impl App {
                             top_y + (i as f32 + 0.5_f32) * col3_body_h / output_total as f32
                         };
                         let h = (col3_body_h / output_total.max(1) as f32 - 10.0_f32)
-                            .clamp(64.0_f32, 86.0_f32);
+                            .clamp(68.0_f32, 88.0_f32);
                         Rect::from_center_size(
                             pos2(col3_x + col3_w * 0.5_f32, cy),
                             vec2(col3_w, h),
@@ -4744,6 +4926,136 @@ impl App {
                     }
                 }
 
+                // A2) Subtle Painted Trait-Resonance Field (real pairwise L1 complementarity & tension)
+                if !resonances.is_empty() && personas.len() >= 2 {
+                    let spotlight_res_idx = if hovered_resonance_chip {
+                        header_resonance_idx
+                    } else if let Some(pi) = pinned_resonance_idx {
+                        Some(pi)
+                    } else if let Some(hp) = hovered_person_idx {
+                        resonances.iter().position(|rp| rp.a == hp || rp.b == hp)
+                    } else {
+                        header_resonance_idx
+                    };
+                    let strong_focus = hovered_resonance_chip || pinned_resonance_idx.is_some();
+                    let corridor_avail = (col2_x - (col1_x + col1_w)).max(16.0_f32);
+                    // Pass 1: subtle ambient harmonic whisper bridges for top divergent/complementary pairs
+                    for (ri, rp) in resonances.iter().take(3).enumerate() {
+                        if Some(ri) == spotlight_res_idx || rp.mean_l1 < 0.30_f64 {
+                            continue;
+                        }
+                        let ra = persona_rects[rp.a];
+                        let rb = persona_rects[rp.b];
+                        let ida = s(&personas[rp.a]["body"], "id");
+                        let idb = s(&personas[rp.b]["body"], "id");
+                        let field_hue = if rp.mean_l1 >= 0.45_f64 {
+                            p.ink(PURPLE)
+                        } else {
+                            p.ink(TEAL)
+                        };
+                        let bow = (corridor_avail * 0.42_f32).clamp(10.0_f32, 22.0_f32);
+                        let ambient_alpha = if strong_focus {
+                            if dark { 0.08_f32 } else { 0.06_f32 }
+                        } else if dark {
+                            0.14_f32
+                        } else {
+                            0.10_f32
+                        };
+                        paint_trait_resonance_wave(
+                            &painter,
+                            pos2(ra.right(), ra.center().y + 14.0_f32),
+                            pos2(rb.right(), rb.center().y - 14.0_f32),
+                            bow,
+                            p.ink(persona_color(ida)),
+                            p.ink(persona_color(idb)),
+                            field_hue,
+                            ambient_alpha,
+                            false,
+                            dark,
+                        );
+                    }
+                    // Pass 2: primary focal Trait-Resonance Field wave (+ hoverable L1 crest badge when spotlighted)
+                    if let Some(ri) = spotlight_res_idx {
+                        let rp = &resonances[ri];
+                        if rp.mean_l1 >= 0.18_f64 {
+                            let ra = persona_rects[rp.a];
+                            let rb = persona_rects[rp.b];
+                            let ida = s(&personas[rp.a]["body"], "id");
+                            let idb = s(&personas[rp.b]["body"], "id");
+                            let field_hue = if rp.mean_l1 >= 0.45_f64 {
+                                p.ink(PURPLE)
+                            } else {
+                                p.ink(TEAL)
+                            };
+                            let bow = (corridor_avail * 0.62_f32).clamp(14.0_f32, 28.0_f32);
+                            let p0 = pos2(ra.right(), ra.center().y + 14.0_f32);
+                            let p3 = pos2(rb.right(), rb.center().y - 14.0_f32);
+                            let focal_alpha = if strong_focus {
+                                0.74_f32
+                            } else if hovered_person_idx.is_some() {
+                                if dark { 0.46_f32 } else { 0.36_f32 }
+                            } else if dark {
+                                0.14_f32
+                            } else {
+                                0.10_f32
+                            };
+                            let crest = paint_trait_resonance_wave(
+                                &painter,
+                                p0,
+                                p3,
+                                bow,
+                                p.ink(persona_color(ida)),
+                                p.ink(persona_color(idb)),
+                                field_hue,
+                                focal_alpha,
+                                strong_focus,
+                                dark,
+                            );
+                            if strong_focus {
+                                paint_radial_glow_mesh(
+                                    &painter,
+                                    ra.center(),
+                                    135.0_f32,
+                                    field_hue.gamma_multiply(if dark { 0.12_f32 } else { 0.07_f32 }),
+                                    24,
+                                );
+                                paint_radial_glow_mesh(
+                                    &painter,
+                                    rb.center(),
+                                    135.0_f32,
+                                    field_hue.gamma_multiply(if dark { 0.12_f32 } else { 0.07_f32 }),
+                                    24,
+                                );
+                                let badge_gal = egui::WidgetText::from(
+                                    RichText::new(format!("Δ{:.2}", rp.mean_l1))
+                                        .monospace()
+                                        .size(8.5_f32)
+                                        .strong(),
+                                )
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    48.0_f32,
+                                    egui::TextStyle::Small,
+                                );
+                                let bsz = vec2(badge_gal.size().x + 8.0_f32, 14.0_f32);
+                                let bx = crest
+                                    .x
+                                    .clamp(col1_x + col1_w + bsz.x * 0.5_f32 + 2.0_f32, col2_x - bsz.x * 0.5_f32 - 2.0_f32);
+                                let br = Rect::from_center_size(pos2(bx, crest.y), bsz);
+                                painter.rect(
+                                    br,
+                                    4,
+                                    p.panel,
+                                    Stroke::new(0.95_f32, field_hue),
+                                    egui::StrokeKind::Inside,
+                                );
+                                painter.galley(br.center() - badge_gal.size() * 0.5_f32, badge_gal, field_hue);
+                            }
+                        }
+                    }
+                }
+
                 // B) Paint Persona -> Activity Synaptic Threads (24-step hue blend + active-only beads)
                 for pass_highlighted in [false, true] {
                     for (pi, person) in personas.iter().enumerate() {
@@ -4762,12 +5074,7 @@ impl App {
                             if is_highlighted != pass_highlighted {
                                 continue;
                             }
-                            let active_here = self.runner_observation.has_worker(&act.id, pid)
-                                || self
-                                    .snapshot
-                                    .active
-                                    .iter()
-                                    .any(|c| c["actor"] == pid && c["work"] == act.id);
+                            let active_here = self.runner_observation.has_worker(&act.id, pid);
                             if active_here {
                                 has_active_synapse = true;
                             }
@@ -5375,7 +5682,7 @@ impl App {
                         );
                     }
 
-                    // Always-visible italic `Instrument Serif` Inner Stance pull-quote (`discretionary_effect`)
+                    // Always-visible italic `Inter` Inner Stance pull-quote (`discretionary_effect`, full Unicode coverage)
                     if has_quote {
                         if let Some(effect) = stance_effect {
                             let emphasized = selected || resp.hovered();
@@ -5415,7 +5722,7 @@ impl App {
                             );
                             let quote = format!("“{effect}”");
                             let qg = egui::WidgetText::from(
-                                design::display(quote, 12.0_f32).italics(),
+                                RichText::new(quote).size(11.5_f32).italics(),
                             )
                             .into_galley(
                                 ui,
@@ -5807,8 +6114,8 @@ impl App {
 
                     // Honest green geometric Verified Seal Medallion STRICTLY ONLY when `all_passed()`
                     let badge_right_reserve = if verified {
-                        let seal_c = pos2(front_r.right() - 15.5_f32, front_r.top() + 14.5_f32);
-                        paint_verified_seal_medallion(&painter, seal_c, 15.5_f32, p, dark);
+                        let seal_c = pos2(front_r.right() - 15.0_f32, front_r.top() + 13.0_f32);
+                        paint_verified_seal_medallion(&painter, seal_c, 14.5_f32, p, dark);
                         26.0_f32
                     } else {
                         10.0_f32
@@ -5841,31 +6148,35 @@ impl App {
                     paint_truncated_text(
                         ui,
                         &painter,
-                        pos2(front_r.left() + 10.0_f32, front_r.top() + 8.5_f32),
-                        RichText::new(badge_txt).monospace().size(9.2_f32),
+                        pos2(front_r.left() + 10.0_f32, front_r.top() + 7.5_f32),
+                        RichText::new(badge_txt).monospace().size(9.0_f32),
                         badge_text_w,
                         egui::TextStyle::Small,
                         badge_col,
                     );
-                    let tg = egui::WidgetText::from(
-                        RichText::new(home::short_text(s(body, "title"), 42))
-                            .size(12.5_f32)
-                            .strong(),
+                    let mut title_job = egui::WidgetText::from(
+                        RichText::new(home::short_text(s(body, "title"), 104))
+                            .size(11.8_f32)
+                            .strong()
+                            .color(p.text),
                     )
-                    .into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Truncate),
-                        deliv_text_w,
-                        egui::TextStyle::Body,
+                    .into_layout_job(
+                        ui.style(),
+                        egui::FontSelection::Default,
+                        egui::Align::LEFT,
                     );
+                    let title_wrap = &mut std::sync::Arc::make_mut(&mut title_job).wrap;
+                    title_wrap.max_width = deliv_text_w;
+                    title_wrap.max_rows = if front_r.height() >= 68.0_f32 { 2 } else { 1 };
+                    let tg = ui.fonts_mut(|f| f.layout_job((*title_job).clone()));
                     painter.galley(
-                        pos2(front_r.left() + 10.0_f32, front_r.top() + 24.0_f32),
+                        pos2(front_r.left() + 10.0_f32, front_r.top() + 21.5_f32),
                         tg,
                         p.text,
                     );
 
                     // Bottom row: owner attribution + right-aligned inline format tags
-                    let footer_cy = front_r.bottom() - 12.0_f32;
+                    let footer_cy = front_r.bottom() - 11.0_f32;
                     let owner_min_w = 54.0_f32;
                     let tags_left = if !fmt_tags.is_empty() {
                         paint_inline_format_tags(
@@ -6131,6 +6442,9 @@ impl App {
             .response;
         design::specimen_card_chrome(ui.painter(), outer_resp.rect, 10.0_f32, None, p, dark);
         self.home.ecosystem.hovered_person = hovered_person_id;
+        if let Some(new_res) = toggled_resonance {
+            self.home.ecosystem.focused_resonance = new_res;
+        }
         if let Some(new_act) = toggled_activity {
             if let Some(ref aid) = new_act {
                 if let Some(act) = self.home_index.activity(aid) {
@@ -6159,6 +6473,7 @@ impl App {
             self.home.ecosystem.selected_person = pid;
         } else if clear_activity_from_bg && action.is_none() {
             self.home.ecosystem.selected_activity = None;
+            self.home.ecosystem.focused_resonance = None;
         }
     }
 
@@ -6583,7 +6898,8 @@ impl App {
                             ui.set_max_width(box_w);
                             ui.add(
                                 egui::Label::new(
-                                    design::display(format!("“{quote_txt}”"), 13.5_f32)
+                                    RichText::new(format!("“{quote_txt}”"))
+                                        .size(12.5_f32)
                                         .italics()
                                         .color(p.text),
                                 )
@@ -6770,8 +7086,8 @@ impl App {
             })
             .count();
 
+        // Strictly paused controls + open human requests (excludes ordinary persona waits so counts match W1/W5)
         let urgent_count = paused_items.len() + open_request_indices.len();
-        let needs_badge_count = urgent_count + waiting_items.len();
 
         let default_tab = if urgent_count > 0 {
             FocalTab::NeedsHuman
@@ -6797,8 +7113,8 @@ impl App {
                 // Segmented Focal Tabs header
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0_f32;
-                    let needs_lbl = if needs_badge_count > 0 {
-                        format!("Needs human · {needs_badge_count}")
+                    let needs_lbl = if urgent_count > 0 {
+                        format!("Needs human · {urgent_count}")
                     } else {
                         "Needs human".to_owned()
                     };
@@ -6808,8 +7124,6 @@ impl App {
                         active_tab == FocalTab::NeedsHuman,
                         if urgent_count > 0 {
                             PULSE_CORAL
-                        } else if !waiting_items.is_empty() {
-                            p.amber
                         } else {
                             p.muted
                         },
@@ -6967,7 +7281,24 @@ impl App {
                                         ui.add_space(5.0_f32);
                                     }
 
-                                    // 3) Waiting personas on open activities
+                                    if urgent_count == 0 {
+                                        ui.label(
+                                            RichText::new("✓ No paused controls or open human requests.")
+                                                .size(11.5_f32)
+                                                .color(p.ink(theme::GREEN)),
+                                        );
+                                        ui.add_space(4.0_f32);
+                                    }
+
+                                    // 3) Ordinary waiting personas on open activities (optional wake; not counted as human blockers)
+                                    if !waiting_items.is_empty() {
+                                        ui.label(
+                                            RichText::new("Waiting on open work (optional wake)")
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        );
+                                        ui.add_space(3.0_f32);
+                                    }
                                     for (work_id, wpid, wtitle) in waiting_items.iter().take(4) {
                                         let amber = p.ink(p.amber);
                                         egui::Frame::new()
@@ -7085,16 +7416,26 @@ impl App {
                                             .inner_margin(egui::Margin::symmetric(8, 6))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
+                                                let full_title = s(b, "title");
+                                                let card_title = home::short_text(full_title, 104);
+                                                let title_hover = if card_title != full_title {
+                                                    format!("{full_title}\n{href}")
+                                                } else {
+                                                    href.clone()
+                                                };
                                                 if ui
-                                                    .link(
-                                                        RichText::new(home::short_text(
-                                                            s(b, "title"),
-                                                            58,
-                                                        ))
-                                                        .size(12.0_f32)
-                                                        .strong(),
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&card_title)
+                                                                .size(12.0_f32)
+                                                                .strong()
+                                                                .color(p.ink(theme::ACCENT)),
+                                                        )
+                                                        .wrap()
+                                                        .sense(Sense::click()),
                                                     )
-                                                    .on_hover_text(&href)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(title_hover)
                                                     .clicked()
                                                 {
                                                     *action = Some(EcoAction::OpenDelivery(
@@ -7729,6 +8070,317 @@ struct PulseEntry {
 fn non_empty_str(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[derive(Clone, Copy)]
+struct ReadinessSpineCounts {
+    total: usize,
+    verified_reviewed: usize,
+    verified_unreviewed: usize,
+    pending_check: usize,
+    check_issues: usize,
+    claimed_complete: usize,
+    open_requests: usize,
+}
+
+fn paint_readiness_spine(
+    ui: &mut Ui,
+    counts: ReadinessSpineCounts,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let verified = counts.verified_reviewed + counts.verified_unreviewed;
+    let status_txt = if counts.total == 0 {
+        "0 folios".to_owned()
+    } else if counts.check_issues > 0 {
+        format!("{verified}/{} ✓ · !{}", counts.total, counts.check_issues)
+    } else if verified == counts.total {
+        format!("{verified}/{} ✓", counts.total)
+    } else {
+        format!("{verified}/{}", counts.total)
+    };
+    let status_col = if counts.total == 0 {
+        p.muted
+    } else if counts.check_issues > 0 {
+        p.ink(theme::ACCENT)
+    } else if counts.verified_reviewed == counts.total {
+        p.ink(theme::GREEN)
+    } else if verified == counts.total {
+        p.ink(TEAL)
+    } else {
+        p.ink(p.amber)
+    };
+
+    let cap_gal = egui::WidgetText::from(
+        RichText::new("READINESS").monospace().size(9.0_f32),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        80.0_f32,
+        egui::TextStyle::Small,
+    );
+    let val_gal = egui::WidgetText::from(
+        RichText::new(&status_txt).monospace().size(10.0_f32).strong(),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        120.0_f32,
+        egui::TextStyle::Small,
+    );
+    let bar_w = if counts.total > 0 { 68.0_f32 } else { 36.0_f32 };
+    let pad_x = 6.0_f32;
+    let gap = 6.0_f32;
+    let total_w = pad_x * 2.0_f32 + cap_gal.size().x + gap + bar_w + gap + val_gal.size().x;
+    let total_h = 20.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::click());
+    let painter = ui.painter();
+
+    let bg = if resp.hovered() {
+        p.hover
+    } else if dark {
+        p.field.gamma_multiply(0.85_f32)
+    } else {
+        p.panel
+    };
+    painter.rect(
+        rect,
+        5,
+        bg,
+        Stroke::new(
+            0.85_f32,
+            if resp.hovered() {
+                status_col.gamma_multiply(0.55_f32)
+            } else {
+                p.border.gamma_multiply(0.75_f32)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = rect.left() + pad_x;
+    painter.galley(
+        pos2(x, rect.center().y - cap_gal.size().y * 0.5_f32),
+        cap_gal.clone(),
+        p.muted,
+    );
+    x += cap_gal.size().x + gap;
+
+    let bar_r = Rect::from_min_size(pos2(x, rect.center().y - 3.5_f32), vec2(bar_w, 7.0_f32));
+    painter.rect_filled(bar_r, 3.0_f32, p.plinth);
+    if counts.total > 0 {
+        let total_f = counts.total as f32;
+        let inner = bar_r.shrink(1.0_f32);
+        let iw = inner.width();
+        let buckets = [
+            (counts.verified_reviewed, p.ink(theme::GREEN)),
+            (counts.verified_unreviewed, p.ink(TEAL)),
+            (counts.pending_check, p.ink(p.amber)),
+            (counts.check_issues, p.ink(theme::ACCENT)),
+        ];
+        let mut sx = inner.left();
+        for (n, col) in buckets {
+            if n == 0 {
+                continue;
+            }
+            let seg_w = (iw * (n as f32 / total_f)).max(3.0_f32).min(inner.right() - sx);
+            if seg_w > 0.5_f32 {
+                let seg_r = Rect::from_min_max(
+                    pos2(sx, inner.top()),
+                    pos2((sx + seg_w).min(inner.right()), inner.bottom()),
+                );
+                painter.rect_filled(seg_r, 2.0_f32, col);
+                sx += seg_w + 0.75_f32;
+            }
+        }
+    }
+    painter.rect_stroke(
+        bar_r,
+        3.0_f32,
+        Stroke::new(0.7_f32, p.border.gamma_multiply(0.85_f32)),
+        egui::StrokeKind::Inside,
+    );
+    x += bar_w + gap;
+
+    painter.galley(
+        pos2(x, rect.center().y - val_gal.size().y * 0.5_f32),
+        val_gal,
+        status_col,
+    );
+
+    let mut tip_lines = vec![format!(
+        "Deliverable Readiness Spine · {}",
+        counted(counts.total as u64, "folio", "folios")
+    )];
+    if counts.total > 0 {
+        tip_lines.push(format!(
+            "Verified & reviewed: {} · Verified awaiting review: {}",
+            counts.verified_reviewed, counts.verified_unreviewed
+        ));
+        tip_lines.push(format!(
+            "Awaiting receiving check: {} · Check issues: {}",
+            counts.pending_check, counts.check_issues
+        ));
+        if counts.claimed_complete > 0 {
+            tip_lines.push(format!(
+                "Author-claimed complete: {}",
+                counts.claimed_complete
+            ));
+        }
+    } else {
+        tip_lines.push("No deliverables issued yet in this workspace.".to_owned());
+    }
+    if counts.open_requests > 0 {
+        tip_lines.push(format!(
+            "Open human requests: {}",
+            counts.open_requests
+        ));
+    }
+    tip_lines.push("Click to open Deliveries Hub".to_owned());
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip_lines.join("\n"))
+}
+
+struct TraitResonancePair {
+    a: usize,
+    b: usize,
+    mean_l1: f64,
+    peak_diff_axis: String,
+    peak_a: f64,
+    peak_b: f64,
+    shared_axis: Option<(String, f64, f64)>,
+}
+
+fn compute_trait_resonances(evals: &[Option<&Evaluation>]) -> Vec<TraitResonancePair> {
+    let mut pairs = Vec::new();
+    for i in 0..evals.len() {
+        let Some(ea) = evals[i] else {
+            continue;
+        };
+        for j in (i + 1)..evals.len() {
+            let Some(eb) = evals[j] else {
+                continue;
+            };
+            let mut sum_l1 = 0.0_f64;
+            let mut n_axes = 0usize;
+            let mut peak_diff = -1.0_f64;
+            let mut peak_axis = String::new();
+            let mut peak_a = 0.0_f64;
+            let mut peak_b = 0.0_f64;
+            let mut best_shared = 0.24_f64;
+            let mut shared_axis: Option<(String, f64, f64)> = None;
+            for (k, va) in &ea.outputs {
+                let Some(vb) = eb.outputs.get(k) else {
+                    continue;
+                };
+                if !va.value.is_finite() || !vb.value.is_finite() {
+                    continue;
+                }
+                let diff = (va.value - vb.value).abs();
+                sum_l1 += diff;
+                n_axes += 1;
+                if diff > peak_diff {
+                    peak_diff = diff;
+                    peak_axis = k.clone();
+                    peak_a = va.value;
+                    peak_b = vb.value;
+                }
+                if va.value * vb.value > 0.0_f64 {
+                    let strength = va.value.abs().min(vb.value.abs());
+                    if strength > best_shared {
+                        best_shared = strength;
+                        shared_axis = Some((k.clone(), va.value, vb.value));
+                    }
+                }
+            }
+            if n_axes > 0 {
+                pairs.push(TraitResonancePair {
+                    a: i,
+                    b: j,
+                    mean_l1: sum_l1 / n_axes as f64,
+                    peak_diff_axis: peak_axis,
+                    peak_a,
+                    peak_b,
+                    shared_axis,
+                });
+            }
+        }
+    }
+    pairs.sort_by(|x, y| y.mean_l1.total_cmp(&x.mean_l1));
+    pairs
+}
+
+/// Paint a delicate harmonic standing-wave Trait-Resonance filament linking two persona minds.
+#[allow(clippy::too_many_arguments)]
+fn paint_trait_resonance_wave(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p3: Pos2,
+    bow: f32,
+    col_a: Color32,
+    col_b: Color32,
+    field_col: Color32,
+    alpha: f32,
+    spotlight: bool,
+    dark: bool,
+) -> Pos2 {
+    let cx = p0.x.max(p3.x) + bow;
+    let ctrl = [p0, pos2(cx, p0.y), pos2(cx, p3.y), p3];
+    const STEPS: usize = 32;
+    let amp = if spotlight { 2.6_f32 } else { 1.6_f32 };
+    let mut wave_pos = Vec::with_capacity(STEPS + 1);
+    let mut wave_neg = Vec::with_capacity(STEPS + 1);
+    let mut center_pts = Vec::with_capacity(STEPS + 1);
+    for k in 0..=STEPS {
+        let t = k as f32 / STEPS as f32;
+        let pt = cubic_bezier_pt(ctrl, t);
+        let env = (std::f32::consts::PI * t).sin();
+        let mod_x = (std::f32::consts::PI * 3.0_f32 * t).sin() * env * amp;
+        center_pts.push(pt);
+        wave_pos.push(pos2(pt.x + mod_x, pt.y));
+        wave_neg.push(pos2(pt.x - mod_x, pt.y));
+    }
+
+    if spotlight {
+        for (k, w) in center_pts.windows(2).enumerate() {
+            let t = (k as f32 + 0.5_f32) / STEPS as f32;
+            let c = col_a
+                .lerp_to_gamma(field_col, (t * 2.0_f32).min(1.0_f32))
+                .lerp_to_gamma(col_b, ((t - 0.5_f32) * 2.0_f32).clamp(0.0_f32, 1.0_f32));
+            painter.line_segment(
+                [w[0], w[1]],
+                Stroke::new(4.2_f32, c.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 })),
+            );
+        }
+    }
+
+    let strand_w = if spotlight { 1.15_f32 } else { 0.85_f32 };
+    for (k, (wp, wn)) in wave_pos.windows(2).zip(wave_neg.windows(2)).enumerate() {
+        let t = (k as f32 + 0.5_f32) / STEPS as f32;
+        let c1 = col_a.lerp_to_gamma(field_col, t).gamma_multiply(alpha);
+        let c2 = field_col.lerp_to_gamma(col_b, t).gamma_multiply(alpha * 0.78_f32);
+        painter.line_segment([wp[0], wp[1]], Stroke::new(strand_w, c1));
+        painter.line_segment([wn[0], wn[1]], Stroke::new(strand_w * 0.85_f32, c2));
+    }
+
+    // Precision diamond resonance anchors on both card borders
+    let d_r = if spotlight { 3.2_f32 } else { 2.3_f32 };
+    for (anchor, col) in [(p0, col_a), (p3, col_b)] {
+        let diamond = vec![
+            pos2(anchor.x, anchor.y - d_r),
+            pos2(anchor.x + d_r, anchor.y),
+            pos2(anchor.x, anchor.y + d_r),
+            pos2(anchor.x - d_r, anchor.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            diamond,
+            col.gamma_multiply((alpha * 1.15_f32).min(0.95_f32)),
+            Stroke::NONE,
+        ));
+    }
+    center_pts[STEPS / 2]
 }
 
 fn is_pulse_highlight(ev: &Value, scoped: bool) -> bool {

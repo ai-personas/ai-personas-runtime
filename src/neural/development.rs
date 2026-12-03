@@ -6,7 +6,7 @@ use super::{
     protocol::{DecisionV4, Maintenance, PersonalMaintenance},
     store, Result,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -239,6 +239,9 @@ pub(super) fn retained_evidence(body: &Value, reference: &str) -> bool {
     }) || body["origin_experiences"]
         .as_array()
         .is_some_and(|refs| refs.iter().any(|r| r == reference))
+        || body["deferral"]["considered_experience"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r == reference))
 }
 
 fn revisit_condition(db: &Connection, actor: &str, revisit: &Revisit) -> Result<()> {
@@ -329,7 +332,10 @@ pub(super) fn observed_experience(db: &Connection, snapshot: &Snapshot, referenc
 }
 
 /// How the exact question reached this decision. A reminder or cue is not a full read.
-fn examination_source(snapshot: &Snapshot, question: &store::Record) -> Option<&'static str> {
+pub(in crate::neural) fn examination_source(
+    snapshot: &Snapshot,
+    question: &store::Record,
+) -> Option<&'static str> {
     let handle = question.reference.handle();
     let agenda = &snapshot.data["development"];
     let listed = |field: &str| agenda[field].as_array().into_iter().flatten().any(|r| r["reference"] == handle);
@@ -339,6 +345,13 @@ fn examination_source(snapshot: &Snapshot, question: &store::Record) -> Option<&
         Some("personal_reminder")
     } else if listed("revisit_cues") {
         Some("revisit_cue")
+    } else if agenda["later_feedback"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["question"] == handle)
+    {
+        Some("later_feedback")
     } else {
         None
     }
@@ -405,22 +418,26 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     }
     let evidence=decision.considered_experience.as_ref().ok_or_else(||failure(
         "Supply considered_experience with the exact experiences you considered, or an explicit empty list"))?;
+    let base_ref = match &decision.persona_maintenance {
+        PersonalMaintenance::Trial(disp) => {
+            let trial::Disposition::Trial(t) = disp.as_ref();
+            t.base.as_deref()
+        }
+        PersonalMaintenance::Ordinary(Maintenance::Defer { question, base, .. }) => base
+            .as_deref()
+            .or_else(|| question.as_deref().filter(|q| q.starts_with("development:"))),
+        _ => None,
+    };
+    let base_record = base_ref
+        .and_then(|reference| store::exact(db, reference).ok())
+        .filter(|rec| rec.reference.kind == "development" && rec.body["owner"] == snapshot.actor);
     for r in evidence {
         if let Err(err) = observed_experience(db, snapshot, r) {
-            if let PersonalMaintenance::Trial(disp) = &decision.persona_maintenance {
-                let trial::Disposition::Trial(t) = disp.as_ref();
-                if let Some(base_ref) = &t.base {
-                    if let Ok(base_rec) = store::exact(db, base_ref) {
-                        if base_rec.reference.kind == "development"
-                            && base_rec.body["owner"] == snapshot.actor
-                            && retained_evidence(&base_rec.body, r)
-                        {
-                            return Err(failure(format!(
-                                "{r} is already retained on base question {base_ref}; do not repeat older unread events in considered_experience (list only experiences observed in THIS input, such as the assessment tool_result event, or [] if none)."
-                            )));
-                        }
-                    }
-                }
+            if base_record
+                .as_ref()
+                .is_some_and(|rec| retained_evidence(&rec.body, r))
+            {
+                continue;
             }
             return Err(err);
         }
@@ -490,6 +507,22 @@ pub(super) fn consider(db: &Connection, snapshot: &Snapshot, decision: &Decision
     }
     body["interpretation"]["disposition"] = json!("awaiting_evidence");
     body["interpretation"]["revisit"] = serde_json::to_value(&revisit)?;
+    let prior_deferred: Vec<Value> = body["deferral"]["considered_experience"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !prior_deferred.is_empty() {
+        if !body["origin_experiences"].is_array() {
+            body["origin_experiences"] = json!([]);
+        }
+        if let Some(origins) = body["origin_experiences"].as_array_mut() {
+            for exp in prior_deferred {
+                if !origins.contains(&exp) {
+                    origins.push(exp);
+                }
+            }
+        }
+    }
     body["deferral"] =
         json!({"decision":snapshot.invocation,"reason":reason,"considered_experience":evidence});
     body["revisit_after_event"] = json!(snapshot.observation_through.unwrap_or(snapshot.cursor));
@@ -569,6 +602,7 @@ fn write_update(db:&Connection, snapshot:&Snapshot, update:Update, plan:Option<&
             observed_record(snapshot, base) == Some(&prior.body)
         } else {
             observed_development_input(db, snapshot, base, &prior.body)?
+                || examination_source(snapshot, &prior).is_some()
         };
         if !base_seen {
             return Err(failure(format!(
@@ -739,7 +773,7 @@ pub(super) fn follow_up_record(
         || !observed(snapshot, &follow_up.character_use)
     {
         return Err(failure(format!(
-            "Read the exact character-use record {} with asset.read or next_context.references before filing a follow_up",
+            "Read the exact character-use record {} (together with base and outcome — see follow_up_ready.read_together in revisit_cues) with next_context.references or asset.read before filing a follow_up",
             follow_up.character_use
         )));
     }
@@ -1015,10 +1049,26 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         } else {
             None
         };
-        let feedback:Option<i64>=db.query_row("SELECT MAX(e.seq) FROM events e WHERE e.work=?1 AND e.seq>?2
-            AND e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback') AND (e.target=?3 OR (e.target='*'
-            AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)))",
-            params![record.body["origin_work"].as_str(),record.body["revisit_after_event"].as_i64().unwrap_or(0),actor],|r|r.get(0))?;
+        let feedback: Option<i64> = db.query_row(
+            "SELECT MAX(e.seq) FROM events e JOIN objects o ON o.digest=e.digest
+             WHERE e.work=?1 AND e.seq>?2
+               AND (
+                 (e.kind IN ('user_message','user_acceptance','requirements_amended','asset_feedback')
+                   AND (e.target=?3 OR (e.target='*' AND EXISTS(
+                     SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq))))
+                 OR (e.kind='package_review' AND e.actor<>?3
+                   AND (e.target=?3 OR (e.target='*' AND EXISTS(
+                     SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq))))
+                 OR (e.kind='delivery_check' AND e.target=?3
+                   AND COALESCE(json_extract(CAST(o.bytes AS TEXT),'$.success'),0)!=1)
+               )",
+            params![
+                record.body["origin_work"].as_str(),
+                record.body["revisit_after_event"].as_i64().unwrap_or(0),
+                actor
+            ],
+            |r| r.get(0),
+        )?;
         let last=record.body["adoptions"].as_array().and_then(|a|a.last());
         let active=last.is_some_and(|a|a["model"]==persona.body["model"] && a["epoch"]==persona.body["epoch"]);
         let uses=applications.iter().filter(|r|r["question_id"]==key);
@@ -1035,6 +1085,93 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
         }
         pending.sort_by_key(|response| response["sequence"].as_i64());
         let current_handle = record.reference.handle();
+        let mut follow_up_ready = Vec::new();
+        if active {
+            if let (Some(adoption_decision), Some(model), Some(epoch)) = (
+                last.and_then(|a| a["decision"].as_str()),
+                persona.body["model"].as_str(),
+                persona.body["epoch"].as_u64(),
+            ) {
+                let recorded_uses: BTreeSet<String> = record.body["follow_ups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["observation"]["character_use"].as_str().map(str::to_owned))
+                    .collect();
+                let mut stmt = db.prepare(
+                    "SELECT i.id, i.work, v.digest FROM invocations i
+                     JOIN versions v ON v.kind='character_use' AND v.id=i.id AND v.revision=1
+                     WHERE i.actor=?1 AND i.state='accepted' AND i.response IS NOT NULL
+                     ORDER BY i.rowid DESC LIMIT 12",
+                )?;
+                let recent_calls: Vec<(String, String, String)> = stmt
+                    .query_map([actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for (call, work_id, usage_digest) in recent_calls {
+                    if call == adoption_decision {
+                        continue;
+                    }
+                    let usage_handle = format!("character_use:{call}@1");
+                    if recorded_uses.contains(&usage_handle) {
+                        continue;
+                    }
+                    let Ok(usage_body) = store::object::<Value>(db, &usage_digest) else {
+                        continue;
+                    };
+                    if usage_body["owner"] != actor
+                        || usage_body["package"] != model
+                        || usage_body["epoch"] != json!(epoch)
+                    {
+                        continue;
+                    }
+                    let Some(boundary) = store::head(db, "decision_effects", &call)? else {
+                        continue;
+                    };
+                    let Some(last_event) = boundary.body["last_event"].as_i64() else {
+                        continue;
+                    };
+                    let mut chosen: Option<(String, String)> = None;
+                    if let Ok(responses) = experience::responses_to_call(db, actor, &work_id, &call) {
+                        if let Some(resp) = responses.last() {
+                            if let Some(exp) = resp["experience"].as_str() {
+                                let rel = resp["relation"].as_str().unwrap_or("linked_response");
+                                chosen = Some((exp.to_owned(), rel.to_owned()));
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        let later: Option<(i64, String)> = db
+                            .query_row(
+                                "SELECT e.seq, e.kind FROM events e
+                                 WHERE e.work=?1 AND e.seq>?2
+                                   AND ((e.actor<>?3 AND e.actor<>'runtime' AND (e.target=?3 OR (e.target='*' AND EXISTS(
+                                        SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq))))
+                                     OR (e.actor=?3 AND e.target=?3 AND e.kind='tool_result' AND e.invocation=?4))
+                                 ORDER BY e.seq DESC LIMIT 1",
+                                params![work_id, last_event, actor, call],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .optional()?;
+                        if let Some((seq, kind)) = later {
+                            chosen = Some((format!("experience:event-{seq}@1"), kind));
+                        }
+                    }
+                    if let Some((outcome_handle, relation)) = chosen {
+                        follow_up_ready.push(json!({
+                            "character_use": &usage_handle,
+                            "decision": format!("experience:{call}@1"),
+                            "work": work_id,
+                            "outcome": &outcome_handle,
+                            "relation": relation,
+                            "read_together": [&current_handle, &usage_handle, &outcome_handle],
+                        }));
+                        if follow_up_ready.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut entry = json!({"reference":&current_handle,"origin_work":record.body["origin_work"],
             "question":detail["question"],"disposition":detail["disposition"],"revisit":revisit,
             "last_adoption":last.map(|a|json!({"candidate":a["candidate"],"model":a["model"],"epoch":a["epoch"],"decision":a["decision"],
@@ -1045,6 +1182,9 @@ pub(super) fn index(db: &Connection, actor: &str) -> Result<Vec<Value>> {
             "due_by_time":revisit["at_unix"].as_i64().is_some_and(|t|t<=super::now()),
             "matching_experience":matching.map(|n|format!("experience:event-{n}@1")),
             "later_feedback":feedback.map(|n|format!("experience:event-{n}@1"))});
+        if !follow_up_ready.is_empty() {
+            entry["follow_up_ready"] = json!(follow_up_ready);
+        }
         if !matches!(detail["disposition"].as_str(), Some("closed" | "no_change")) {
             let reviews = record.body["candidate_reviews"].as_array();
             let candidates: Vec<Value> = candidates_by_question

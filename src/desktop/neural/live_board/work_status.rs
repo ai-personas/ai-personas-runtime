@@ -62,6 +62,14 @@ enum Source {
     Edition(String),
 }
 
+struct TurnShare {
+    person: String,
+    name: String,
+    turns: usize,
+    hue: Color32,
+    state: String,
+}
+
 // The match and the participation come from one read transaction. Don't open
 // an older cached timeline row as its witness if the index no longer agrees.
 fn match_source(ui: &mut Ui, app: &App, record: &Value) -> Option<Source> {
@@ -146,6 +154,37 @@ impl App {
                     && matches!(s(&r["body"], "state"), "open" | "in_progress")
             })
             .collect();
+        let mut turn_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &parts {
+            let pid = s(&r["body"], "persona");
+            if !pid.is_empty() {
+                turn_counts.entry(pid.to_owned()).or_insert(0);
+            }
+        }
+        for d in &self.character_decisions {
+            if d["work"] == self.work {
+                let actor = s(d, "actor");
+                if !actor.is_empty() {
+                    *turn_counts.entry(actor.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut turn_shares: Vec<TurnShare> = turn_counts
+            .into_iter()
+            .map(|(person, turns)| TurnShare {
+                name: self.label(&person).to_owned(),
+                hue: self.color(&person),
+                state: self.persona_state_in(&person, &self.work),
+                person,
+                turns,
+            })
+            .collect();
+        turn_shares.sort_by(|a, b| {
+            b.turns
+                .cmp(&a.turns)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        let total_turns: usize = turn_shares.iter().map(|t| t.turns).sum();
         let (mut request, mut choice, mut inspect, mut receipt) = (None, None, None, None);
         let mut source = None;
         let mut open_person: Option<String> = None;
@@ -382,6 +421,248 @@ impl App {
                         ))
                         .on_hover_text("An ordinary decision is recorded as prepared, dispatched or returned, not yet accepted. This is not a worker count.");
                         ui.small("A match or a due timer permits reconsideration. It does not prove receipt, start a runner or lift a hold.");
+                    }
+                    if !turn_shares.is_empty() {
+                        ui.add_space(7.0_f32);
+                        let div = ui.available_rect_before_wrap();
+                        ui.painter().hline(
+                            div.left()..=div.right(),
+                            div.top(),
+                            Stroke::new(0.75_f32, p.hairline),
+                        );
+                        ui.add_space(6.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                            ui.label(
+                                RichText::new("ENSEMBLE TURN SHARE")
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .strong()
+                                    .extra_letter_spacing(0.9_f32)
+                                    .color(p.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {}",
+                                    counted(
+                                        total_turns as u64,
+                                        "accepted turn",
+                                        "accepted turns",
+                                    )
+                                ))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {}",
+                                    counted(
+                                        turn_shares.len() as u64,
+                                        "participant",
+                                        "participants",
+                                    )
+                                ))
+                                .size(11.0_f32)
+                                .color(p.muted),
+                            );
+                        });
+                        ui.add_space(4.0_f32);
+                        let bar_w = ui.available_width().max(120.0_f32);
+                        let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                            egui::vec2(bar_w, 11.0_f32),
+                            egui::Sense::click(),
+                        );
+                        let dark = ui.visuals().dark_mode;
+                        let painter = ui.painter();
+                        painter.rect(
+                            bar_rect,
+                            4,
+                            p.plinth,
+                            Stroke::new(0.85_f32, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let inner = bar_rect.shrink(1.0_f32);
+                        let active_shares: Vec<&TurnShare> =
+                            turn_shares.iter().filter(|t| t.turns > 0).collect();
+                        let mut seg_rects: Vec<(&TurnShare, egui::Rect)> =
+                            Vec::with_capacity(active_shares.len());
+                        if total_turns > 0 && inner.width() > 4.0_f32 && !active_shares.is_empty() {
+                            let gap = if active_shares.len() > 1 && inner.width() > 36.0_f32 {
+                                1.5_f32
+                            } else {
+                                0.0_f32
+                            };
+                            let usable = (inner.width()
+                                - gap * (active_shares.len().saturating_sub(1) as f32))
+                                .max(0.0_f32);
+                            let mut x = inner.left();
+                            for (idx, share) in active_shares.iter().enumerate() {
+                                let last = idx + 1 == active_shares.len();
+                                let seg_w = if last {
+                                    (inner.right() - x).max(0.0_f32)
+                                } else {
+                                    (usable * (share.turns as f32 / total_turns as f32))
+                                        .max(3.0_f32)
+                                };
+                                if seg_w > 0.0_f32 {
+                                    let x_end = (x + seg_w).min(inner.right());
+                                    let seg = egui::Rect::from_min_max(
+                                        egui::pos2(x, inner.top()),
+                                        egui::pos2(x_end, inner.bottom()),
+                                    );
+                                    seg_rects.push((*share, seg));
+                                }
+                                x += seg_w + gap;
+                            }
+                        }
+                        let hovered_seg = bar_resp.hover_pos().and_then(|pos| {
+                            seg_rects
+                                .iter()
+                                .position(|(_, r)| pos.x >= r.left() && pos.x <= r.right())
+                        });
+                        for (idx, (share, seg)) in seg_rects.iter().enumerate() {
+                            let first = idx == 0;
+                            let last = idx + 1 == seg_rects.len();
+                            let mut col = p.ink(share.hue);
+                            if hovered_seg.is_some() && hovered_seg != Some(idx) {
+                                col = col.gamma_multiply(0.48_f32);
+                            }
+                            let corners = egui::CornerRadius {
+                                nw: if first { 3 } else { 1 },
+                                sw: if first { 3 } else { 1 },
+                                ne: if last { 3 } else { 1 },
+                                se: if last { 3 } else { 1 },
+                            };
+                            painter.rect_filled(*seg, corners, col);
+                            if seg.width() > 5.0_f32 {
+                                painter.hline(
+                                    (seg.left() + 1.5_f32)..=(seg.right() - 1.5_f32),
+                                    seg.top() + 0.6_f32,
+                                    Stroke::new(0.8_f32, p.specular),
+                                );
+                            }
+                            if hovered_seg == Some(idx) {
+                                painter.rect_stroke(
+                                    *seg,
+                                    corners,
+                                    Stroke::new(1.1_f32, p.text.gamma_multiply(0.65_f32)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                        if total_turns > 0 && inner.width() > 60.0_f32 {
+                            let tick_col = if dark {
+                                p.canvas.gamma_multiply(0.45_f32)
+                            } else {
+                                p.text.gamma_multiply(0.22_f32)
+                            };
+                            for q in [0.25_f32, 0.5_f32, 0.75_f32] {
+                                let tx = inner.left() + inner.width() * q;
+                                painter.vline(
+                                    tx,
+                                    (inner.bottom() - 3.0_f32)..=inner.bottom(),
+                                    Stroke::new(0.8_f32, tick_col),
+                                );
+                            }
+                        }
+                        let bar_resp = if hovered_seg.is_some() {
+                            bar_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        } else {
+                            bar_resp
+                        };
+                        if let Some(idx) = hovered_seg {
+                            let (share, _) = seg_rects[idx];
+                            let pct = (share.turns as f64 / total_turns as f64) * 100.0_f64;
+                            if bar_resp.clicked() {
+                                open_person = Some(share.person.clone());
+                            }
+                            bar_resp.on_hover_text(format!(
+                                "{} · {} ({pct:.1}%) · {}\nClick to open profile",
+                                share.name,
+                                counted(share.turns as u64, "turn", "turns"),
+                                share.state,
+                            ));
+                        } else if total_turns > 0 {
+                            let summary = turn_shares
+                                .iter()
+                                .map(|s| {
+                                    let pct = (s.turns as f64 / total_turns as f64) * 100.0_f64;
+                                    format!("{} {} ({pct:.0}%)", s.name, s.turns)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            bar_resp.on_hover_text(format!(
+                                "Accepted decision share across ensemble:\n{summary}"
+                            ));
+                        } else {
+                            bar_resp.on_hover_text("No accepted turns recorded in this activity yet.");
+                        }
+                        ui.add_space(5.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                            for share in &turn_shares {
+                                let ink = p.ink(share.hue);
+                                let share_stat = if total_turns > 0 {
+                                    let pct = ((share.turns as f64 / total_turns as f64)
+                                        * 100.0_f64)
+                                        .round() as u64;
+                                    format!("{} ({pct}%)", share.turns)
+                                } else {
+                                    "0".to_owned()
+                                };
+                                let pill = egui::Frame::new()
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.75_f32, p.border))
+                                    .corner_radius(5)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                            let (sig_r, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(16.0_f32),
+                                                egui::Sense::hover(),
+                                            );
+                                            self.paint_persona_sigil(
+                                                ui,
+                                                sig_r,
+                                                &share.person,
+                                                Some(self.work.as_str()),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&share.name)
+                                                        .size(11.5_f32)
+                                                        .strong()
+                                                        .color(ink),
+                                                )
+                                                .selectable(false),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&share_stat)
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(p.muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "{} · {} · {}\nClick to open profile",
+                                        share.name,
+                                        counted(share.turns as u64, "accepted turn", "accepted turns"),
+                                        share.state,
+                                    ));
+                                if pill.clicked() {
+                                    open_person = Some(share.person.clone());
+                                }
+                            }
+                        });
                     }
                 });
             ui.add_space(9.0_f32);
@@ -629,6 +910,7 @@ impl App {
                 });
                 ui.add_space(6.0_f32);
             }
+            ui.add_space(14.0_f32);
         });
         if resume_all {
             self.review_resume_all();

@@ -1,4 +1,7 @@
-use super::{card, counted, document, egui, s, theme, App, Icon, RichText, Ui, Value};
+use super::{
+    card, counted, document, egui, s, theme, App, Color32, Icon, RichText, Stroke, Ui, Value,
+    PURPLE, TEAL,
+};
 use std::collections::BTreeMap;
 
 const VISIBLE: usize = 4;
@@ -488,11 +491,43 @@ impl App {
         } else {
             p.ink(self.color(actor))
         };
+        let (kind_tag, kind_tint) = match row.kind {
+            File(_) => ("FILE", theme::BLUE),
+            Print => ("PDF", theme::BLUE),
+            Issue => ("FOLIO", theme::ACCENT),
+            ReceivingCheck => {
+                let passed = body["timed_out"] != true
+                    && body["cancelled"] != true
+                    && body["process_started"] == true
+                    && body["exit_code"].as_i64() == Some(0)
+                    && body["success"].as_bool() != Some(false)
+                    && body["missing_outputs"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                    && body["error"]
+                        .as_str()
+                        .is_none_or(|e| e.trim().is_empty());
+                if passed {
+                    ("CHECK ✓", theme::GREEN)
+                } else {
+                    ("CHECK ISSUE", theme::ACCENT)
+                }
+            }
+            Review => ("REVIEW", PURPLE),
+            Feedback => ("FEEDBACK", PURPLE),
+            Request => ("REQUEST", theme::ACCENT),
+            Return => ("UPDATE", p.amber),
+            Withdrawal => ("WITHDRAWN", p.muted),
+            Reply => ("REPLY", TEAL),
+            Message => ("MESSAGE", TEAL),
+        };
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0_f32;
             if human {
                 theme::glyph(ui, ico, accent);
                 let who = format!("Human · {}", preview(actor_name, 60, 0));
                 ui.strong(who).on_hover_text(actor);
+                feed_kind_pill(ui, kind_tag, kind_tint, p);
                 ui.label(verb);
             } else {
                 let (sr, _) =
@@ -504,7 +539,7 @@ impl App {
                         .color(accent),
                 )
                 .on_hover_text(actor);
-                theme::glyph(ui, ico, p.muted);
+                feed_kind_pill(ui, kind_tag, kind_tint, p);
                 ui.label(verb);
             }
         });
@@ -651,4 +686,32 @@ impl App {
         ui.add_space(3.0_f32);
         open
     }
+}
+
+fn feed_kind_pill(ui: &mut Ui, label: &str, tint: Color32, p: theme::Palette) {
+    let ink = p.ink(tint);
+    let galley = egui::WidgetText::from(
+        RichText::new(label).monospace().size(9.0_f32).strong(),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        96.0_f32,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(5.0_f32, 1.5_f32);
+    let sz = egui::vec2(galley.size().x + pad.x * 2.0_f32, (galley.size().y + pad.y * 2.0_f32).max(15.0_f32));
+    let (r, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+    ui.painter().rect(
+        r,
+        4,
+        ink.gamma_multiply(0.11_f32),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.35_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(r.left() + pad.x, r.center().y - galley.size().y * 0.5_f32),
+        galley,
+        ink,
+    );
 }

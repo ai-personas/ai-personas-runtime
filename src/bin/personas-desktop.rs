@@ -5,19 +5,27 @@ mod desktop;
 
 #[cfg(unix)]
 fn main() -> eframe::Result {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("wasi-worker")) {
-        if let Err(error) = ai_personas::neural::commands::wasi_worker() {
-            eprintln!("{error}");
-            std::process::exit(1);
+    let mut args = std::env::args_os();
+    let _ = args.next();
+    if let (Some(arg), None) = (args.next(), args.next()) {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && !std::path::Path::new(&arg).exists()
+        {
+            if arg.as_os_str() == std::ffi::OsStr::new("wasi-worker") {
+                if let Err(error) = ai_personas::neural::commands::wasi_worker() {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            if arg.as_os_str() == std::ffi::OsStr::new("compute-worker") {
+                if let Err(error) = ai_personas::neural::workspace::compute_worker() {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
         }
-        return Ok(());
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("compute-worker")) {
-        if let Err(error)=ai_personas::neural::workspace::compute_worker() {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return Ok(());
     }
     desktop::run()
 }

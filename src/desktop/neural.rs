@@ -816,8 +816,10 @@ impl App {
             _ => false,
         };
         let has_active_call = self.snapshot.active.iter().any(|call| {
+            let work = s(call, "work");
             call["actor"] == id
-                && work_filter.is_none_or(|w| call["work"] == w)
+                && self.runner_observation.has_worker(work, id)
+                && work_filter.is_none_or(|w| work == w)
                 && matches!(
                     call["state"].as_str(),
                     Some(
@@ -830,9 +832,11 @@ impl App {
                 )
         });
         let has_active_effect = self.snapshot.active_effects.iter().any(|effect| {
+            let work = s(effect, "work");
             effect["actor"] == id
                 && effect["state"] == "dispatched"
-                && work_filter.is_none_or(|w| effect["work"] == w)
+                && self.runner_observation.has_worker(work, id)
+                && work_filter.is_none_or(|w| work == w)
         });
         let mut spec = design::PersonaSigilSpec::seeded(id);
         spec.inclinations = inclinations;
@@ -1035,11 +1039,36 @@ impl eframe::App for App {
         self.role_receipts_window(ctx);
         self.export_window(ctx);
         self.workspace_find_window(ctx);
-        if let Some(action)=self.requested_activities.show(ctx,&self.root,&self.snapshot.status,&self.snapshot.assets,self.cursor) {
-            match action {
-                requested_activities::Action::Inspect(r) if r.starts_with("delivery:")=>self.open_issued_package(ctx,&r),
-                requested_activities::Action::Inspect(r)=>self.open_choice_or_record(ctx,r),
-                requested_activities::Action::OpenWork(id)=>self.open_home_activity(&id),
+        if self.requested_activities.is_open() {
+            let wf = self
+                .requested_activities
+                .work_id()
+                .map(str::to_owned)
+                .or_else(|| (!self.work.is_empty()).then(|| self.work.clone()));
+            let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
+                .records("personas")
+                .iter()
+                .filter_map(|p| {
+                    let id = s(&p["body"], "id");
+                    (!id.is_empty())
+                        .then(|| (id.to_owned(), self.persona_sigil_spec(id, wf.as_deref())))
+                })
+                .collect();
+            if let Some(action) = self.requested_activities.show(
+                ctx,
+                &self.root,
+                &self.snapshot.status,
+                &self.snapshot.assets,
+                self.cursor,
+                &sigils,
+            ) {
+                match action {
+                    requested_activities::Action::Inspect(r) if r.starts_with("delivery:") => {
+                        self.open_issued_package(ctx, &r)
+                    }
+                    requested_activities::Action::Inspect(r) => self.open_choice_or_record(ctx, r),
+                    requested_activities::Action::OpenWork(id) => self.open_home_activity(&id),
+                }
             }
         }
         if let Some(reference)=self.mesh_profile.show(ctx,&self.root,&self.operator){self.open_resource(ctx,reference);}
@@ -1219,11 +1248,4 @@ fn card(ui: &Ui) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, theme::palette(ui).border))
         .corner_radius(6)
         .inner_margin(12)
-}
-#[allow(dead_code)]
-fn avatar(ui: &mut Ui, label: &str, color: Color32, diameter: f32) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::click());
-    design::persona_mark(ui, rect, label, color);
-    response
 }

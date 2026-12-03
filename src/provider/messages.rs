@@ -385,7 +385,24 @@ impl Messages {
         Ok(())
     }
     fn finish(&mut self) -> Result<String, Failure> {
-        if !self.line.is_empty() || !self.data.is_empty() || self.event.is_some() || !self.stopped { return Err(Failure::Protocol); }
+        if !self.line.is_empty() || !self.data.is_empty() || self.event.is_some() || !self.stopped {
+            self.diagnostic = Some(StreamDiagnostic {
+                stage: "stream_eof",
+                event_index: None,
+                event_type: None,
+                event_type_sha256: None,
+                remote_error_type: None,
+                remote_error_code: None,
+                remote_error_type_sha256: None,
+                remote_error_code_sha256: None,
+                incomplete_reason: None,
+                incomplete_reason_sha256: None,
+                item_status: None,
+                rule: "eof_unfinished_or_uncompleted",
+                field: None,
+            });
+            return Err(Failure::Protocol);
+        }
         if self.stop_reason.as_deref() != Some("tool_use") { return Err(Failure::RemoteFailure); }
         let mut tools = self.blocks.iter().filter(|(_,v)| v["type"] == "tool_use");
         let (index, _) = tools.next().ok_or(Failure::Protocol)?;

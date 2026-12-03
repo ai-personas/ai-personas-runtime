@@ -25,18 +25,58 @@ use std::{
 };
 
 const APPRAISAL_INSTRUCTIONS: &str = r#"You are appraising the current situation right BEFORE your decision so your own numerical character network can evaluate how you naturally respond to this moment.
-Return one JSON object conforming strictly to the output schema:
+Return one complete JSON object conforming strictly to appraisal_schema (including all four required top-level keys: "kind", "reason", "features", and "reconsideration"):
 - Set kind="appraise" to score the situational inputs and modeled affect (valence, arousal, dominance) grounded in the observations below.
-- Set kind="baseline" (with features=[]) ONLY if you genuinely want all situational inputs treated as unknown.
+- Set kind="baseline" (with features=[] and reconsideration=null) ONLY if you genuinely want all situational inputs treated as unknown ([0.0, 0.0]).
 Rules:
-1. Perceive truthfully from the real events, evidence, criticism, peer messages, and consequences below, filtered through YOUR OWN baseline temperament (your_baseline_character)—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS situation genuinely lands for YOU right now.
-2. Score ONLY the situational and emotional INPUT axes listed in input_axes (uncertainty, ambiguity, novelty, evidence_conflict, consequence, reversibility, urgency, peer_relevance, obligation_gap, feasible_work, progress, repetition, integration_gap, social_opportunity, criticism, valence, arousal, dominance). NEVER score trait/inclination output names (exploration, verification, clarification, collaboration, challenge, revision, integration, persistence, initiative, warmth, assertiveness, detail) and NEVER back-solve or fudge input scores to target a desired output inclination—report honest perception and let your own numerical network compute your inclinations.
-3. Use the full bipolar [-1.0, +1.0] scale. Use NEGATIVE values whenever observations ground low, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine -> negative novelty; low-stakes or easily undone choices -> negative consequence / positive reversibility; no time pressure or deadline -> negative urgency; steady forward movement -> negative repetition; absence of conflict or pushback -> negative evidence_conflict / negative criticism. Omit an axis ONLY when observations give you no basis to judge it, NOT merely because the condition is low or calm.
-4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it only lists which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
+1. Perceive truthfully from the real events, evidence, criticism, peer messages, and consequences below, filtered through YOUR OWN baseline temperament (your_baseline_character)—not as a generic observer. Your modeled affect (valence, arousal, dominance) should reflect how THIS moment genuinely lands for YOU right now.
+2. Score ONLY the 18 situational and emotional INPUT axes listed in input_axes (uncertainty, ambiguity, novelty, evidence_conflict, consequence, reversibility, urgency, peer_relevance, obligation_gap, feasible_work, progress, repetition, integration_gap, social_opportunity, criticism, valence, arousal, dominance). NEVER score the 12 trait/inclination output names listed in output_inclination_axes_do_not_score (exploration, verification, clarification, collaboration, challenge, revision, integration, persistence, initiative, warmth, assertiveness, detail) and NEVER back-solve or fudge input scores to target a desired output inclination—report honest perception and let your own numerical network (h = ReLU(Uv + c); y = tanh(b + Wv + Vh)) compute your inclinations.
+3. Calibrate magnitudes to THIS IMMEDIATE DECISION using the full bipolar [-1.0, +1.0] scale (consult bipolar_calibration_guide in the interface definitions):
+   - Score how strongly each condition bears on the CHOICE RIGHT IN FRONT OF YOU, rather than repeating static whole-project background stakes near +0.9..+1.0 on every routine step. When routine checks, drafts, or reversible workspace edits proceed inside a larger high-stakes mandate, score the immediate step's consequence, obligation_gap, integration_gap, and feasible_work in the realistic moderate range (+0.20..+0.55), reserving +0.65..+1.00 for acute decision-local turning points (e.g., issuing an authoritative final delivery, resolving a direct cross-source contradiction, or taking a hard-to-reverse commitment). Keeping routine pressures in ±0.20..±0.55 preserves active ReLU gating and responsive tanh slopes (1 - y^2) in your character network.
+   - Use NEGATIVE values (-0.20..-0.90) whenever observations ground low, calm, resolved, absent, or opposite conditions—for example: clear/specific requirements -> negative ambiguity; familiar routine step -> negative novelty; easily undone local workspace check -> negative consequence and positive reversibility; no deadline pressure -> negative urgency; steady forward progress -> negative repetition; compatible evidence without pushback -> negative evidence_conflict and negative criticism.
+   - Omit an input axis ONLY when current observations give you no basis to judge it (unknown -> [0.0, 0.0]), NEVER merely because the condition is calm, low, or negative; use near-zero (-0.15..+0.15) when observations genuinely ground a mixed or neutral state.
+4. Score completely FRESH from the current observations below. If previously_scored_axes is present, it lists only which input axis names were previously considered (without prior values) so you can re-evaluate whether they changed or resolved—NEVER anchor on prior appraisal numbers or assume earlier states persist.
 5. Prioritize the input axes connected in your_model_sensitivities plus valence, arousal, and dominance whenever observations genuinely ground them.
-6. Each item in features needs: axis (exact input axis ID from input_axes), value (finite number in [-1.0, 1.0]), evidence (nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles, e.g. 'work:work-...@1', 'experience:event-...@1', 'experience:call-...@1', 'outcome:outcome-...@1', 'asset:asset-...@1'), and interpretation (concise reason grounded in what actually happened). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket field paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON field names or top-level keys (e.g. 'recent_observations', 'work', 'open_outcomes', 'participation').
-7. Optional reconsideration may specify {condition, at_unix, event_kind}, or null. Set at_unix to null unless giving a future UTC Unix timestamp strictly greater than now_unix; set event_kind to null unless naming an exact incoming event kind.
+6. Grounding & handle hygiene: each item in features requires {"axis", "value", "evidence", "interpretation"} where axis is an exact ID from input_axes, value is a finite number in [-1.0, 1.0], interpretation is a concise reason grounded in what happened, and evidence is a nonempty list of exact colon-delimited handle strings copied verbatim ONLY from available_evidence_handles. Prefer concise IMMUTABLE observation/mandate handles ('experience:event-<seq>@1', 'experience:call-<id>@1', 'work:work-<id>@<rev>') whenever an observed event or brief grounds the score, citing mutable 'outcome:...@<rev>' or 'asset:...@<rev>' handles only for facts visible solely on those records (concurrent peer edits bump outcome/asset revisions and immediately stale appraisals pinned to old revisions). NEVER invent handles, NEVER cite handles absent from available_evidence_handles, NEVER write JSON dot/bracket paths (e.g. 'recent_observations[0].body'), and NEVER write bare JSON keys (e.g. 'recent_observations', 'work', 'open_outcomes', 'participation').
+7. Always include the top-level "reconsideration" key: set it to null (required when kind="baseline", and normal when default event-driven refresh suffices), or to {"condition": "...", "at_unix": <int|null>, "event_kind": <string|null>} with all three keys present (at_unix null unless strictly > now_unix; event_kind null unless naming an exact incoming event kind).
 8. Do not choose actions, run tools, or draft replies here—only appraise what is happening right now."#;
+
+fn bipolar_calibration_guide() -> Value {
+    json!({
+        "forward_pass": {
+            "encoding": "Each scored axis supplies [value, 1.0]; each omitted unknown axis supplies [0.0, 0.0] (distinct from a scored 0.0 which supplies [0.0, 1.0]).",
+            "equations": "h = ReLU(U*v + c); y = tanh(b + W*v + V*h)",
+            "sensitivity_note": "Away from a ReLU threshold, dy_o/dv_j = (1 - y_o^2) * (W[o,2j] + sum_u V[o,u]*1(h_u>0)*U[u,2j]). Routine scores in [-0.75, +0.55] keep ReLU interaction gates selective and avoid saturating |y| >= 0.90 where (1 - y^2) <= 0.19."
+        },
+        "magnitude_bands": [
+            {"range": "[-1.00, -0.60]", "meaning": "Clearly absent, opposite, resolved, or calm for this immediate decision."},
+            {"range": "[-0.55, -0.20]", "meaning": "Mildly low, routine, or subdued pressure on this step."},
+            {"range": "[-0.15, +0.15]", "meaning": "Known mixed, balanced, or near-neutral condition (do not confuse with omitting a genuinely unknown axis)."},
+            {"range": "[+0.20, +0.55]", "meaning": "Realistic moderate active pressure, open step gap, opportunity, or felt affect on this decision."},
+            {"range": "[+0.60, +1.00]", "meaning": "Acute, high-intensity condition bearing directly on this immediate choice (not static background project scope)."}
+        ],
+        "decision_local_axis_anchors": {
+            "uncertainty": "[-0.8..-0.3] facts needed for this step are verified/measured; [+0.2..+0.5] open factual question under active check; [+0.6..+0.9] critical unknown directly governing this choice.",
+            "ambiguity": "[-0.8..-0.3] requirements and interface terms for this step are explicit; [+0.2..+0.5] partial specification leaving design latitude; [+0.6..+0.9] underspecified or conflicting user intent requiring clarification.",
+            "novelty": "[-0.8..-0.3] familiar workflow or established pattern; [+0.2..+0.5] fresh design angle or newly encountered constraint; [+0.6..+0.9] genuinely unfamiliar territory.",
+            "evidence_conflict": "[-0.8..-0.3] observations, checks, and peer claims agree; [+0.2..+0.5] minor numerical or assumption tension to reconcile; [+0.6..+0.95] direct contradiction between measurements, checks, or claims.",
+            "consequence": "[-0.7..-0.2] local, exploratory, or easily revised draft/check; [+0.2..+0.55] substantive component choice within ongoing work; [+0.65..+0.95] immediate final delivery, external commitment, or irreversible decision.",
+            "reversibility": "[-0.9..-0.4] hard to undo once sent or committed externally; [+0.2..+0.55] moderately revisable with rework cost; [+0.6..+0.9] cleanly reversible local file, script, or draft iteration.",
+            "urgency": "[-0.8..-0.3] no explicit time deadline on this step; [+0.2..+0.5] peer or workflow waiting on timely handoff; [+0.6..+0.95] explicit imminent deadline or time-bounded wake.",
+            "peer_relevance": "[-0.7..-0.2] self-contained solo step; [+0.2..+0.55] peer context or coordination moderately helpful; [+0.6..+0.95] direct peer dependency, review handoff, or division of labor right now.",
+            "obligation_gap": "[-0.8..-0.3] your owned commitments are satisfied or verified; [+0.2..+0.55] normal in-progress work remaining on your slice; [+0.65..+0.95] newly accepted unstarted mandate or acute unmet commitment at a milestone boundary.",
+            "feasible_work": "[-0.8..-0.2] blocked on external input with little independent action available; [+0.2..+0.55] clear bounded next step available; [+0.6..+0.9] rich set of high-leverage actions immediately executable.",
+            "progress": "[-0.8..-0.2] regression, failed check, or stalled output; [+0.15..+0.55] steady incremental advance verified; [+0.6..+0.9] major milestone or verified convergence achieved.",
+            "repetition": "[-0.8..-0.3] fresh step advancing beyond prior turns; [+0.2..+0.5] second pass on a stubborn issue; [+0.6..+0.95] repeated retries or status churn without new evidence.",
+            "integration_gap": "[-0.8..-0.3] pieces are unified and cross-checked; [+0.2..+0.55] normal parallel component development prior to merge; [+0.65..+0.95] concrete cross-part interface mismatch or imminent package assembly gap.",
+            "social_opportunity": "[-0.7..-0.2] quiet solo execution turn; [+0.2..+0.55] constructive peer sync or acknowledgment opening; [+0.6..+0.9] direct message, invitation, or collaborative alignment moment.",
+            "criticism": "[-0.8..-0.3] no pushback or peer review supported your work; [+0.2..+0.5] constructive caveat or refinement suggestion; [+0.6..+0.95] direct critique, dissent, or rejected check targeting your claim/artifact.",
+            "valence": "[-0.8..-0.2] felt strain, setback, or dissatisfaction with current state; [-0.15..+0.15] even-keeled neutral affect; [+0.2..+0.7] genuine satisfaction from verified clarity, progress, or constructive rapport.",
+            "arousal": "[-0.7..-0.2] calm, low-activation steady pace; [+0.15..+0.45] alert focused engagement; [+0.5..+0.85] heightened activation under conflict, failure, or urgent turning point.",
+            "dominance": "[-0.7..-0.2] constrained, blocked, or uncertain footing; [+0.15..+0.45] grounded agency over your current tools and slice; [+0.5..+0.85] strong command of verified evidence and clear authority to act."
+        }
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +108,30 @@ struct PreDecisionPayload {
 pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)> {
     let raw = crate::files::parse_json_unique(bytes)
         .map_err(|e| failure(format!("invalid pre-decision appraisal JSON: {e:?}")))?;
+    let Some(top) = raw.as_object() else {
+        return Err(failure("pre-decision appraisal JSON must be an object"));
+    };
+    for req_key in ["kind", "reason", "features", "reconsideration"] {
+        if !top.contains_key(req_key) {
+            return Err(failure(format!(
+                "pre-decision appraisal JSON missing required key '{req_key}'"
+            )));
+        }
+    }
+    if let Some(rec_val) = top.get("reconsideration").filter(|v| !v.is_null()) {
+        let Some(rec_obj) = rec_val.as_object() else {
+            return Err(failure(
+                "pre-decision appraisal reconsideration must be an object or null",
+            ));
+        };
+        for req_key in ["condition", "at_unix", "event_kind"] {
+            if !rec_obj.contains_key(req_key) {
+                return Err(failure(format!(
+                    "pre-decision appraisal reconsideration missing required key '{req_key}'"
+                )));
+            }
+        }
+    }
     let payload: PreDecisionPayload = serde_json::from_value(raw)?;
     if payload.reason.trim().is_empty() {
         return Err(failure("pre-decision appraisal needs a nonblank reason"));
@@ -77,6 +141,11 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<(Option<Appraisal>, String)
             if !payload.features.is_empty() {
                 return Err(failure(
                     "baseline pre-decision appraisal must have empty features",
+                ));
+            }
+            if payload.reconsideration.is_some() {
+                return Err(failure(
+                    "baseline pre-decision appraisal must set reconsideration to null",
                 ));
             }
             Ok((None, payload.reason))
@@ -467,39 +536,49 @@ fn is_consequential_event(db: &Connection, event: &Value, actor: &str) -> bool {
     is_high_signal_tool_result(db, event, actor)
 }
 
-fn is_major_external_shift(event: &Value, actor: &str) -> bool {
+fn is_major_external_shift(
+    event: &Value,
+    actor: &str,
+    accepted_decisions_since: u64,
+) -> bool {
     let kind = event["kind"].as_str().unwrap_or("");
     let from = event["actor"].as_str().unwrap_or("");
-    from != actor
-        && matches!(
-            kind,
-            "invitation"
-                | "explicit_resume"
-                | "activity_reopened"
-                | "room_quiescent_wake"
-                | "user_message"
-                | "requirements_amended"
-                | "package_review"
-                | "asset_feedback"
-                | "human_request_progress"
-                | "human_role_changed"
-                | "user_acceptance"
-                | "handoff_offered"
-                | "handoff_resolved"
-                | "participation_left"
-                | "agreement_proposed"
-                | "agreement_response"
-                | "contribution_proposal"
-                | "delivery"
-                | "delivery_check"
-                | "reply"
-                | "requester_message"
-                | "requester_review"
-                | "request_reply"
-                | "request_delivery"
-                | "request_declined"
-                | "request_left"
-        )
+    if from == actor {
+        return false;
+    }
+    match kind {
+        "delivery" => {
+            event["body"]["scope"].as_str() != Some("partial") || accepted_decisions_since >= 3
+        }
+        "delivery_check" => {
+            event["target"].as_str() == Some(actor) && event["body"]["success"] != json!(true)
+        }
+        "invitation"
+        | "explicit_resume"
+        | "activity_reopened"
+        | "room_quiescent_wake"
+        | "user_message"
+        | "requirements_amended"
+        | "package_review"
+        | "asset_feedback"
+        | "human_request_progress"
+        | "human_role_changed"
+        | "user_acceptance"
+        | "handoff_offered"
+        | "handoff_resolved"
+        | "participation_left"
+        | "agreement_proposed"
+        | "agreement_response"
+        | "contribution_proposal"
+        | "reply"
+        | "requester_message"
+        | "requester_review"
+        | "request_reply"
+        | "request_delivery"
+        | "request_declined"
+        | "request_left" => true,
+        _ => false,
+    }
 }
 
 fn compact_tool_status(tool: &str, result: &Value) -> Option<Value> {
@@ -947,7 +1026,8 @@ fn handle_exists_in_store(db: &Connection, handle: &str) -> bool {
                     [id],
                     |r| r.get::<_, bool>(0),
                 )
-                .unwrap_or(false);
+                .unwrap_or(false)
+            && context::reference_exists(db, handle).is_ok();
     }
     if let Some((kind, rest)) = handle.split_once(':') {
         if let Some((id, rev_str)) = rest.rsplit_once('@') {
@@ -960,7 +1040,8 @@ fn handle_exists_in_store(db: &Connection, handle: &str) -> bool {
                                 params![kind, id, rev],
                                 |r| r.get::<_, bool>(0),
                             )
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            && context::reference_exists(db, handle).is_ok();
                     }
                 }
             }
@@ -1103,18 +1184,43 @@ fn collect_verified_refs(db: &Connection, value: &Value, refs: &mut BTreeSet<Str
 }
 
 fn already_attempted(db: &Connection, work: &str, actor: &str, state_key: &str) -> Result<bool> {
-    let exists: bool = db.query_row(
+    let non_failed_exists: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM invocations i JOIN objects o ON o.digest = i.snapshot
             WHERE i.work = ?1 AND i.actor = ?2
-              AND i.state NOT IN ('abandoned_preparation', 'probe_canceled')
+              AND i.state NOT IN ('abandoned_preparation', 'probe_canceled', 'provider_failed')
               AND json_extract(CAST(o.bytes AS TEXT), '$.purpose') = 'pre_decision_appraisal'
               AND json_extract(CAST(o.bytes AS TEXT), '$.state_key') = ?3
         )",
         params![work, actor, state_key],
         |r| r.get(0),
     )?;
-    Ok(exists)
+    if non_failed_exists {
+        return Ok(true);
+    }
+    let mut stmt = db.prepare(
+        "SELECT i.receipt FROM invocations i JOIN objects o ON o.digest = i.snapshot
+         WHERE i.work = ?1 AND i.actor = ?2
+           AND i.state = 'provider_failed'
+           AND json_extract(CAST(o.bytes AS TEXT), '$.purpose') = 'pre_decision_appraisal'
+           AND json_extract(CAST(o.bytes AS TEXT), '$.state_key') = ?3",
+    )?;
+    let failed_receipts = stmt
+        .query_map(params![work, actor, state_key], |r| r.get::<_, Option<String>>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if failed_receipts.len() >= 2 {
+        return Ok(true);
+    }
+    if let Some(Some(rdig)) = failed_receipts.first() {
+        if let Ok(rec) = store::object::<Value>(db, rdig) {
+            if let Some(status) = rec["http_status"].as_u64() {
+                if (400..500).contains(&status) && status != 408 && status != 429 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn appraisal_provider_settings(base: &provider::DirectSettings) -> provider::DirectSettings {
@@ -1331,6 +1437,7 @@ fn prepare(
                 || current_eval["status"] == "refresh_appraisal"
                 || has_model_changed
                 || has_high_signal_tool
+                || (part.turn >= 4 && max_substantive_seq > 0)
                 || events.iter().any(|e| is_consequential_event(db, e, actor))
         } else {
             let has_unappraised_resume = match resume_event_seq {
@@ -1352,7 +1459,7 @@ fn prepare(
             let has_major_shift = has_high_signal_peer_msg
                 || events.iter().any(|e| {
                     e["event"].as_i64().unwrap_or(0) > origin_through
-                        && is_major_external_shift(e, actor)
+                        && is_major_external_shift(e, actor, accepted_decisions_since)
                 });
             let routine_peer_message_trigger = if !has_major_shift && !new_peer_messages.is_empty()
             {
@@ -1396,8 +1503,29 @@ fn prepare(
             return Ok(None);
         }
 
-        // Anchor state_key on accepted participation state and substantive inbox arrivals
-        // so a rejected or failed decision retry reuses the already-computed appraisal.
+        let open_outcomes: Vec<Value> = store::in_work(db, "outcome", work_id)?
+            .into_iter()
+            .filter(|r| r.body["state"] != "claimed_complete")
+            .take(8)
+            .map(|r| {
+                json!({
+                    "reference": r.reference.handle(),
+                    "owner": r.body["owner"],
+                    "state": r.body["state"],
+                    "description": truncate_utf8(r.body["description"].as_str().unwrap_or(""), 240),
+                    "remaining": r.body["remaining"],
+                })
+            })
+            .collect();
+        let outcomes_key: String = open_outcomes
+            .iter()
+            .filter_map(|o| o["reference"].as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        // Anchor state_key on accepted participation state, open outcome revisions, and
+        // substantive inbox arrivals so a rejected or failed decision retry reuses the
+        // already-computed appraisal while an in-flight peer outcome edit unlocks one refresh.
         let pending_resume_key = part
             .pending_resume
             .as_ref()
@@ -1411,7 +1539,7 @@ fn prepare(
             ""
         };
         let state_key = format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}",
             work_rec.reference.handle(),
             part.turn,
             part.cursor,
@@ -1419,7 +1547,8 @@ fn prepare(
             pending_resume_key,
             model_digest,
             max_substantive_seq,
-            expired_self_key
+            expired_self_key,
+            outcomes_key
         );
         if already_attempted(db, work_id, actor, &state_key)? {
             return Ok(None);
@@ -1453,21 +1582,6 @@ fn prepare(
         } else {
             Vec::new()
         };
-
-        let open_outcomes: Vec<Value> = store::in_work(db, "outcome", work_id)?
-            .into_iter()
-            .filter(|r| r.body["state"] != "claimed_complete")
-            .take(8)
-            .map(|r| {
-                json!({
-                    "reference": r.reference.handle(),
-                    "owner": r.body["owner"],
-                    "state": r.body["state"],
-                    "description": truncate_utf8(r.body["description"].as_str().unwrap_or(""), 240),
-                    "remaining": r.body["remaining"],
-                })
-            })
-            .collect();
 
         let mut earlier_operator = Vec::new();
         for target in super::experience::reply_targets(db, actor, work_id)? {
@@ -1514,46 +1628,34 @@ fn prepare(
             "amendments": work_rec.body["amendments"],
         });
 
-        let mut primary_handles = BTreeSet::new();
-        primary_handles.insert(work_rec.reference.handle());
-        collect_verified_refs(db, &work_view, &mut primary_handles);
+        // Build one canonical store-verified handle set shared by both
+        // available_evidence_handles (advertised in the prompt) and supplied_refs
+        // (enforced at commit), never pulling unsupplied historical citations from last_judgment.
+        let mut supplied_refs = BTreeSet::new();
+        supplied_refs.insert(work_rec.reference.handle());
+        collect_verified_refs(db, &work_view, &mut supplied_refs);
         for obs in &recent_observations {
-            if let Some(h) = obs["experience"].as_str() {
-                primary_handles.insert(h.to_owned());
-            }
-            collect_verified_refs(db, &obs["body"], &mut primary_handles);
+            collect_verified_refs(db, obs, &mut supplied_refs);
         }
         for obs in &recent_prior_observations {
-            if let Some(h) = obs["experience"].as_str() {
-                primary_handles.insert(h.to_owned());
-            }
-            collect_verified_refs(db, &obs["body"], &mut primary_handles);
+            collect_verified_refs(db, obs, &mut supplied_refs);
         }
         for msg in &earlier_operator {
-            if let Some(h) = msg["reference"].as_str() {
-                primary_handles.insert(h.to_owned());
-            }
-            collect_verified_refs(db, msg, &mut primary_handles);
+            collect_verified_refs(db, msg, &mut supplied_refs);
         }
         for outcome in &open_outcomes {
-            if let Some(h) = outcome["reference"].as_str() {
-                primary_handles.insert(h.to_owned());
-            }
-            collect_verified_refs(db, outcome, &mut primary_handles);
+            collect_verified_refs(db, outcome, &mut supplied_refs);
         }
-        if let Some(commit_ref) = commitment.as_ref().and_then(|c| c["reference"].as_str()) {
-            primary_handles.insert(commit_ref.to_owned());
+        if let Some(c) = &commitment {
+            collect_verified_refs(db, c, &mut supplied_refs);
         }
         if let Some(resume) = &part.pending_resume {
-            primary_handles.insert(resume.event.clone());
+            if handle_exists_in_store(db, &resume.event) {
+                supplied_refs.insert(resume.event.clone());
+            }
         }
-        if let Some(h) = recent_activity["last_decision_experience"].as_str() {
-            primary_handles.insert(h.to_owned());
-        }
-        if let Some(h) = recent_activity["last_failure_experience"].as_str() {
-            primary_handles.insert(h.to_owned());
-        }
-        let available_handles: Vec<String> = primary_handles.iter().cloned().collect();
+        collect_verified_refs(db, &recent_activity, &mut supplied_refs);
+        let available_handles: Vec<String> = supplied_refs.iter().cloned().collect();
 
         // Strip prior judgment evidence handles so unsupplied historical citations
         // cannot leak into the appraisal prompt as tempting invalid evidence.
@@ -1595,26 +1697,13 @@ fn prepare(
             payload["previously_scored_axes"] = json!(previously_scored_axes);
         }
 
-        // Collect valid evidence handles strictly from supplied observations and active work state,
-        // never from prior un-supplied citations inside participation.last_judgment.
-        let mut supplied_refs = primary_handles;
-        collect_refs(&payload["work"], &mut supplied_refs);
-        collect_refs(&payload["recent_observations"], &mut supplied_refs);
-        if let Some(prior) = payload.get("recent_prior_observations") {
-            collect_refs(prior, &mut supplied_refs);
-        }
-        if let Some(earlier) = payload.get("earlier_operator_messages") {
-            collect_refs(earlier, &mut supplied_refs);
-        }
-        collect_refs(&payload["open_outcomes"], &mut supplied_refs);
-        collect_refs(&payload["participation"]["commitment"], &mut supplied_refs);
-        collect_refs(&payload["participation"]["pending_resume"], &mut supplied_refs);
-        collect_refs(&payload["participation"]["recent_activity"], &mut supplied_refs);
-
         let call_id = id("appr")?;
         let schema = appraisal_schema(&contract);
         let definitions = json!({
+            "contract_digest": contract.digest().map_err(failure)?,
+            "bipolar_calibration_guide": bipolar_calibration_guide(),
             "input_axes": &contract.inputs,
+            "output_inclination_axes_do_not_score": &contract.outputs,
             "appraisal_schema": &schema,
         });
         let prefix = format!(
@@ -1655,7 +1744,7 @@ fn prepare(
                 reusable_prefix_bytes: Some(prefix.len()),
                 input_history: None,
                 images: vec![],
-                output_schema: schema,
+                output_schema: provider::json_object_schema(),
                 invocation_id: call_id,
             },
             persona_rev: p_rec.reference.revision,
@@ -1697,6 +1786,20 @@ pub(super) fn check_authority(db: &Connection, prepared: &Value) -> Result<()> {
     Ok(())
 }
 
+fn mutable_heads_current(db: &Connection, appraisal: &Appraisal) -> Result<bool> {
+    for reference in appraisal.features.values().flat_map(|f| &f.evidence) {
+        if reference.starts_with("object:") || reference.starts_with("experience:") {
+            continue;
+        }
+        let record = store::exact(db, reference)?;
+        let head = store::required(db, &record.reference.kind, &record.reference.id)?;
+        if head.reference != record.reference || head.body["retired"] == true {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Run a lightweight persona-authored pre-decision appraisal when a consequential
 /// situational change arrived and the persona's own model has contextual weights.
 pub(super) async fn maybe_appraise(
@@ -1705,68 +1808,137 @@ pub(super) async fn maybe_appraise(
     actor: &str,
     session: Option<&str>,
 ) -> Result<()> {
-    let mut store = Store::open(root)?;
-    let Some(prepared) = prepare(&mut store, work_id, actor, session)? else {
-        return Ok(());
-    };
-    let output = match runner::invoke(
-        root,
-        work_id,
-        actor,
-        prepared.settings,
-        prepared.request,
-        true,
-    )
-    .await
-    {
-        Ok(out) => out,
-        Err(err) => {
-            let _ = store.transaction(|db| {
-                db.execute(
-                    "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
-                    params![prepared.call_id, now()],
-                )?;
-                Ok(())
-            });
-            return Err(err);
-        }
-    };
-
-    let (maybe_appraisal, reason) = match parse_response(output.response.as_bytes()) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            let _ = store.transaction(|db| {
-                db.execute(
-                    "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
-                    params![prepared.call_id, now()],
-                )?;
-                Ok(())
-            });
-            return Err(err);
-        }
-    };
-
-    let contract = FeatureContract::standard();
-    let commit = store.transaction(|db| {
-        if store::stopped(db, work_id, actor)?.is_some() {
+    for _attempt in 0..2 {
+        let mut store = Store::open(root)?;
+        let Some(prepared) = prepare(&mut store, work_id, actor, session)? else {
             return Ok(());
-        }
-        let p_rec = store::required(db, "persona", actor)?;
-        let persona: Persona = serde_json::from_value(p_rec.body.clone())?;
-        let part_rec = store::required(db, "participation", &format!("{work_id}/{actor}"))?;
-        let mut part: Participation = serde_json::from_value(part_rec.body.clone())?;
-        let work_rec = store::required(db, "work", work_id)?;
-        if p_rec.reference.revision != prepared.persona_rev
-            || part_rec.reference.revision != prepared.part_rev
-            || work_rec.reference.handle() != prepared.work_handle
-            || persona.model.as_deref() != Some(prepared.model_digest.as_str())
+        };
+        let output = match runner::invoke(
+            root,
+            work_id,
+            actor,
+            prepared.settings,
+            prepared.request,
+            true,
+        )
+        .await
         {
-            return Ok(());
-        }
-        match maybe_appraisal {
-            None => {
-                if part.appraisal_use.is_some() {
-                    part.appraisal_use = None;
+            Ok(out) => out,
+            Err(err) => {
+                let _ = store.transaction(|db| {
+                    db.execute(
+                        "UPDATE invocations SET state=CASE state WHEN 'probe_prepared' THEN 'abandoned_preparation' ELSE state END, updated=?2 WHERE id=?1",
+                        params![prepared.call_id, now()],
+                    )?;
+                    Ok(())
+                });
+                return Err(err);
+            }
+        };
+
+        let (maybe_appraisal, reason) = match parse_response(output.response.as_bytes()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let _ = store.transaction(|db| {
+                    db.execute(
+                        "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
+                        params![prepared.call_id, now()],
+                    )?;
+                    Ok(())
+                });
+                return Err(err);
+            }
+        };
+
+        let contract = FeatureContract::standard();
+        let commit: Result<bool> = store.transaction(|db| {
+            if store::stopped(db, work_id, actor)?.is_some() {
+                return Ok(false);
+            }
+            let p_rec = store::required(db, "persona", actor)?;
+            let persona: Persona = serde_json::from_value(p_rec.body.clone())?;
+            let part_rec = store::required(db, "participation", &format!("{work_id}/{actor}"))?;
+            let mut part: Participation = serde_json::from_value(part_rec.body.clone())?;
+            let work_rec = store::required(db, "work", work_id)?;
+            if p_rec.reference.revision != prepared.persona_rev
+                || part_rec.reference.revision != prepared.part_rev
+                || work_rec.reference.handle() != prepared.work_handle
+                || persona.model.as_deref() != Some(prepared.model_digest.as_str())
+            {
+                return Ok(false);
+            }
+            match maybe_appraisal {
+                None => {
+                    if part.appraisal_use.is_some() {
+                        part.appraisal_use = None;
+                        store::write(
+                            db,
+                            "participation",
+                            &part_rec.reference.id,
+                            part_rec.reference.revision,
+                            &part,
+                            Some(&prepared.call_id),
+                        )?;
+                    }
+                    Ok(false)
+                }
+                Some(appraisal) => {
+                    if appraisal.features.is_empty() {
+                        return Err(failure("pre-decision appraisal had no known features"));
+                    }
+                    for axis in appraisal.features.keys() {
+                        if contract.outputs.iter().any(|out| out.id == *axis) {
+                            return Err(failure(format!(
+                                "pre-decision appraisal axis '{axis}' is a trait output axis; appraise only situational/affect input axes"
+                            )));
+                        }
+                    }
+                    appraisal.validate(&contract).map_err(failure)?;
+                    if appraisal
+                        .reconsideration
+                        .as_ref()
+                        .and_then(|r| r.at_unix)
+                        .is_some_and(|deadline| deadline <= prepared.observed_at)
+                    {
+                        return Err(failure(
+                            "pre-decision appraisal reconsideration.at_unix must be strictly after now_unix",
+                        ));
+                    }
+                    for (axis, feature) in &appraisal.features {
+                        if feature.evidence.is_empty() {
+                            return Err(failure(format!(
+                                "pre-decision appraisal axis '{axis}' needs at least one supplied evidence handle"
+                            )));
+                        }
+                        if let Some(bad) = feature
+                            .evidence
+                            .iter()
+                            .find(|r| !prepared.supplied_refs.contains(r.as_str()))
+                        {
+                            return Err(failure(format!(
+                                "pre-decision appraisal axis '{axis}' cited unsupplied reference '{bad}'"
+                            )));
+                        }
+                        super::operations::check_references(db, &feature.evidence)?;
+                    }
+                    if !mutable_heads_current(db, &appraisal)? {
+                        return Ok(true);
+                    }
+                    let result =
+                        super::operations::record_appraisal(db, &persona, &mut part, &appraisal)?;
+                    let eval_ref = part
+                        .last_evaluation
+                        .clone()
+                        .ok_or_else(|| failure("Missing evaluation after pre-decision appraisal"))?;
+                    part.appraisal_use = Some(AppraisalUse {
+                        evaluation: eval_ref.clone(),
+                        work_version: work_rec.reference.handle(),
+                        model: prepared.model_digest.clone(),
+                        decision: prepared.call_id.clone(),
+                        reason: reason.clone(),
+                        route_dependencies: vec![],
+                    });
+                    let result_digest = store::put(db, &result)?;
                     store::write(
                         db,
                         "participation",
@@ -1775,107 +1947,48 @@ pub(super) async fn maybe_appraise(
                         &part,
                         Some(&prepared.call_id),
                     )?;
+                    store::event(
+                        db,
+                        work_id,
+                        actor,
+                        actor,
+                        "appraisal_selected",
+                        &json!({
+                            "method": "pre_decision_appraisal",
+                            "result": format!("object:{result_digest}"),
+                            "reason": reason,
+                        }),
+                        Some(&prepared.call_id),
+                    )?;
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "pre_decision_appraisal_applied",
+                            "actor": actor,
+                            "work": work_id,
+                            "invocation": prepared.call_id,
+                            "features": appraisal.features.keys().collect::<Vec<_>>(),
+                            "evaluation": eval_ref,
+                        })
+                    );
+                    Ok(false)
                 }
-                Ok(())
             }
-            Some(appraisal) => {
-                if appraisal.features.is_empty() {
-                    return Err(failure("pre-decision appraisal had no known features"));
-                }
-                for axis in appraisal.features.keys() {
-                    if contract.outputs.iter().any(|out| out.id == *axis) {
-                        return Err(failure(format!(
-                            "pre-decision appraisal axis '{axis}' is a trait output axis; appraise only situational/affect input axes"
-                        )));
-                    }
-                }
-                appraisal.validate(&contract).map_err(failure)?;
-                if appraisal
-                    .reconsideration
-                    .as_ref()
-                    .and_then(|r| r.at_unix)
-                    .is_some_and(|deadline| deadline <= prepared.observed_at)
-                {
-                    return Err(failure(
-                        "pre-decision appraisal reconsideration.at_unix must be strictly after now_unix",
-                    ));
-                }
-                for (axis, feature) in &appraisal.features {
-                    if feature.evidence.is_empty() {
-                        return Err(failure(format!(
-                            "pre-decision appraisal axis '{axis}' needs at least one supplied evidence handle"
-                        )));
-                    }
-                    if let Some(bad) = feature
-                        .evidence
-                        .iter()
-                        .find(|r| !prepared.supplied_refs.contains(r.as_str()))
-                    {
-                        return Err(failure(format!(
-                            "pre-decision appraisal axis '{axis}' cited unsupplied reference '{bad}'"
-                        )));
-                    }
-                    super::operations::check_references(db, &feature.evidence)?;
-                }
-                let result = super::operations::record_appraisal(db, &persona, &mut part, &appraisal)?;
-                let eval_ref = part
-                    .last_evaluation
-                    .clone()
-                    .ok_or_else(|| failure("Missing evaluation after pre-decision appraisal"))?;
-                part.appraisal_use = Some(AppraisalUse {
-                    evaluation: eval_ref.clone(),
-                    work_version: work_rec.reference.handle(),
-                    model: prepared.model_digest.clone(),
-                    decision: prepared.call_id.clone(),
-                    reason: reason.clone(),
-                    route_dependencies: vec![],
+        });
+        match commit {
+            Ok(true) => continue,
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                let _ = store.transaction(|db| {
+                    db.execute(
+                        "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
+                        params![prepared.call_id, now()],
+                    )?;
+                    Ok(())
                 });
-                let result_digest = store::put(db, &result)?;
-                store::write(
-                    db,
-                    "participation",
-                    &part_rec.reference.id,
-                    part_rec.reference.revision,
-                    &part,
-                    Some(&prepared.call_id),
-                )?;
-                store::event(
-                    db,
-                    work_id,
-                    actor,
-                    actor,
-                    "appraisal_selected",
-                    &json!({
-                        "method": "pre_decision_appraisal",
-                        "result": format!("object:{result_digest}"),
-                        "reason": reason,
-                    }),
-                    Some(&prepared.call_id),
-                )?;
-                eprintln!(
-                    "{}",
-                    json!({
-                        "event": "pre_decision_appraisal_applied",
-                        "actor": actor,
-                        "work": work_id,
-                        "invocation": prepared.call_id,
-                        "features": appraisal.features.keys().collect::<Vec<_>>(),
-                        "evaluation": eval_ref,
-                    })
-                );
-                Ok(())
+                return Err(err);
             }
         }
-    });
-    if let Err(err) = commit {
-        let _ = store.transaction(|db| {
-            db.execute(
-                "UPDATE invocations SET state='probe_invalid', updated=?2 WHERE id=?1 AND state='probe_complete'",
-                params![prepared.call_id, now()],
-            )?;
-            Ok(())
-        });
-        return Err(err);
     }
     Ok(())
 }

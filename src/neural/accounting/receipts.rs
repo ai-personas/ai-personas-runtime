@@ -50,7 +50,7 @@ impl Call {
             Self::SELECT
         );
         Ok(db.query_row(&sql, [actor], Self::row).optional()?.map(|call| match call.read(db) {
-            Ok(attempt) => json!({"receipt":call.receipt.map(|d|format!("object:{d}")),"usage":attempt["usage"]}),
+            Ok((attempt, _)) => json!({"receipt":call.receipt.map(|d|format!("object:{d}")),"usage":attempt["usage"]}),
             Err(e) => json!({"invocation":call.id,"receipt":null,"usage":null,"unavailable":e.to_string()}),
         }))
     }
@@ -76,20 +76,20 @@ impl Call {
         Ok(())
     }
 
-    fn read(&self, db: &Connection) -> Result<Value> {
+    fn read(&self, db: &Connection) -> Result<(Value, Option<&'static str>)> {
         let Some(digest) = self.receipt.as_deref() else {
             return if matches!(
                 self.state.as_str(),
                 "prepared" | "probe_prepared" | "abandoned_preparation" | "interrupted"
             ) && self.response.is_none()
             {
-                Ok(Value::Null)
+                Ok((Value::Null, None))
             } else {
                 Err(failure("Missing receipt for this call"))
             };
         };
         let value: Value = store::object(db, digest)?;
-        let attempt = match (self.state.as_str(), self.response.as_deref()) {
+        let (attempt, prechecked_mode) = match (self.state.as_str(), self.response.as_deref()) {
             ("provider_failed", None) => {
                 self.failure_notice(db, digest)?;
                 // A local dispatch error can have a failure record but no
@@ -98,9 +98,9 @@ impl Call {
                     && value["dispatch_observation"].is_string()
                     && value["error"].is_string()
                 {
-                    return Ok(Value::Null);
+                    return Ok((Value::Null, None));
                 }
-                value
+                (value, None)
             }
             ("dispatched" | "probe_dispatched" | "uncertain" | "interrupted", None) => {
                 // Only the host request audit exists here. Even if this index
@@ -113,12 +113,13 @@ impl Call {
                         "Expected the request audit, not a provider response",
                     ));
                 }
-                if value["prompt_sha256"] != super::frozen_input(db, self)?.digest {
+                let input = super::frozen_input(db, self)?;
+                if value["prompt_sha256"] != input.digest {
                     return Err(failure(
                         "Request audit does not match the locally prepared input",
                     ));
                 }
-                json!({"audit": value})
+                (json!({"audit": value}), Some(input.mode))
             }
             (state, Some(response)) => {
                 let disposition = match state {
@@ -147,23 +148,23 @@ impl Call {
                     digest,
                     disposition,
                 )?;
-                value
+                (value, None)
             }
             _ => return Err(failure("Receipt does not match the recorded call state")),
         };
         if attempt["audit"]["invocation_id"] != self.id {
             return Err(failure("The receipt does not identify this invocation"));
         }
-        Ok(attempt)
+        Ok((attempt, prechecked_mode))
     }
 
     /// The report may be unavailable without losing every other call in the
     /// activity. Input verification and original final-output checks are
     /// separate from attribution of a provider-reported token count.
-    pub fn measure(&self, db: &Connection) -> (Value, Value) {
-        let (attempt, problem) = match self.read(db) {
-            Ok(a) => (a, None),
-            Err(e) => (Value::Null, Some(e.to_string())),
+    pub fn measure(&self, db: &Connection) -> (Value, Value, Option<&'static str>) {
+        let (attempt, prechecked_mode, problem) = match self.read(db) {
+            Ok((a, mode)) => (a, mode, None),
+            Err(e) => (Value::Null, None, Some(e.to_string())),
         };
         let audit = &attempt["audit"];
         let mut row = json!({"id":self.id, "actor":self.actor,"state":self.state,
@@ -173,6 +174,6 @@ impl Call {
         if let Some(reason) = problem {
             row["receipt_problem"] = json!(reason);
         }
-        (row, attempt)
+        (row, attempt, prechecked_mode)
     }
 }

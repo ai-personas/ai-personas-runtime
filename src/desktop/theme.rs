@@ -72,22 +72,92 @@ impl Palette {
 
     /// Preserve each status or persona's hue while keeping small labels legible.
     pub fn ink(self, color: Color32) -> Color32 {
-        let luminance = |rgb: egui::Rgba| 0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b();
-        let foreground = egui::Rgba::from(color);
-        let surface = luminance(self.header.into());
-        let value = luminance(foreground);
-        let contrast = 5.5_f32;
-        if (value.max(surface) + 0.05) >= contrast * (value.min(surface) + 0.05) {
-            return color;
-        }
-        let text = egui::Rgba::from(self.text);
-        let target = if luminance(text) > surface {
-            contrast * (surface + 0.05) - 0.05
-        } else {
-            (surface + 0.05) / contrast - 0.05
+        self.ink_on(color, self.header)
+    }
+
+    /// Preserve a status or persona's hue while guaranteeing WCAG AA (`>= 4.5:1`,
+    /// targeting `5.5:1` for anti-aliased glyph headroom) against an arbitrary
+    /// background fill `bg` (opaque or semi-transparent tinted chip fill).
+    pub fn ink_on(&self, color: Color32, bg: Color32) -> Color32 {
+        let luminance = |rgb: egui::Rgba| -> f32 {
+            0.2126_f32 * rgb.r() + 0.7152_f32 * rgb.g() + 0.0722_f32 * rgb.b()
         };
-        let mix = ((target - value) / (luminance(text) - value)).clamp(0.0, 1.0);
-        (foreground * (1.0 - mix) + text * mix).into()
+        let ratio = |a: f32, b: f32| -> f32 { (a.max(b) + 0.05_f32) / (a.min(b) + 0.05_f32) };
+
+        // Composite semi-transparent tinted fills over `self.header` (our tightest studio
+        // surface in both Graphite Dark and Paper Light) so resolved ink stays legible on
+        // `panel`, `field`, `canvas`, and `header` alike.
+        let opaque_bg = if bg.a() == 255 {
+            bg
+        } else {
+            self.header.blend(bg)
+        };
+        let surface = luminance(egui::Rgba::from(opaque_bg));
+        let fg_opaque = if color.a() == 255 {
+            color
+        } else {
+            color.to_opaque()
+        };
+        let foreground = egui::Rgba::from(fg_opaque);
+        let value = luminance(foreground);
+        let target_contrast = 5.5_f32;
+        if ratio(value, surface) >= target_contrast {
+            return fg_opaque;
+        }
+
+        let text_lum = luminance(egui::Rgba::from(self.text));
+        let alt_text = if text_lum > 0.5_f32 {
+            Color32::from_rgb(34, 35, 32)
+        } else {
+            Color32::from_rgb(243, 240, 232)
+        };
+        let ordered = if text_lum > surface {
+            [self.text, Color32::WHITE, alt_text, Color32::BLACK]
+        } else {
+            [self.text, Color32::BLACK, alt_text, Color32::WHITE]
+        };
+        let anchor_c32 = ordered
+            .iter()
+            .copied()
+            .find(|&cand| ratio(luminance(egui::Rgba::from(cand)), surface) >= target_contrast)
+            .unwrap_or_else(|| {
+                ordered
+                    .into_iter()
+                    .max_by(|&a, &b| {
+                        let ra = ratio(luminance(egui::Rgba::from(a)), surface);
+                        let rb = ratio(luminance(egui::Rgba::from(b)), surface);
+                        ra.total_cmp(&rb)
+                    })
+                    .unwrap_or(self.text)
+            });
+
+        let anchor = egui::Rgba::from(anchor_c32);
+        let anchor_lum = luminance(anchor);
+        let desired_lum = if anchor_lum > surface {
+            (target_contrast * (surface + 0.05_f32) - 0.05_f32).min(anchor_lum)
+        } else {
+            ((surface + 0.05_f32) / target_contrast - 0.05_f32).max(anchor_lum)
+        };
+        let denom = anchor_lum - value;
+        if denom.abs() <= 1e-6_f32 {
+            return anchor_c32;
+        }
+        let mut mix = ((desired_lum - value) / denom).clamp(0.0_f32, 1.0_f32);
+        let mix_with = |t: f32| -> Color32 {
+            egui::Rgba::from_rgb(
+                foreground.r() * (1.0_f32 - t) + anchor.r() * t,
+                foreground.g() * (1.0_f32 - t) + anchor.g() * t,
+                foreground.b() * (1.0_f32 - t) + anchor.b() * t,
+            )
+            .into()
+        };
+        let mut out = mix_with(mix);
+        // Guard against 8-bit sRGB quantization dipping below WCAG AA on tight fills.
+        while ratio(luminance(egui::Rgba::from(out)), surface) < 4.55_f32 && mix < 1.0_f32 {
+            mix = (mix + 0.04_f32).min(1.0_f32);
+            out = mix_with(mix);
+        }
+        out
     }
 }
 pub fn palette(ui: &Ui) -> Palette {
@@ -248,11 +318,14 @@ pub fn header(ui: &mut Ui, icon: Icon, title: &str, detail: &str) {
         });
 }
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
-    let color = palette(ui).ink(color);
-    let rich = RichText::new(text).size(SMALL_TEXT).color(color);
+    let p = palette(ui);
+    let tint = p.ink(color);
+    let fill = tint.gamma_multiply(0.10_f32);
+    let ink = p.ink_on(color, fill);
+    let rich = RichText::new(text).size(SMALL_TEXT).color(ink);
     let frame = egui::Frame::new()
-        .fill(color.gamma_multiply(0.10))
-        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.28)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.28_f32)))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(6);
     let text_size = egui::WidgetText::from(rich.clone())

@@ -29,13 +29,20 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
         return;
     }
     if count == 1 && *page == 1 {
-        ui.label(
-            RichText::new("Page 1 of 1")
-                .monospace()
-                .size(theme::SMALL_TEXT)
-                .color(p.muted),
-        )
-        .on_hover_text("Single-page document");
+        egui::Frame::new()
+            .fill(p.plinth)
+            .stroke(egui::Stroke::new(0.75_f32, p.hairline))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Page 1 / 1")
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .on_hover_text("Single-page document");
+            });
         return;
     }
     if ui

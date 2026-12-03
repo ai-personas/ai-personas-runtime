@@ -325,7 +325,13 @@ pub enum AppraisalChoice {
         alternatives: Vec<Alternative>,
         reason: String,
     },
-    Reuse { evaluation: String, reason: String },
+    /// Reuse the supplied current contextual evaluation when it remains applicable.
+    /// Omit evaluation (or copy last_contextual_evaluation.reference) to reuse the active supplied evaluation.
+    Reuse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evaluation: Option<String>,
+        reason: String,
+    },
 }
 
 /// Plain text uses the common situation. A conditional appraisal has its own

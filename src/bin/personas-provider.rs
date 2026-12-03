@@ -8,7 +8,7 @@ mod cli {
     use std::path::PathBuf;
 
     #[derive(Parser)]
-    #[command(name = "personas-provider", about = "Provider setup and optional capability checks", after_help = backend::COST_NOTICE)]
+    #[command(name = "personas-provider", version, about = "Provider setup and optional capability checks", after_help = backend::COST_NOTICE)]
     struct Cli {
         /// Selected vault; relative paths and existing aliases are accepted.
         #[arg(long, global = true)]
@@ -107,7 +107,44 @@ mod cli {
     fn value(v: impl Serialize) -> backend::Result<Value> {
         serde_json::to_value(v).map_err(|_| backend::Code::InvalidState)
     }
-    async fn run(cli: Cli, cancellation: Cancellation) -> backend::Result<Value> {
+    async fn next_signal(
+        sigint: &mut Option<tokio::signal::unix::Signal>,
+        sigterm: &mut Option<tokio::signal::unix::Signal>,
+    ) -> i32 {
+        match (sigint.as_mut(), sigterm.as_mut()) {
+            (Some(i), Some(t)) => tokio::select! {
+                _ = i.recv() => 130,
+                _ = t.recv() => 143,
+            },
+            (Some(i), None) => {
+                let _ = i.recv().await;
+                130
+            }
+            (None, Some(t)) => {
+                let _ = t.recv().await;
+                143
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+                130
+            }
+        }
+    }
+    async fn cancelled_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    async fn run(
+        cli: Cli,
+        cancellation: Cancellation,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> backend::Result<Value> {
         if let Command::AccountCodex { codex_executable, host_home, codex_home, sign_in, device_code } = &cli.command {
             if cli.vault.is_some() { return Err(backend::Code::InvalidRequest); }
             let (executable, home, state, login) = (codex_executable.clone(), host_home.clone(), codex_home.clone(), sign_in.then_some(*device_code));
@@ -128,13 +165,33 @@ mod cli {
             if cli.vault.is_some() {
                 return Err(backend::Code::InvalidRequest);
             }
-            return value(ai_personas::auth::configure_codex(
-                codex_executable, host_home, codex_home, model, effort,
-            ).map_err(|error| match error {
-                ai_personas::provider::ProviderError::Rejected(ai_personas::provider::Failure::Configuration) => backend::Code::InvalidRequest,
-                ai_personas::provider::ProviderError::Rejected(ai_personas::provider::Failure::CredentialExpired) => backend::Code::CredentialExpired,
-                _ => backend::Code::CredentialUnavailable,
-            })?);
+            let (executable, home, state, model, effort) = (
+                codex_executable.clone(),
+                host_home.clone(),
+                codex_home.clone(),
+                model.clone(),
+                effort.clone(),
+            );
+            return value(
+                tokio::task::spawn_blocking(move || {
+                    ai_personas::auth::configure_codex_cancellable(
+                        &executable,
+                        &home,
+                        &state,
+                        &model,
+                        &effort,
+                        cancellation,
+                    )
+                })
+                .await
+                .map_err(|_| backend::Code::CredentialUnavailable)?
+                .map_err(|error| match error {
+                    ai_personas::provider::ProviderError::Rejected(ai_personas::provider::Failure::Configuration) => backend::Code::InvalidRequest,
+                    ai_personas::provider::ProviderError::Rejected(ai_personas::provider::Failure::CredentialExpired) => backend::Code::CredentialExpired,
+                    ai_personas::provider::ProviderError::Rejected(ai_personas::provider::Failure::Cancelled) => backend::Code::Cancelled,
+                    _ => backend::Code::CredentialUnavailable,
+                })?,
+            );
         }
         // Global Clap options cannot be required. Enforce explicit selection here,
         // before any backend or path access; help exits before calling run.
@@ -144,7 +201,14 @@ mod cli {
         match cli.command {
             Command::ConfigureCodex { .. } | Command::CatalogueCodex { .. } | Command::AccountCodex { .. } => unreachable!("handled before vault access"),
             Command::Configure { model, effort } => value(host.configure(&model, &effort)?),
-            Command::Catalogue => value(host.catalogue().await?),
+            Command::Catalogue => {
+                let view = tokio::select! {
+                    biased;
+                    _ = cancelled_watch(&mut cancel_rx) => return Err(backend::Code::Cancelled),
+                    res = host.catalogue() => res?,
+                };
+                value(view)
+            }
             Command::Plan {
                 id,
                 catalogue_sha256,
@@ -191,13 +255,25 @@ mod cli {
                 return 2;
             }
         };
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
         let cancellation = Cancellation::default();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let result = {
-            let running = run(cli, cancellation.clone());
+            let running = run(cli, cancellation.clone(), cancel_rx);
             tokio::pin!(running);
             tokio::select! {
                 biased;
-                _ = tokio::signal::ctrl_c() => { cancellation.cancel(); running.await },
+                _ = next_signal(&mut sigint, &mut sigterm) => {
+                    cancellation.cancel();
+                    let _ = cancel_tx.send_replace(true);
+                    tokio::select! {
+                        biased;
+                        code = next_signal(&mut sigint, &mut sigterm) => return code,
+                        result = &mut running => result,
+                    }
+                }
                 result = &mut running => result,
             }
         };

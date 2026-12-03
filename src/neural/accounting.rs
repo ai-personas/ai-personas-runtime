@@ -3,7 +3,7 @@ mod receipts;
 use super::{context, failure, store, Result};
 use receipts::Call;
 use rusqlite::Connection;
-use serde::{ser::SerializeMap, Serialize};
+use serde::{ser::SerializeMap, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -120,6 +120,56 @@ fn render_ordered_data(data: &Value, data_order: Option<&Value>) -> Result<Strin
     }
     map.end()?;
     Ok(String::from_utf8(bytes)?)
+}
+
+#[derive(Deserialize)]
+struct InputHeader {
+    purpose: Option<String>,
+    invocation: Option<String>,
+    work: Option<String>,
+    actor: Option<String>,
+    model: Option<String>,
+    prompt: Option<serde::de::IgnoredAny>,
+    data: Option<serde::de::IgnoredAny>,
+}
+
+/// Validate identity and extract mode for non-completed calls without
+/// re-rendering and hashing large snapshots whose body is not supplied.
+fn frozen_input_mode(db: &Connection, call: &Call) -> Result<&'static str> {
+    let header: InputHeader = store::object(db, &call.snapshot)?;
+    if header.purpose.as_deref() == Some("isolated_character_assessment") {
+        if header.prompt.is_none() {
+            return Err(failure("Assessment prompt is missing"));
+        }
+        return Ok("assessment");
+    }
+    if header.purpose.as_deref() == Some("pre_decision_appraisal") {
+        if header.work.as_deref() != Some(call.work.as_str())
+            || header.actor.as_deref() != Some(call.actor.as_str())
+        {
+            return Err(failure(
+                "The indexed pre-decision appraisal belongs to another activity or persona",
+            ));
+        }
+        if header.prompt.is_none() {
+            return Err(failure("Pre-decision appraisal prompt is missing"));
+        }
+        return Ok("pre_decision_appraisal");
+    }
+    if header.invocation.as_deref() != Some(call.id.as_str())
+        || header.work.as_deref() != Some(call.work.as_str())
+        || header.actor.as_deref() != Some(call.actor.as_str())
+        || header.data.is_none()
+    {
+        return Err(failure(
+            "The indexed input belongs to another call, activity or persona",
+        ));
+    }
+    Ok(if header.model.is_none() {
+        "initialization"
+    } else {
+        "decision"
+    })
 }
 
 fn frozen_input(db: &Connection, call: &Call) -> Result<Input> {
@@ -320,7 +370,7 @@ pub(super) fn workspace_calls(db: &Connection) -> Result<Vec<Value>> {
     Ok(Call::list(db, None)?
         .into_iter()
         .map(|call| {
-            let (mut row, _) = call.measure(db);
+            let (mut row, _, _) = call.measure(db);
             row["work"] = json!(call.work);
             row
         })
@@ -431,28 +481,54 @@ pub fn activity(db: &Connection, work: &str) -> Result<Value> {
         last = Some(last.map_or(call.updated, |n| n.max(call.updated)));
         *states.entry(call.state.clone()).or_default() += 1;
         *actors.entry(call.actor.clone()).or_default() += 1;
-        let (mut row, attempt) = call.measure(db);
+        let (mut row, attempt, prechecked_mode) = call.measure(db);
         let audit = &attempt["audit"];
+        // Failed-connect attempts (e.g., outage retries that never received an
+        // HTTP status or stream byte) stay in `calls`, but do not inflate
+        // aggregate prompt/request/schema byte totals.
+        let is_failed_connect = call.state == "provider_failed"
+            && attempt["http_status"].is_null()
+            && attempt["stream_bytes_observed"].as_u64().unwrap_or(0) == 0;
         for (field, source) in [
             ("prompt_bytes", &audit["prompt_bytes"]),
             ("request_bytes", &audit["request_bytes"]),
             ("response_schema_bytes", &audit["schema_bytes"]),
             ("elapsed_ms", &attempt["elapsed_ms"]),
         ] {
+            if is_failed_connect
+                && matches!(
+                    field,
+                    "prompt_bytes" | "request_bytes" | "response_schema_bytes"
+                )
+            {
+                continue;
+            }
             measures.get_mut(field).unwrap().observe(source.as_u64());
         }
         row["created"] = json!(call.created);
         row["updated"] = json!(call.updated);
         row["transport_profile"] = audit["transport_profile"].clone();
         let mut observed = Supplied::default();
-        let check = frozen_input(db, &call).and_then(|input| {
-            row["mode"] = json!(input.mode);
-            if row["receipt_problem"].is_string() {
-                Ok("receipt_unavailable")
-            } else {
+        let completed_attempt = attempt["response_completed"] == true;
+        let check = if !row["receipt_problem"].is_string() && completed_attempt {
+            frozen_input(db, &call).and_then(|input| {
+                row["mode"] = json!(input.mode);
                 supplied(db, input, &attempt, &mut observed)
-            }
-        });
+            })
+        } else {
+            let mode = match prechecked_mode {
+                Some(mode) => Ok(mode),
+                None => frozen_input_mode(db, &call),
+            };
+            mode.map(|mode| {
+                row["mode"] = json!(mode);
+                if row["receipt_problem"].is_string() {
+                    "receipt_unavailable"
+                } else {
+                    "completion_unconfirmed"
+                }
+            })
+        };
         let evidence = match check {
             Ok(label) => label,
             Err(e) => {

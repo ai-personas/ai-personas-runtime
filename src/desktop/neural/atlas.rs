@@ -34,6 +34,8 @@ pub(super) struct Panel {
     user_selected_situation: bool,
     auto_probed_identities: Option<Vec<String>>,
     auto_preset_label: Option<&'static str>,
+    // Optional clickable pair spotlight from the Ensemble Temperament Tension Matrix.
+    spotlight_pair: Option<(String, String)>,
 }
 
 enum Action {
@@ -297,7 +299,7 @@ impl Panel {
                                     RichText::new("·")
                                         .monospace()
                                         .size(11.0_f32)
-                                        .color(p.muted.gamma_multiply(0.75_f32)),
+                                        .color(p.muted),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
@@ -599,6 +601,7 @@ impl Panel {
                         .then_with(|| (b.vn - b.v1).abs().total_cmp(&(a.vn - a.v1).abs()))
                 });
                 Some(ConstellationSeries {
+                    owner: entry.owner.as_str(),
                     name: profile.label.as_str(),
                     hue: persona_color(&entry.owner),
                     epoch: chosen.epoch,
@@ -610,6 +613,14 @@ impl Panel {
                 })
             })
             .collect();
+        let pair_valid = self.spotlight_pair.as_ref().is_none_or(|(a, b)| {
+            a != b
+                && constellation.iter().any(|s| s.owner == a.as_str())
+                && constellation.iter().any(|s| s.owner == b.as_str())
+        });
+        if !pair_valid {
+            self.spotlight_pair = None;
+        }
         if constellation.len() >= 2 && !contract.outputs.is_empty() {
             let p = theme::palette(ui);
             let dark = ui.visuals().dark_mode;
@@ -618,9 +629,84 @@ impl Panel {
                 .min(contract.outputs.len().saturating_sub(1));
             let evolved = collect_evolved(&visible, &self.epochs, &contract);
             let baseline_probe = report.inputs.is_empty() && report.source.is_none();
+
+            // Compute exact pairwise L1 divergence strictly over finite common axes (zero 0.0 substitution).
+            let total_axes = contract.outputs.len();
+            let mut pairs: Vec<PairTension<'_>> =
+                Vec::with_capacity((constellation.len() * constellation.len().saturating_sub(1)) / 2);
+            for i in 0..constellation.len() {
+                for j in (i + 1)..constellation.len() {
+                    let mut l1_sum = 0.0_f64;
+                    let mut common_axes = 0usize;
+                    let mut opposing_count = 0usize;
+                    let mut axis_deltas: Vec<(usize, &str, f64, f64, f64)> =
+                        Vec::with_capacity(total_axes);
+                    for (ax_idx, ax) in contract.outputs.iter().enumerate() {
+                        let (Some(&vi), Some(&vj)) = (
+                            constellation[i].values.get(&ax.id),
+                            constellation[j].values.get(&ax.id),
+                        ) else {
+                            continue;
+                        };
+                        if !vi.is_finite() || !vj.is_finite() {
+                            continue;
+                        }
+                        let diff = (vi - vj).abs();
+                        l1_sum += diff;
+                        common_axes += 1;
+                        if vi * vj < 0.0_f64 && diff >= 0.25_f64 {
+                            opposing_count += 1;
+                        }
+                        axis_deltas.push((ax_idx, ax.id.as_str(), vi, vj, diff));
+                    }
+                    let mean_l1 = (common_axes > 0).then(|| l1_sum / common_axes as f64);
+                    axis_deltas.sort_by(|a, b| b.4.total_cmp(&a.4));
+                    axis_deltas.truncate(3);
+                    pairs.push(PairTension {
+                        a: i,
+                        b: j,
+                        mean_l1,
+                        common_axes,
+                        total_axes,
+                        opposing_count,
+                        top_axes: axis_deltas,
+                    });
+                }
+            }
+            let (l1_total, valid_pairs) = pairs.iter().fold((0.0_f64, 0usize), |(s, c), pt| {
+                if let Some(v) = pt.mean_l1 {
+                    (s + v, c + 1)
+                } else {
+                    (s, c)
+                }
+            });
+            let ensemble_mean_l1 = (valid_pairs > 0).then(|| l1_total / valid_pairs as f64);
+            let peak_pair_idx = pairs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, pt)| pt.mean_l1.map(|v| (idx, v)))
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(idx, _)| idx);
+            let active_pair_indices: Option<(usize, usize)> =
+                self.spotlight_pair.as_ref().and_then(|(a_id, b_id)| {
+                    let ia = constellation.iter().position(|s| s.owner == a_id.as_str())?;
+                    let ib = constellation.iter().position(|s| s.owner == b_id.as_str())?;
+                    Some(if ia < ib { (ia, ib) } else { (ib, ia) })
+                });
+            let pair_filter_active = active_pair_indices.is_some() && constellation.len() > 2;
+            let radar_pair = if pair_filter_active {
+                active_pair_indices
+            } else {
+                None
+            };
+            let spread_member_indices: Vec<usize> = match radar_pair {
+                Some((ia, ib)) => vec![ia, ib],
+                None => (0..constellation.len()).collect(),
+            };
+
             let mut reversed_axes = vec![false; contract.outputs.len()];
-            for s in &constellation {
-                for sh in &s.shifts {
+            for &si in &spread_member_indices {
+                for sh in &constellation[si].shifts {
                     if sh.reversed && sh.axis_idx < reversed_axes.len() {
                         reversed_axes[sh.axis_idx] = true;
                     }
@@ -633,11 +719,16 @@ impl Panel {
                 .filter_map(|(idx, axis)| {
                     let mut hi = ("", p.muted, f64::NEG_INFINITY, usize::MAX);
                     let mut lo = ("", p.muted, f64::INFINITY, usize::MAX);
-                    for (si, s) in constellation.iter().enumerate() {
-                        let v = s.values.get(&axis.id).copied().unwrap_or(0.0_f64);
+                    let mut finite_count = 0usize;
+                    for &si in &spread_member_indices {
+                        let s = &constellation[si];
+                        let Some(&v) = s.values.get(&axis.id) else {
+                            continue;
+                        };
                         if !v.is_finite() {
                             continue;
                         }
+                        finite_count += 1;
                         if v > hi.2 {
                             hi = (s.name, s.hue, v, si);
                         }
@@ -645,7 +736,7 @@ impl Panel {
                             lo = (s.name, s.hue, v, si);
                         }
                     }
-                    if !hi.2.is_finite() || !lo.2.is_finite() {
+                    if finite_count < 2 || !hi.2.is_finite() || !lo.2.is_finite() {
                         return None;
                     }
                     let spread = hi.2 - lo.2;
@@ -653,11 +744,11 @@ impl Panel {
                         return None;
                     }
                     let mut beads: Vec<(Color32, f64)> =
-                        Vec::with_capacity(constellation.len());
-                    for (si, s) in constellation.iter().enumerate() {
+                        Vec::with_capacity(spread_member_indices.len());
+                    for &si in &spread_member_indices {
+                        let s = &constellation[si];
                         if si != lo.3 && si != hi.3 {
-                            let v = s.values.get(&axis.id).copied().unwrap_or(0.0_f64);
-                            if v.is_finite() {
+                            if let Some(&v) = s.values.get(&axis.id).filter(|v| v.is_finite()) {
                                 beads.push((s.hue, v));
                             }
                         }
@@ -685,6 +776,7 @@ impl Panel {
                 })
                 .collect();
             spreads.sort_by(|a, b| b.spread.total_cmp(&a.spread));
+            let mut next_pair_action: Option<Option<(String, String)>> = None;
 
             card(ui)
                 .corner_radius(10)
@@ -694,8 +786,9 @@ impl Panel {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                         eyebrow(ui, "Ensemble constellation observatory");
-                        for s in &constellation {
-                            paint_observatory_identity_chip(ui, s);
+                        for (si, s) in constellation.iter().enumerate() {
+                            let member_state = radar_pair.map(|(a, b)| si == a || si == b);
+                            paint_observatory_identity_chip(ui, s, member_state);
                         }
                         if !report.inputs.is_empty() {
                             theme::badge(ui, "Contextual probe", TEAL);
@@ -753,6 +846,7 @@ impl Panel {
                             &contract,
                             &constellation,
                             &reversed_axes,
+                            radar_pair,
                             *focus,
                             hover_axis,
                             p,
@@ -865,7 +959,7 @@ impl Panel {
                                         egui::Label::new(
                                             RichText::new("·")
                                                 .small()
-                                                .color(p.muted.gamma_multiply(0.75_f32)),
+                                                .color(p.muted),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
                                     );
@@ -891,17 +985,38 @@ impl Panel {
                             draw_evolution_callout(ui, canvas_w, &evolved, baseline_probe, focus);
                         }
                     };
-                    let draw_spread = |ui: &mut Ui, focus: &mut usize| {
+                    let draw_spread = |ui: &mut Ui,
+                                       focus: &mut usize,
+                                       next_pair: &mut Option<Option<(String, String)>>| {
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0_f32;
                             ui.horizontal(|ui| {
-                                ui.strong("Widest trait separation on this situation");
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.small("Max − Min · click to spotlight");
-                                    },
-                                );
+                                if let Some((ia, ib)) = radar_pair {
+                                    ui.strong(format!(
+                                        "Pair separation · {} ↔ {}",
+                                        constellation[ia].name, constellation[ib].name
+                                    ));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("Show all")
+                                                .on_hover_text("Clear pair spotlight and show full ensemble")
+                                                .clicked()
+                                            {
+                                                *next_pair = Some(None);
+                                            }
+                                        },
+                                    );
+                                } else {
+                                    ui.strong("Widest trait separation on this situation");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.small("Max − Min · click to spotlight");
+                                        },
+                                    );
+                                }
                             });
                             let teal_ink = p.ink(TEAL);
                             let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
@@ -1231,11 +1346,75 @@ impl Panel {
                                 });
                             }
                             ui.add_space(1.0_f32);
-                            ui.small("Each persona maintains its own distinct numerical network rather than converging to one uniform average.");
+                            if let Some((ia, ib)) = active_pair_indices {
+                                let pair_opt = pairs.iter().find(|pt| pt.a == ia && pt.b == ib);
+                                let l1_note = match pair_opt.and_then(|pt| pt.mean_l1) {
+                                    Some(l1) => {
+                                        let cov = pair_opt
+                                            .filter(|pt| pt.common_axes < pt.total_axes)
+                                            .map(|pt| {
+                                                format!(
+                                                    " across {}/{} axes",
+                                                    pt.common_axes, pt.total_axes
+                                                )
+                                            })
+                                            .unwrap_or_default();
+                                        format!("mean L1 {l1:.2}/axis{cov}")
+                                    }
+                                    None => "no common finite axes".to_owned(),
+                                };
+                                ui.small(format!(
+                                    "Spotlighting {} ↔ {} ({l1_note}) · click cell again or Clear to restore ensemble.",
+                                    constellation[ia].name, constellation[ib].name
+                                ));
+                            } else if let Some(mean) = ensemble_mean_l1 {
+                                ui.small(format!(
+                                    "Mean pairwise L1 {mean:.2}/axis across {} · click any matrix cell to spotlight a pair.",
+                                    counted(valid_pairs as u64, "pair", "pairs")
+                                ));
+                            } else {
+                                ui.small(
+                                    "No common finite output axes available to compare pairs yet.",
+                                );
+                            }
                         });
                     };
                     let avail = ui.available_width();
-                    if avail >= 680.0_f32 {
+                    if avail >= 960.0_f32 {
+                        let gap = 10.0_f32;
+                        let radar_w = (avail * 0.30_f32).clamp(324.0_f32, 352.0_f32);
+                        let matrix_w = (avail * 0.255_f32).clamp(256.0_f32, 304.0_f32);
+                        let spread_w = (avail - radar_w - matrix_w - gap * 2.0_f32).max(300.0_f32);
+                        let prev_x = ui.spacing().item_spacing.x;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(radar_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                draw_radar(ui, &mut focus);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(spread_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                draw_spread(ui, &mut focus, &mut next_pair_action);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(matrix_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                paint_tension_matrix_panel(
+                                    ui,
+                                    &constellation,
+                                    &pairs,
+                                    peak_pair_idx,
+                                    active_pair_indices,
+                                    &mut focus,
+                                    &mut next_pair_action,
+                                    p,
+                                    dark,
+                                );
+                            });
+                        });
+                    } else if avail >= 680.0_f32 {
                         let gap = 12.0_f32;
                         let radar_w = (avail * 0.42_f32).clamp(284.0_f32, 368.0_f32);
                         let right_w = (avail - radar_w - gap).max(240.0_f32);
@@ -1250,23 +1429,75 @@ impl Panel {
                             ui.vertical(|ui| {
                                 ui.set_width(right_w);
                                 ui.spacing_mut().item_spacing.x = prev_x;
-                                draw_spread(ui, &mut focus);
+                                draw_spread(ui, &mut focus, &mut next_pair_action);
                             });
                         });
+                        ui.add_space(6.0_f32);
+                        paint_tension_matrix_panel(
+                            ui,
+                            &constellation,
+                            &pairs,
+                            peak_pair_idx,
+                            active_pair_indices,
+                            &mut focus,
+                            &mut next_pair_action,
+                            p,
+                            dark,
+                        );
                     } else {
                         draw_radar(ui, &mut focus);
                         ui.add_space(8.0_f32);
-                        draw_spread(ui, &mut focus);
+                        draw_spread(ui, &mut focus, &mut next_pair_action);
+                        ui.add_space(6.0_f32);
+                        paint_tension_matrix_panel(
+                            ui,
+                            &constellation,
+                            &pairs,
+                            peak_pair_idx,
+                            active_pair_indices,
+                            &mut focus,
+                            &mut next_pair_action,
+                            p,
+                            dark,
+                        );
                     }
                 });
             self.focus = focus;
+            if let Some(pair_update) = next_pair_action {
+                self.spotlight_pair = pair_update;
+            }
             ui.add_space(3.0_f32);
         }
         ui.horizontal_wrapped(|ui| {
             eyebrow(ui, "Model signatures");
             ui.small(
-                "Hollow marks: first model   ·   Solid line: chosen epoch   ·   Scale: −1 to +1",
+                "Hollow marks: first model   ·   Solid stems & marks: chosen epoch   ·   Scale: −1 to +1",
             );
+            if let Some((ref a, ref b)) = self.spotlight_pair {
+                let name_a = visible
+                    .iter()
+                    .find(|e| e.owner == *a)
+                    .and_then(|e| match &e.reading {
+                        model::Reading::Available { profile, .. }
+                        | model::Reading::Pending { profile } => Some(profile.label.as_str()),
+                        model::Reading::Unavailable { .. } => None,
+                    })
+                    .unwrap_or(a.as_str());
+                let name_b = visible
+                    .iter()
+                    .find(|e| e.owner == *b)
+                    .and_then(|e| match &e.reading {
+                        model::Reading::Available { profile, .. }
+                        | model::Reading::Pending { profile } => Some(profile.label.as_str()),
+                        model::Reading::Unavailable { .. } => None,
+                    })
+                    .unwrap_or(b.as_str());
+                theme::badge(
+                    ui,
+                    &format!("Pair spotlight · {name_a} ↔ {name_b}"),
+                    EVOLUTION_REVERSAL_GOLD,
+                );
+            }
         });
         ui.add_space(2.0_f32);
         let cols = ((ui.available_width() / 268.0_f32).floor() as usize).clamp(1, visible.len());
@@ -1275,6 +1506,13 @@ impl Panel {
                 for (entry, column) in group.iter().zip(columns) {
                     column.push_id(&entry.owner, |ui| {
                         let selected = self.epochs.get(&entry.owner).copied();
+                        let pair_spotlight = self.spotlight_pair.as_ref().map(|(a, b)| {
+                            if visible.len() > 2 {
+                                entry.owner == *a || entry.owner == *b
+                            } else {
+                                true
+                            }
+                        });
                         let (choice, result) = portrait::show(
                             ui,
                             root,
@@ -1284,6 +1522,7 @@ impl Panel {
                             &mut self.focus,
                             selected,
                             report.source.as_ref(),
+                            pair_spotlight,
                         );
                         if let Some(epoch) = choice {
                             self.epochs.insert(entry.owner.clone(), epoch);
@@ -1933,7 +2172,7 @@ fn draw_evolution_callout(
                     let item_gap = 4.0_f32;
                     let sep_rt = RichText::new("·")
                         .size(11.0_f32)
-                        .color(p.muted.gamma_multiply(0.75_f32));
+                        .color(p.muted);
                     let sep_total = measure(ui, &sep_rt).x + item_gap * 2.0_f32;
 
                     let visible_count = if candidates.len() >= 3 {
@@ -2122,6 +2361,7 @@ struct ConstellationShift {
 }
 
 struct ConstellationSeries<'a> {
+    owner: &'a str,
     name: &'a str,
     hue: Color32,
     epoch: u64,
@@ -2130,6 +2370,24 @@ struct ConstellationSeries<'a> {
     values: &'a Values,
     e1_ghost: Option<&'a Values>,
     shifts: Vec<ConstellationShift>,
+}
+
+struct PairTension<'a> {
+    a: usize,
+    b: usize,
+    mean_l1: Option<f64>,
+    common_axes: usize,
+    total_axes: usize,
+    opposing_count: usize,
+    top_axes: Vec<(usize, &'a str, f64, f64, f64)>,
+}
+
+fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_owned(), b.to_owned())
+    } else {
+        (b.to_owned(), a.to_owned())
+    }
 }
 
 struct SpreadRow<'a> {
@@ -2231,18 +2489,44 @@ fn paint_dashed_circle(
 
 /// Painted Observatory Identity Chip showing each persona's constellation sigil,
 /// epoch state, and polarity-reversal count with zero fabrication.
-fn paint_observatory_identity_chip(ui: &mut Ui, s: &ConstellationSeries<'_>) {
+fn paint_observatory_identity_chip(
+    ui: &mut Ui,
+    s: &ConstellationSeries<'_>,
+    pair_member: Option<bool>,
+) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(s.hue);
+    let dimmed = pair_member == Some(false);
+    let highlighted = pair_member == Some(true);
+    let raw_ink = p.ink(s.hue);
+    let ink = if dimmed {
+        raw_ink.gamma_multiply(0.55_f32)
+    } else {
+        raw_ink
+    };
     let rev_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
     let rev_count = s.shifts.iter().filter(|sh| sh.reversed).count();
     let has_ghost = s.e1_ghost.is_some();
 
-    let fill = p
-        .panel
-        .lerp_to_gamma(ink, if dark { 0.11_f32 } else { 0.065_f32 });
-    let edge = ink.gamma_multiply(if dark { 0.46_f32 } else { 0.38_f32 });
+    let fill = p.panel.lerp_to_gamma(
+        raw_ink,
+        if highlighted {
+            if dark { 0.16_f32 } else { 0.10_f32 }
+        } else if dimmed {
+            0.03_f32
+        } else if dark {
+            0.11_f32
+        } else {
+            0.065_f32
+        },
+    );
+    let edge = if highlighted {
+        raw_ink.gamma_multiply(if dark { 0.80_f32 } else { 0.70_f32 })
+    } else if dimmed {
+        p.border.gamma_multiply(0.55_f32)
+    } else {
+        raw_ink.gamma_multiply(if dark { 0.46_f32 } else { 0.38_f32 })
+    };
 
     let hover = if has_ghost {
         if s.shifts.is_empty() {
@@ -2364,6 +2648,7 @@ fn paint_constellation_observatory(
     contract: &FeatureContract,
     constellation: &[ConstellationSeries<'_>],
     reversed_axes: &[bool],
+    active_pair: Option<(usize, usize)>,
     focus: usize,
     hover_axis: Option<usize>,
     p: theme::Palette,
@@ -2600,10 +2885,14 @@ fn paint_constellation_observatory(
         .collect();
 
     // ── Layer 3: Epoch 1 Dashed Ghost Contours (ONLY when E > E1 && distinct package) ──
+    let is_dimmed = |si: usize| -> bool {
+        active_pair.is_some_and(|(a, b)| si != a && si != b)
+    };
     for (si, s) in constellation.iter().enumerate() {
         let Some(ghost) = s.e1_ghost else {
             continue;
         };
+        let dim_mult = if is_dimmed(si) { 0.28_f32 } else { 1.0_f32 };
         let (ink, cur_vals, _) = &series_pts[si];
         let e1_vals: Vec<f64> = contract
             .outputs
@@ -2622,7 +2911,7 @@ fn paint_constellation_observatory(
                 &closed_e1,
                 Stroke::new(
                     1.15_f32,
-                    ink.gamma_multiply(if dark { 0.56_f32 } else { 0.52_f32 }),
+                    ink.gamma_multiply((if dark { 0.56_f32 } else { 0.52_f32 }) * dim_mult),
                 ),
                 3.5_f32,
                 2.5_f32,
@@ -2633,7 +2922,7 @@ fn paint_constellation_observatory(
                     painter.circle_stroke(
                         pt,
                         1.8_f32,
-                        Stroke::new(0.95_f32, ink.gamma_multiply(0.62_f32)),
+                        Stroke::new(0.95_f32, ink.gamma_multiply(0.62_f32 * dim_mult)),
                     );
                 }
             }
@@ -2641,11 +2930,27 @@ fn paint_constellation_observatory(
     }
 
     // ── Layer 4: 12-triangle GPU egui::Mesh radial-gradient polygons + 1.85px contour ──
+    // Draw dimmed backdrop series first, then active/spotlighted series cleanly on top.
     let density = (2.0_f32 / (constellation.len().max(2) as f32)).sqrt();
-    for (ink, vals, pts) in &series_pts {
+    let draw_order: Vec<usize> = (0..series_pts.len())
+        .filter(|&si| is_dimmed(si))
+        .chain((0..series_pts.len()).filter(|&si| !is_dimmed(si)))
+        .collect();
+    for &si in &draw_order {
+        let (ink, vals, pts) = &series_pts[si];
+        let dimmed = is_dimmed(si);
+        let mesh_mult = if dimmed { 0.22_f32 } else { 1.0_f32 };
+        let line_mult = if dimmed { 0.26_f32 } else { 1.0_f32 };
+        let line_w = if active_pair.is_some() && !dimmed {
+            2.15_f32
+        } else if dimmed {
+            1.2_f32
+        } else {
+            1.85_f32
+        };
         if pts.len() >= 3 {
             let mut mesh = egui::Mesh::default();
-            let center_alpha = if dark { 0.045_f32 } else { 0.035_f32 } * density;
+            let center_alpha = if dark { 0.045_f32 } else { 0.035_f32 } * density * mesh_mult;
             mesh.colored_vertex(center, ink.gamma_multiply(center_alpha));
             for (i, &pt) in pts.iter().enumerate() {
                 let norm = norm_for(vals[i]);
@@ -2653,7 +2958,8 @@ fn paint_constellation_observatory(
                     0.13_f32 + 0.14_f32 * norm
                 } else {
                     0.095_f32 + 0.115_f32 * norm
-                } * density;
+                } * density
+                    * mesh_mult;
                 mesh.colored_vertex(pt, ink.gamma_multiply(rim_alpha));
             }
             for i in 0..pts.len() {
@@ -2663,23 +2969,25 @@ fn paint_constellation_observatory(
             }
             painter.add(mesh);
 
+            if !dimmed {
+                painter.add(egui::Shape::closed_line(
+                    pts.clone(),
+                    Stroke::new(
+                        3.0_f32,
+                        ink.gamma_multiply(if dark { 0.15_f32 } else { 0.10_f32 }),
+                    ),
+                ));
+            }
             painter.add(egui::Shape::closed_line(
                 pts.clone(),
-                Stroke::new(
-                    3.0_f32,
-                    ink.gamma_multiply(if dark { 0.15_f32 } else { 0.10_f32 }),
-                ),
-            ));
-            painter.add(egui::Shape::closed_line(
-                pts.clone(),
-                Stroke::new(1.85_f32, *ink),
+                Stroke::new(line_w, ink.gamma_multiply(line_mult)),
             ));
         }
     }
 
     // ── Layer 5: Gold directional polarity-reversal shift arrows + hollow origin halos ──
-    for s in constellation {
-        if s.e1_ghost.is_none() {
+    for (si, s) in constellation.iter().enumerate() {
+        if s.e1_ghost.is_none() || is_dimmed(si) {
             continue;
         }
         for sh in &s.shifts {
@@ -2734,8 +3042,14 @@ fn paint_constellation_observatory(
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 190)
     };
-    for (ink, _, pts) in &series_pts {
+    for &si in &draw_order {
+        let (ink, _, pts) = &series_pts[si];
+        let dimmed = is_dimmed(si);
         for (i, &pt) in pts.iter().enumerate() {
+            if dimmed {
+                painter.circle_filled(pt, 1.6_f32, ink.gamma_multiply(0.30_f32));
+                continue;
+            }
             let is_focus = i == focus_idx;
             let halo_r = if is_focus { 5.0_f32 } else { 3.6_f32 };
             let cut_r = if is_focus { 3.5_f32 } else { 2.7_f32 };
@@ -3071,4 +3385,632 @@ fn paint_bipolar_tension_track(
             );
         }
     }
+}
+
+fn tension_heat_colors(
+    mean_l1: f64,
+    dial_well: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> (Color32, Color32, Color32) {
+    let t = (mean_l1 / 1.0_f64).clamp(0.0_f64, 1.0_f64) as f32;
+    let heat_hue = if t < 0.40_f32 {
+        let u = t / 0.40_f32;
+        TEAL.lerp_to_gamma(EVOLUTION_REVERSAL_GOLD, u)
+    } else {
+        let u = (t - 0.40_f32) / 0.60_f32;
+        EVOLUTION_REVERSAL_GOLD.lerp_to_gamma(theme::ACCENT, u)
+    };
+    let fill_alpha = if dark {
+        0.13_f32 + 0.30_f32 * t
+    } else {
+        0.09_f32 + 0.25_f32 * t
+    };
+    let fill = dial_well.lerp_to_gamma(heat_hue, fill_alpha);
+    let border = p
+        .border
+        .lerp_to_gamma(heat_hue, if dark { 0.30_f32 + 0.42_f32 * t } else { 0.26_f32 + 0.40_f32 * t });
+    let text = if t >= 0.42_f32 {
+        p.text
+    } else {
+        p.text.gamma_multiply(if dark { 0.90_f32 } else { 0.88_f32 })
+    };
+    (fill, border, text)
+}
+
+fn paint_tension_scale_legend(ui: &mut Ui, p: theme::Palette, dark: bool) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(76.0_f32, 14.0_f32), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let cy = rect.center().y;
+    painter.text(
+        egui::pos2(rect.left(), cy),
+        egui::Align2::LEFT_CENTER,
+        "0",
+        FontId::monospace(8.5_f32),
+        p.muted,
+    );
+    painter.text(
+        egui::pos2(rect.right(), cy),
+        egui::Align2::RIGHT_CENTER,
+        "1+",
+        FontId::monospace(8.5_f32),
+        p.muted,
+    );
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0_f32, cy - 3.0_f32),
+        egui::pos2(rect.right() - 16.0_f32, cy + 3.0_f32),
+    );
+    if bar.width() > 6.0_f32 {
+        let mid_x = bar.center().x;
+        let alpha = if dark { 0.72_f32 } else { 0.68_f32 };
+        let c0 = TEAL.gamma_multiply(alpha * 0.65_f32);
+        let c1 = EVOLUTION_REVERSAL_GOLD.gamma_multiply(alpha);
+        let c2 = theme::ACCENT.gamma_multiply(alpha);
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(egui::pos2(bar.left(), bar.top()), c0);
+        mesh.colored_vertex(egui::pos2(mid_x, bar.top()), c1);
+        mesh.colored_vertex(egui::pos2(bar.right(), bar.top()), c2);
+        mesh.colored_vertex(egui::pos2(bar.left(), bar.bottom()), c0);
+        mesh.colored_vertex(egui::pos2(mid_x, bar.bottom()), c1);
+        mesh.colored_vertex(egui::pos2(bar.right(), bar.bottom()), c2);
+        mesh.add_triangle(0, 1, 4);
+        mesh.add_triangle(0, 4, 3);
+        mesh.add_triangle(1, 2, 5);
+        mesh.add_triangle(1, 5, 4);
+        painter.add(mesh);
+        painter.rect_stroke(
+            bar,
+            2.0_f32,
+            Stroke::new(0.7_f32, p.border.gamma_multiply(0.75_f32)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.on_hover_text("Mean pairwise L1 inclination divergence per axis (0.0 = identical, 1.0+ = strong opposition)");
+}
+
+/// Compact painted Ensemble Temperament Tension Matrix: symmetric pairwise L1
+/// divergence heatmap across active personas, clickable to spotlight a pair
+/// across the Constellation Radar, Separation Gauges, and Field Plates.
+#[allow(clippy::too_many_arguments)]
+fn paint_tension_matrix_panel(
+    ui: &mut Ui,
+    constellation: &[ConstellationSeries<'_>],
+    pairs: &[PairTension<'_>],
+    peak_pair_idx: Option<usize>,
+    active_pair_indices: Option<(usize, usize)>,
+    focus: &mut usize,
+    next_pair_action: &mut Option<Option<(String, String)>>,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if constellation.len() < 2 || pairs.is_empty() {
+        return;
+    }
+    let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
+    let accent_ink = p.ink(theme::ACCENT);
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        ui.horizontal(|ui| {
+            ui.strong("Tension matrix");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if active_pair_indices.is_some() {
+                    if ui
+                        .small_button("Clear ×")
+                        .on_hover_text("Clear pair spotlight")
+                        .clicked()
+                    {
+                        *next_pair_action = Some(None);
+                    }
+                } else {
+                    paint_tension_scale_legend(ui, p, dark);
+                }
+            });
+        });
+
+        // Select up to 6 personas to keep heatmap cells crisp & legible at 1440×900.
+        let mut matrix_indices: Vec<usize> = if constellation.len() <= 6 {
+            (0..constellation.len()).collect()
+        } else {
+            let mut max_div: Vec<(usize, f64)> = (0..constellation.len())
+                .map(|i| {
+                    let peak = pairs
+                        .iter()
+                        .filter(|pt| pt.a == i || pt.b == i)
+                        .filter_map(|pt| pt.mean_l1)
+                        .fold(0.0_f64, f64::max);
+                    (i, peak)
+                })
+                .collect();
+            max_div.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut picked: Vec<usize> = max_div.into_iter().take(6).map(|(i, _)| i).collect();
+            if let Some((ia, ib)) = active_pair_indices {
+                for idx in [ia, ib] {
+                    if !picked.contains(&idx) {
+                        if let Some(last) = picked.last_mut() {
+                            *last = idx;
+                        }
+                    }
+                }
+            }
+            picked.sort_unstable();
+            picked.dedup();
+            picked
+        };
+        if matrix_indices.len() < 2 {
+            matrix_indices = (0..constellation.len().min(2)).collect();
+        }
+        let m = matrix_indices.len();
+
+        let plate_fill = if dark {
+            Color32::from_rgb(20, 23, 27)
+        } else {
+            Color32::from_rgb(244, 239, 229)
+        };
+        let dial_well = if dark {
+            Color32::from_rgb(16, 19, 23)
+        } else {
+            Color32::from_rgb(236, 231, 219)
+        };
+        let plate_border = if dark {
+            p.border.gamma_multiply(0.88_f32)
+        } else {
+            p.border.lerp_to_gamma(p.muted, 0.24_f32)
+        };
+
+        let find_pair = |idx_a: usize, idx_b: usize| -> Option<&PairTension<'_>> {
+            let (lo, hi) = if idx_a < idx_b {
+                (idx_a, idx_b)
+            } else {
+                (idx_b, idx_a)
+            };
+            pairs.iter().find(|pt| pt.a == lo && pt.b == hi)
+        };
+
+        let col_hdr_h = 15.0_f32;
+        let cell_gap = if m <= 4 { 3.0_f32 } else { 2.0_f32 };
+        let cell_h = match m {
+            2 => 34.0_f32,
+            3 => 31.0_f32,
+            4 => 27.0_f32,
+            5 => 23.0_f32,
+            _ => 20.0_f32,
+        };
+        let grid_h = col_hdr_h
+            + (m as f32) * cell_h
+            + (m.saturating_sub(1) as f32) * cell_gap
+            + 2.0_f32;
+
+        egui::Frame::new()
+            .fill(plate_fill)
+            .stroke(Stroke::new(1.0_f32, plate_border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                let inner_w = (ui.available_width() - 2.0_f32).max(120.0_f32);
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(inner_w, grid_h),
+                    egui::Sense::click(),
+                );
+                let painter = ui.painter_at(rect);
+
+                let row_lbl_w = if m <= 3 {
+                    52.0_f32.min(inner_w * 0.24_f32)
+                } else {
+                    44.0_f32.min(inner_w * 0.22_f32)
+                };
+                let grid_x0 = rect.left() + row_lbl_w + 4.0_f32;
+                let grid_y0 = rect.top() + col_hdr_h;
+                let avail_grid_w = (rect.right() - grid_x0).max(40.0_f32);
+                let cell_w = ((avail_grid_w - cell_gap * (m.saturating_sub(1) as f32))
+                    / (m as f32))
+                    .max(18.0_f32);
+
+                let cell_rect = |r: usize, c: usize| -> egui::Rect {
+                    let x = grid_x0 + (c as f32) * (cell_w + cell_gap);
+                    let y = grid_y0 + (r as f32) * (cell_h + cell_gap);
+                    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cell_w, cell_h))
+                };
+
+                // Detect hovered or clicked off-diagonal cell.
+                let hit_cell = |pos: egui::Pos2| -> Option<(usize, usize)> {
+                    for r in 0..m {
+                        for c in 0..m {
+                            if r != c && cell_rect(r, c).contains(pos) {
+                                let ia = matrix_indices[r];
+                                let ib = matrix_indices[c];
+                                return Some(if ia < ib { (ia, ib) } else { (ib, ia) });
+                            }
+                        }
+                    }
+                    None
+                };
+                let hovered_pair = resp.hover_pos().and_then(hit_cell);
+                if let Some((ia, ib)) = resp
+                    .interact_pointer_pos()
+                    .filter(|_| resp.clicked())
+                    .and_then(hit_cell)
+                {
+                    if active_pair_indices == Some((ia, ib)) {
+                        *next_pair_action = Some(None);
+                    } else {
+                        *next_pair_action = Some(Some(canonical_pair(
+                            constellation[ia].owner,
+                            constellation[ib].owner,
+                        )));
+                        if let Some(pt) = find_pair(ia, ib) {
+                            if let Some(&(top_ax_idx, _, _, _, _)) = pt.top_axes.first() {
+                                *focus = top_ax_idx;
+                            }
+                        }
+                    }
+                }
+
+                // Corner subtle L1 axis stamp
+                painter.text(
+                    egui::pos2(rect.left() + 2.0_f32, rect.top() + col_hdr_h * 0.5_f32),
+                    egui::Align2::LEFT_CENTER,
+                    "L1",
+                    FontId::monospace(8.5_f32),
+                    p.muted,
+                );
+
+                let max_col_chars = if cell_w >= 76.0_f32 {
+                    10
+                } else if cell_w >= 52.0_f32 {
+                    6
+                } else {
+                    4
+                };
+                let max_row_chars = if row_lbl_w >= 50.0_f32 { 7 } else { 5 };
+
+                // Column headers
+                for (c, &ci) in matrix_indices.iter().enumerate() {
+                    let s = &constellation[ci];
+                    let ink = p.ink(s.hue);
+                    let cx = grid_x0 + (c as f32) * (cell_w + cell_gap) + cell_w * 0.5_f32;
+                    let cy = rect.top() + col_hdr_h * 0.5_f32;
+                    let is_pair_col = active_pair_indices.is_some_and(|(a, b)| ci == a || ci == b);
+                    let label = excerpt(s.name, max_col_chars);
+                    painter.text(
+                        egui::pos2(cx, cy),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(if is_pair_col { 10.5_f32 } else { 10.0_f32 }),
+                        ink,
+                    );
+                }
+
+                // Rows & Cells
+                for (r, &ri) in matrix_indices.iter().enumerate() {
+                    let sr = &constellation[ri];
+                    let row_ink = p.ink(sr.hue);
+                    let ry = grid_y0 + (r as f32) * (cell_h + cell_gap) + cell_h * 0.5_f32;
+                    painter.text(
+                        egui::pos2(grid_x0 - 5.0_f32, ry),
+                        egui::Align2::RIGHT_CENTER,
+                        excerpt(sr.name, max_row_chars),
+                        FontId::proportional(10.0_f32),
+                        row_ink,
+                    );
+
+                    for (c, &ci) in matrix_indices.iter().enumerate() {
+                        let cr = cell_rect(r, c);
+                        if r == c {
+                            painter.rect_filled(cr, 4.0_f32, dial_well);
+                            painter.rect_stroke(
+                                cr,
+                                4.0_f32,
+                                Stroke::new(0.75_f32, p.border.gamma_multiply(0.45_f32)),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(cr.left() + 4.0_f32, cr.bottom() - 4.0_f32),
+                                    egui::pos2(cr.right() - 4.0_f32, cr.top() + 4.0_f32),
+                                ],
+                                Stroke::new(0.7_f32, p.border.gamma_multiply(0.35_f32)),
+                            );
+                            let dot_x = cr.center().x - 9.5_f32;
+                            if cr.width() >= 38.0_f32 {
+                                painter.circle_filled(
+                                    egui::pos2(dot_x, cr.center().y),
+                                    2.5_f32,
+                                    row_ink,
+                                );
+                                painter.text(
+                                    egui::pos2(dot_x + 5.5_f32, cr.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("E{}", sr.epoch),
+                                    FontId::monospace(9.0_f32),
+                                    p.muted,
+                                );
+                            } else {
+                                painter.circle_filled(cr.center(), 2.6_f32, row_ink);
+                            }
+                            continue;
+                        }
+
+                        let key_pair = if ri < ci { (ri, ci) } else { (ci, ri) };
+                        let Some(pt) = find_pair(ri, ci) else {
+                            continue;
+                        };
+                        let (fill, border, text_col, cell_label) = match pt.mean_l1 {
+                            Some(l1) => {
+                                let (f, b, t) = tension_heat_colors(l1, dial_well, p, dark);
+                                (f, b, t, format!("{l1:.2}"))
+                            }
+                            None => (dial_well, p.border, p.muted, "—".to_owned()),
+                        };
+                        let is_selected = active_pair_indices == Some(key_pair);
+                        let is_hovered = hovered_pair == Some(key_pair);
+
+                        painter.rect_filled(cr, 4.0_f32, fill);
+                        let stroke = if is_selected {
+                            Stroke::new(1.7_f32, gold_ink)
+                        } else if is_hovered {
+                            Stroke::new(1.4_f32, accent_ink)
+                        } else {
+                            Stroke::new(0.85_f32, border)
+                        };
+                        painter.rect_stroke(cr, 4.0_f32, stroke, egui::StrokeKind::Inside);
+
+                        let val_font = if m <= 4 { 11.0_f32 } else { 10.0_f32 };
+                        painter.text(
+                            cr.center(),
+                            egui::Align2::CENTER_CENTER,
+                            cell_label,
+                            FontId::monospace(val_font),
+                            text_col,
+                        );
+                        if pt.opposing_count > 0 && cr.width() >= 58.0_f32 && cr.height() >= 26.0_f32
+                        {
+                            painter.text(
+                                egui::pos2(cr.right() - 4.0_f32, cr.top() + 3.0_f32),
+                                egui::Align2::RIGHT_TOP,
+                                format!("↔{}", pt.opposing_count),
+                                FontId::monospace(8.5_f32),
+                                text_col,
+                            );
+                        }
+                    }
+                }
+
+                if let Some((ia, ib)) = hovered_pair {
+                    if let Some(pt) = find_pair(ia, ib) {
+                        let sa = &constellation[ia];
+                        let sb = &constellation[ib];
+                        let mut lines = vec![format!(
+                            "{} (E{}) ↔ {} (E{})",
+                            sa.name, sa.epoch, sb.name, sb.epoch
+                        )];
+                        if let Some(l1) = pt.mean_l1 {
+                            let cov = if pt.common_axes < pt.total_axes {
+                                format!(" · {}/{} common axes", pt.common_axes, pt.total_axes)
+                            } else {
+                                String::new()
+                            };
+                            lines.push(format!(
+                                "Mean L1 divergence: {l1:.3}/axis · {} opposing axes{cov}",
+                                pt.opposing_count
+                            ));
+                        } else {
+                            lines.push(format!(
+                                "No common finite output axes (0/{})",
+                                pt.total_axes
+                            ));
+                        }
+                        for &(_, ax_id, va, vb, diff) in &pt.top_axes {
+                            lines.push(format!(
+                                "· {}: {} {:+.2} vs {} {:+.2} (Δ {:.2})",
+                                title(ax_id),
+                                sa.name,
+                                va,
+                                sb.name,
+                                vb,
+                                diff
+                            ));
+                        }
+                        lines.push(if active_pair_indices == Some((ia, ib)) {
+                            "Click to clear pair spotlight".to_owned()
+                        } else {
+                            "Click to spotlight this pair across radar & portraits".to_owned()
+                        });
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(lines.join("\n"));
+                    }
+                }
+            });
+
+        // Bottom Peak / Active Pair Readout Card (fits inside Observatory vertical height!)
+        let display_pair = active_pair_indices
+            .and_then(|(ia, ib)| find_pair(ia, ib))
+            .or_else(|| peak_pair_idx.and_then(|idx| pairs.get(idx)));
+        if let Some(pt) = display_pair {
+            let sa = &constellation[pt.a];
+            let sb = &constellation[pt.b];
+            let is_active = active_pair_indices == Some((pt.a, pt.b));
+            let card_edge = if is_active {
+                gold_ink.gamma_multiply(0.65_f32)
+            } else {
+                p.border.gamma_multiply(0.70_f32)
+            };
+            let card_fill = if is_active {
+                p.panel
+                    .lerp_to_gamma(gold_ink, if dark { 0.08_f32 } else { 0.055_f32 })
+            } else {
+                p.field
+            };
+            egui::Frame::new()
+                .fill(card_fill)
+                .stroke(Stroke::new(1.0_f32, card_edge))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                    ui.spacing_mut().item_spacing.y = 2.0_f32;
+                    let hdr = ui
+                        .horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if is_active { "SPOTLIGHT" } else { "PEAK" })
+                                        .monospace()
+                                        .size(9.0_f32)
+                                        .strong()
+                                        .color(if is_active { gold_ink } else { p.muted }),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(excerpt(sa.name, 10))
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(p.ink(sa.hue)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("↔").size(10.5_f32).color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(excerpt(sb.name, 10))
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(p.ink(sb.hue)),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let l1_badge = match pt.mean_l1 {
+                                        Some(l1) => format!("L1 {l1:.2}"),
+                                        None => "L1 —".to_owned(),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(l1_badge)
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .strong()
+                                                .color(if is_active {
+                                                    gold_ink
+                                                } else if pt.mean_l1.is_some() {
+                                                    p.ink(TEAL)
+                                                } else {
+                                                    p.muted
+                                                }),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                        })
+                        .response;
+                    let hdr_hit = ui
+                        .interact(
+                            hdr.rect,
+                            ui.id().with(("tension-peak-hdr", pt.a, pt.b)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if is_active {
+                            "Click to clear pair spotlight"
+                        } else {
+                            "Click to spotlight this pair across radar & portraits"
+                        });
+                    if hdr_hit.clicked() {
+                        if is_active {
+                            *next_pair_action = Some(None);
+                        } else {
+                            *next_pair_action = Some(Some(canonical_pair(sa.owner, sb.owner)));
+                            if let Some(&(top_ax_idx, _, _, _, _)) = pt.top_axes.first() {
+                                *focus = top_ax_idx;
+                            }
+                        }
+                    }
+
+                    let shown_axes = if m <= 3 { 2 } else { 1 };
+                    for &(ax_idx, ax_id, va, vb, diff) in pt.top_axes.iter().take(shown_axes) {
+                        let is_ax_focus = *focus == ax_idx;
+                        let ax_row = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(title(ax_id))
+                                            .size(10.5_f32)
+                                            .color(if is_ax_focus { accent_ink } else { p.text }),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("Δ{diff:.2}"))
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .strong()
+                                                    .color(if va * vb < 0.0_f64 {
+                                                        gold_ink
+                                                    } else {
+                                                        p.ink(TEAL)
+                                                    }),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{va:+.2} / {vb:+.2}"))
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                            .selectable(false),
+                                        );
+                                    },
+                                );
+                            })
+                            .response;
+                        if ui
+                            .interact(
+                                ax_row.rect,
+                                ui.id().with(("tension-pair-axis", ax_idx)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}: {} {:+.3} vs {} {:+.3} (Δ {:.3})\nClick to spotlight axis",
+                                title(ax_id),
+                                sa.name,
+                                va,
+                                sb.name,
+                                vb,
+                                diff
+                            ))
+                            .clicked()
+                        {
+                            *focus = ax_idx;
+                        }
+                    }
+                });
+        }
+    });
 }

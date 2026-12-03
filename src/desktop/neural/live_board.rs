@@ -535,6 +535,101 @@ fn captured_files(event: &Value) -> Option<(&str, &serde_json::Map<String, Value
     Some((result["receipt"].as_str()?, outputs))
 }
 
+struct CommandCardSummary {
+    program: String,
+    full_program: String,
+    status: String,
+    status_color: Color32,
+    lead_output: Option<(String, String, String)>,
+    output_count: usize,
+    receipt: Option<String>,
+}
+
+fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardSummary> {
+    if event["kind"] != "tool_result"
+        || !matches!(
+            event["body"]["tool"].as_str(),
+            Some("command.local" | "command.run")
+        )
+    {
+        return None;
+    }
+    let result = &event["tool_outcome"];
+    let full_program = result["program"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            result["local_launcher"]["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or("");
+    let program_base = full_program.rsplit('/').next().unwrap_or(full_program);
+    let program = if program_base.is_empty() {
+        String::new()
+    } else {
+        excerpt(program_base, 24)
+    };
+    let problem = result["problem"] == true;
+    let missing = result["missing_outputs"].as_array().map_or(0, Vec::len);
+    let (status, status_color) = if result["timed_out"] == true {
+        ("Timed out".to_owned(), PEER_CONCERN_COLOR)
+    } else if result["cancelled"] == true {
+        ("Canceled".to_owned(), theme::ACCENT)
+    } else if result["process_started"] == false {
+        ("Did not start".to_owned(), PEER_CONCERN_COLOR)
+    } else if let Some(sig) = result["signal"].as_i64() {
+        (format!("Signal {sig}"), PEER_CONCERN_COLOR)
+    } else if let Some(code) = result["exit_code"].as_i64() {
+        if code == 0 && !problem && missing == 0 {
+            ("✓ exit 0".to_owned(), theme::GREEN)
+        } else if code == 0 && missing > 0 {
+            (format!("! exit 0 · {missing} missing"), theme::ACCENT)
+        } else {
+            (format!("× exit {code}"), PEER_CONCERN_COLOR)
+        }
+    } else if result["error"]
+        .as_str()
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        ("× failed".to_owned(), PEER_CONCERN_COLOR)
+    } else {
+        let lbl = s(result, "label");
+        (
+            if lbl.is_empty() {
+                "Recorded".to_owned()
+            } else {
+                lbl.to_owned()
+            },
+            if problem { PEER_CONCERN_COLOR } else { p.muted },
+        )
+    };
+    let outputs = result["outputs"].as_object();
+    let output_count = outputs.map_or(0, |m| m.len());
+    let lead_output = outputs.and_then(|m| {
+        m.iter().find_map(|(path, meta)| {
+            let obj = meta["object"].as_str()?;
+            let base = path.rsplit('/').next().unwrap_or(path);
+            Some((excerpt(base, 28), path.clone(), obj.to_owned()))
+        })
+    });
+    let receipt = result["receipt"]
+        .as_str()
+        .filter(|r| r.starts_with("command_run:"))
+        .map(str::to_owned);
+    Some(CommandCardSummary {
+        program,
+        full_program: full_program.to_owned(),
+        status,
+        status_color,
+        lead_output,
+        output_count,
+        receipt,
+    })
+}
+
 fn human_file_count(event: &Value) -> usize {
     if event["invocation"].is_null()
         && matches!(s(event, "kind"), "user_message" | "requirements_amended")
@@ -666,9 +761,33 @@ pub(super) fn effect_stage(effect: &Value, worker: bool) -> &'static str {
     }
 }
 
-fn dot(ui: &mut Ui, color: Color32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0_f32, 12.0_f32), egui::Sense::hover());
-    ui.painter().circle_filled(r.center(), 3.3_f32, color);
+fn paint_pulse_beacon(
+    ui: &Ui,
+    center: egui::Pos2,
+    base_radius: f32,
+    color: Color32,
+    live: bool,
+) {
+    let painter = ui.painter();
+    if live {
+        let phase = (ui.input(|i| i.time) * 1.25_f64).fract() as f32;
+        let ring_r = base_radius + 1.0_f32 + phase * 4.2_f32;
+        let ring_alpha = (1.0_f32 - phase) * 0.56_f32;
+        painter.circle_stroke(
+            center,
+            ring_r,
+            Stroke::new(1.2_f32, color.gamma_multiply(ring_alpha)),
+        );
+        painter.circle_filled(center, base_radius + 1.4_f32, color.gamma_multiply(0.22_f32));
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(80));
+    }
+    painter.circle_filled(center, base_radius, color);
+}
+
+fn live_dot(ui: &mut Ui, color: Color32, live: bool) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(13.0_f32, 13.0_f32), egui::Sense::hover());
+    paint_pulse_beacon(ui, r.center(), 3.2_f32, color, live);
 }
 
 fn small_text(ui: &mut Ui, text: impl Into<String>) {
@@ -864,121 +983,10 @@ fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
     }
 }
 
-fn draw_causal_swimlane(ui: &mut Ui, events: &[Value], work: &str, has_live_stream: bool) {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let width = ui.available_width().clamp(112.0_f32, 224.0_f32);
-    let height = 24.0_f32;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        6,
-        p.plinth,
-        Stroke::new(0.8_f32, p.border),
-        egui::StrokeKind::Inside,
-    );
-    let mut dialogue_n = 0_u64;
-    let mut tool_n = 0_u64;
-    let mut challenge_n = 0_u64;
-    let mut agreement_n = 0_u64;
-    let mut recent: Vec<&Value> = Vec::with_capacity(42);
-    for ev in events.iter().rev() {
-        if ev["work"] != work {
-            continue;
-        }
-        match TurnVoice::classify(ev) {
-            TurnVoice::Dialogue => dialogue_n += 1,
-            TurnVoice::ToolAction => tool_n += 1,
-            TurnVoice::Challenge => challenge_n += 1,
-            TurnVoice::Agreement => agreement_n += 1,
-            TurnVoice::System => {}
-        }
-        if recent.len() < 40 {
-            recent.push(ev);
-        }
-    }
-    recent.reverse();
-
-    let inner = rect.shrink2(egui::vec2(6.0_f32, 4.0_f32));
-    let mid_y = inner.center().y;
-    painter.hline(
-        inner.x_range(),
-        mid_y,
-        Stroke::new(0.6_f32, p.hairline),
-    );
-    if !recent.is_empty() {
-        let count = recent.len();
-        let slot_w = (inner.width() / count.max(1) as f32).clamp(2.5_f32, 6.0_f32);
-        let used_w = slot_w * count as f32;
-        let start_x = inner.right() - used_w - if has_live_stream { 7.0_f32 } else { 0.0_f32 };
-        for (idx, ev) in recent.iter().enumerate() {
-            let x = start_x + idx as f32 * slot_w + slot_w * 0.5_f32;
-            let voice = TurnVoice::classify(ev);
-            let problem = is_problem_event(ev);
-            let bar_w = (slot_w - 1.2_f32).clamp(1.6_f32, 3.6_f32);
-            let (col, top, bottom) = match voice {
-                TurnVoice::Dialogue => {
-                    let actor = s(ev, "actor");
-                    let hue = if ev["invocation"].is_string() {
-                        p.ink(persona_color(actor))
-                    } else {
-                        p.accent
-                    };
-                    (hue, inner.top(), inner.bottom())
-                }
-                TurnVoice::ToolAction => {
-                    let col = if problem {
-                        p.ink(PEER_CONCERN_COLOR)
-                    } else {
-                        p.ink(TEAL).gamma_multiply(if dark { 0.80_f32 } else { 0.85_f32 })
-                    };
-                    (col, inner.top() + 3.0_f32, inner.bottom() - 3.0_f32)
-                }
-                TurnVoice::Challenge => (
-                    p.ink(PEER_CONCERN_COLOR),
-                    inner.top() + 0.5_f32,
-                    inner.bottom() - 0.5_f32,
-                ),
-                TurnVoice::Agreement => (
-                    p.ink(PURPLE),
-                    inner.top() + 1.0_f32,
-                    inner.bottom() - 1.0_f32,
-                ),
-                TurnVoice::System => (
-                    timeline_accent(ev, p).unwrap_or(p.muted.gamma_multiply(0.55_f32)),
-                    mid_y - 3.0_f32,
-                    mid_y + 3.0_f32,
-                ),
-            };
-            let bar = egui::Rect::from_min_max(
-                egui::pos2(x - bar_w * 0.5_f32, top),
-                egui::pos2(x + bar_w * 0.5_f32, bottom),
-            );
-            painter.rect_filled(bar, 1.0_f32, col);
-        }
-    }
-    if has_live_stream {
-        painter.circle_filled(
-            egui::pos2(inner.right() - 2.0_f32, mid_y),
-            3.0_f32,
-            p.ink(TEAL),
-        );
-    }
-    let latest_seq = recent
-        .last()
-        .and_then(|e| e["event"].as_i64())
-        .map(|s| format!(" · latest #{s}"))
-        .unwrap_or_default();
-    response.on_hover_text(format!(
-        "Causal activity cadence (last {} recorded events{})\n{} dialogue · {} tools · {} challenges · {} agreements",
-        recent.len(),
-        latest_seq,
-        dialogue_n,
-        tool_n,
-        challenge_n,
-        agreement_n,
-    ));
+enum SwimlaneAction {
+    FocusEvent(i64),
+    ReleaseHold,
+    FilterPersona(String),
 }
 
 fn stance_whisper_drives(decisions: &[Value], invocation: &str) -> Vec<String> {
@@ -1007,6 +1015,342 @@ fn stance_whisper_drives(decisions: &[Value], invocation: &str) -> Vec<String> {
 }
 
 impl App {
+    fn causal_swimlane(&self, ui: &mut Ui, has_live_stream: bool) -> Option<SwimlaneAction> {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let width = ui.available_width().clamp(156.0_f32, 340.0_f32);
+        let height = 28.0_f32;
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        let held_seq = self.live_board.hold.map(|h| h.at);
+        let focused_person = self.live_board.person.as_str();
+
+        let mut dialogue_n = 0_u64;
+        let mut tool_n = 0_u64;
+        let mut challenge_n = 0_u64;
+        let mut agreement_n = 0_u64;
+        let mut recent: Vec<&Value> = Vec::with_capacity(50);
+        for ev in self.events.iter().rev() {
+            if ev["work"] != self.work {
+                continue;
+            }
+            match TurnVoice::classify(ev) {
+                TurnVoice::Dialogue => dialogue_n += 1,
+                TurnVoice::ToolAction => tool_n += 1,
+                TurnVoice::Challenge => challenge_n += 1,
+                TurnVoice::Agreement => agreement_n += 1,
+                TurnVoice::System => {}
+            }
+            if recent.len() < 48 {
+                recent.push(ev);
+            }
+        }
+        recent.reverse();
+
+        let has_kbd_focus = response.has_focus();
+        let border_col = if has_kbd_focus {
+            p.accent
+        } else if response.hovered() {
+            p.accent.gamma_multiply(0.55_f32)
+        } else if held_seq.is_some() {
+            p.accent.gamma_multiply(0.42_f32)
+        } else {
+            p.border
+        };
+        let border_w = if has_kbd_focus { 1.25_f32 } else { 0.9_f32 };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            6,
+            p.plinth,
+            Stroke::new(border_w, border_col),
+            egui::StrokeKind::Inside,
+        );
+        painter.hline(
+            (rect.left() + 6.0_f32)..=(rect.right() - 6.0_f32),
+            rect.top() + 1.0_f32,
+            Stroke::new(0.75_f32, p.specular),
+        );
+
+        let inner = rect.shrink2(egui::vec2(7.0_f32, 4.5_f32));
+        let mid_y = inner.center().y;
+        painter.hline(inner.x_range(), mid_y, Stroke::new(0.6_f32, p.hairline));
+
+        let live_tail_w = if has_live_stream { 12.0_f32 } else { 0.0_f32 };
+        let track_w = (inner.width() - live_tail_w).max(12.0_f32);
+        let count = recent.len();
+        let slot_w = if count > 0 {
+            (track_w / count as f32).clamp(3.0_f32, 6.8_f32)
+        } else {
+            5.0_f32
+        };
+        let used_w = slot_w * count as f32;
+        let start_x = inner.right() - live_tail_w - used_w;
+
+        let hovered_idx = if count > 0 {
+            response.hover_pos().and_then(|pos| {
+                if pos.x >= start_x - 2.0_f32 && pos.x <= start_x + used_w + 2.0_f32 {
+                    let raw = ((pos.x - start_x) / slot_w).floor();
+                    if raw.is_finite() {
+                        Some((raw as isize).clamp(0, (count - 1) as isize) as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        for (idx, ev) in recent.iter().enumerate() {
+            let x = start_x + idx as f32 * slot_w + slot_w * 0.5_f32;
+            let seq = ev["event"].as_i64().unwrap_or(0);
+            let is_hovered = hovered_idx == Some(idx);
+            let is_held = held_seq == Some(seq);
+            let is_future = held_seq.is_some_and(|h| seq > h);
+            let actor = s(ev, "actor");
+            let matches_person =
+                focused_person.is_empty() || actor == focused_person || recipient(ev) == focused_person;
+
+            if idx > 0 && idx % 10 == 0 {
+                painter.vline(
+                    start_x + idx as f32 * slot_w,
+                    (inner.top() + 1.0_f32)..=(inner.bottom() - 1.0_f32),
+                    Stroke::new(0.5_f32, p.hairline.gamma_multiply(0.7_f32)),
+                );
+            }
+            if is_hovered {
+                let col_rect = egui::Rect::from_min_max(
+                    egui::pos2(x - slot_w * 0.55_f32, rect.top() + 2.0_f32),
+                    egui::pos2(x + slot_w * 0.55_f32, rect.bottom() - 2.0_f32),
+                );
+                painter.rect_filled(col_rect, 2.0_f32, p.text.gamma_multiply(0.09_f32));
+            }
+
+            let voice = TurnVoice::classify(ev);
+            let problem = is_problem_event(ev);
+            let base_w = (slot_w - 1.3_f32).clamp(1.8_f32, 3.8_f32);
+            let bar_w = if is_hovered || is_held {
+                (base_w + 1.1_f32).min(slot_w)
+            } else {
+                base_w
+            };
+            let dim = if is_hovered || is_held {
+                1.0_f32
+            } else if !matches_person {
+                0.26_f32
+            } else if is_future {
+                0.38_f32
+            } else {
+                1.0_f32
+            };
+
+            let (mut col, top, bottom) = match voice {
+                TurnVoice::Dialogue => {
+                    let hue = if ev["invocation"].is_string() {
+                        p.ink(self.color(actor))
+                    } else {
+                        p.accent
+                    };
+                    (hue, inner.top() + 0.5_f32, inner.bottom() - 0.5_f32)
+                }
+                TurnVoice::ToolAction => {
+                    let col = if problem {
+                        p.ink(PEER_CONCERN_COLOR)
+                    } else {
+                        p.ink(TEAL)
+                            .gamma_multiply(if dark { 0.82_f32 } else { 0.88_f32 })
+                    };
+                    (col, inner.top() + 3.5_f32, inner.bottom() - 3.5_f32)
+                }
+                TurnVoice::Challenge => (
+                    p.ink(PEER_CONCERN_COLOR),
+                    inner.top() + 0.5_f32,
+                    inner.bottom() - 0.5_f32,
+                ),
+                TurnVoice::Agreement => (
+                    p.ink(PURPLE),
+                    inner.top() + 1.0_f32,
+                    inner.bottom() - 1.0_f32,
+                ),
+                TurnVoice::System => (
+                    timeline_accent(ev, p).unwrap_or(p.muted.gamma_multiply(0.58_f32)),
+                    mid_y - 3.0_f32,
+                    mid_y + 3.0_f32,
+                ),
+            };
+            if dim < 0.99_f32 {
+                col = col.gamma_multiply(dim);
+            }
+
+            if voice == TurnVoice::Agreement {
+                let gap = 1.6_f32;
+                let upper = egui::Rect::from_min_max(
+                    egui::pos2(x - bar_w * 0.5_f32, top),
+                    egui::pos2(x + bar_w * 0.5_f32, (mid_y - gap * 0.5_f32).max(top + 1.5_f32)),
+                );
+                let lower = egui::Rect::from_min_max(
+                    egui::pos2(x - bar_w * 0.5_f32, (mid_y + gap * 0.5_f32).min(bottom - 1.5_f32)),
+                    egui::pos2(x + bar_w * 0.5_f32, bottom),
+                );
+                painter.rect_filled(upper, 1.0_f32, col);
+                painter.rect_filled(lower, 1.0_f32, col);
+            } else {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(x - bar_w * 0.5_f32, top),
+                    egui::pos2(x + bar_w * 0.5_f32, bottom),
+                );
+                painter.rect_filled(bar, 1.1_f32, col);
+                if voice == TurnVoice::Challenge {
+                    painter.circle_filled(egui::pos2(x, top + 0.5_f32), 1.6_f32, col);
+                }
+            }
+
+            if is_held {
+                let needle_col = p.accent;
+                painter.vline(
+                    x,
+                    (rect.top() + 1.5_f32)..=(rect.bottom() - 1.5_f32),
+                    Stroke::new(1.3_f32, needle_col),
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(x - 3.2_f32, rect.top() + 1.0_f32),
+                        egui::pos2(x + 3.2_f32, rect.top() + 1.0_f32),
+                        egui::pos2(x, rect.top() + 4.8_f32),
+                    ],
+                    needle_col,
+                    Stroke::NONE,
+                ));
+            } else if is_hovered {
+                painter.circle_filled(egui::pos2(x, rect.top() + 2.5_f32), 1.8_f32, col);
+            }
+        }
+
+        if has_live_stream {
+            paint_pulse_beacon(
+                ui,
+                egui::pos2(inner.right() - 4.0_f32, mid_y),
+                2.8_f32,
+                p.ink(TEAL),
+                true,
+            );
+        }
+
+        let mut action = None;
+        let resp = if hovered_idx.is_some() {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        let can_step_keys = count > 0
+            && (has_kbd_focus || resp.hovered() || held_seq.is_some())
+            && (!ui.ctx().wants_keyboard_input() || has_kbd_focus)
+            && self.dialog.is_none()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !self.workspace_find.open
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+        if can_step_keys {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                let target_idx = match held_seq {
+                    Some(h) => recent
+                        .iter()
+                        .position(|e| e["event"].as_i64().unwrap_or(0) >= h)
+                        .unwrap_or(count.saturating_sub(1))
+                        .saturating_sub(1),
+                    None => count.saturating_sub(2),
+                };
+                if let Some(seq) = recent.get(target_idx).and_then(|e| e["event"].as_i64()) {
+                    action = Some(SwimlaneAction::FocusEvent(seq));
+                }
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+            {
+                if let Some(h) = held_seq {
+                    let cur_idx = recent
+                        .iter()
+                        .rposition(|e| e["event"].as_i64().unwrap_or(0) <= h);
+                    match cur_idx {
+                        Some(idx) if idx + 1 < count => {
+                            if let Some(seq) = recent[idx + 1]["event"].as_i64() {
+                                action = Some(SwimlaneAction::FocusEvent(seq));
+                            }
+                        }
+                        _ => {
+                            action = Some(SwimlaneAction::ReleaseHold);
+                        }
+                    }
+                }
+            } else if held_seq.is_some()
+                && has_kbd_focus
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                action = Some(SwimlaneAction::ReleaseHold);
+            }
+        }
+        if let Some(idx) = hovered_idx {
+            let ev = recent[idx];
+            let seq = ev["event"].as_i64().unwrap_or(0);
+            let actor = s(ev, "actor");
+            let is_persona = ev["invocation"].is_string()
+                && !(actor == "runtime" && operator_desk::author(ev).is_none());
+            if resp.clicked() {
+                resp.request_focus();
+                action = Some(if held_seq == Some(seq) {
+                    SwimlaneAction::ReleaseHold
+                } else {
+                    SwimlaneAction::FocusEvent(seq)
+                });
+            } else if resp.secondary_clicked() && is_persona {
+                resp.request_focus();
+                action = Some(SwimlaneAction::FilterPersona(actor.to_owned()));
+            }
+            let who = self.event_author(ev);
+            let heading = self.event_heading(ev);
+            let stamp = time_label(ev["created"].as_i64().unwrap_or(0));
+            let mut tip = format!("Event #{seq} · {stamp}\n{who}");
+            if !heading.is_empty() {
+                tip.push_str(&format!(" · {heading}"));
+            }
+            if is_persona {
+                let drives = stance_whisper_drives(&self.character_decisions, s(ev, "invocation"));
+                if !drives.is_empty() {
+                    tip.push_str(&format!("\nStance: ↑ {}", drives.join(" · ↑ ")));
+                }
+            }
+            let body_txt = event_text(ev).trim();
+            if !body_txt.is_empty() {
+                tip.push_str(&format!("\n{}", excerpt(body_txt, 92)));
+            }
+            if held_seq == Some(seq) {
+                tip.push_str("\nClick to return to live latest · ←/→ step turns");
+            } else {
+                tip.push_str(&format!("\nClick to jump & focus #{seq} · ←/→ step turns"));
+            }
+            if is_persona {
+                tip.push_str(&format!(" · Right-click to filter {who}"));
+            }
+            resp.on_hover_text(tip);
+        } else {
+            let latest_seq = recent
+                .last()
+                .and_then(|e| e["event"].as_i64())
+                .map(|s| format!(" · latest #{s}"))
+                .unwrap_or_default();
+            resp.on_hover_text(format!(
+                "Causal turn scrub-bar (last {} recorded events{})\n{} dialogue · {} tools · {} challenges · {} agreements\nHover to inspect · Click to jump · ←/→ step turns",
+                recent.len(),
+                latest_seq,
+                dialogue_n,
+                tool_n,
+                challenge_n,
+                agreement_n,
+            ));
+        }
+        action
+    }
+
     pub(super) fn show_activity_view(&mut self, ui: &mut Ui) -> bool {
         self.live_board.select_scope(&self.work);
         let available = ui.available_width();
@@ -1041,6 +1385,7 @@ impl App {
                 {
                     open_responsibilities = true;
                 }
+                ui.label(RichText::new("·").size(12.5_f32).color(p.muted));
                 if ui
                     .add(
                         egui::Button::new(RichText::new("Agreements").size(12.5_f32).color(p.text))
@@ -1310,6 +1655,7 @@ impl App {
         let mut filter_person: Option<String> = None;
         let mut enable_scope: Option<String> = None;
         let mut review_choice = None;
+        let mut swimlane_action: Option<SwimlaneAction> = None;
         let can_review = self.dialog.is_none() && !self.busy;
 
         let ribbon = egui::Frame::new()
@@ -1326,7 +1672,7 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    dot(ui, state_ink);
+                    live_dot(ui, state_ink, has_live_stream);
                     let status_resp = ui.label(
                         RichText::new(&state)
                             .size(12.5_f32)
@@ -1447,15 +1793,19 @@ impl App {
                             let hue = self.color(person);
                             let ink = p.ink(hue);
                             let filtered = self.live_board.person == *person;
-                            let is_active = self.runner_observation.has_worker(&self.work, person)
-                                || self.snapshot.active.iter().any(|c| {
-                                    c["work"] == self.work && c["actor"] == *person
-                                })
-                                || self.snapshot.active_effects.iter().any(|e| {
-                                    e["work"] == self.work
-                                        && e["actor"] == *person
-                                        && e["state"] == "dispatched"
-                                });
+                            let has_worker =
+                                self.runner_observation.has_worker(&self.work, person);
+                            let active_call = self.snapshot.active.iter().find(|c| {
+                                c["work"] == self.work && c["actor"] == *person
+                            });
+                            let active_effect = self.snapshot.active_effects.iter().find(|e| {
+                                e["work"] == self.work
+                                    && e["actor"] == *person
+                                    && e["state"] == "dispatched"
+                            });
+                            let is_active = has_worker
+                                || active_call.is_some()
+                                || active_effect.is_some();
                             let is_paused = paused_personas.iter().any(|id| id == person);
                             let part_rec = self.records("participation").iter().find(|r| {
                                 r["body"]["work"] == self.work && r["body"]["persona"] == *person
@@ -1545,11 +1895,54 @@ impl App {
                                             );
                                         }
                                         let (dot_r, dot_resp) = ui.allocate_exact_size(
-                                            egui::vec2(7.0_f32, 12.0_f32),
+                                            egui::vec2(10.0_f32, 12.0_f32),
                                             egui::Sense::hover(),
                                         );
-                                        ui.painter().circle_filled(dot_r.center(), 3.0_f32, beacon);
+                                        paint_pulse_beacon(
+                                            ui,
+                                            dot_r.center(),
+                                            2.9_f32,
+                                            beacon,
+                                            has_worker,
+                                        );
                                         dot_resp.on_hover_text(&state_tip);
+
+                                        if has_worker {
+                                            if let Some(call) = active_call {
+                                                let bytes =
+                                                    call["stream_bytes"].as_u64().unwrap_or(0);
+                                                if bytes > 0 {
+                                                    ui.label(
+                                                        RichText::new(size(bytes))
+                                                            .monospace()
+                                                            .size(10.0_f32)
+                                                            .color(p.ink(TEAL)),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} · {} B streamed",
+                                                        call_stage(call, now, true),
+                                                        number(bytes),
+                                                    ));
+                                                }
+                                            } else if let Some(eff) = active_effect {
+                                                let tool = s(eff, "tool");
+                                                let tag = tool
+                                                    .rsplit('.')
+                                                    .next()
+                                                    .filter(|t| !t.is_empty())
+                                                    .unwrap_or("tool");
+                                                ui.label(
+                                                    RichText::new(excerpt(tag, 10))
+                                                        .monospace()
+                                                        .size(10.0_f32)
+                                                        .color(p.ink(TEAL)),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{} · {tool}",
+                                                    effect_stage(eff, true),
+                                                ));
+                                            }
+                                        }
 
                                         if is_paused {
                                             if ui
@@ -1598,16 +1991,11 @@ impl App {
                                     });
                                 });
                         }
-                        if ui.available_width() >= 136.0_f32 {
+                        if ui.available_width() >= 160.0_f32 {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    draw_causal_swimlane(
-                                        ui,
-                                        &self.events,
-                                        &self.work,
-                                        has_live_stream,
-                                    );
+                                    swimlane_action = self.causal_swimlane(ui, has_live_stream);
                                 },
                             );
                         }
@@ -1634,6 +2022,27 @@ impl App {
                 self.live_board.pane = Pane::Timeline;
             }
             self.live_board.reset_filter();
+        }
+        match swimlane_action {
+            Some(SwimlaneAction::FocusEvent(seq)) => {
+                let work = self.work.clone();
+                self.live_board.show_event(&work, seq, self.cursor);
+                self.live_board.jump_to_latest = true;
+            }
+            Some(SwimlaneAction::ReleaseHold) => {
+                self.live_board.hold = None;
+                self.live_board.jump_to_latest = true;
+            }
+            Some(SwimlaneAction::FilterPersona(pid)) => {
+                if self.live_board.person == pid {
+                    self.live_board.person.clear();
+                } else {
+                    self.live_board.person = pid;
+                    self.live_board.pane = Pane::Timeline;
+                }
+                self.live_board.reset_filter();
+            }
+            None => {}
         }
         if let Some(scope) = enable_scope {
             self.command(
@@ -2090,7 +2499,7 @@ impl App {
             occupied = true;
             let color = if worker { p.ink(TEAL) } else { p.muted };
             ui.horizontal_wrapped(|ui| {
-                dot(ui, color);
+                live_dot(ui, color, worker);
                 ui.label(
                     RichText::new(call_stage(call, now, worker))
                         .size(13.0_f32)
@@ -2135,13 +2544,14 @@ impl App {
         for effect in effects {
             occupied = true;
             let state = effect_stage(effect, worker);
+            let live_effect = s(effect, "state") == "dispatched" && worker;
             let color = match s(effect, "state") {
                 "dispatched" if worker => p.ink(TEAL),
                 "uncertain" => p.ink(theme::ACCENT),
                 _ => p.muted,
             };
             ui.horizontal_wrapped(|ui| {
-                dot(ui, color);
+                live_dot(ui, color, live_effect);
                 ui.label(RichText::new(state).size(13.0_f32).strong().color(color));
             });
             let reference = effect["job"].as_str().or(effect["operation"].as_str());
@@ -2489,6 +2899,23 @@ impl App {
                             ui,
                             counted(self.live_board.matches.len() as u64, "event", "events"),
                         );
+                        if let Some(hold) = self.live_board.hold {
+                            compact_pill(
+                                ui,
+                                &format!("Pinned #{}", hold.at),
+                                theme::ACCENT,
+                                true,
+                                "Timeline held at this event from scrub-bar or scroll",
+                            );
+                            if ui
+                                .small_button("× Latest")
+                                .on_hover_text("Release hold and jump back to live latest")
+                                .clicked()
+                            {
+                                self.live_board.hold = None;
+                                self.live_board.jump_to_latest = true;
+                            }
+                        }
                         if !self.live_board.person.is_empty() {
                             let focus_name = self.label(&self.live_board.person).to_owned();
                             let focus_col = self.color(&self.live_board.person);
@@ -3342,7 +3769,73 @@ impl App {
                                                 theme::BLUE,
                                             );
                                         }
-                                        if !heading.is_empty() {
+                                        if let Some(cmd) = command_card_summary(event, p) {
+                                            if !cmd.program.is_empty() {
+                                                compact_pill(
+                                                    ui,
+                                                    &cmd.program,
+                                                    TEAL,
+                                                    true,
+                                                    &cmd.full_program,
+                                                );
+                                            }
+                                            compact_pill(
+                                                ui,
+                                                &cmd.status,
+                                                cmd.status_color,
+                                                true,
+                                                &format!(
+                                                    "{} · {}",
+                                                    s(body, "tool"),
+                                                    s(&event["tool_outcome"], "label")
+                                                ),
+                                            );
+                                            if let Some((base, full_path, obj)) = cmd.lead_output {
+                                                let (_, tag_col) = ecosystem::format_pill(&full_path);
+                                                let out_lbl = if cmd.output_count > 1 {
+                                                    format!(
+                                                        "→ {base} +{}",
+                                                        cmd.output_count - 1
+                                                    )
+                                                } else {
+                                                    format!("→ {base}")
+                                                };
+                                                if let Some(receipt) = cmd.receipt {
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(&out_lbl)
+                                                                    .monospace()
+                                                                    .size(11.5_f32)
+                                                                    .color(p.ink(tag_col)),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Produced file: {full_path}\nClick to inspect"
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        action = Some(EventAction::SourceFile {
+                                                            source: receipt,
+                                                            object: obj,
+                                                            name: full_path,
+                                                        });
+                                                    }
+                                                } else {
+                                                    compact_pill(
+                                                        ui,
+                                                        &out_lbl,
+                                                        tag_col,
+                                                        true,
+                                                        &full_path,
+                                                    );
+                                                }
+                                            }
+                                        } else if !heading.is_empty() {
                                             ui.label(
                                                 RichText::new(&heading)
                                                     .size(13.0_f32)
@@ -3855,8 +4348,33 @@ impl App {
                     .as_str()
                     .filter(|r| r.starts_with("command_run:"))
                 {
+                    let prog = result["program"]
+                        .as_str()
+                        .or_else(|| result["local_launcher"]["path"].as_str())
+                        .map(|v| v.trim().rsplit('/').next().unwrap_or(v.trim()))
+                        .filter(|v| !v.is_empty());
+                    let out_n = result["outputs"].as_object().map_or(0, |m| m.len());
+                    let link_label = match (prog, out_n) {
+                        (Some(p_name), n) if n > 0 => format!(
+                            "Inspect {} run · {}",
+                            excerpt(p_name, 18),
+                            counted(n as u64, "output", "outputs")
+                        ),
+                        (Some(p_name), _) => format!("Inspect {} run", excerpt(p_name, 18)),
+                        (None, n) if n > 0 => format!(
+                            "Command receipt · {}",
+                            counted(n as u64, "output", "outputs")
+                        ),
+                        (None, _) => "Command receipt".to_owned(),
+                    };
+                    let tip = result["program"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map_or_else(|| run.to_owned(), |v| format!("{v}\n{run}"));
                     if ui
-                        .add_enabled(!self.busy, egui::Link::new("Inputs & outputs"))
+                        .add_enabled(!self.busy, egui::Link::new(link_label))
+                        .on_hover_text(tip)
                         .clicked()
                     {
                         *action = Some(EventAction::CommandReceipt(run.into()));
@@ -4037,6 +4555,49 @@ impl App {
                     ("asset.save", true, _) => "saved a file revision".into(),
                     ("asset.import", true, _) => "imported a file".into(),
                     ("asset.organize", true, _) => "updated a file record".into(),
+                    ("command.local" | "command.run", _, label) => {
+                        let prog = result["program"]
+                            .as_str()
+                            .or_else(|| result["local_launcher"]["path"].as_str())
+                            .map(|v| v.trim().rsplit('/').next().unwrap_or(v.trim()))
+                            .filter(|v| !v.is_empty());
+                        let out_summary = result["outputs"].as_object().and_then(|m| {
+                            let n = m.len();
+                            if n == 0 {
+                                None
+                            } else if n == 1 {
+                                m.keys()
+                                    .next()
+                                    .map(|k| k.rsplit('/').next().unwrap_or(k).to_owned())
+                            } else {
+                                Some(counted(n as u64, "file", "files"))
+                            }
+                        });
+                        let exit_tag = if result["timed_out"] == true {
+                            "timed out".to_owned()
+                        } else if result["cancelled"] == true {
+                            "canceled".to_owned()
+                        } else if let Some(code) = result["exit_code"].as_i64() {
+                            format!("exit {code}")
+                        } else if let Some(sig) = result["signal"].as_i64() {
+                            format!("signal {sig}")
+                        } else if !label.is_empty() {
+                            label.to_owned()
+                        } else {
+                            "recorded".to_owned()
+                        };
+                        match (prog, out_summary) {
+                            (Some(p_name), Some(out)) => {
+                                format!("ran {} → {out} · {exit_tag}", excerpt(p_name, 22))
+                            }
+                            (Some(p_name), None) => {
+                                format!("ran {} · {exit_tag}", excerpt(p_name, 22))
+                            }
+                            (None, Some(out)) => format!("{tool} → {out} · {exit_tag}"),
+                            (None, None) if !label.is_empty() => format!("{tool} · {label}"),
+                            (None, None) => format!("used {tool}"),
+                        }
+                    }
                     (_, true, _) => format!("retained a file with {tool}"),
                     (_, _, "" | "Recorded") => format!("used {tool}"),
                     ("asset.read" | "persona.read", _, label) => format!("used {tool} · {label}"),

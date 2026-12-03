@@ -8,8 +8,9 @@ impl View {
             return 0;
         }
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let inks = [p.ink(TEAL), p.ink(PURPLE), p.muted];
-        egui::Frame::new()
+        let frame_out = egui::Frame::new()
             .fill(p.panel)
             .corner_radius(8)
             .stroke(Stroke::new(1.0_f32, p.border))
@@ -165,35 +166,107 @@ impl View {
                 }
                 let is_held = self.held.is_some();
                 let paint = ui.painter();
-                paint.rect_filled(rect, 5, p.field);
+                paint.rect_filled(rect, 5, p.plinth);
                 let bins = total.min((strip.width() / 5.0_f32).clamp(1.0_f32, 180.0_f32) as usize);
                 let step = strip.width() / bins as f32;
                 let bar_radius = if step > 3.5_f32 { 1.0_f32 } else { 0.0_f32 };
+
+                // Compute real Exchange Density Histogram per bin (burst cadence + collaborative ratio, 0Hz idle)
+                struct BinStats {
+                    lo: usize,
+                    hi: usize,
+                    counts: [usize; 3],
+                    score: f32,
+                }
+                let mut bin_stats = Vec::with_capacity(bins);
+                let mut max_score = 0.0001_f32;
                 for bin in 0..bins {
                     let lo = total * bin / bins;
-                    let hi = total * (bin + 1) / bins;
-                    let left = strip.left() + step * bin as f32;
-                    let mut bottom = strip.bottom();
-                    for (channel, ink) in timeline.channels.iter().zip(inks) {
-                        let count = channel.partition_point(|i| *i < hi)
+                    let hi = (total * (bin + 1) / bins).max(lo + 1).min(total);
+                    let mut counts = [0usize; 3];
+                    for (ci, channel) in timeline.channels.iter().enumerate() {
+                        counts[ci] = channel.partition_point(|i| *i < hi)
                             - channel.partition_point(|i| *i < lo);
+                    }
+                    let n_bin = (hi - lo).max(1) as f32;
+                    let t_lo = app
+                        .events
+                        .get(timeline.entries[lo].event)
+                        .and_then(|e| e["created"].as_i64())
+                        .unwrap_or(0);
+                    let t_hi = app
+                        .events
+                        .get(timeline.entries[hi - 1].event)
+                        .and_then(|e| e["created"].as_i64())
+                        .unwrap_or(t_lo);
+                    let dt_secs = (t_hi - t_lo).max(1) as f32;
+                    let rate_signal = (1.0_f32 + (n_bin / dt_secs) * 180.0_f32).ln();
+                    let collab_share = (counts[0] + counts[1]) as f32 / n_bin;
+                    let score = rate_signal * (0.45_f32 + 0.95_f32 * collab_share);
+                    if score > max_score {
+                        max_score = score;
+                    }
+                    bin_stats.push(BinStats {
+                        lo,
+                        hi,
+                        counts,
+                        score,
+                    });
+                }
+
+                // Subtle horizon baseline inside scrubber rail
+                paint.line_segment(
+                    [
+                        egui::pos2(strip.left(), strip.bottom()),
+                        egui::pos2(strip.right(), strip.bottom()),
+                    ],
+                    Stroke::new(0.6_f32, p.border.gamma_multiply(0.70_f32)),
+                );
+
+                let mut crest_active: Vec<egui::Pos2> = Vec::with_capacity(bins);
+                for (bin, bs) in bin_stats.iter().enumerate() {
+                    let left = strip.left() + step * bin as f32;
+                    let bw = (step - 1.0_f32).max(1.2_f32);
+                    let density_frac = (0.20_f32 + 0.80_f32 * (bs.score / max_score).powf(0.75_f32))
+                        .clamp(0.20_f32, 1.0_f32);
+                    let total_h = strip.height() * density_frac;
+                    let n_bin = (bs.hi - bs.lo).max(1) as f32;
+                    let past = bs.lo < end;
+                    let mut bottom = strip.bottom();
+                    for (count, ink) in bs.counts.into_iter().zip(inks) {
                         if count == 0 {
                             continue;
                         }
-                        let top = bottom - strip.height() * count as f32 / (hi - lo) as f32;
+                        let seg_h = total_h * (count as f32 / n_bin);
+                        let top = (bottom - seg_h).max(strip.top());
                         let color = p
-                            .field
-                            .lerp_to_gamma(ink, if lo < end { 0.84_f32 } else { 0.27_f32 });
+                            .plinth
+                            .lerp_to_gamma(ink, if past { 0.86_f32 } else { 0.25_f32 });
                         paint.rect_filled(
                             egui::Rect::from_min_max(
                                 egui::pos2(left, top),
-                                egui::pos2(left + (step - 1.0_f32).max(1.0_f32), bottom),
+                                egui::pos2(left + bw, bottom),
                             ),
                             bar_radius,
                             color,
                         );
                         bottom = top;
                     }
+                    if past {
+                        crest_active.push(egui::pos2(
+                            left + bw * 0.5_f32,
+                            (strip.bottom() - total_h).max(strip.top()),
+                        ));
+                    }
+                }
+                if crest_active.len() >= 2 {
+                    paint.add(egui::Shape::line(
+                        crest_active,
+                        Stroke::new(
+                            1.0_f32,
+                            p.ink(TEAL).gamma_multiply(if dark { 0.52_f32 } else { 0.44_f32 }),
+                        ),
+                    ));
                 }
                 let fraction = if end == 0 {
                     0.0_f32
@@ -247,6 +320,11 @@ impl View {
                     Stroke::new(1.0_f32, p.panel),
                 );
                 let hover = response.hover_pos().map(|pos| at_x(pos.x));
+                let hover_bin = response.hover_pos().map(|pos| {
+                    let frac = ((pos.x - strip.left()) / strip.width().max(1.0_f32))
+                        .clamp(0.0_f32, 0.9999_f32);
+                    ((frac * bins as f32) as usize).min(bins.saturating_sub(1))
+                });
                 response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_ui(|ui| {
@@ -266,6 +344,21 @@ impl View {
                                 ));
                             }
                         }
+                        if let Some(bi) = hover_bin.and_then(|idx| bin_stats.get(idx)) {
+                            let burst_tag = if (bi.score / max_score) >= 0.72_f32 {
+                                " · Peak collaboration burst"
+                            } else {
+                                ""
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Window: {} addressed · {} shared · {} individual{burst_tag}",
+                                    bi.counts[0], bi.counts[1], bi.counts[2]
+                                ))
+                                .size(10.5_f32)
+                                .color(p.muted),
+                            );
+                        }
                         ui.small("Click or drag to inspect this point in history.");
                     });
                 if !wide {
@@ -273,7 +366,8 @@ impl View {
                     ui.horizontal_wrapped(legend);
                 }
                 end
-            })
-            .inner
+            });
+        design::specimen_card_chrome(ui.painter(), frame_out.response.rect, 8.0_f32, None, p, dark);
+        frame_out.inner
     }
 }

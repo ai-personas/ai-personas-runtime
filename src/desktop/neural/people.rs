@@ -120,14 +120,38 @@ impl CharacterStateData {
 }
 
 #[derive(Clone)]
-struct EpochEntry {
+struct SituationalShiftEntry {
+    axis: String,
+    baseline: f64,
+    current: f64,
+    delta: f64,
+    reversed: bool,
+}
+
+#[derive(Clone)]
+struct DecisionShiftPoint {
+    invocation: String,
+    accepted_utc: String,
     epoch: u64,
+    basis: String,
+    max_abs_delta: f64,
+    reversal_count: usize,
+    shifts: Vec<SituationalShiftEntry>,
+}
+
+#[derive(Clone)]
+struct EpochEntry {
+    epoch: Option<u64>,
     kind: String,
     reason: String,
     event_ref: String,
     created_utc: String,
     hidden_units: Option<usize>,
     param_count: Option<usize>,
+    param_delta: Option<isize>,
+    baseline_l1_delta: Option<f64>,
+    baseline_reversals: usize,
+    distinct_from_prev: bool,
 }
 
 #[derive(Clone, Default)]
@@ -135,6 +159,7 @@ struct PersonaIntel {
     stance: Option<ActiveStanceData>,
     state: Option<CharacterStateData>,
     epochs: Vec<EpochEntry>,
+    shift_timeline: Vec<DecisionShiftPoint>,
     has_accepted_active_decision: bool,
 }
 
@@ -210,6 +235,41 @@ fn parse_tensions(value: Option<&Value>) -> Vec<ProfileTension> {
             })
         })
         .collect()
+}
+
+fn parse_situational_shifts(value: Option<&Value>) -> Vec<SituationalShiftEntry> {
+    let mut shifts: Vec<SituationalShiftEntry> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let axis = item.get("axis").and_then(Value::as_str)?.trim();
+            let baseline = item.get("baseline").and_then(Value::as_f64)?;
+            let current = item.get("current").and_then(Value::as_f64)?;
+            let delta = item
+                .get("delta")
+                .and_then(Value::as_f64)
+                .unwrap_or(current - baseline);
+            let reversed = item
+                .get("reversed_from_baseline")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| (baseline * current) < 0.0_f64 && delta.abs() >= 1e-4_f64);
+            (!axis.is_empty() && baseline.is_finite() && current.is_finite() && delta.is_finite())
+                .then(|| SituationalShiftEntry {
+                    axis: axis.to_owned(),
+                    baseline,
+                    current,
+                    delta,
+                    reversed,
+                })
+        })
+        .collect();
+    shifts.sort_by(|a, b| {
+        b.reversed
+            .cmp(&a.reversed)
+            .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
+    });
+    shifts
 }
 
 fn parse_recent_shifts(value: Option<&Value>) -> Vec<RecentShift> {
@@ -337,6 +397,8 @@ fn load_persona_intel(
         read_rows(None)
     };
     {
+        let mut captured_latest = false;
+        let mut timeline_rev: Vec<DecisionShiftPoint> = Vec::new();
         for (invocation, work, response_digest, snapshot_digest, updated, accepted_utc) in rows {
             let Ok(decision) = ai_personas::neural::store::object::<Value>(&db, &response_digest)
             else {
@@ -412,37 +474,86 @@ fn load_persona_intel(
                 }
             }
 
-            if intel.stance.is_none() {
-                if let Some((leading_drives, restrained_axes, discretionary_effect)) = parsed_stance {
-                    intel.stance = Some(ActiveStanceData {
-                        invocation: invocation.clone(),
-                        work: work.clone(),
-                        accepted_utc: accepted_label,
-                        epoch: decision_epoch,
-                        leading_drives,
-                        restrained_axes,
-                        discretionary_effect,
-                    });
-                }
-            }
-
-            if intel.state.is_none() {
-                if let Some(raw_state) = state_value.as_ref() {
-                    let parsed = parse_character_state(raw_state);
-                    if parsed.has_any_signal() {
-                        intel.state = Some(parsed);
+            let has_active_signal = is_active_decision || parsed_stance.is_some();
+            if !captured_latest {
+                if intel.stance.is_none() {
+                    if let Some((leading_drives, restrained_axes, discretionary_effect)) =
+                        parsed_stance
+                    {
+                        intel.stance = Some(ActiveStanceData {
+                            invocation: invocation.clone(),
+                            work: work.clone(),
+                            accepted_utc: accepted_label.clone(),
+                            epoch: decision_epoch,
+                            leading_drives,
+                            restrained_axes,
+                            discretionary_effect,
+                        });
                     }
                 }
+
+                if intel.state.is_none() {
+                    if let Some(raw_state) = state_value.as_ref() {
+                        let parsed = parse_character_state(raw_state);
+                        if parsed.has_any_signal() {
+                            intel.state = Some(parsed);
+                        }
+                    }
+                }
+
+                if has_active_signal {
+                    intel.has_accepted_active_decision = is_active_decision;
+                    captured_latest = true;
+                }
             }
 
-            if is_active_decision || intel.stance.is_some() {
-                intel.has_accepted_active_decision = is_active_decision;
+            if has_active_signal && timeline_rev.len() < 14 {
+                let basis = state_value
+                    .as_ref()
+                    .and_then(|st| st.get("basis"))
+                    .and_then(Value::as_str)
+                    .or_else(|| usage.as_ref().and_then(|u| u.body["basis"].as_str()))
+                    .or_else(|| {
+                        usage
+                            .as_ref()
+                            .is_some_and(|u| u.body["contextual"].is_object())
+                            .then_some("contextual")
+                    })
+                    .map(str::trim)
+                    .unwrap_or("baseline")
+                    .to_owned();
+                let mut shifts = state_value
+                    .as_ref()
+                    .map(|st| parse_situational_shifts(st.get("situational_shifts")))
+                    .unwrap_or_default();
+                let reversal_count = shifts.iter().filter(|sh| sh.reversed).count();
+                let max_abs_delta = shifts
+                    .iter()
+                    .map(|sh| sh.delta.abs())
+                    .fold(0.0_f64, f64::max);
+                shifts.truncate(4);
+                timeline_rev.push(DecisionShiftPoint {
+                    invocation,
+                    accepted_utc: accepted_label,
+                    epoch: decision_epoch.unwrap_or(0),
+                    basis,
+                    max_abs_delta,
+                    reversal_count,
+                    shifts,
+                });
+            }
+
+            if captured_latest && timeline_rev.len() >= 14 {
                 break;
             }
         }
+        timeline_rev.reverse();
+        intel.shift_timeline = timeline_rev;
     }
 
     // 2. Epoch history trajectory (E1 -> E2 -> ... -> En) from model_changed events
+    let contract = FeatureContract::standard();
+    let mut prev_model: Option<(String, Option<usize>, Option<BTreeMap<String, f64>>)> = None;
     if let Ok(mut stmt) = db.prepare(
         "SELECT seq, digest, created, \
                 strftime('%Y-%m-%d %H:%M:%S UTC', created, 'unixepoch') \
@@ -465,15 +576,15 @@ fn load_persona_intel(
             .filter_map(Result::ok)
             .collect();
 
-        for (idx, (seq, digest, created, created_utc)) in rows.into_iter().enumerate() {
+        for (seq, digest, created, created_utc) in rows {
             let Ok(body) = ai_personas::neural::store::object::<Value>(&db, &digest) else {
                 continue;
             };
-            let epoch = body["epoch"].as_u64().unwrap_or((idx + 1) as u64);
+            let epoch = body["epoch"].as_u64().filter(|&n| n > 0);
             let choice_kind = body["choice"]["kind"].as_str().unwrap_or("");
             let kind = if choice_kind == "rollback" {
                 "rollback".to_owned()
-            } else if epoch == 1 {
+            } else if epoch == Some(1) {
                 "initial_activation".to_owned()
             } else {
                 "activation".to_owned()
@@ -485,7 +596,9 @@ fn load_persona_intel(
                 .to_owned();
             let mut hidden_units = None;
             let mut param_count = None;
-            if let Some(model_digest) = body["model"].as_str() {
+            let mut base_vals = None;
+            let model_digest_opt = body["model"].as_str().map(str::to_owned);
+            if let Some(model_digest) = model_digest_opt.as_deref() {
                 if let Ok(pkg) = ai_personas::neural::store::object::<
                     ai_personas::persona_model::ModelPackage,
                 >(&db, model_digest)
@@ -497,10 +610,52 @@ fn load_persona_intel(
                             .filter(|param| param.value != 0.0_f64)
                             .count(),
                     );
+                    base_vals = pkg
+                        .evaluate(&contract, &ai_personas::persona_model::Appraisal::default())
+                        .ok()
+                        .map(|ev| ev.inclinations());
                     if reason.is_empty() {
                         reason = pkg.intent.trim().to_owned();
                     }
                 }
+            }
+            let mut param_delta = None;
+            let mut baseline_l1_delta = None;
+            let mut baseline_reversals = 0usize;
+            let mut distinct_from_prev = false;
+            if let (Some((prev_digest, prev_params, prev_vals)), Some(cur_digest)) =
+                (&prev_model, model_digest_opt.as_deref())
+            {
+                if prev_digest.as_str() != cur_digest {
+                    distinct_from_prev = true;
+                    param_delta = (*prev_params)
+                        .zip(param_count)
+                        .map(|(p0, p1)| p1 as isize - p0 as isize);
+                    if let (Some(v0_map), Some(v1_map)) = (prev_vals.as_ref(), base_vals.as_ref()) {
+                        let mut sum = 0.0_f64;
+                        let mut cnt = 0usize;
+                        for ax in &contract.outputs {
+                            if let (Some(&v0), Some(&v1)) =
+                                (v0_map.get(&ax.id), v1_map.get(&ax.id))
+                            {
+                                if v0.is_finite() && v1.is_finite() {
+                                    let d = (v1 - v0).abs();
+                                    sum += d;
+                                    cnt += 1;
+                                    if v0 * v1 < 0.0_f64 && d >= 1e-4_f64 {
+                                        baseline_reversals += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if cnt > 0 {
+                            baseline_l1_delta = Some(sum / cnt as f64);
+                        }
+                    }
+                }
+            }
+            if let Some(cur_digest) = model_digest_opt {
+                prev_model = Some((cur_digest, param_count, base_vals));
             }
             intel.epochs.push(EpochEntry {
                 epoch,
@@ -510,6 +665,10 @@ fn load_persona_intel(
                 created_utc: created_utc.unwrap_or_else(|| time_label(created)),
                 hidden_units,
                 param_count,
+                param_delta,
+                baseline_l1_delta,
+                baseline_reversals,
+                distinct_from_prev,
             });
         }
     }
@@ -1475,14 +1634,13 @@ impl App {
         self.events
             .iter()
             .filter(|e| e["kind"] == "model_changed" && e["actor"] == pid)
-            .enumerate()
-            .map(|(idx, e)| {
+            .map(|e| {
                 let body = &e["body"];
-                let epoch = body["epoch"].as_u64().unwrap_or((idx + 1) as u64);
+                let epoch = body["epoch"].as_u64().filter(|&n| n > 0);
                 let choice_kind = body["choice"]["kind"].as_str().unwrap_or("");
                 let kind = if choice_kind == "rollback" {
                     "rollback".to_owned()
-                } else if epoch == 1 {
+                } else if epoch == Some(1) {
                     "initial_activation".to_owned()
                 } else {
                     "activation".to_owned()
@@ -1505,6 +1663,10 @@ impl App {
                     created_utc,
                     hidden_units: None,
                     param_count: None,
+                    param_delta: None,
+                    baseline_l1_delta: None,
+                    baseline_reversals: 0,
+                    distinct_from_prev: false,
                 }
             })
             .collect()
@@ -1547,6 +1709,7 @@ impl App {
                 character,
                 dossier.live_eval.as_ref(),
                 dossier.basis_code,
+                &dossier.shifts,
                 intel.as_deref(),
             ) {
                 action = Some(a);
@@ -2045,6 +2208,7 @@ impl App {
         character: Option<&data::Character>,
         live_eval: Option<&ai_personas::persona_model::Evaluation>,
         basis_code: &str,
+        live_shifts: &[ContextualShiftAxis],
         intel: Option<&PersonaIntel>,
     ) -> Option<HighlightAction> {
         let p = theme::palette(ui);
@@ -2056,13 +2220,21 @@ impl App {
                 &fallback
             }
         };
+        let timeline: &[DecisionShiftPoint] = intel
+            .map(|i| i.shift_timeline.as_slice())
+            .unwrap_or(&[]);
+        let total_reversals: usize = timeline.iter().map(|pt| pt.reversal_count).sum();
+        let ctx_turns: usize = timeline
+            .iter()
+            .filter(|pt| pt.basis == "contextual")
+            .count();
 
         let mut action = None;
         egui::Frame::new()
             .fill(p.field)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(12, 7))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
 
@@ -2272,20 +2444,62 @@ impl App {
                                 .color(p.muted),
                         );
                     }
+
+                    if total_reversals > 0 {
+                        info_badge(
+                            ui,
+                            &format!(
+                                "↔ {}",
+                                counted(total_reversals as u64, "reversal", "reversals")
+                            ),
+                            SHIFT_REVERSAL_GOLD,
+                            true,
+                            Some(&format!(
+                                "{total_reversals} baseline→contextual polarity reversals across the latest {} recorded decisions",
+                                timeline.len()
+                            )),
+                        );
+                    }
+                    if ctx_turns > 0 {
+                        info_badge(
+                            ui,
+                            &format!("{ctx_turns}/{} ctx", timeline.len()),
+                            TEAL,
+                            true,
+                            Some(&format!(
+                                "{ctx_turns} of the latest {} accepted decisions received contextual situational appraisals",
+                                timeline.len()
+                            )),
+                        );
+                    }
                 });
 
-                // Row 2: Epoch evolution timeline pills (E1 -> E2 -> ... -> En)
+                // Row 2: Painted Persona Epoch & Polarity-Shift Timeline Ribbon
+                if !epochs.is_empty() || !timeline.is_empty() {
+                    ui.add_space(4.0_f32);
+                    paint_epoch_polarity_timeline_ribbon(
+                        ui,
+                        epochs,
+                        timeline,
+                        live_shifts,
+                        epoch,
+                        color,
+                        &mut action,
+                    );
+                }
+
+                // Row 3: Clickable epoch evolution timeline pills (E1 -> E2 -> ... -> En)
                 if !epochs.is_empty() {
-                    ui.add_space(5.0_f32);
+                    ui.add_space(4.0_f32);
                     let snippet_limit = if epochs.len() <= 2 {
-                        44
+                        40
                     } else if epochs.len() <= 4 {
-                        26
+                        24
                     } else {
-                        18
+                        16
                     };
                     let mut draw_epoch_pill = |ui: &mut Ui, ep: &EpochEntry| {
-                        let is_current = ep.epoch == epoch && ep.epoch > 0;
+                        let is_current = ep.epoch.is_some_and(|n| n == epoch && n > 0);
                         let is_rollback = ep.kind == "rollback";
                         let pill_tint = if is_current {
                             color
@@ -2295,16 +2509,17 @@ impl App {
                             TEAL
                         };
                         let pill_ink = p.ink(pill_tint);
-                        let tag = if is_rollback {
-                            format!("E{} ↺", ep.epoch)
-                        } else {
-                            format!("E{}", ep.epoch)
+                        let tag = match (ep.epoch, is_rollback) {
+                            (Some(n), true) => format!("E{n} ←"),
+                            (Some(n), false) => format!("E{n}"),
+                            (None, true) => "Change ←".to_owned(),
+                            (None, false) => "Change".to_owned(),
                         };
                         let snippet = if !ep.reason.is_empty() {
                             home::short_text(&ep.reason, snippet_limit)
                         } else if is_rollback {
                             "Rollback".to_owned()
-                        } else if ep.epoch == 1 {
+                        } else if ep.epoch == Some(1) {
                             "Initial".to_owned()
                         } else {
                             "Activated".to_owned()
@@ -2318,9 +2533,12 @@ impl App {
                         } else {
                             RichText::new(pill_label).size(11.5_f32).color(p.text)
                         };
+                        let ep_heading = match ep.epoch {
+                            Some(n) => format!("Epoch {n}"),
+                            None => "Model change".to_owned(),
+                        };
                         let mut tip = format!(
-                            "Epoch {} · {}\n{}",
-                            ep.epoch,
+                            "{ep_heading} · {}\n{}",
                             match ep.kind.as_str() {
                                 "rollback" => "Rollback",
                                 "initial_activation" => "Initial activation",
@@ -2373,9 +2591,12 @@ impl App {
                             let skipped_tip = skipped
                                 .iter()
                                 .map(|ep| {
+                                    let prefix = match ep.epoch {
+                                        Some(n) => format!("E{n}"),
+                                        None => "Change".to_owned(),
+                                    };
                                     format!(
-                                        "E{}: {}",
-                                        ep.epoch,
+                                        "{prefix}: {}",
                                         if ep.reason.is_empty() {
                                             ep.kind.as_str()
                                         } else {
@@ -2526,6 +2747,659 @@ fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
         galley,
         ink,
     );
+}
+
+/// Painted Persona Epoch & Polarity-Shift Timeline Ribbon showing chronological
+/// model evolution (`E1 -> E2 -> ...`) synchronized above recorded baseline-vs-contextual
+/// decision shift & polarity-reversal beacons.
+fn paint_epoch_polarity_timeline_ribbon(
+    ui: &mut Ui,
+    epochs: &[EpochEntry],
+    timeline: &[DecisionShiftPoint],
+    live_shifts: &[ContextualShiftAxis],
+    active_epoch: u64,
+    color: Color32,
+    action: &mut Option<HighlightAction>,
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let person_ink = p.ink(color);
+    let teal_ink = p.ink(TEAL);
+    let gold_ink = p.ink(SHIFT_REVERSAL_GOLD);
+    let purple_ink = p.ink(PURPLE);
+    let accent_ink = p.ink(theme::ACCENT);
+
+    let plate_fill = if dark {
+        Color32::from_rgb(20, 23, 27)
+    } else {
+        Color32::from_rgb(244, 239, 229)
+    };
+    let dial_well = if dark {
+        Color32::from_rgb(16, 19, 23)
+    } else {
+        Color32::from_rgb(236, 231, 219)
+    };
+    let plate_border = if dark {
+        p.border.gamma_multiply(0.85_f32)
+    } else {
+        p.border.lerp_to_gamma(p.muted, 0.24_f32)
+    };
+
+    // Visible epochs (cap at 6 cleanly: E1 + latest 5 if longer)
+    let shown_epochs: Vec<&EpochEntry> = if epochs.len() > 6 {
+        std::iter::once(&epochs[0])
+            .chain(epochs[epochs.len() - 5..].iter())
+            .collect()
+    } else {
+        epochs.iter().collect()
+    };
+
+    egui::Frame::new()
+        .fill(plate_fill)
+        .stroke(Stroke::new(1.0_f32, plate_border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            let inner_w = (ui.available_width() - 2.0_f32).max(160.0_f32);
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(inner_w, 46.0_f32), egui::Sense::click());
+            let painter = ui.painter_at(rect);
+
+            let x_start = rect.left() + 44.0_f32;
+            let x_end = (rect.right() - 8.0_f32).max(x_start + 36.0_f32);
+            let y_ep = rect.top() + 11.5_f32;
+            let y_base = rect.bottom() - 8.0_f32;
+
+            // Left track captions
+            painter.text(
+                egui::pos2(rect.left() + 2.0_f32, y_ep),
+                egui::Align2::LEFT_CENTER,
+                "EPOCH",
+                FontId::monospace(8.0_f32),
+                p.muted,
+            );
+            painter.text(
+                egui::pos2(rect.left() + 2.0_f32, y_base - 3.0_f32),
+                egui::Align2::LEFT_CENTER,
+                "SHIFTS",
+                FontId::monospace(8.0_f32),
+                p.muted,
+            );
+
+            // Subtle divider between Epoch track and Decision Shift track
+            let y_mid = rect.top() + 21.5_f32;
+            painter.line_segment(
+                [egui::pos2(x_start, y_mid), egui::pos2(x_end, y_mid)],
+                Stroke::new(0.6_f32, p.border.gamma_multiply(0.45_f32)),
+            );
+
+            // Compute Epoch node positions
+            let ep_count = shown_epochs.len();
+            let ep_right = (x_end - 54.0_f32).max(x_start + 12.0_f32);
+            let epoch_positions: Vec<(f32, &EpochEntry)> = shown_epochs
+                .iter()
+                .enumerate()
+                .map(|(i, &ep)| {
+                    let x = if ep_count <= 1 {
+                        x_start + 8.0_f32
+                    } else {
+                        egui::lerp(
+                            (x_start + 10.0_f32)..=ep_right,
+                            i as f32 / (ep_count - 1) as f32,
+                        )
+                    };
+                    (x, ep)
+                })
+                .collect();
+
+            // Compute Decision beacon positions
+            let k = timeline.len();
+            let decision_positions: Vec<(f32, f32, &DecisionShiftPoint)> = timeline
+                .iter()
+                .enumerate()
+                .map(|(i, pt)| {
+                    let x = if k <= 1 {
+                        (x_start + x_end) * 0.5_f32
+                    } else {
+                        egui::lerp(
+                            (x_start + 8.0_f32)..=(x_end - 8.0_f32),
+                            i as f32 / (k - 1) as f32,
+                        )
+                    };
+                    let stem_h = if pt.max_abs_delta >= 0.01_f64 {
+                        4.5_f32
+                            + 10.5_f32
+                                * ((pt.max_abs_delta as f32) / 1.5_f32).clamp(0.0_f32, 1.0_f32)
+                    } else {
+                        0.0_f32
+                    };
+                    (x, y_base - stem_h, pt)
+                })
+                .collect();
+
+            // Hit-testing: check Epoch nodes first, then Decision beacons
+            let hit_epoch = |pos: egui::Pos2| -> Option<usize> {
+                if pos.y > y_mid + 1.0_f32 {
+                    return None;
+                }
+                epoch_positions.iter().enumerate().find_map(|(i, &(x, _))| {
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(x - 8.0_f32, rect.top()),
+                        egui::pos2(x + 48.0_f32, y_mid + 1.0_f32),
+                    );
+                    r.contains(pos).then_some(i)
+                })
+            };
+            let hit_decision = |pos: egui::Pos2| -> Option<usize> {
+                if pos.y < y_mid - 1.0_f32 || decision_positions.is_empty() {
+                    return None;
+                }
+                let mut best: Option<(usize, f32)> = None;
+                for (i, &(x, _, _)) in decision_positions.iter().enumerate() {
+                    let dx = (pos.x - x).abs();
+                    if dx <= 12.0_f32 && best.is_none_or(|(_, bd)| dx < bd) {
+                        best = Some((i, dx));
+                    }
+                }
+                best.map(|(i, _)| i)
+            };
+
+            let hover_pos = resp.hover_pos();
+            let hovered_ep = hover_pos.and_then(hit_epoch);
+            let hovered_dec = if hovered_ep.is_none() {
+                hover_pos.and_then(hit_decision)
+            } else {
+                None
+            };
+
+            if let Some(click_pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+                if let Some(idx) = hit_epoch(click_pos) {
+                    *action = Some(HighlightAction::OpenEpoch(
+                        epoch_positions[idx].1.event_ref.clone(),
+                    ));
+                } else if let Some(idx) = hit_decision(click_pos) {
+                    *action = Some(HighlightAction::OpenDecision(
+                        decision_positions[idx].2.invocation.clone(),
+                    ));
+                }
+            }
+
+            // ── Paint Upper Track: Epoch Evolution Rail ──
+            let mut epoch_right_edges: Vec<f32> = Vec::with_capacity(epoch_positions.len());
+            for (i, &(x, ep)) in epoch_positions.iter().enumerate() {
+                let is_cur = ep.epoch.is_some_and(|n| n == active_epoch && n > 0);
+                let is_rb = ep.kind == "rollback";
+                let is_hov = hovered_ep == Some(i);
+                let node_ink = if is_cur {
+                    person_ink
+                } else if is_rb {
+                    purple_ink
+                } else {
+                    teal_ink
+                };
+                let center = egui::pos2(x, y_ep);
+
+                if is_cur {
+                    painter.circle_filled(
+                        center,
+                        6.0_f32,
+                        node_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
+                    );
+                    painter.circle_filled(center, 4.1_f32, dial_well);
+                    painter.circle_filled(center, 3.0_f32, node_ink);
+                } else {
+                    painter.circle_filled(center, 3.4_f32, dial_well);
+                    painter.circle_stroke(center, 3.4_f32, Stroke::new(1.25_f32, node_ink));
+                    painter.circle_filled(center, 1.5_f32, node_ink);
+                }
+                if is_hov {
+                    painter.circle_stroke(center, 6.2_f32, Stroke::new(1.2_f32, accent_ink));
+                }
+
+                // Numbered `E{n}` ONLY when the `model_changed` event records an explicit epoch;
+                // otherwise render an unnumbered change tick (zero row-order fabrication).
+                let mut tag = match (ep.epoch, is_rb) {
+                    (Some(n), true) => format!("E{n}←"),
+                    (Some(n), false) => format!("E{n}"),
+                    (None, true) => "←".to_owned(),
+                    (None, false) => String::new(),
+                };
+                if ep.distinct_from_prev {
+                    if let Some(d) = ep.param_delta.filter(|&d| d != 0) {
+                        if !tag.is_empty() {
+                            tag.push(' ');
+                        }
+                        tag.push_str(&format!("{d:+}p"));
+                    } else if ep.baseline_reversals > 0 {
+                        if !tag.is_empty() {
+                            tag.push(' ');
+                        }
+                        tag.push_str(&format!("↔{}", ep.baseline_reversals));
+                    }
+                } else if ep_count == 1 {
+                    if let (Some(h), Some(params)) = (ep.hidden_units, ep.param_count) {
+                        if !tag.is_empty() {
+                            tag.push(' ');
+                        }
+                        tag.push_str(&format!("H{h}·{params}p"));
+                    }
+                }
+                let right_edge = if tag.is_empty() {
+                    x + 4.5_f32
+                } else {
+                    painter
+                        .text(
+                            egui::pos2(x + 7.0_f32, y_ep),
+                            egui::Align2::LEFT_CENTER,
+                            tag,
+                            FontId::monospace(9.5_f32),
+                            if is_hov { accent_ink } else { node_ink },
+                        )
+                        .right()
+                };
+                epoch_right_edges.push(right_edge);
+            }
+
+            if ep_count == 1 {
+                let seg_start = epoch_right_edges[0] + 6.0_f32;
+                if x_end > seg_start + 8.0_f32 {
+                    painter.line_segment(
+                        [egui::pos2(seg_start, y_ep), egui::pos2(x_end, y_ep)],
+                        Stroke::new(1.1_f32, person_ink.gamma_multiply(0.32_f32)),
+                    );
+                    painter.circle_filled(
+                        egui::pos2(x_end - 2.0_f32, y_ep),
+                        1.8_f32,
+                        person_ink.gamma_multiply(0.55_f32),
+                    );
+                }
+            } else if ep_count >= 2 {
+                for i in 0..(ep_count - 1) {
+                    let (xb, ep_b) = epoch_positions[i + 1];
+                    let seg_col = if ep_b.kind == "rollback" {
+                        purple_ink
+                    } else if ep_b.epoch.is_some_and(|n| n == active_epoch && n > 0) {
+                        person_ink
+                    } else {
+                        teal_ink
+                    };
+                    let seg_start = epoch_right_edges[i] + 5.0_f32;
+                    let seg_end = xb - 6.0_f32;
+                    if seg_end > seg_start + 6.0_f32 {
+                        painter.line_segment(
+                            [egui::pos2(seg_start, y_ep), egui::pos2(seg_end, y_ep)],
+                            Stroke::new(1.3_f32, seg_col.gamma_multiply(0.55_f32)),
+                        );
+                        let tip = egui::pos2(seg_end, y_ep);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                tip,
+                                egui::pos2(tip.x - 4.5_f32, tip.y - 2.6_f32),
+                                egui::pos2(tip.x - 4.5_f32, tip.y + 2.6_f32),
+                            ],
+                            seg_col.gamma_multiply(0.80_f32),
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            } else if active_epoch > 0 {
+                let lbl_rect = painter.text(
+                    egui::pos2(x_start + 4.0_f32, y_ep),
+                    egui::Align2::LEFT_CENTER,
+                    format!("E{active_epoch} active"),
+                    FontId::monospace(9.5_f32),
+                    person_ink,
+                );
+                let seg_start = lbl_rect.right() + 6.0_f32;
+                if x_end > seg_start + 8.0_f32 {
+                    painter.line_segment(
+                        [egui::pos2(seg_start, y_ep), egui::pos2(x_end, y_ep)],
+                        Stroke::new(1.0_f32, p.border.gamma_multiply(0.50_f32)),
+                    );
+                }
+            }
+
+            // ── Paint Lower Track: Behavioral Decision & Polarity-Shift Beacons ──
+            painter.line_segment(
+                [egui::pos2(x_start, y_base), egui::pos2(x_end, y_base)],
+                Stroke::new(0.9_f32, p.border.gamma_multiply(0.75_f32)),
+            );
+
+            if decision_positions.is_empty() {
+                painter.text(
+                    egui::pos2((x_start + x_end) * 0.5_f32, y_base - 4.0_f32),
+                    egui::Align2::CENTER_CENTER,
+                    "No recorded active decisions yet",
+                    FontId::proportional(9.5_f32),
+                    p.muted,
+                );
+            } else {
+                for (i, &(x, y_top, pt)) in decision_positions.iter().enumerate() {
+                    let is_hov = hovered_dec == Some(i);
+                    let is_latest = i + 1 == decision_positions.len();
+                    if is_hov {
+                        painter.line_segment(
+                            [egui::pos2(x, y_mid + 2.0_f32), egui::pos2(x, rect.bottom() - 2.0_f32)],
+                            Stroke::new(1.0_f32, accent_ink.gamma_multiply(0.55_f32)),
+                        );
+                    }
+                    if pt.reversal_count > 0 {
+                        painter.line_segment(
+                            [egui::pos2(x, y_base), egui::pos2(x, y_top)],
+                            Stroke::new(1.7_f32, gold_ink),
+                        );
+                        let top_pt = egui::pos2(x, y_top);
+                        painter.circle_filled(
+                            top_pt,
+                            5.2_f32,
+                            gold_ink.gamma_multiply(if dark { 0.24_f32 } else { 0.16_f32 }),
+                        );
+                        let dr = if is_hov { 4.1_f32 } else { 3.4_f32 };
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(x, y_top - dr),
+                                egui::pos2(x + dr, y_top),
+                                egui::pos2(x, y_top + dr),
+                                egui::pos2(x - dr, y_top),
+                            ],
+                            gold_ink,
+                            Stroke::new(0.7_f32, dial_well),
+                        ));
+                    } else if pt.basis == "contextual" && y_base - y_top >= 2.0_f32 {
+                        painter.line_segment(
+                            [egui::pos2(x, y_base), egui::pos2(x, y_top)],
+                            Stroke::new(1.45_f32, teal_ink),
+                        );
+                        let top_pt = egui::pos2(x, y_top);
+                        painter.circle_filled(top_pt, 3.6_f32, dial_well);
+                        painter.circle_filled(
+                            top_pt,
+                            if is_hov { 3.3_f32 } else { 2.6_f32 },
+                            teal_ink,
+                        );
+                    } else if pt.basis == "contextual" {
+                        painter.circle_filled(
+                            egui::pos2(x, y_base),
+                            if is_hov { 3.1_f32 } else { 2.3_f32 },
+                            teal_ink,
+                        );
+                    } else {
+                        let c = egui::pos2(x, y_base);
+                        let r = if is_hov { 3.0_f32 } else { 2.3_f32 };
+                        painter.circle_filled(c, r, dial_well);
+                        painter.circle_stroke(
+                            c,
+                            r,
+                            Stroke::new(
+                                1.1_f32,
+                                if is_hov {
+                                    accent_ink
+                                } else {
+                                    p.muted.gamma_multiply(0.85_f32)
+                                },
+                            ),
+                        );
+                    }
+                    if is_latest {
+                        painter.line_segment(
+                            [
+                                egui::pos2(x - 3.0_f32, y_base + 4.5_f32),
+                                egui::pos2(x + 3.0_f32, y_base + 4.5_f32),
+                            ],
+                            Stroke::new(1.3_f32, person_ink),
+                        );
+                    }
+                }
+            }
+
+            // Rich contextual tooltips on hover
+            if let Some(idx) = hovered_ep {
+                let ep = epoch_positions[idx].1;
+                let ep_heading = match ep.epoch {
+                    Some(n) => format!("Epoch {n}"),
+                    None => "Model change".to_owned(),
+                };
+                let mut tip = format!(
+                    "{ep_heading} · {}\n{}",
+                    match ep.kind.as_str() {
+                        "rollback" => "Rollback",
+                        "initial_activation" => "Initial activation",
+                        _ => "Activation",
+                    },
+                    ep.created_utc
+                );
+                if let (Some(h), Some(params)) = (ep.hidden_units, ep.param_count) {
+                    let delta_note = match ep.param_delta {
+                        Some(d) if d != 0 => format!(" ({d:+} vs prior)"),
+                        _ => String::new(),
+                    };
+                    tip.push_str(&format!(
+                        "\nArchitecture: H{h} · {}{delta_note}",
+                        counted(params as u64, "param", "params")
+                    ));
+                }
+                if let Some(l1) = ep.baseline_l1_delta {
+                    if l1 >= 1e-4_f64 {
+                        tip.push_str(&format!("\nBaseline shift vs prior: L1 {l1:.3}/axis"));
+                        if ep.baseline_reversals > 0 {
+                            tip.push_str(&format!(" · ↔{} baseline reversals", ep.baseline_reversals));
+                        }
+                    } else if ep.distinct_from_prev {
+                        tip.push_str(
+                            "\nDistinct conditional/hidden weights (baseline Δ 0.00; shifts under contextual inputs)",
+                        );
+                    }
+                }
+                if !ep.reason.is_empty() {
+                    tip.push_str(&format!("\n\n{}", excerpt(&ep.reason, 220)));
+                }
+                tip.push_str("\n\nClick to inspect generation in Character Lab");
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            } else if let Some(idx) = hovered_dec {
+                let pt = decision_positions[idx].2;
+                let basis_word = if pt.basis == "contextual" {
+                    "Contextual"
+                } else {
+                    "Baseline"
+                };
+                let ep_note = if pt.epoch > 0 {
+                    format!(" · E{}", pt.epoch)
+                } else {
+                    String::new()
+                };
+                let mut lines = vec![format!(
+                    "Decision #{}/{}{} · {basis_word} · {}",
+                    idx + 1,
+                    decision_positions.len(),
+                    ep_note,
+                    pt.accepted_utc
+                )];
+                if pt.reversal_count > 0 {
+                    lines.push(format!(
+                        "↔ {} baseline→contextual polarity {}",
+                        pt.reversal_count,
+                        if pt.reversal_count == 1 {
+                            "reversal"
+                        } else {
+                            "reversals"
+                        }
+                    ));
+                }
+                if !pt.shifts.is_empty() {
+                    for sh in &pt.shifts {
+                        let rev_mark = if sh.reversed { " ↔" } else { "" };
+                        lines.push(format!(
+                            "· {}: {:+.2} → {:+.2} (Δ {:+.2}){rev_mark}",
+                            title(&sh.axis),
+                            sh.baseline,
+                            sh.current,
+                            sh.delta
+                        ));
+                    }
+                } else {
+                    lines.push("Evaluated at active model baseline (no situational shift)".to_owned());
+                }
+                lines.push("Click to inspect this decision".to_owned());
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(lines.join("\n"));
+            }
+        });
+
+    // Crisp 13px painted legend & peak polarity-shift summary right beneath the plate
+    ui.add_space(2.0_f32);
+    let legend_w = ui.available_width().max(160.0_f32);
+    let (leg_rect, _) =
+        ui.allocate_exact_size(egui::vec2(legend_w, 13.0_f32), egui::Sense::hover());
+    let lp = ui.painter_at(leg_rect);
+    let ly = leg_rect.center().y;
+    let mut lx = leg_rect.left() + 2.0_f32;
+
+    // 1. Hollow circle -> Baseline
+    lp.circle_filled(egui::pos2(lx + 3.0_f32, ly), 2.4_f32, dial_well);
+    lp.circle_stroke(
+        egui::pos2(lx + 3.0_f32, ly),
+        2.4_f32,
+        Stroke::new(1.0_f32, p.muted),
+    );
+    lx += 8.0_f32;
+    let r1 = lp.text(
+        egui::pos2(lx, ly),
+        egui::Align2::LEFT_CENTER,
+        "Baseline",
+        FontId::proportional(9.5_f32),
+        p.muted,
+    );
+    lx = r1.right() + 9.0_f32;
+
+    // 2. Solid teal dot -> Contextual
+    lp.circle_filled(egui::pos2(lx + 3.0_f32, ly), 2.6_f32, teal_ink);
+    lx += 8.0_f32;
+    let r2 = lp.text(
+        egui::pos2(lx, ly),
+        egui::Align2::LEFT_CENTER,
+        "Contextual",
+        FontId::proportional(9.5_f32),
+        p.muted,
+    );
+    lx = r2.right() + 9.0_f32;
+
+    // 3. Gold diamond -> Polarity reversal
+    let dc = egui::pos2(lx + 3.5_f32, ly);
+    let dr = 3.2_f32;
+    lp.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(dc.x, dc.y - dr),
+            egui::pos2(dc.x + dr, dc.y),
+            egui::pos2(dc.x, dc.y + dr),
+            egui::pos2(dc.x - dr, dc.y),
+        ],
+        gold_ink,
+        Stroke::NONE,
+    ));
+    lx += 9.0_f32;
+    let r3 = lp.text(
+        egui::pos2(lx, ly),
+        egui::Align2::LEFT_CENTER,
+        "Polarity reversal",
+        FontId::proportional(9.5_f32),
+        p.muted,
+    );
+
+    // Right-aligned live summary (only when space permits without colliding with legend)
+    if leg_rect.right() - r3.right() >= 110.0_f32 {
+        let peak_timeline_shift = timeline
+            .iter()
+            .flat_map(|pt| pt.shifts.iter())
+            .max_by(|a, b| {
+                a.reversed
+                    .cmp(&b.reversed)
+                    .then_with(|| a.delta.abs().total_cmp(&b.delta.abs()))
+            });
+        let (summary_text, summary_col) = if let Some(sh) = peak_timeline_shift {
+            if sh.reversed {
+                (
+                    format!(
+                        "Peak ↔ {} {:+.2}→{:+.2}",
+                        title(&sh.axis),
+                        sh.baseline,
+                        sh.current
+                    ),
+                    gold_ink,
+                )
+            } else {
+                (
+                    format!(
+                        "Peak Δ {} {:+.2}→{:+.2}",
+                        title(&sh.axis),
+                        sh.baseline,
+                        sh.current
+                    ),
+                    teal_ink,
+                )
+            }
+        } else if let Some(sh) = live_shifts.first() {
+            if sh.reversed {
+                (
+                    format!(
+                        "Live ↔ {} {:+.2}→{:+.2}",
+                        title(&sh.axis),
+                        sh.base,
+                        sh.live
+                    ),
+                    gold_ink,
+                )
+            } else {
+                (
+                    format!(
+                        "Live Δ {} {:+.2}→{:+.2}",
+                        title(&sh.axis),
+                        sh.base,
+                        sh.live
+                    ),
+                    teal_ink,
+                )
+            }
+        } else if let (Some(first_ep), Some(last_ep)) = (epochs.first(), epochs.last()) {
+            if epochs.len() > 1 {
+                let p_note = match (first_ep.param_count, last_ep.param_count) {
+                    (Some(p0), Some(p1)) if p1 != p0 => {
+                        format!(" ({:+}p)", p1 as isize - p0 as isize)
+                    }
+                    _ => String::new(),
+                };
+                let traj = match (first_ep.epoch, last_ep.epoch) {
+                    (Some(e0), Some(e1)) if e1 > e0 => format!("E{e0} → E{e1}{p_note}"),
+                    _ => format!(
+                        "{}{p_note}",
+                        counted(epochs.len() as u64, "model change", "model changes")
+                    ),
+                };
+                (traj, person_ink)
+            } else if !timeline.is_empty() {
+                (
+                    format!(
+                        "{} baseline",
+                        counted(timeline.len() as u64, "turn", "turns")
+                    ),
+                    p.muted,
+                )
+            } else {
+                (String::new(), p.muted)
+            }
+        } else {
+            (String::new(), p.muted)
+        };
+        if !summary_text.is_empty() {
+            lp.text(
+                egui::pos2(leg_rect.right() - 2.0_f32, ly),
+                egui::Align2::RIGHT_CENTER,
+                summary_text,
+                FontId::monospace(9.5_f32),
+                summary_col,
+            );
+        }
+    }
 }
 
 fn paint_shift_track(

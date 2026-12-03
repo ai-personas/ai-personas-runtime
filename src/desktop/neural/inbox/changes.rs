@@ -257,6 +257,7 @@ impl App {
         let chrome = theme::titled_window_chrome(ctx);
         let available = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
         let size = egui::vec2(570.0_f32, 495.0_f32).min(available);
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         egui::Window::new("Field packet changes")
             .id(egui::Id::new(("field-packet-changes", r.event)))
             .open(&mut visible)
@@ -285,6 +286,15 @@ impl App {
                     ui.label("Checking the two request editions…");
                 }
             });
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !self.workspace_find.open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            visible = false;
+        }
         if !visible {
             return;
         }

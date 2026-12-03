@@ -21,6 +21,7 @@ pub(super) fn show(
     status: &Value,
     events: &[Value],
     stack: &mut Vec<String>,
+    allow_escape: bool,
 ) -> Option<Action> {
     let reference = stack.last()?;
     let e = event(events, reference)?;
@@ -32,19 +33,28 @@ pub(super) fn show(
         id => name(status, id),
     };
     let mut visible = true;
+    let popup_open_before = egui::Popup::is_any_open(ctx);
     let mut action = None;
     let mut back = false;
     egui::Window::new("Recorded exchange")
         .open(&mut visible)
-        .default_width(560.)
+        .default_width(560.0_f32)
         .resizable(true)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 theme::badge(ui, &title(s(e, "kind")), TEAL);
                 ui.small(s(e, "created_utc"));
             });
-            ui.add_space(6.);
-            ui.heading(format!("{sender}  →  {target}"));
+            ui.add_space(6.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(sender);
+                ui.label(
+                    RichText::new("→")
+                        .size(16.0_f32)
+                        .color(theme::palette(ui).muted),
+                );
+                ui.heading(target);
+            });
             let work = work_name(status, s(e, "work"));
             ui.label(excerpt(work, 105)).on_hover_text(work);
             ui.separator();
@@ -133,6 +143,15 @@ pub(super) fn show(
                 }
             });
         });
+    if visible
+        && allow_escape
+        && !popup_open_before
+        && !egui::Popup::is_any_open(ctx)
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        visible = false;
+    }
     if back {
         stack.pop();
     }

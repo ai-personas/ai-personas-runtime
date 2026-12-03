@@ -164,7 +164,9 @@ impl ProcessJsonRpcPeer {
 
     fn poll_io(&mut self, writing: bool) -> Result<(), RpcError> {
         use std::os::fd::AsRawFd;
-        if self.cancellation.as_ref().is_some_and(p::Cancellation::is_cancelled) {
+        if self.cancellation.as_ref().is_some_and(p::Cancellation::is_cancelled)
+            || (self.cleanup_deadline.is_none() && crate::process_control::signal().is_some())
+        {
             return Err(RpcError::Cancelled);
         }
         if self.cleanup_deadline.is_some_and(|deadline|std::time::Instant::now() >= deadline) {
@@ -599,7 +601,7 @@ impl<F: JsonRpcPeerFactory> AuthorizedAuthStatusSource for AuthOnlyJsonRpc<F> {
             // The provider Failure type has no cleanup-uncertain variant; the
             // protocol API itself preserves CleanupFailure for direct callers.
             RpcError::CleanupFailure => p::Failure::Network,
-            RpcError::Cancelled => p::Failure::CredentialMissing,
+            RpcError::Cancelled => p::Failure::Cancelled,
         })?;
         let auth_method = match result.auth_method.as_deref() {
             Some("chatgpt") => Some(CodexAuthMethod::Chatgpt),

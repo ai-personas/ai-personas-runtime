@@ -96,6 +96,9 @@ impl AccessMode {
     pub fn is_api_key(self) -> bool {
         matches!(self, Self::PlatformApiKey | Self::OpenRouterApiKey | Self::AnthropicApiKey | Self::OpenCodeApiKey)
     }
+    pub(crate) fn is_api_key_profile(profile: &str) -> bool {
+        Self::ALL.into_iter().any(|mode| mode.is_api_key() && mode.profile() == profile)
+    }
     pub fn destination(self) -> &'static str {
         match self {
             Self::OpenRouterApiKey => "openrouter",
@@ -312,7 +315,10 @@ impl DirectSettings {
         self.validate_inner().map_err(ProviderError::Rejected)
     }
     fn validate_inner(&self) -> Result<(), Failure> {
-        if !identifier(&self.model) || !identifier(&self.effort) {
+        if !identifier(&self.model)
+            || !identifier(&self.effort)
+            || (self.effort == "default" && !self.mode.is_api_key())
+        {
             return Err(Failure::Configuration);
         }
         if self.max_output_tokens == Some(0)
@@ -909,7 +915,11 @@ impl ProviderOutput {
                 .reported_effort
                 .as_deref()
                 .is_some_and(|effort| {
-                    reported_effort_label(effort).is_none() || effort != intent.effort.as_str()
+                    !effort_matches_requested(
+                        AccessMode::is_api_key_profile(&audit.transport_profile),
+                        intent.effort.as_str(),
+                        effort,
+                    )
                 })
             || self.attempt.previous_reported_effort.is_some()
             || !self.attempt.response_completed
@@ -1112,6 +1122,9 @@ impl ReqwestTransport {
             .http1_only()
             .pool_max_idle_per_host(0)
             .connection_verbose(false)
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+            .read_timeout(std::time::Duration::from_secs(600))
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -1207,7 +1220,11 @@ impl ReqwestTransport {
                     if let Some(diagnostics) = &diagnostics {
                         diagnostics.capture(NetworkFailureStage::AwaitingResponseHeaders, &error);
                     }
-                    Failure::Network
+                    if error.is_timeout() {
+                        Failure::Timeout
+                    } else {
+                        Failure::Network
+                    }
                 })?;
             let status = response.status().as_u16();
             Ok(HttpResponse {
@@ -1258,7 +1275,11 @@ impl HttpBody for ReqwestBody {
                     if let Some(diagnostics) = &self.diagnostics {
                         diagnostics.capture(NetworkFailureStage::ReadingResponseBody, &error);
                     }
-                    Failure::Network
+                    if error.is_timeout() {
+                        Failure::Timeout
+                    } else {
+                        Failure::Network
+                    }
                 })
         })
     }
@@ -1639,15 +1660,32 @@ impl DirectCall {
                 return Err(attempt_error(Failure::Cancelled, receipt));
             }
             // Recheck expiry, grant, the immutable evidence digest and the
-            // preparation's account fence immediately before the HTTP operation.
-            let (bearer, account) = inner
-                .credentials(Some(&account))
+            // preparation's account fence immediately before the HTTP operation,
+            // off the tokio worker thread with a bounded timeout and cancellation.
+            let cred_inner = inner.clone();
+            let expected_account = account.clone();
+            let cred_task = tokio::task::spawn_blocking(move || {
+                cred_inner.credentials(Some(&expected_account))
+            });
+            let cred_result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(Failure::Cancelled),
+                timed = tokio::time::timeout(std::time::Duration::from_secs(30), cred_task) => {
+                    match timed {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => Err(Failure::Network),
+                        Err(_) => Err(Failure::Timeout),
+                    }
+                }
+            };
+            let (bearer, account) = cred_result
                 .map_err(|failure| attempt_error(failure, receipt.clone()))?;
             let settings = &inner.settings;
             let error_secrets = [bearer.clone(), account.clone()];
             let mut collector = messages::Stream::new(
                 settings, decision_carrier, web_search, &cancellation, &audit.invocation_id,
             );
+            let mut http_error_capture: Option<(http_error::Capture, bool)> = None;
             let diagnostics = TransportDiagnostics::default();
             let started = tokio::time::Instant::now();
             let result = {
@@ -1670,18 +1708,24 @@ impl DirectCall {
                     ).await?;
                     receipt.http_status = Some(response.status);
                     if response.status != 200 {
-                        let mut capture = http_error::Capture::new(error_secrets.clone(), audit.input_history.is_some());
-                        receipt.http_diagnostic = Some(capture.diagnostic(false));
+                        let capture = http_error_capture.insert((
+                            http_error::Capture::new(
+                                error_secrets.clone(),
+                                audit.input_history.is_some(),
+                            ),
+                            false,
+                        ));
                         let mut body = response.body;
                         loop {
                             tokio::task::yield_now().await;
                             match body.read().await? {
                                 Some(bytes) => {
-                                    capture.push(&bytes);
-                                    receipt.http_diagnostic = Some(capture.diagnostic(false));
+                                    if !capture.0.push(&bytes) {
+                                        return Err(Failure::HttpStatus);
+                                    }
                                 }
                                 None => {
-                                    receipt.http_diagnostic = Some(capture.diagnostic(true));
+                                    capture.1 = true;
                                     return Err(Failure::HttpStatus);
                                 }
                             }
@@ -1718,20 +1762,25 @@ impl DirectCall {
                 receipt.dispatch_may_have_begun =
                     receipt.intake_prelaunch_checked_at_unix.is_some();
             }
+            if let Some((capture, complete)) = http_error_capture {
+                receipt.http_diagnostic = Some(capture.diagnostic(complete));
+            }
             collector.receipt(&mut receipt, result.is_err());
             if let Some(event) = collector.error_event() {
                 let mut capture = http_error::Capture::new(error_secrets, audit.input_history.is_some());
-                capture.push(event);
+                let _ = capture.push(event);
                 receipt.stream_error_diagnostic = Some(capture.diagnostic(true));
             }
             receipt.network_diagnostic = diagnostics.snapshot();
             receipt.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             receipt.remote_effects_and_charges_may_remain = receipt.dispatch_may_have_begun;
             let response = result.map_err(|failure| attempt_error(failure, receipt.clone()))?;
-            if !(settings.mode.is_api_key() && settings.effort == "default") && receipt
+            if receipt
                 .reported_effort
                 .as_deref()
-                .is_some_and(|effort| effort != settings.effort.as_str())
+                .is_some_and(|effort| {
+                    !effort_matches_requested(settings.mode.is_api_key(), &settings.effort, effort)
+                })
             {
                 return Err(attempt_error(Failure::ReportedEffortMismatch, receipt));
             }
@@ -1781,6 +1830,10 @@ fn identifier(s: &str) -> bool {
 // The request/response binding still checks it against the selected effort.
 fn reported_effort_label(value: &str) -> Option<&str> {
     identifier(value).then_some(value)
+}
+fn effort_matches_requested(is_api_key: bool, requested: &str, reported: &str) -> bool {
+    reported_effort_label(reported).is_some()
+        && (reported == requested || (is_api_key && requested == "default"))
 }
 fn digest_string(s: &str) -> bool {
     s.len() == 64

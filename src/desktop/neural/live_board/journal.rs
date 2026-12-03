@@ -191,6 +191,48 @@ fn stance_pill(ui: &mut Ui, text: &str, color: Color32, emphasized: bool, hover:
     );
 }
 
+fn mini_stance_pill(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
+    let rich = RichText::new(text).size(10.5_f32).strong().color(color);
+    let frame = egui::Frame::new()
+        .fill(color.gamma_multiply(0.11_f32))
+        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.34_f32)))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .corner_radius(8);
+    let text_size = egui::WidgetText::from(rich.clone())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        )
+        .size();
+    let desired = text_size + frame.total_margin().sum();
+    ui.allocate_ui_with_layout(
+        desired,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            frame
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(rich)
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
+                    );
+                })
+                .response
+                .on_hover_text(hover);
+        },
+    );
+}
+
+fn short_journal_utc(utc: &str) -> &str {
+    if let Some((_, time_part)) = utc.split_once(' ') {
+        time_part.trim_end_matches(" UTC")
+    } else {
+        utc
+    }
+}
+
 const STOP_CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 
 fn continuation_badge(ui: &mut Ui, label: &str, color: Color32) {
@@ -321,6 +363,7 @@ impl Board {
 enum Action {
     Inspect(String),
     Profile(String),
+    Select(String),
     Images,
     Preview,
     Character,
@@ -441,44 +484,152 @@ impl App {
                 ui.label("Read what each persona judged sufficient, what was still open, and why they chose to continue, wait or stop.");
                 ui.add_space(7.0_f32);
                 let mut person = self.live_board.journal.person.clone();
+                let mut counts_by_person: BTreeMap<String, usize> = BTreeMap::new();
+                let mut total_work_choices = 0usize;
+                for d in &self.character_decisions {
+                    if d["work"] == self.work && d["character_use"].is_string() {
+                        total_work_choices += 1;
+                        *counts_by_person
+                            .entry(s(d, "actor").to_owned())
+                            .or_insert(0) += 1;
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut person, None, "Everyone");
-                    for member in self.records("participation").iter().map(|r| &r["body"]).filter(|m| m["work"] == self.work) {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    ui.selectable_value(
+                        &mut person,
+                        None,
+                        format!("Everyone · {total_work_choices}"),
+                    );
+                    for member in self
+                        .records("participation")
+                        .iter()
+                        .map(|r| &r["body"])
+                        .filter(|m| m["work"] == self.work)
+                    {
                         let id = s(member, "persona");
-                        ui.selectable_value(&mut person, Some(id.to_owned()), RichText::new(self.label(id)).color(p.ink(self.color(id))));
+                        let n = counts_by_person.get(id).copied().unwrap_or(0);
+                        let active = person.as_deref() == Some(id);
+                        let ink = p.ink(self.color(id));
+                        let chip_fill = if active {
+                            ink.gamma_multiply(0.14_f32)
+                        } else {
+                            p.panel
+                        };
+                        let chip_stroke = if active {
+                            Stroke::new(1.0_f32, ink.gamma_multiply(0.65_f32))
+                        } else {
+                            Stroke::new(0.75_f32, p.border)
+                        };
+                        let chip = egui::Frame::new()
+                            .fill(chip_fill)
+                            .stroke(chip_stroke)
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    let (sig_r, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    self.paint_persona_sigil(
+                                        ui,
+                                        sig_r,
+                                        id,
+                                        Some(self.work.as_str()),
+                                    );
+                                    let lbl = RichText::new(self.label(id))
+                                        .size(12.0_f32)
+                                        .color(if active { ink } else { p.text });
+                                    ui.add(
+                                        egui::Label::new(if active { lbl.strong() } else { lbl })
+                                            .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(n.to_string())
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Filter Decision journal to {} ({} recorded)",
+                                self.label(id),
+                                counted(n as u64, "decision", "decisions"),
+                            ));
+                        if chip.clicked() {
+                            person = if active { None } else { Some(id.to_owned()) };
+                        }
                     }
                 });
                 if person != self.live_board.journal.person {
                     self.live_board.journal.person = person;
                     self.live_board.journal.pinned = None;
                 }
-                let journal = &self.live_board.journal;
-                let mut choices = self.character_decisions.iter().rev().filter(|d| {
-                    d["work"] == self.work && d["character_use"].is_string()
-                        && journal.person.as_ref().is_none_or(|id| d["actor"] == id.as_str())
-                }).peekable();
-                let Some(&latest) = choices.peek() else {
+                let pinned_id = self.live_board.journal.pinned.clone();
+                let filter_person = self.live_board.journal.person.clone();
+                let all_choices: Vec<&Value> = self
+                    .character_decisions
+                    .iter()
+                    .rev()
+                    .filter(|d| {
+                        d["work"] == self.work
+                            && d["character_use"].is_string()
+                            && filter_person
+                                .as_deref()
+                                .is_none_or(|id| d["actor"] == id)
+                    })
+                    .collect();
+                let Some(&latest) = all_choices.first() else {
                     ui.separator();
                     ui.weak("No accepted work decision under an active character in this selection yet.");
                     return;
                 };
-                // Walk only as far back as the selected call. Store its identity,
-                // not its list offset, so an arrival cannot replace the open record.
-                let mut newer = None;
-                let selected = loop {
-                    let Some(item) = choices.next() else {
-                        ui.weak("The selected decision is unavailable.");
-                        if ui.button("Show latest").clicked() { self.live_board.journal.pinned = None; }
-                        return;
-                    };
-                    if journal.pinned.as_ref().is_none_or(|id| item["invocation"] == id.as_str()) { break item; }
-                    newer = Some(item);
+                // Store the selected decision's identity rather than list offset
+                // so a new arrival cannot replace the open record.
+                let Some(sel_idx) = (match pinned_id.as_deref() {
+                    None => Some(0),
+                    Some(id) => all_choices.iter().position(|item| item["invocation"] == id),
+                }) else {
+                    ui.weak("The selected decision is unavailable.");
+                    if ui.button("Show latest").clicked() {
+                        self.live_board.journal.pinned = None;
+                    }
+                    return;
                 };
-                let older = choices.next();
+                let selected = all_choices[sel_idx];
+                let newer_id = sel_idx
+                    .checked_sub(1)
+                    .and_then(|i| all_choices.get(i))
+                    .and_then(|d| d["invocation"].as_str())
+                    .map(str::to_owned);
+                let older_id = all_choices
+                    .get(sel_idx + 1)
+                    .and_then(|d| d["invocation"].as_str())
+                    .map(str::to_owned);
+                let latest_inv = s(latest, "invocation").to_owned();
                 let mut action = None;
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(older.is_some(), egui::Button::new("← Older")).clicked() { action = Some(Action::Older); }
-                    if ui.add_enabled(newer.is_some(), egui::Button::new("Newer →")).clicked() { action = Some(Action::Newer); }
+                    if ui.add_enabled(older_id.is_some(), egui::Button::new("← Older")).clicked() {
+                        action = Some(Action::Older);
+                    }
+                    if ui.add_enabled(newer_id.is_some(), egui::Button::new("Newer →")).clicked() {
+                        action = Some(Action::Newer);
+                    }
+                    ui.label(
+                        RichText::new(format!("{} / {}", sel_idx + 1, all_choices.len()))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted),
+                    );
                     if self.live_board.journal.pinned.is_none() {
                         ui.small("Following latest");
                         if ui.small_button("Hold this decision").clicked() {
@@ -727,10 +878,188 @@ impl App {
                             }
                         });
                 }
+                if all_choices.len() > 1 {
+                    ui.add_space(12.0_f32);
+                    let window = 8usize;
+                    let win_start = sel_idx
+                        .saturating_sub(2)
+                        .min(all_choices.len().saturating_sub(window));
+                    let win_end = (win_start + window).min(all_choices.len());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        eyebrow(ui, "Recent decisions");
+                        ui.label(
+                            RichText::new(format!(
+                                "· {}–{} of {}",
+                                win_start + 1,
+                                win_end,
+                                all_choices.len()
+                            ))
+                            .monospace()
+                            .size(10.5_f32)
+                            .color(p.muted),
+                        );
+                    });
+                    ui.add_space(4.0_f32);
+                    let leading_ink = p.ink(TEAL);
+                    let sel_inv = s(selected, "invocation");
+                    for row in &all_choices[win_start..win_end] {
+                        let row_inv = s(row, "invocation");
+                        let is_selected = row_inv == sel_inv;
+                        let row_actor = s(row, "actor");
+                        let row_name = self.label(row_actor);
+                        let row_ink = p.ink(self.color(row_actor));
+                        let row_stance = parse_character_stance(&row["character_stance"]);
+                        let (step_tag, step_col) = match s(&row["continuation"], "kind") {
+                            "ready" => ("CONT", TEAL),
+                            "wait" => ("WAIT", theme::BLUE),
+                            "stop" => ("STOP", STOP_CORAL),
+                            _ => ("TURN", p.muted),
+                        };
+                        let row_reason = s(&row["judgment"], "reason").trim();
+                        let row_utc = s(row, "accepted_utc");
+                        let mut tip = format!("{row_name} · {step_tag}");
+                        if !row_utc.is_empty() {
+                            tip.push_str(&format!(" · {row_utc}"));
+                        }
+                        if let Some(ref st) = row_stance {
+                            if !st.discretionary_effect.is_empty() {
+                                tip.push_str(&format!("\n“{}”", st.discretionary_effect));
+                            }
+                        }
+                        if !row_reason.is_empty() {
+                            tip.push_str(&format!("\n{}", excerpt(row_reason, 180)));
+                        }
+                        ui.push_id(("journal-row", row_inv), |ui| {
+                            let row_frame = egui::Frame::new()
+                                .fill(if is_selected { p.selection } else { p.panel })
+                                .stroke(Stroke::new(
+                                    if is_selected { 1.0_f32 } else { 0.8_f32 },
+                                    if is_selected { p.accent } else { p.border },
+                                ))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin {
+                                    left: 11,
+                                    right: 10,
+                                    top: 6,
+                                    bottom: 6,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(80.0_f32));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                        let (sig_r, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(18.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            sig_r,
+                                            row_actor,
+                                            Some(self.work.as_str()),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row_name)
+                                                    .size(12.5_f32)
+                                                    .strong()
+                                                    .color(row_ink),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(step_tag)
+                                                    .monospace()
+                                                    .size(10.0_f32)
+                                                    .strong()
+                                                    .color(p.ink(step_col)),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if let Some(ref st) = row_stance {
+                                            for axis in st.leading_drives.iter().take(2) {
+                                                let clean = clean_axis_label(axis);
+                                                if clean.is_empty() {
+                                                    continue;
+                                                }
+                                                let axis_tip = match axis_meaning(axis) {
+                                                    Some(m) => format!("Leading drive · {m}"),
+                                                    None => "Recorded leading drive on this turn"
+                                                        .to_owned(),
+                                                };
+                                                mini_stance_pill(
+                                                    ui,
+                                                    &format!("↑ {clean}"),
+                                                    leading_ink,
+                                                    &axis_tip,
+                                                );
+                                            }
+                                        }
+                                        if !row_utc.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(short_journal_utc(row_utc))
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(p.muted),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                    });
+                                    if !row_reason.is_empty() {
+                                        ui.add_space(2.0_f32);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(excerpt(row_reason, 132))
+                                                    .size(12.0_f32)
+                                                    .color(if is_selected { p.text } else { p.muted }),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
+                                    }
+                                });
+                            let rr = row_frame.response.rect;
+                            if rr.height() > 10.0_f32 {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(rr.left() + 1.5_f32, rr.top() + 4.0_f32),
+                                        egui::pos2(rr.left() + 3.8_f32, rr.bottom() - 4.0_f32),
+                                    ),
+                                    1.2_f32,
+                                    if is_selected {
+                                        row_ink
+                                    } else {
+                                        row_ink.gamma_multiply(0.45_f32)
+                                    },
+                                );
+                            }
+                            let resp = row_frame
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            if resp.clicked() {
+                                action = Some(Action::Select(row_inv.to_owned()));
+                            }
+                            ui.add_space(4.0_f32);
+                        });
+                    }
+                }
+                ui.add_space(14.0_f32);
                 match action {
                     Some(Action::Preview) => self.encounter.preview(ui.ctx(), &self.root, selected),
                     Some(Action::Character) => self.character_paths.open(ui.ctx(), &self.root, selected),
                     Some(Action::Profile(person)) => self.show_person(&person),
+                    Some(Action::Select(inv)) => {
+                        if inv == latest_inv && self.live_board.journal.pinned.is_none() {
+                            self.live_board.journal.pinned = None;
+                        } else {
+                            self.live_board.journal.pinned = Some(inv);
+                        }
+                    }
                     Some(Action::Images) => {
                         self.profile_images.open_decision(ui.ctx(), &self.root, id, s(selected, "invocation"));
                         let person = id.to_owned();
@@ -738,10 +1067,8 @@ impl App {
                         self.profile_view = people::ProfileView::Images;
                     }
                     Some(Action::Inspect(r)) => self.open_resource(ui.ctx(), r),
-                    Some(Action::Newer | Action::Older) => {
-                        let target = if matches!(action, Some(Action::Older)) { older } else { newer };
-                        self.live_board.journal.pinned = target.and_then(|d| d["invocation"].as_str()).map(str::to_owned);
-                    }
+                    Some(Action::Newer) => self.live_board.journal.pinned = newer_id,
+                    Some(Action::Older) => self.live_board.journal.pinned = older_id,
                     Some(Action::Latest) => self.live_board.journal.pinned = None,
                     None => {}
                 }

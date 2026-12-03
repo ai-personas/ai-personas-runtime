@@ -1318,22 +1318,49 @@ fn switch_model(
             {
                 return Err(failure("candidate owner or predecessor mismatch"));
             }
-            let mut assessment=None;
+            let mut assessment = None;
+            let mut verify_err: Option<String> = None;
             if persona.model.is_some() {
-                if snapshot.development_version>0 && follow_up.as_deref().is_none_or(|s|s.trim().is_empty()) {
-                    return Err(failure("State what later behavior or outcome you intend to observe"));
+                if snapshot.development_version > 0
+                    && follow_up.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(failure(
+                        "State what later behavior or outcome you intend to observe",
+                    ));
                 }
-                for r in store::list(db,"assessment")? {
-                    if r.body["candidate"]==*candidate && r.body["completed"]==true && r.body["owner"]==persona.id
-                        && r.body["predecessor"]==json!(persona.model) {
-                        let observed=super::character::observed_input(db,snapshot,&r.reference.handle(),"assessment")?;
-                        if observed.is_some() && super::assessment::verify(db,&r).is_ok(){assessment=observed;break;}
+                for r in store::list(db, "assessment")? {
+                    if r.body["candidate"] == *candidate
+                        && r.body["completed"] == true
+                        && r.body["owner"] == persona.id
+                        && r.body["predecessor"] == json!(persona.model)
+                    {
+                        let observed = super::character::observed_input(
+                            db,
+                            snapshot,
+                            &r.reference.handle(),
+                            "assessment",
+                        )?;
+                        if observed.is_some() {
+                            match super::assessment::verify(db, &r) {
+                                Ok(_) => {
+                                    assessment = observed;
+                                    break;
+                                }
+                                Err(err) => {
+                                    verify_err = Some(format!(
+                                        "Observed assessment {} failed verification: {err}",
+                                        r.reference.handle()
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
                 if assessment.is_none() {
-                    return Err(failure(
-                        "observe completed comparative assessment before activating a revision",
-                    ));
+                    return Err(failure(verify_err.unwrap_or_else(|| {
+                        "observe completed comparative assessment before activating a revision"
+                            .into()
+                    })));
                 }
             }
             if let Some(question)=record.body["development"].as_str() {
@@ -1389,13 +1416,60 @@ fn switch_model(
                     "rollback target is not an ancestor of your current model",
                 ));
             }
-            for mut question in store::list(db,"development")? {
-                if question.body["owner"]!=persona.id || !question.body["adoptions"].as_array().is_some_and(|rows|
-                    rows.iter().any(|a|a["model"]==*expected_model && a["epoch"]==persona.epoch)) {continue;}
-                if !question.body["rollbacks"].is_array(){question.body["rollbacks"]=json!([]);}
-                question.body["rollbacks"].as_array_mut().unwrap().push(json!({"decision":snapshot.invocation,
-                    "from":expected_model,"to":model,"work":snapshot.work,"reason":reason,"evidence":evidence}));
-                store::write(db,"development",&question.reference.id,question.reference.revision,&question.body,Some(&snapshot.invocation))?;
+            let new_epoch = persona
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| failure("epoch overflow"))?;
+            for mut question in store::list(db, "development")? {
+                if question.body["owner"] != persona.id {
+                    continue;
+                }
+                let mut changed = false;
+                if question.body["adoptions"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|a| a["model"] == *expected_model && a["epoch"] == persona.epoch)
+                }) {
+                    if !question.body["rollbacks"].is_array() {
+                        question.body["rollbacks"] = json!([]);
+                    }
+                    question.body["rollbacks"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"decision":snapshot.invocation,
+                            "from":expected_model,"to":model,"work":snapshot.work,"reason":reason,"evidence":evidence}));
+                    changed = true;
+                }
+                if let Some(prev) = question.body["adoptions"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().rev().find(|a| a["model"] == *model))
+                    .cloned()
+                {
+                    if let Some(adoptions) = question.body["adoptions"].as_array_mut() {
+                        adoptions.push(json!({
+                            "candidate": prev["candidate"],
+                            "origin": prev["origin"],
+                            "reviewed_question": question.reference.handle(),
+                            "decision": snapshot.invocation,
+                            "work": snapshot.work,
+                            "model": model,
+                            "epoch": new_epoch,
+                            "restored_from_epoch": prev["epoch"],
+                            "kind": "rollback_restore",
+                            "reason": reason,
+                        }));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    store::write(
+                        db,
+                        "development",
+                        &question.reference.id,
+                        question.reference.revision,
+                        &question.body,
+                        Some(&snapshot.invocation),
+                    )?;
+                }
             }
             model.clone()
         }
@@ -1433,8 +1507,9 @@ fn switch_model(
             continue;
         }
         let mut other: Participation = decode(&record.body)?;
-        other.appraisal_use = None;
-        if let Some(reference) = other.last_evaluation.take() {
+        let had_use = other.appraisal_use.take().is_some();
+        let invalidated_eval = other.last_evaluation.take();
+        if had_use || invalidated_eval.is_some() {
             store::write(
                 db,
                 "participation",
@@ -1443,7 +1518,9 @@ fn switch_model(
                 &other,
                 Some(&snapshot.invocation),
             )?;
-            invalidated.push(json!({"work":other.work,"evaluation":reference}));
+            if let Some(reference) = invalidated_eval {
+                invalidated.push(json!({"work":other.work,"evaluation":reference}));
+            }
         }
     }
     store::event(
@@ -1732,9 +1809,12 @@ fn validate_character_stance(
 /// Reject a wait that nothing in the runtime can end: no other participant is
 /// active, the work remains unfinished, and the persona neither set its own
 /// timer, woke anyone, started anything that will report back, nor waits on a
-/// sub-activity return. This forces no particular action; the persona
-/// still chooses to continue, set a timer, wake a peer, or stop honestly.
+/// real open sub-activity/parent return. Checked transactionally against live
+/// state so concurrent waits cannot slip past each other. This forces no
+/// particular action; the persona still chooses to continue, set a timer,
+/// wake a peer, or stop honestly.
 fn validate_wait_can_end(
+    db: &Connection,
     snapshot: &Snapshot,
     decision: &DecisionV4,
     wake_at_unix: Option<i64>,
@@ -1746,60 +1826,129 @@ fn validate_wait_can_end(
     {
         return Ok(());
     }
-    let room = &snapshot.data["decision_continuity"]["room_activity"];
-    if room["all_other_participants_inactive"] != true {
-        return Ok(());
+    // Live transactional peer liveness check (prevents concurrent-wait races and
+    // cross-activity execution false positives).
+    let mut wakeable_peer_ids = BTreeSet::new();
+    for record in store::list(db, "participation")? {
+        if record.body["work"] != snapshot.work || record.body["persona"] == snapshot.actor {
+            continue;
+        }
+        let p: Participation = decode(&record.body)?;
+        if p.declined || p.departure.is_some() || p.closed_by_activity.is_some() {
+            continue;
+        }
+        if store::stopped(db, &snapshot.work, &p.persona)?.is_some() {
+            continue;
+        }
+        let peer_has_inference: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE actor=?1 AND work=?2 AND state IN ('prepared','dispatched','responded','probe_prepared','probe_dispatched'))",
+            params![p.persona, snapshot.work],
+            |r| r.get(0),
+        )?;
+        let peer_has_outbox: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE actor=?1 AND work=?2 AND state IN ('pending','dispatched'))",
+            params![p.persona, snapshot.work],
+            |r| r.get(0),
+        )?;
+        let peer_active = !p.accepted
+            || p.pending_resume.is_some()
+            || matches!(
+                p.continuation,
+                Continuation::Ready { .. } | Continuation::Wait { wake_at_unix: Some(_), .. }
+            )
+            || (matches!(p.continuation, Continuation::Wait { .. })
+                && store::waiting_arrival(db, &p)?)
+            || peer_has_inference
+            || peer_has_outbox;
+        if peer_active {
+            return Ok(());
+        }
+        if !matches!(p.continuation, Continuation::Stop { .. }) {
+            wakeable_peer_ids.insert(p.persona);
+        }
     }
-    let unfinished = room["unfinished_outcomes_count"].as_u64().unwrap_or(0) > 0;
-    let no_deliveries = snapshot.data["deliveries"].as_array().is_some_and(|d| d.is_empty());
-    if !unfinished && !no_deliveries {
-        return Ok(());
-    }
-    // Sub-activity returns are owned by personas who will act; a human may never
-    // answer, so a human-only wait needs its own wake_at_unix.
-    if on_events
+    let unfinished_outcomes = store::in_work(db, "outcome", &snapshot.work)?
         .iter()
-        .any(|e| e.starts_with("request_") || e.starts_with("requester_"))
+        .any(|o| o.body["state"] != "claimed_complete");
+    let has_claimed_complete_delivery: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM heads h JOIN objects o ON h.digest = o.digest
+            WHERE h.kind = 'delivery'
+              AND json_extract(CAST(o.bytes AS TEXT), '$.work') = ?1
+              AND json_extract(CAST(o.bytes AS TEXT), '$.scope') = 'claimed_complete'
+        )",
+        [&snapshot.work],
+        |r| r.get(0),
+    )?;
+    if !unfinished_outcomes && has_claimed_complete_delivery {
+        return Ok(());
+    }
+    // Sub-activity / parent returns are owned by personas who will act only when
+    // an open child or parent activity actually exists (or is opened right here).
+    if on_events.iter().any(|e| e.starts_with("request_"))
+        && (super::activity_requests::has_open_child_activity(db, &snapshot.work)?
+            || decision.operations.iter().any(|op| {
+                op.tool == "work.request"
+                    && op.input["invitees"].as_array().is_some_and(|a| !a.is_empty())
+            }))
+    {
+        return Ok(());
+    }
+    if on_events.iter().any(|e| e.starts_with("requester_"))
+        && super::activity_requests::has_open_parent_activity(db, &snapshot.work)?
     {
         return Ok(());
     }
     let wakes_someone = decision.operations.iter().any(|op| {
-        tools::is_external(&op.tool)
-            || matches!(
-                op.tool.as_str(),
-                "peer.message"
-                    | "peer.invite"
-                    | "peer.respond"
-                    | "work.request"
-                    | "work.respond"
-                    | "work.handoff"
-                    | "work.propose_agreement"
-                    | "work.agreement_position"
-                    | "result.review"
-                    | "result.deliver"
-            )
+        if tools::is_external(&op.tool) {
+            return true;
+        }
+        match op.tool.as_str() {
+            "work.request" => op.input["invitees"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "peer.invite" => op.input["persona"].as_str().is_some_and(|peer| {
+                peer != snapshot.actor
+                    && store::stopped(db, &snapshot.work, peer)
+                        .ok()
+                        .flatten()
+                        .is_none()
+            }),
+            "peer.message" => op.input["to"].as_str().is_some_and(|to| {
+                (to == "*" && !wakeable_peer_ids.is_empty())
+                    || (to != "user" && to != snapshot.actor && wakeable_peer_ids.contains(to))
+            }),
+            "work.respond" => super::activity_requests::has_open_child_activity(db, &snapshot.work)
+                .unwrap_or(false),
+            "peer.respond"
+            | "work.handoff"
+            | "work.propose_agreement"
+            | "work.agreement_position"
+            | "result.review"
+            | "result.deliver" => !wakeable_peer_ids.is_empty(),
+            _ => false,
+        }
     });
     if wakes_someone {
         return Ok(());
     }
-    if snapshot.data["background_jobs"].as_array().is_some_and(|j| !j.is_empty()) {
+    let has_work_job = store::job_index(db, true)?.iter().any(|job| {
+        job["work"].as_str() == Some(snapshot.work.as_str())
+            && matches!(job["state"].as_str(), Some("running" | "submitted"))
+    });
+    if has_work_job {
         return Ok(());
     }
-    let own_effects_pending = snapshot.data["participants"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| p["persona"] == snapshot.actor.as_str())
-        .any(|p| {
-            p["execution"]["unfinished_effects"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty())
-        });
+    let own_effects_pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE actor=?1 AND work=?2 AND state IN ('pending','dispatched'))",
+        params![snapshot.actor, snapshot.work],
+        |r| r.get(0),
+    )?;
     if own_effects_pending {
         return Ok(());
     }
     Err(failure(
-        "No other participant is active and work remains unfinished; a wait without wake_at_unix can only be ended by a human who may never respond, idling the whole activity. Continue (ready), wait with an explicit wake_at_unix to reconsider, wake a peer, or stop with an honest disposition.",
+        "No other participant is active and work remains unfinished; a wait without wake_at_unix can only be ended by a human who may never respond, idling the whole activity. Continue (ready), wait with an explicit wake_at_unix to reconsider, wake an active/waiting peer, or stop with an honest disposition.",
     ))
 }
 
@@ -1867,11 +2016,25 @@ pub fn adopt(store: &mut Store, call: &str) -> Result<DecisionV4> {
         if let Continuation::Wait{wake_at_unix,on_events,on_peer_settled,on_peer_publication,..}=&decision.continuation {
             super::peer_wait::validate_with_ops(snapshot, on_peer_settled, on_peer_publication, &decision.operations)?;
             if on_events.iter().any(|kind|kind.trim().is_empty()) {return Err(failure("Use nonblank event kinds for wait.on_events"));}
-            validate_wait_can_end(snapshot, decision, *wake_at_unix, on_events)?;
+            validate_wait_can_end(db, snapshot, decision, *wake_at_unix, on_events)?;
         }
         let switching=!matches!(decision.next_model,NextModel::Preserve);
         if switching&&!snapshot.data["context_recovery"].is_null(){return Err(failure("Context recovery supplies metadata, not observed candidate/assessment bodies. Recover the needed evidence before activating or rolling back a character model."));}
-        if switching&&!decision.operations.is_empty(){return Err(failure("activate/rollback in a separate response with no operations; the next call uses the replacement model"));}
+        if switching {
+            if persona.model.is_none() && !decision.operations.is_empty() {
+                return Err(failure("activate your initial character in a separate response with no operations; the next call uses the replacement model"));
+            }
+            if let Some(op) = decision
+                .operations
+                .iter()
+                .find(|op| tools::Channel::PersonaMaintenance.applicable(&op.tool))
+            {
+                return Err(failure(format!(
+                    "Cannot combine {} with activate/rollback in the same decision; ordinary work operations are allowed alongside activate/rollback, and character/development maintenance runs separately",
+                    op.tool
+                )));
+            }
+        }
         // Host commands may be read-only; explicit asset mutations must be acknowledged.
         let mut auto_assess: Option<tools::AssessModel> = None;
         match &decision.persona_maintenance {

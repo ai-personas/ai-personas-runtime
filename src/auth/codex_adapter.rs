@@ -113,7 +113,11 @@ pub fn codex_account(
     match login {
         Some(device) => rpc.account_login(device, event),
         None => rpc.account_read(),
-    }.map_err(|_| Code::CredentialUnavailable)
+    }
+    .map_err(|error| match error {
+        super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
+        _ => Code::CredentialUnavailable,
+    })
 }
 
 /// Discover models and reasoning options through the selected Codex CLI.
@@ -143,7 +147,11 @@ pub fn catalogue_codex_cancellable(
         executable, vec!["app-server".into()], host_home, codex_home,
     ).with_cancellation(cancellation);
     let models = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory)
-        .request_models().map_err(|_| Code::CatalogueUnavailable)?;
+        .request_models()
+        .map_err(|error| match error {
+            super::codex_jsonrpc::RpcError::Cancelled => Code::Cancelled,
+            _ => Code::CatalogueUnavailable,
+        })?;
     Ok(CodexModelCatalogue { models, inference_performed: false, capability_verified: false })
 }
 
@@ -156,6 +164,25 @@ pub fn configure_codex(
     codex_home: &std::path::Path,
     model: &str,
     effort: &str,
+) -> Result<p::DirectSettings, p::ProviderError> {
+    configure_codex_cancellable(
+        executable,
+        host_home,
+        codex_home,
+        model,
+        effort,
+        p::Cancellation::default(),
+    )
+}
+
+#[cfg(unix)]
+pub fn configure_codex_cancellable(
+    executable: &std::path::Path,
+    host_home: &std::path::Path,
+    codex_home: &std::path::Path,
+    model: &str,
+    effort: &str,
+    cancellation: p::Cancellation,
 ) -> Result<p::DirectSettings, p::ProviderError> {
     use p::Clock;
     let configure = || -> Result<p::DirectSettings, p::Failure> {
@@ -171,7 +198,7 @@ pub fn configure_codex(
         }
         let factory = super::codex_jsonrpc::ProcessJsonRpcPeerFactory::new(
             executable, vec!["app-server".into()], host_home, codex_home,
-        );
+        ).with_cancellation(cancellation);
         let status = super::codex_jsonrpc::AuthOnlyJsonRpc::new(factory).acquire()?;
         if status.auth_method != Some(CodexAuthMethod::Chatgpt) {
             return Err(p::Failure::GrantMismatch);

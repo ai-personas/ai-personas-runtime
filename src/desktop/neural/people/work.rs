@@ -145,16 +145,21 @@ impl App {
         let total_activities = live_activities + other_count;
         let owned_deliveries = self.delivered_packages(|body| body["owner"] == id);
 
-        let active_library_files = self
-            .snapshot
-            .assets
-            .iter()
-            .filter(|a| {
-                a["current"] != false
-                    && a["body"]["retired"] != true
-                    && a["body"]["owner"] == id
-            })
-            .count();
+        let mut discipline_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+        let mut active_library_files = 0usize;
+        for asset in self.snapshot.assets.iter().filter(|a| {
+            a["current"] != false && a["body"]["retired"] != true && a["body"]["owner"] == id
+        }) {
+            active_library_files += 1;
+            let path = s(&asset["body"], "path");
+            let (tag, col) = ecosystem::format_pill(path);
+            discipline_counts.entry(tag).or_insert((0, col)).0 += 1;
+        }
+        let mut disciplines: Vec<(&'static str, usize, Color32)> = discipline_counts
+            .into_iter()
+            .map(|(tag, (count, col))| (tag, count, col))
+            .collect();
+        disciplines.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         let (files_val, files_sub, files_hover) = match self.profile_files.total() {
             Some(verified) => (
                 number(verified as u64),
@@ -436,6 +441,116 @@ impl App {
                             if let Some(t) = target {
                                 action = Some(t.clone());
                             }
+                        }
+                    }
+
+                    // Dynamic Authored Discipline Pill Bar (computed from live owned assets, 0px extra height)
+                    if !disciplines.is_empty() {
+                        let summary_hover = format!(
+                            "Authored disciplines ({} current library {})\n{}\nClick to browse Authored files",
+                            number(active_library_files as u64),
+                            if active_library_files == 1 { "file" } else { "files" },
+                            disciplines
+                                .iter()
+                                .map(|(tag, cnt, _)| format!("{cnt} {tag}"))
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        );
+                        let (div_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(1.0_f32, 18.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(div_rect.center().x, div_rect.top() + 2.0_f32),
+                                egui::pos2(div_rect.center().x, div_rect.bottom() - 2.0_f32),
+                            ],
+                            Stroke::new(1.0_f32, p.border.gamma_multiply(0.75_f32)),
+                        );
+                        let disc_resp = egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.85_f32, p.border.gamma_multiply(0.70_f32)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Disciplines")
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .selectable(false),
+                                    );
+                                    if disciplines.len() >= 2 && active_library_files > 0 {
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(34.0_f32, 6.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        let total_f = active_library_files as f32;
+                                        let mut cursor = bar_rect.left();
+                                        let painter = ui.painter_at(bar_rect);
+                                        for (idx, &(_, cnt, col)) in disciplines.iter().enumerate() {
+                                            let frac = (cnt as f32 / total_f).clamp(0.0_f32, 1.0_f32);
+                                            let seg_w = if idx + 1 == disciplines.len() {
+                                                (bar_rect.right() - cursor).max(1.0_f32)
+                                            } else {
+                                                (bar_rect.width() * frac).max(2.0_f32)
+                                            };
+                                            let seg_end = (cursor + seg_w).min(bar_rect.right());
+                                            let seg = egui::Rect::from_min_max(
+                                                egui::pos2(cursor, bar_rect.top()),
+                                                egui::pos2(seg_end, bar_rect.bottom()),
+                                            );
+                                            painter.rect_filled(seg, 1.5_f32, p.ink(col));
+                                            cursor = seg_end + 1.0_f32;
+                                            if cursor >= bar_rect.right() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    for &(tag, cnt, col) in disciplines.iter().take(3) {
+                                        mono_format_pill(ui, &format!("{cnt} {tag}"), col);
+                                    }
+                                    if disciplines.len() > 3 {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "+{}",
+                                                    disciplines.len() - 3
+                                                ))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(p.muted),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                            .selectable(false),
+                                        );
+                                    }
+                                });
+                            })
+                            .response;
+                        let hit = ui
+                            .interact(
+                                disc_resp.rect,
+                                ui.id().with(("profile-disciplines-bar", id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if hit.hovered() {
+                            ui.painter().rect_stroke(
+                                disc_resp.rect,
+                                6.0_f32,
+                                Stroke::new(1.0_f32, p.ink(theme::BLUE)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let disc_clicked = hit.clicked();
+                        hit.on_hover_text(summary_hover);
+                        if disc_clicked {
+                            action = Some(Action::ProfileTab(ProfileView::Files));
                         }
                     }
                 });

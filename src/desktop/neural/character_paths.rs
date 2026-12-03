@@ -143,6 +143,7 @@ impl Window {
             }
         }
         let mut visible = true;
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let mut refresh = false;
         let mut open = None;
         let contract = FeatureContract::standard();
@@ -484,7 +485,12 @@ impl Window {
                     }
                 }
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             visible = false;
         }
         if !visible || open.is_some() {

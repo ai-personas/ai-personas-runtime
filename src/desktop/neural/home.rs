@@ -20,6 +20,7 @@ pub(super) struct Home {
     my_work: my_work::Pages,
     pub(super) focused_person: String,
     pub(super) all_people: Option<bool>,
+    desk_person_filter: Option<String>,
     query: String,
     kind: ActivityFilter,
     activity_page: usize,
@@ -99,7 +100,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.my_work(ui);
-                        ui.add_space(14.0_f32);
+                        ui.add_space(20.0_f32);
                     });
                 return;
             }
@@ -110,7 +111,8 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let jump = self.home_sections(ui);
-                ui.add_space(12.0_f32);
+                self.home_ensemble_filter_bar(ui);
+                ui.add_space(10.0_f32);
                 Section::People.jump_here(ui, jump);
                 let width = ui.available_width();
                 if width >= 920.0_f32 {
@@ -144,7 +146,7 @@ impl App {
                 ui.add_space(14.0_f32);
                 Section::Activities.jump_here(ui, jump);
                 self.home_activities(ui);
-                ui.add_space(18.0_f32);
+                ui.add_space(22.0_f32);
             });
     }
 
@@ -536,6 +538,108 @@ impl App {
         jump
     }
 
+    fn home_ensemble_filter_bar(&mut self, ui: &mut Ui) {
+        let personas = self.records("personas").to_vec();
+        if personas.is_empty() {
+            return;
+        }
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let deliveries = self.records("deliveries");
+        let total_activities = self.home_index.activities.len();
+        let total_deliveries = self.home_index.deliveries.len();
+
+        let current_filter = self.home.desk_person_filter.clone();
+        let mut next_filter: Option<Option<String>> = None;
+
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+            ui.label(design::caption("Ensemble filter", p.muted));
+
+            let all_selected = current_filter.is_none();
+            let all_lbl = format!("All · {}", total_activities + total_deliveries);
+            if ensemble_filter_pill(ui, None, &all_lbl, all_selected, p.accent, p, dark)
+                .on_hover_text(format!(
+                    "Show full workspace ({}, {})",
+                    counted(total_activities as u64, "activity", "activities"),
+                    counted(total_deliveries as u64, "delivery", "deliveries"),
+                ))
+                .clicked()
+                && !all_selected
+            {
+                next_filter = Some(None);
+            }
+
+            for record in &personas {
+                let body = &record["body"];
+                let pid = s(body, "id");
+                if pid.is_empty() {
+                    continue;
+                }
+                let name = self.label(pid);
+                let act_cnt = self
+                    .home_index
+                    .activities
+                    .iter()
+                    .filter(|a| a.members.iter().any(|m| m == pid))
+                    .count();
+                let deliv_cnt = deliveries
+                    .iter()
+                    .filter(|d| s(&d["body"], "owner") == pid)
+                    .count();
+                let is_live = self.snapshot.active.iter().any(|c| c["actor"] == pid)
+                    || self
+                        .snapshot
+                        .active_effects
+                        .iter()
+                        .any(|e| e["actor"] == pid && e["state"] == "dispatched");
+                let count = act_cnt + deliv_cnt;
+                let selected = current_filter.as_deref() == Some(pid);
+                let tint = p.ink(persona_color(pid));
+                let chip_lbl = if is_live {
+                    format!("● {name} · {count}")
+                } else {
+                    format!("{name} · {count}")
+                };
+                let tip = format!(
+                    "{name} — {} · {}{}\nClick to filter Work desk deliveries & activities",
+                    counted(act_cnt as u64, "activity", "activities"),
+                    counted(deliv_cnt as u64, "authored delivery", "authored deliveries"),
+                    if is_live { " · active now" } else { "" },
+                );
+                if ensemble_filter_pill(
+                    ui,
+                    Some((self, pid)),
+                    &chip_lbl,
+                    selected,
+                    tint,
+                    p,
+                    dark,
+                )
+                .on_hover_text(tip)
+                .clicked()
+                {
+                    next_filter = Some(if selected {
+                        None
+                    } else {
+                        Some(pid.to_owned())
+                    });
+                }
+            }
+        });
+
+        if let Some(updated) = next_filter {
+            if let Some(ref pid) = updated {
+                self.home.focused_person = pid.clone();
+            }
+            self.home.desk_person_filter = updated;
+            self.home.delivery_page = 0;
+            self.home.activity_page = 0;
+            self.home.search_generation = None;
+        }
+    }
+
     fn home_activity_title<'a>(&'a self, work: &'a str) -> &'a str {
         self.home_index
             .activity(work)
@@ -616,21 +720,48 @@ impl App {
     }
 
     fn home_deliveries(&mut self, ui: &mut Ui) {
-        let indices = &self.home_index.deliveries;
+        let records = self.records("deliveries");
+        let person_filter = self.home.desk_person_filter.clone();
+        let filtered_indices: Vec<usize> = match person_filter.as_deref() {
+            Some(pid) => self
+                .home_index
+                .deliveries
+                .iter()
+                .copied()
+                .filter(|&i| records.get(i).is_some_and(|d| s(&d["body"], "owner") == pid))
+                .collect(),
+            None => self.home_index.deliveries.clone(),
+        };
+        let indices = filtered_indices.as_slice();
         let mut page = self
             .home
             .delivery_page
             .min(last_page(indices.len(), RECENT_ROWS));
         let mut selected = None;
-        panel(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            panel_heading(ui, Icon::Files, TEAL, "Recent deliveries", indices.len());
-            if indices.is_empty() {
-                ui.weak("No packages have been delivered in this workspace.");
-                return;
-            }
-            let records = self.records("deliveries");
-            recent_rows(ui, indices, records, page, |ui, record| {
+        let mut clear_person_filter = false;
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let panel_resp = panel(ui)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                panel_heading(ui, Icon::Files, TEAL, "Recent deliveries", indices.len());
+                if indices.is_empty() {
+                    if let Some(pid) = person_filter.as_deref() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(format!(
+                                "No packages authored by {} yet.",
+                                self.label(pid)
+                            ));
+                            if ui.small_button("Show all").clicked() {
+                                clear_person_filter = true;
+                            }
+                        });
+                    } else {
+                        ui.weak("No packages have been delivered in this workspace.");
+                    }
+                    return;
+                }
+                recent_rows(ui, indices, records, page, |ui, record| {
                 let body = &record["body"];
                 let reference = inbox::handle(record);
                 let work = s(body, "work");
@@ -733,7 +864,13 @@ impl App {
                 });
             });
             pager(ui, &mut page, indices.len(), RECENT_ROWS, "deliveries");
-        });
+        })
+        .response;
+        design::specimen_card_chrome(ui.painter(), panel_resp.rect, 8.0_f32, None, p, dark);
+        if clear_person_filter {
+            self.home.desk_person_filter = None;
+            self.home.search_generation = None;
+        }
         self.home.delivery_page = page;
         match selected {
             Some(SelectedDelivery::Package(reference, work)) => {
@@ -756,7 +893,23 @@ impl App {
     fn home_activities(&mut self, ui: &mut Ui) {
         let mut selected = None;
         let mut create = None;
-        panel(ui).show(ui, |ui| {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        // Precompute real event counts per activity in a single linear pass
+        let mut event_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for ev in &self.events {
+            let w = s(ev, "work");
+            if !w.is_empty() {
+                if let Some(cnt) = event_counts.get_mut(w) {
+                    *cnt += 1;
+                } else {
+                    event_counts.insert(w.to_owned(), 1);
+                }
+            }
+        }
+        let max_events = event_counts.values().copied().max().unwrap_or(1).max(1);
+        let panel_resp = panel(ui)
+            .show(ui, |ui| {
             let activities = &self.home_index.activities;
             ui.set_width(ui.available_width());
             panel_heading(
@@ -781,6 +934,7 @@ impl App {
             if activities.len() > ACTIVITY_ROWS
                 || !self.home.query.is_empty()
                 || self.home.kind != ActivityFilter::All
+                || self.home.desk_person_filter.is_some()
             {
                 ui.horizontal_wrapped(|ui| {
                     let previous = self.home.kind;
@@ -803,10 +957,12 @@ impl App {
                 });
                 ui.add_space(5.0_f32);
             }
-            let filtered =
-                !self.home.query.trim().is_empty() || self.home.kind != ActivityFilter::All;
+            let filtered = !self.home.query.trim().is_empty()
+                || self.home.kind != ActivityFilter::All
+                || self.home.desk_person_filter.is_some();
             if filtered && self.home.search_generation != Some(self.home_index.generation) {
                 let query = self.home.query.trim().to_lowercase();
+                let person_filter = self.home.desk_person_filter.as_deref();
                 let people: BTreeSet<_> = self
                     .records("personas")
                     .iter()
@@ -825,7 +981,10 @@ impl App {
                             ActivityFilter::Tasks => activity.kind == "task",
                             ActivityFilter::Conversations => activity.kind == "social",
                         };
+                        let person_ok = person_filter
+                            .is_none_or(|pid| activity.members.iter().any(|m| m == pid));
                         let matches = kind
+                            && person_ok
                             && (query.is_empty()
                                 || activity.title.to_lowercase().contains(&query)
                                 || activity.id.to_lowercase().contains(&query)
@@ -846,10 +1005,11 @@ impl App {
             };
             self.home.activity_page = self.home.activity_page.min(last_page(count, ACTIVITY_ROWS));
             if count == 0 {
-                ui.weak("No activities match this search.");
+                ui.weak("No activities match this filter.");
                 if ui.small_button("Clear filters").clicked() {
                     self.home.query.clear();
                     self.home.kind = ActivityFilter::All;
+                    self.home.desk_person_filter = None;
                     self.home.search_generation = None;
                 }
             }
@@ -864,10 +1024,27 @@ impl App {
                 if offset > start {
                     divider(ui);
                 }
+                let live_workers = activity
+                    .members
+                    .iter()
+                    .filter(|pid| {
+                        self.runner_observation.has_worker(&activity.id, pid)
+                            || self
+                                .snapshot
+                                .active
+                                .iter()
+                                .any(|c| c["work"] == activity.id && c["actor"] == pid.as_str())
+                            || self.snapshot.active_effects.iter().any(|e| {
+                                e["work"] == activity.id
+                                    && e["actor"] == pid.as_str()
+                                    && e["state"] == "dispatched"
+                            })
+                    })
+                    .count();
+                let ev_count = event_counts.get(activity.id.as_str()).copied().unwrap_or(0);
                 ui.push_id(("home-activity", &activity.id), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let social = activity.kind == "social";
-                        let p = theme::palette(ui);
                         theme::glyph(
                             ui,
                             if social {
@@ -886,32 +1063,57 @@ impl App {
                         if !phase.is_empty() {
                             ui.small(format!("· {phase}"));
                         }
+                        if live_workers > 0 {
+                            theme::badge(
+                                ui,
+                                &format!("● {live_workers} active"),
+                                TEAL,
+                            );
+                        }
                         if let Some(time) = &activity.latest_utc {
                             ui.small(format!("· {time}"));
                         }
                         if activity.open_requests > 0 {
-                            let count = counted(
+                            let req_lbl = counted(
                                 activity.open_requests as u64,
                                 "human request",
                                 "human requests",
                             );
-                            ui.label(RichText::new(count).small().color(p.ink(theme::ACCENT)));
+                            ui.label(RichText::new(req_lbl).small().color(p.ink(theme::ACCENT)));
                         }
                     });
                     if title_link(ui, &activity.title, &activity.id).clicked() {
                         selected = Some(activity.id.clone());
                     }
+                    paint_activity_horizon_bar(
+                        ui,
+                        activity.phase == "dissolved",
+                        live_workers,
+                        activity.members.len(),
+                        activity.deliveries.len(),
+                        activity.open_requests,
+                        ev_count,
+                        max_events,
+                        p,
+                    );
                     if !activity.members.is_empty() {
-                        let people = activity
-                            .members
-                            .iter()
-                            .map(|id| self.label(id))
-                            .collect::<Vec<_>>()
-                            .join(", ");
                         ui.horizontal_wrapped(|ui| {
-                            theme::glyph(ui, Icon::People, theme::palette(ui).muted);
-                            ui.weak(short_text(&people, row_limit(ui, 1.0_f32)))
-                                .on_hover_text(people);
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            for pid in activity.members.iter().take(6) {
+                                let (sr, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(15.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                self.paint_persona_sigil(ui, sr, pid, Some(&activity.id));
+                                ui.label(
+                                    RichText::new(self.label(pid))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                            }
+                            if activity.members.len() > 6 {
+                                ui.small(format!("+{}", activity.members.len() - 6));
+                            }
                         });
                     }
                     if !activity.roles.is_empty() {
@@ -928,7 +1130,9 @@ impl App {
                 ACTIVITY_ROWS,
                 "activities",
             );
-        });
+        })
+        .response;
+        design::specimen_card_chrome(ui.painter(), panel_resp.rect, 8.0_f32, None, p, dark);
         if let Some(social) = create {
             self.dialog = Some(Dialog::activity(social));
         }
@@ -936,6 +1140,186 @@ impl App {
             self.open_home_activity(&work);
         }
     }
+}
+
+fn ensemble_filter_pill(
+    ui: &mut Ui,
+    sigil: Option<(&App, &str)>,
+    label: &str,
+    selected: bool,
+    tint: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let galley = egui::WidgetText::from(
+        RichText::new(label)
+            .size(11.0_f32)
+            .strong(),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        180.0_f32,
+        egui::TextStyle::Small,
+    );
+    let sigil_d = if sigil.is_some() { 16.0_f32 } else { 0.0_f32 };
+    let gap = if sigil.is_some() { 5.0_f32 } else { 0.0_f32 };
+    let pad_x = 7.0_f32;
+    let w = pad_x * 2.0_f32 + sigil_d + gap + galley.size().x;
+    let h = 22.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let fill = if selected {
+        tint.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 })
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.field
+    };
+    let border = if selected {
+        tint.gamma_multiply(0.75_f32)
+    } else if resp.hovered() {
+        p.border.lerp_to_gamma(tint, 0.45_f32)
+    } else {
+        p.border.gamma_multiply(0.80_f32)
+    };
+    ui.painter().rect(
+        rect,
+        6,
+        fill,
+        Stroke::new(if selected { 1.05_f32 } else { 0.8_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + pad_x;
+    if let Some((app, pid)) = sigil {
+        let sr = egui::Rect::from_center_size(
+            egui::pos2(x + sigil_d * 0.5_f32, rect.center().y),
+            egui::Vec2::splat(sigil_d),
+        );
+        app.paint_persona_sigil(ui, sr, pid, None);
+        x += sigil_d + gap;
+    }
+    let text_col = if selected || resp.hovered() {
+        if selected { tint } else { p.text }
+    } else {
+        p.muted
+    };
+    ui.painter().galley(
+        egui::pos2(x, rect.center().y - galley.size().y * 0.5_f32),
+        galley,
+        text_col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_activity_horizon_bar(
+    ui: &mut Ui,
+    ended: bool,
+    live_workers: usize,
+    members: usize,
+    deliveries: usize,
+    open_requests: usize,
+    events: usize,
+    max_events: usize,
+    p: theme::Palette,
+) {
+    ui.add_space(2.0_f32);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 2.0_f32);
+        let bar_w = (ui.available_width() * 0.34_f32).clamp(110.0_f32, 210.0_f32);
+        let (bar_r, bar_resp) =
+            ui.allocate_exact_size(egui::vec2(bar_w, 6.0_f32), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar_r, 3.0_f32, p.plinth);
+        let inner = bar_r.shrink(1.0_f32);
+        let iw = inner.width();
+        let activity_fill = ((events as f32 / max_events.max(1) as f32).sqrt())
+            .clamp(if events > 0 { 0.14_f32 } else { 0.0_f32 }, 1.0_f32);
+        let filled_w = iw * activity_fill;
+        if ended {
+            if filled_w > 1.0_f32 {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        inner.min,
+                        egui::pos2(inner.left() + filled_w, inner.bottom()),
+                    ),
+                    2.0_f32,
+                    p.muted.gamma_multiply(0.55_f32),
+                );
+            }
+        } else if filled_w > 1.0_f32 {
+            // Proportional horizon breakdown: momentum (teal), folios (emerald), open human steps (coral)
+            let w_mom = (live_workers * 3 + members.max(1)) as f32;
+            let w_deliv = (deliveries * 2) as f32;
+            let w_req = (open_requests * 3) as f32;
+            let denom = (w_mom + w_deliv + w_req).max(1.0_f32);
+            let segs = [
+                (
+                    w_mom / denom,
+                    if live_workers > 0 {
+                        p.ink(TEAL)
+                    } else {
+                        p.ink(TEAL).gamma_multiply(0.55_f32)
+                    },
+                ),
+                (w_deliv / denom, p.ink(theme::GREEN)),
+                (w_req / denom, p.ink(theme::ACCENT)),
+            ];
+            let mut sx = inner.left();
+            let end_x = inner.left() + filled_w;
+            for (frac, col) in segs {
+                if frac <= 0.001_f32 || sx >= end_x - 0.5_f32 {
+                    continue;
+                }
+                let sw = (filled_w * frac).max(3.0_f32).min(end_x - sx);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(sx, inner.top()),
+                        egui::pos2((sx + sw).min(end_x), inner.bottom()),
+                    ),
+                    2.0_f32,
+                    col,
+                );
+                sx += sw + 0.75_f32;
+            }
+        }
+        painter.rect_stroke(
+            bar_r,
+            3.0_f32,
+            Stroke::new(0.7_f32, p.border.gamma_multiply(0.85_f32)),
+            egui::StrokeKind::Inside,
+        );
+        let tip = format!(
+            "Activity horizon · {} · {} · {}{}",
+            counted(events as u64, "event", "events"),
+            counted(members as u64, "persona", "personas"),
+            counted(deliveries as u64, "folio", "folios"),
+            if open_requests > 0 {
+                format!(
+                    " · {}",
+                    counted(open_requests as u64, "open human request", "open human requests")
+                )
+            } else {
+                String::new()
+            }
+        );
+        bar_resp.on_hover_text(tip);
+
+        let mut summary = vec![
+            counted(events as u64, "event", "events"),
+            counted(deliveries as u64, "folio", "folios"),
+        ];
+        if open_requests > 0 {
+            summary.push(format!("!{open_requests} req"));
+        }
+        ui.label(
+            RichText::new(summary.join(" · "))
+                .monospace()
+                .size(10.0_f32)
+                .color(p.muted),
+        );
+    });
+    ui.add_space(2.0_f32);
 }
 
 fn recent_rows(

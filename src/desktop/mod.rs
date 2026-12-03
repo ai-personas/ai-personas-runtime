@@ -20,6 +20,14 @@ mod start;
 use clap::Parser;
 use std::path::PathBuf;
 
+fn parse_operator(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("operator name cannot be blank".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[derive(Parser)]
 #[command(
     name = "personas-desktop",
@@ -27,11 +35,11 @@ use std::path::PathBuf;
     about = "Personas desktop workspace for Linux and macOS"
 )]
 struct Options {
-    /// Use this saved-progress folder instead of the discovered default.
-    #[arg(long)]
+    /// Open this workspace (or legacy saved-progress) folder instead of the library.
+    #[arg(long, visible_alias = "state-root", value_name = "DIR")]
     progress: Option<PathBuf>,
     /// Local author name for numerical workspace actions in this window.
-    #[arg(long, default_value = "user")]
+    #[arg(long, default_value = "user", value_parser = parse_operator)]
     operator: String,
     /// Open a local file in the Studio file viewer. May be repeated.
     #[arg(long = "open-file", value_name = "FILE")]
@@ -39,12 +47,13 @@ struct Options {
     /// Files supplied by a file manager or as positional arguments.
     #[arg(value_name = "FILES")]
     paths: Vec<PathBuf>,
-    /// Directory containing the four matching native runtime helpers.
+    /// Directory containing the four matching native runtime helpers (legacy journals).
     #[arg(long)]
     helpers: Option<PathBuf>,
 }
 pub fn run() -> eframe::Result {
     let mut options = Options::parse();
+    options.progress = options.progress.map(|p| journal::expand(&p));
     options.files.append(&mut options.paths);
     let native = eframe::NativeOptions {
         depth_buffer: 24,

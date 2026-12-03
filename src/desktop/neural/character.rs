@@ -126,6 +126,59 @@ fn cubic_bezier_point(ctrl: [egui::Pos2; 4], t: f32) -> egui::Pos2 {
     )
 }
 
+fn cubic_bezier_tangent(ctrl: [egui::Pos2; 4], t: f32) -> egui::Vec2 {
+    let u = 1.0_f32 - t;
+    let d0 = ctrl[1] - ctrl[0];
+    let d1 = ctrl[2] - ctrl[1];
+    let d2 = ctrl[3] - ctrl[2];
+    d0 * (3.0_f32 * u * u) + d1 * (6.0_f32 * u * t) + d2 * (3.0_f32 * t * t)
+}
+
+fn point_to_bezier_dist_sq(pos: egui::Pos2, ctrl: [egui::Pos2; 4]) -> f32 {
+    let mut best = f32::INFINITY;
+    const SAMPLES: usize = 16;
+    let mut prev = ctrl[0];
+    for i in 1..=SAMPLES {
+        let cur = cubic_bezier_point(ctrl, i as f32 / SAMPLES as f32);
+        let seg = cur - prev;
+        let len_sq = seg.length_sq();
+        let proj = if len_sq > 1e-6_f32 {
+            ((pos - prev).dot(seg) / len_sq).clamp(0.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        let closest = prev + seg * proj;
+        best = best.min(pos.distance_sq(closest));
+        prev = cur;
+    }
+    best
+}
+
+fn paint_bezier_arrowhead(
+    painter: &egui::Painter,
+    ctrl: [egui::Pos2; 4],
+    t: f32,
+    size: f32,
+    color: Color32,
+) {
+    let tip = cubic_bezier_point(ctrl, t);
+    let tang = cubic_bezier_tangent(ctrl, t);
+    let len = tang.length();
+    if len <= 1e-4_f32 {
+        return;
+    }
+    let dir = tang / len;
+    let perp = egui::vec2(-dir.y, dir.x);
+    let back = tip - dir * size;
+    let wing_l = back + perp * (size * 0.46_f32);
+    let wing_r = back - perp * (size * 0.46_f32);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, wing_l, wing_r],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 fn paint_bezier_curve(
     painter: &egui::Painter,
     ctrl: [egui::Pos2; 4],
@@ -400,14 +453,14 @@ fn paint_hero_compass(
         egui::Align2::CENTER_CENTER,
         "0",
         FontId::monospace(8.5_f32),
-        p.muted.gamma_multiply(0.80_f32),
+        p.muted,
     );
     painter.text(
         center + scale_dir * (radius - 8.0_f32),
         egui::Align2::CENTER_CENTER,
         "+1",
         FontId::monospace(8.0_f32),
-        p.muted.gamma_multiply(0.76_f32),
+        p.muted,
     );
     if let Some(hi) = hovered_spoke {
         if let Some(sp) = spokes.get(hi) {
@@ -1321,7 +1374,7 @@ fn paint_vad_dial_tile(ui: &mut Ui, slot: &VadSlot<'_>, p: theme::Palette) {
             egui::Align2::CENTER_CENTER,
             "−",
             FontId::monospace(13.0_f32),
-            p.muted.gamma_multiply(0.85_f32),
+            p.muted,
         );
         painter.text(
             egui::pos2(center.x, rect.bottom() - 13.0_f32),
@@ -2142,9 +2195,441 @@ struct LatestStance {
     decision: Value,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkNode {
+    Input(usize),
+    Hidden(usize),
+    Output(usize),
+}
+
 enum StanceAction {
     TracePaths,
     InspectDecision,
+    SyncCompass(InputView),
+}
+
+enum CausalStripAction {
+    FocusAxis(String),
+    JumpCathedral,
+    TraceDecision,
+    InspectDecision(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_stance_causal_strip(
+    ui: &mut Ui,
+    evaluation: &Evaluation,
+    ranked_axes: &[(&str, f64)],
+    hidden_units: usize,
+    latest_stance: Option<&LatestStance>,
+    contextual: bool,
+    contract: &FeatureContract,
+    hue: Color32,
+    p: theme::Palette,
+) -> Option<CausalStripAction> {
+    let dark = palette_is_dark(p);
+    let width = ui.available_width().max(260.0_f32);
+    let height = 32.0_f32;
+    let (strip_rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+
+    // Stage 1: Trait / Active Inclination
+    let known_inputs = evaluation
+        .appraisal
+        .features
+        .values()
+        .filter(|f| f.value.is_some_and(f64::is_finite))
+        .count();
+    let (trait_primary, trait_axis_id, trait_tip) = match ranked_axes.first().copied() {
+        Some((ax_id, val)) => {
+            let meaning = output_meaning(contract, ax_id).unwrap_or("");
+            let tip = format!(
+                "01 Trait · {} ({val:+.3})\n{}\nActive inputs: {known_inputs}/{} ({})\nClick to focus this axis in Pathway decomposition",
+                title(ax_id),
+                meaning,
+                contract.inputs.len(),
+                if contextual { "Contextual" } else { "Baseline" }
+            );
+            (
+                format!("{} {val:+.2}", compass_axis_label(ax_id)),
+                Some(ax_id.to_owned()),
+                tip,
+            )
+        }
+        None => (
+            "Unscored".to_owned(),
+            None,
+            format!(
+                "01 Trait · No finite inclination outputs\nActive inputs: {known_inputs}/{}",
+                contract.inputs.len()
+            ),
+        ),
+    };
+    let trait_tag = if contextual {
+        format!("{known_inputs}/{}", contract.inputs.len())
+    } else {
+        "Baseline".to_owned()
+    };
+
+    // Stage 2: Hidden ReLU Cores
+    let firing_units: Vec<(usize, f64)> = (0..hidden_units)
+        .filter_map(|i| {
+            let v = evaluation.hidden.get(i).copied()?;
+            (v.is_finite() && v > 1e-6_f64).then_some((i, v))
+        })
+        .collect();
+    let peak_hidden = firing_units
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let hidden_tag = if hidden_units == 0 {
+        "Linear".to_owned()
+    } else {
+        format!("{}/{hidden_units} ReLU", firing_units.len())
+    };
+    let hidden_primary = if hidden_units == 0 {
+        "Direct linear".to_owned()
+    } else if let Some((idx, val)) = peak_hidden {
+        format!("h{} {val:.2} peak", idx + 1)
+    } else {
+        "All dormant".to_owned()
+    };
+    let hidden_tip = if hidden_units == 0 {
+        "02 Hidden · Direct linear model (no hidden ReLU units)\nClick to open Synaptic Cathedral"
+            .to_owned()
+    } else if firing_units.is_empty() {
+        format!(
+            "02 Hidden · 0/{hidden_units} ReLU units firing under this appraisal\nClick to inspect pathways in Synaptic Cathedral"
+        )
+    } else {
+        let summary = firing_units
+            .iter()
+            .take(5)
+            .map(|(i, v)| format!("h{}={v:.2}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "02 Hidden · {}/{hidden_units} ReLU units firing ({summary})\nClick to inspect live pathways in Synaptic Cathedral",
+            firing_units.len()
+        )
+    };
+
+    // Stage 3: Behavioral Stance
+    let stance_basis_mismatch = latest_stance.is_some_and(|l| {
+        (contextual && l.basis == "baseline") || (!contextual && l.basis == "contextual")
+    });
+    let stance_accent = if stance_basis_mismatch {
+        p.ink(AMBER)
+    } else {
+        p.ink(TEAL)
+    };
+    let (stance_tag, stance_primary, stance_tip, stance_clickable) = match latest_stance {
+        Some(latest) => {
+            let tag = match latest.basis.as_str() {
+                "baseline" => "Base turn",
+                "contextual" => "Ctx turn",
+                _ => "Recorded",
+            }
+            .to_owned();
+            let first_drive = latest
+                .stance
+                .leading_drives
+                .first()
+                .map(|r| clean_stance_axis(r))
+                .filter(|s| !s.is_empty());
+            let first_restraint = latest
+                .stance
+                .restrained_axes
+                .first()
+                .map(|r| clean_stance_axis(r))
+                .filter(|s| !s.is_empty());
+            let primary = if let Some(d) = first_drive {
+                format!("↑ {}", title(&d))
+            } else if let Some(r) = first_restraint {
+                format!("↓ {}", title(&r))
+            } else if !latest.stance.discretionary_effect.is_empty() {
+                "Voice recorded".to_owned()
+            } else {
+                "Recorded".to_owned()
+            };
+            let drives_str = latest
+                .stance
+                .leading_drives
+                .iter()
+                .map(|r| title(&clean_stance_axis(r)))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rest_str = latest
+                .stance
+                .restrained_axes
+                .iter()
+                .map(|r| title(&clean_stance_axis(r)))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut tip = String::from("03 Stance · Latest recorded behavioral stance");
+            if !drives_str.is_empty() {
+                tip.push_str(&format!("\nDrives: ↑ {drives_str}"));
+            }
+            if !rest_str.is_empty() {
+                tip.push_str(&format!("\nRestraints: ↓ {rest_str}"));
+            }
+            if !latest.stance.discretionary_effect.is_empty() {
+                tip.push_str(&format!(
+                    "\n“{}”",
+                    excerpt(&latest.stance.discretionary_effect, 140)
+                ));
+            }
+            if latest.has_character_use {
+                tip.push_str("\nClick to trace neural paths for this decision");
+            }
+            (tag, primary, tip, latest.has_character_use)
+        }
+        None => (
+            "Pending".to_owned(),
+            "No stance yet".to_owned(),
+            "03 Stance · No behavioral stance recorded for this persona and activity yet".to_owned(),
+            false,
+        ),
+    };
+
+    // Stage 4: Recorded Action
+    let (action_tag, action_primary, action_tip, action_ref) = match latest_stance {
+        Some(latest) => {
+            let tag = latest
+                .accepted_utc
+                .get(11..16)
+                .map(|t| format!("{t}Z"))
+                .unwrap_or_else(|| "Latest".to_owned());
+            let clean_reason = latest
+                .judgment_reason
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let primary = if !clean_reason.is_empty() {
+                clean_reason.clone()
+            } else if !latest.stance.discretionary_effect.is_empty() {
+                latest.stance.discretionary_effect.clone()
+            } else {
+                "Decision recorded".to_owned()
+            };
+            let mut tip = format!(
+                "04 Action · {}",
+                latest
+                    .accepted_utc
+                    .get(5..16)
+                    .map(|ts| format!("{ts} UTC"))
+                    .unwrap_or_else(|| "Latest decision".to_owned())
+            );
+            if !clean_reason.is_empty() {
+                tip.push_str(&format!("\n{}", excerpt(&clean_reason, 180)));
+            }
+            let r = (!latest.response_ref.is_empty()).then(|| latest.response_ref.clone());
+            if r.is_some() {
+                tip.push_str("\nClick to inspect the complete retained decision record");
+            }
+            (tag, primary, tip, r)
+        }
+        None => (
+            "—".to_owned(),
+            "No action yet".to_owned(),
+            "04 Action · No accepted decision recorded yet".to_owned(),
+            None,
+        ),
+    };
+
+    struct StageSpec<'a> {
+        eyebrow: &'a str,
+        tag: String,
+        primary: String,
+        accent: Color32,
+        tip: String,
+        clickable: bool,
+    }
+    let stages = [
+        StageSpec {
+            eyebrow: "TRAIT",
+            tag: trait_tag,
+            primary: trait_primary,
+            accent: p.ink(hue),
+            tip: trait_tip,
+            clickable: trait_axis_id.is_some(),
+        },
+        StageSpec {
+            eyebrow: "HIDDEN",
+            tag: hidden_tag,
+            primary: hidden_primary,
+            accent: p.ink(PURPLE),
+            tip: hidden_tip,
+            clickable: true,
+        },
+        StageSpec {
+            eyebrow: "STANCE",
+            tag: stance_tag,
+            primary: stance_primary,
+            accent: stance_accent,
+            tip: stance_tip,
+            clickable: stance_clickable,
+        },
+        StageSpec {
+            eyebrow: "ACTION",
+            tag: action_tag,
+            primary: action_primary,
+            accent: p.ink(AMBER),
+            tip: action_tip,
+            clickable: action_ref.is_some(),
+        },
+    ];
+
+    let pad_x = 5.0_f32;
+    let pad_y = 4.0_f32;
+    let gap = 14.0_f32;
+    let plate_w = ((strip_rect.width() - pad_x * 2.0_f32 - gap * 3.0_f32) / 4.0_f32).max(54.0_f32);
+    let plate_h = strip_rect.height() - pad_y * 2.0_f32;
+    let plate_rects: [egui::Rect; 4] = std::array::from_fn(|i| {
+        let x0 = strip_rect.left() + pad_x + i as f32 * (plate_w + gap);
+        egui::Rect::from_min_size(
+            egui::pos2(x0, strip_rect.top() + pad_y),
+            egui::vec2(plate_w, plate_h),
+        )
+    });
+
+    // Interactions before painting so hover highlight renders on the same frame
+    let mut hovered = [false; 4];
+    let mut clicked_stage: Option<usize> = None;
+    for (i, stage) in stages.iter().enumerate() {
+        let sense = if stage.clickable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let mut resp = ui
+            .interact(plate_rects[i], ui.id().with(("stance-causal-stage", i)), sense)
+            .on_hover_text(&stage.tip);
+        if stage.clickable {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        hovered[i] = resp.hovered();
+        if stage.clickable && resp.clicked() {
+            clicked_stage = Some(i);
+        }
+    }
+
+    // Paint recessed instrumentarium rail + specular hairline
+    let painter = ui.painter_at(strip_rect);
+    let well_fill = if dark { p.plinth } else { p.field };
+    painter.rect(
+        strip_rect,
+        7,
+        well_fill,
+        Stroke::new(1.0_f32, p.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(strip_rect.left() + 8.0_f32, strip_rect.top() + 1.0_f32),
+            egui::pos2(strip_rect.right() - 8.0_f32, strip_rect.top() + 1.0_f32),
+        ],
+        Stroke::new(1.0_f32, p.specular),
+    );
+
+    // Paint the 4 single-row stage plates + crisp vector chevron bridges
+    let show_tag = plate_w >= 176.0_f32;
+    for (i, stage) in stages.iter().enumerate() {
+        let pr = plate_rects[i];
+        let is_hov = hovered[i] && stage.clickable;
+        let plate_fill = if is_hov {
+            p.panel.lerp_to_gamma(stage.accent, if dark { 0.14_f32 } else { 0.09_f32 })
+        } else {
+            p.panel
+        };
+        let plate_stroke = if is_hov {
+            Stroke::new(1.0_f32, stage.accent.gamma_multiply(0.68_f32))
+        } else {
+            Stroke::new(0.85_f32, p.border)
+        };
+        painter.rect(pr, 5, plate_fill, plate_stroke, egui::StrokeKind::Inside);
+
+        // Left vertical jewel bar
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(pr.left() + 1.0_f32, pr.top() + 3.0_f32),
+                egui::pos2(pr.left() + 3.5_f32, pr.bottom() - 3.0_f32),
+            ),
+            2,
+            stage.accent.gamma_multiply(if is_hov { 1.0_f32 } else { 0.80_f32 }),
+        );
+
+        let cy = pr.center().y;
+        let badge_x = pr.left() + 8.0_f32;
+        painter.text(
+            egui::pos2(badge_x, cy),
+            egui::Align2::LEFT_CENTER,
+            stage.eyebrow,
+            FontId::monospace(8.5_f32),
+            stage.accent,
+        );
+        let eyebrow_w = stage.eyebrow.len() as f32 * 5.6_f32 + 7.0_f32;
+        let text_x = badge_x + eyebrow_w;
+        let right_reserve = if show_tag {
+            stage.tag.chars().count() as f32 * 5.2_f32 + 12.0_f32
+        } else {
+            8.0_f32
+        };
+        let primary_w = (pr.right() - right_reserve - text_x).max(28.0_f32);
+        let max_chars = (primary_w / 6.3_f32).floor().max(5.0_f32) as usize;
+        let primary_col = if is_hov {
+            stage.accent
+        } else if !stage.clickable && i >= 2 && latest_stance.is_none() {
+            p.muted
+        } else {
+            p.text
+        };
+        painter.text(
+            egui::pos2(text_x, cy),
+            egui::Align2::LEFT_CENTER,
+            excerpt(&stage.primary, max_chars),
+            FontId::proportional(11.0_f32),
+            primary_col,
+        );
+        if show_tag {
+            painter.text(
+                egui::pos2(pr.right() - 6.0_f32, cy),
+                egui::Align2::RIGHT_CENTER,
+                &stage.tag,
+                FontId::monospace(8.5_f32),
+                p.muted,
+            );
+        }
+
+        // Vector chevron bridge between plates
+        if i + 1 < 4 {
+            let x_l = pr.right() + 2.0_f32;
+            let x_r = plate_rects[i + 1].left() - 2.0_f32;
+            let arrow_col = stage.accent.gamma_multiply(if dark { 0.65_f32 } else { 0.72_f32 });
+            painter.line_segment(
+                [egui::pos2(x_l, cy), egui::pos2(x_r - 4.0_f32, cy)],
+                Stroke::new(1.1_f32, arrow_col),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x_r, cy),
+                    egui::pos2(x_r - 4.8_f32, cy - 3.0_f32),
+                    egui::pos2(x_r - 4.8_f32, cy + 3.0_f32),
+                ],
+                arrow_col,
+                Stroke::NONE,
+            ));
+        }
+    }
+
+    match clicked_stage {
+        Some(0) => trait_axis_id.map(CausalStripAction::FocusAxis),
+        Some(1) => Some(CausalStripAction::JumpCathedral),
+        Some(2) => Some(CausalStripAction::TraceDecision),
+        Some(3) => action_ref.map(CausalStripAction::InspectDecision),
+        _ => None,
+    }
 }
 
 fn tab_text(
@@ -2240,10 +2725,12 @@ fn parse_behavioral_stance(value: &Value) -> Option<BehavioralStance> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_latest_stance_card(
     ui: &mut Ui,
     latest: &LatestStance,
     contextual_selected: bool,
+    contextual_sync_view: Option<InputView>,
     contract: &FeatureContract,
     hue: Color32,
     p: theme::Palette,
@@ -2261,8 +2748,8 @@ fn show_latest_stance_card(
         .inner_margin(egui::Margin {
             left: 16,
             right: 12,
-            top: 9,
-            bottom: 9,
+            top: 7,
+            bottom: 7,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2275,6 +2762,15 @@ fn show_latest_stance_card(
                         AMBER,
                         Some("The latest decision turn ran at unknown-input baseline; the compass and pathway focus below reflect the selected Recorded contextual appraisal."),
                     );
+                    if ui
+                        .small_button("Sync compass to stance turn")
+                        .on_hover_text(
+                            "Switch the left 12-Axis Compass and Pathway decomposition to Baseline so they match this stance turn",
+                        )
+                        .clicked()
+                    {
+                        action = Some(StanceAction::SyncCompass(InputView::Baseline));
+                    }
                 } else if !contextual_selected && latest.basis == "contextual" {
                     tip_badge(
                         ui,
@@ -2282,12 +2778,23 @@ fn show_latest_stance_card(
                         TEAL,
                         Some("The latest decision turn ran on a contextual appraisal; the compass above reflects the currently selected Baseline view."),
                     );
+                    if let Some(ctx_view) = contextual_sync_view {
+                        if ui
+                            .small_button("Sync compass to stance turn")
+                            .on_hover_text(
+                                "Switch the left 12-Axis Compass and Pathway decomposition to the recorded contextual appraisal matching this stance turn",
+                            )
+                            .clicked()
+                        {
+                            action = Some(StanceAction::SyncCompass(ctx_view));
+                        }
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.small(&subtitle);
                 });
             });
-            ui.add_space(5.0_f32);
+            ui.add_space(4.0_f32);
             let mut has_drives = false;
             let mut has_body = false;
             if !stance.leading_drives.is_empty() || !stance.restrained_axes.is_empty() {
@@ -2323,7 +2830,7 @@ fn show_latest_stance_card(
             if !stance.discretionary_effect.is_empty() {
                 if has_drives {
                     let (conn_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 18.0_f32),
+                        egui::vec2(ui.available_width(), 15.0_f32),
                         egui::Sense::hover(),
                     );
                     let cx = conn_rect.left() + 14.0_f32;
@@ -2352,7 +2859,7 @@ fn show_latest_stance_card(
                         p.muted,
                     );
                 } else if has_body {
-                    ui.add_space(6.0_f32);
+                    ui.add_space(5.0_f32);
                 }
                 let quote_well = egui::Frame::new()
                     .fill(p.field)
@@ -2365,8 +2872,8 @@ fn show_latest_stance_card(
                     .inner_margin(egui::Margin {
                         left: 26,
                         right: 12,
-                        top: 9,
-                        bottom: 9,
+                        top: 7,
+                        bottom: 7,
                     })
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -2671,6 +3178,7 @@ impl App {
     pub(super) fn show_inspector_window(&mut self, ctx: &egui::Context) {
         if !self.inspector_window { return; }
         let mut open = true;
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let bounds = ctx.content_rect();
         // The compact workspace uses a floating inspector. Its previous size
         // cannot be trusted after zoom or viewport changes.
@@ -2686,6 +3194,16 @@ impl App {
                     .auto_shrink([false,true])
                     .show(ui, |ui| self.inspector(ui));
             });
+        if open
+            && self.dialog.is_none()
+            && !self.workspace_find.open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         self.inspector_window = open;
     }
 
@@ -4059,15 +4577,7 @@ impl App {
                         })
                     });
 
-                // 1. Causal Voice Ribbon (Latest behavioral stance pull-quote)
-                let mut stance_action = None;
-                if let Some(latest) = &latest_stance {
-                    stance_action =
-                        show_latest_stance_card(ui, latest, contextual, contract, hue, p);
-                    ui.add_space(7.0_f32);
-                }
-
-                // 2. Inline Auto-Selected Pathway Decomposition (via character_paths.rs!)
+                // Rank active inclination axes first so the top Causal Strip and inline Pathway focus stay synchronized
                 let mut ranked_axes: Vec<(&str, f64)> = contract
                     .outputs
                     .iter()
@@ -4083,14 +4593,92 @@ impl App {
                     &self.persona,
                     &self.work,
                 ));
+
+                // 0. Compact Painted `Trait → Hidden → Stance → Action` Causal Chain Ribbon (~32px)
+                let mut causal_action = paint_stance_causal_strip(
+                    ui,
+                    &evaluation,
+                    &ranked_axes,
+                    character.model.hidden_units,
+                    latest_stance.as_ref(),
+                    contextual,
+                    contract,
+                    hue,
+                    p,
+                );
+                if let Some(CausalStripAction::FocusAxis(ax_id)) = &causal_action {
+                    ui.data_mut(|d| d.insert_temp(focus_id, ax_id.clone()));
+                    causal_action = None;
+                }
+                ui.add_space(5.0_f32);
+
+                // 1. Causal Voice Ribbon (Latest behavioral stance pull-quote)
+                let contextual_sync_view = if !contextual {
+                    if self
+                        .evaluation(InputView::Recorded)
+                        .is_some_and(|(_, is_ctx)| is_ctx)
+                    {
+                        Some(InputView::Recorded)
+                    } else if self
+                        .evaluation(InputView::Next)
+                        .is_some_and(|(_, is_ctx)| is_ctx)
+                    {
+                        Some(InputView::Next)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut stance_action = None;
+                if let Some(latest) = &latest_stance {
+                    stance_action = show_latest_stance_card(
+                        ui,
+                        latest,
+                        contextual,
+                        contextual_sync_view,
+                        contract,
+                        hue,
+                        p,
+                    );
+                    ui.add_space(5.0_f32);
+                }
+
+                // 2. Inline Auto-Selected Pathway Decomposition (via character_paths.rs!)
+                // Sync cleanly with any axis pinned in `Synaptic Cathedral`.
+                let cathedral_pin_id = egui::Id::new((
+                    "synaptic-cathedral-pin",
+                    &self.root,
+                    &self.persona,
+                    &self.work,
+                ));
+                let cathedral_pinned_axis: Option<&str> = ui
+                    .data(|d| d.get_temp::<Option<NetworkNode>>(cathedral_pin_id).flatten())
+                    .and_then(|node| match node {
+                        NetworkNode::Output(idx) => contract.outputs.get(idx).map(|o| o.id.as_str()),
+                        _ => None,
+                    });
                 let default_axis = ranked_axes.first().map(|(id, _)| (*id).to_owned());
                 let mut selected_axis = ui
                     .data(|d| d.get_temp::<String>(focus_id))
                     .filter(|id| contract.outputs.iter().any(|o| o.id == *id))
+                    .or_else(|| cathedral_pinned_axis.map(str::to_owned))
                     .or(default_axis);
 
                 if same_model {
                     if let Some(active_axis) = selected_axis.clone() {
+                        let mut chip_axes: Vec<(&str, f64)> =
+                            ranked_axes.iter().copied().take(6).collect();
+                        if !chip_axes.iter().any(|(id, _)| *id == active_axis.as_str()) {
+                            if let Some(&(ax_id, val)) =
+                                ranked_axes.iter().find(|(id, _)| *id == active_axis.as_str())
+                            {
+                                if chip_axes.len() >= 6 {
+                                    chip_axes.pop();
+                                }
+                                chip_axes.insert(0, (ax_id, val));
+                            }
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                             ui.label(
@@ -4098,24 +4686,46 @@ impl App {
                                     .size(11.0_f32)
                                     .color(p.muted),
                             );
-                            for &(ax_id, val) in ranked_axes.iter().take(6) {
+                            for &(ax_id, val) in &chip_axes {
                                 let sel = active_axis == ax_id;
+                                let from_cathedral = cathedral_pinned_axis == Some(ax_id);
                                 let ax_col = if val >= 0.0_f64 {
                                     p.ink(TEAL)
                                 } else {
                                     p.ink(theme::ACCENT)
                                 };
-                                let label = format!("{} {val:+.2}", compass_axis_label(ax_id));
-                                let resp = ui.selectable_label(
+                                let label = if from_cathedral {
+                                    format!("● {} {val:+.2}", compass_axis_label(ax_id))
+                                } else {
+                                    format!("{} {val:+.2}", compass_axis_label(ax_id))
+                                };
+                                let mut resp = ui.selectable_label(
                                     sel,
                                     RichText::new(label)
                                         .monospace()
                                         .size(11.0_f32)
                                         .color(if sel { p.text } else { ax_col }),
                                 );
+                                if from_cathedral {
+                                    resp = resp.on_hover_text(
+                                        "Carried from pinned Synaptic Cathedral focus · click another axis to switch",
+                                    );
+                                }
                                 if resp.clicked() {
                                     selected_axis = Some(ax_id.to_owned());
-                                    ui.data_mut(|d| d.insert_temp(focus_id, ax_id.to_owned()));
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(focus_id, ax_id.to_owned());
+                                        if cathedral_pinned_axis.is_some() {
+                                            if let Some(out_idx) =
+                                                contract.outputs.iter().position(|o| o.id == ax_id)
+                                            {
+                                                d.insert_temp(
+                                                    cathedral_pin_id,
+                                                    Some(NetworkNode::Output(out_idx)),
+                                                );
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });
@@ -4230,6 +4840,36 @@ impl App {
                         StanceAction::InspectDecision => {
                             self.open_resource(ui.ctx(), latest.response_ref.clone());
                         }
+                        StanceAction::SyncCompass(target_view) => {
+                            self.character_input = target_view;
+                            let manual_id = egui::Id::new((
+                                "character-input-manual",
+                                &self.root,
+                                &self.persona,
+                                &self.work,
+                            ));
+                            ui.data_mut(|d| d.insert_temp(manual_id, target_view));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                if let Some(action) = causal_action {
+                    match action {
+                        CausalStripAction::JumpCathedral => {
+                            self.character_tab = 1;
+                        }
+                        CausalStripAction::TraceDecision => {
+                            if let Some(latest) = &latest_stance {
+                                self.character_paths
+                                    .open(ui.ctx(), &self.root, &latest.decision);
+                            }
+                        }
+                        CausalStripAction::InspectDecision(r) => {
+                            if !r.is_empty() {
+                                self.open_resource(ui.ctx(), r);
+                            }
+                        }
+                        CausalStripAction::FocusAxis(_) => {}
                     }
                 }
                 ui.add_space(14.0_f32);
@@ -4896,56 +5536,159 @@ impl App {
                         return;
                     }
                 };
-                let (comparison_eval, cmp_label) = match &character.previous {
+                let (comparison_eval, cmp_short, cmp_full) = match &character.previous {
                     Some(prev_model) => match prev_model.evaluate(contract, &appraisal) {
-                        Ok(v) => (v, "○ Prior epoch (same inputs)"),
-                        Err(_) => (character.baseline.clone(), "○ Baseline"),
+                        Ok(v) => (v, "○ Prior", "Prior epoch evaluated on the same live inputs"),
+                        Err(_) => (character.baseline.clone(), "○ Base", "All-unknown baseline"),
                     },
-                    None => (character.baseline.clone(), "○ All-unknown baseline"),
+                    None => (character.baseline.clone(), "○ Base", "All-unknown baseline"),
                 };
-                let reversals = contract
+                struct WhatIfShift<'a> {
+                    axis: &'a ai_personas::persona_model::Axis,
+                    old: f64,
+                    val: f64,
+                    delta: f64,
+                    reversed: bool,
+                }
+                let mut all_shifts: Vec<WhatIfShift<'_>> = contract
                     .outputs
                     .iter()
-                    .filter(|ax| {
-                        let a = current.outputs.get(&ax.id).map(|o| o.value).unwrap_or(0.0_f64);
-                        let b = comparison_eval
-                            .outputs
-                            .get(&ax.id)
-                            .map(|o| o.value)
-                            .unwrap_or(0.0_f64);
-                        a * b < 0.0_f64 && (a - b).abs() > 1e-4_f64
+                    .filter_map(|ax| {
+                        let val = current.outputs.get(&ax.id)?.value;
+                        let old = comparison_eval.outputs.get(&ax.id)?.value;
+                        if !val.is_finite() || !old.is_finite() {
+                            return None;
+                        }
+                        let delta = val - old;
+                        let reversed = val * old < 0.0_f64 && delta.abs() > 1e-4_f64;
+                        (delta.abs() >= 0.01_f64 || reversed).then_some(WhatIfShift {
+                            axis: ax,
+                            old,
+                            val,
+                            delta,
+                            reversed,
+                        })
                     })
-                    .count();
+                    .collect();
+                let reversals = all_shifts.iter().filter(|sh| sh.reversed).count();
+                all_shifts.sort_by(|a, b| {
+                    b.reversed
+                        .cmp(&a.reversed)
+                        .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
+                        .then_with(|| a.axis.id.cmp(&b.axis.id))
+                });
+                all_shifts.truncate(3);
 
                 card(ui)
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 2.0_f32;
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
                             eyebrow(ui, "Forward inclination response");
                             ui.label(
-                                RichText::new("● Active model")
-                                    .size(11.0_f32)
+                                RichText::new("● Active")
+                                    .size(10.8_f32)
                                     .color(p.ink(hue)),
-                            );
+                            )
+                            .on_hover_text("Active model evaluated on the live slider channels");
                             ui.label(
-                                RichText::new(cmp_label)
-                                    .size(11.0_f32)
+                                RichText::new(cmp_short)
+                                    .size(10.8_f32)
                                     .color(p.ink(PURPLE)),
-                            );
+                            )
+                            .on_hover_text(cmp_full);
                             if reversals > 0 {
-                                theme::badge(
+                                let rev_tip = format!(
+                                    "{} across zero between active and comparison",
+                                    counted(
+                                        reversals as u64,
+                                        "polarity reversal",
+                                        "polarity reversals"
+                                    )
+                                );
+                                tip_badge(
                                     ui,
-                                    &format!(
-                                        "↔ {}",
-                                        counted(
-                                            reversals as u64,
-                                            "polarity reversal",
-                                            "polarity reversals"
-                                        )
-                                    ),
+                                    &format!("↔ {reversals} rev"),
                                     theme::ACCENT,
+                                    Some(&rev_tip),
+                                );
+                            }
+                            let avail_right = ui.available_width();
+                            if avail_right >= 120.0_f32 {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                        if all_shifts.is_empty() {
+                                            if avail_right >= 210.0_f32 {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Move sliders to preview top-3 shifts",
+                                                    )
+                                                    .size(10.2_f32)
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                        } else {
+                                            let max_show = if avail_right >= 340.0_f32 {
+                                                3
+                                            } else if avail_right >= 230.0_f32 {
+                                                2
+                                            } else {
+                                                1
+                                            };
+                                            let show_n = all_shifts.len().min(max_show);
+                                            for (idx, sh) in
+                                                all_shifts[..show_n].iter().enumerate().rev()
+                                            {
+                                                let rank = idx + 1;
+                                                let col = if sh.reversed {
+                                                    theme::ACCENT
+                                                } else if sh.delta >= 0.0_f64 {
+                                                    TEAL
+                                                } else {
+                                                    AMBER
+                                                };
+                                                let pill = if sh.reversed {
+                                                    format!(
+                                                        "#{rank} ↔ {} {:+.2}",
+                                                        compass_axis_label(&sh.axis.id),
+                                                        sh.delta
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "#{rank} {} {:+.2}",
+                                                        compass_axis_label(&sh.axis.id),
+                                                        sh.delta
+                                                    )
+                                                };
+                                                let tip = format!(
+                                                    "Top behavioral shift #{rank} · {}\n{}\nComparison: {:+.4} → Active: {:+.4} (Δ {:+.4}){}",
+                                                    title(&sh.axis.id),
+                                                    sh.axis.meaning,
+                                                    sh.old,
+                                                    sh.val,
+                                                    sh.delta,
+                                                    if sh.reversed {
+                                                        "\n↔ Polarity reversal across zero"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                );
+                                                tip_badge(ui, &pill, col, Some(&tip));
+                                            }
+                                            if avail_right >= 415.0_f32 {
+                                                ui.label(
+                                                    RichText::new("TOP SHIFTS")
+                                                        .monospace()
+                                                        .size(9.2_f32)
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        }
+                                    },
                                 );
                             }
                         });
@@ -6003,13 +6746,6 @@ impl App {
         }
     }
     fn network(&self, ui: &mut Ui, character: &data::Character, evaluation: &Evaluation) {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum NetworkNode {
-            Input(usize),
-            Hidden(usize),
-            Output(usize),
-        }
-
         #[derive(Clone, Copy)]
         struct SynapseEdge {
             tensor: Tensor,
@@ -6393,13 +7129,163 @@ impl App {
             } else {
                 Some(node)
             };
-            ui.data_mut(|d| d.insert_temp(pin_id, pinned));
+            let carried_axis_id: Option<String> = pinned.and_then(|pin_node| {
+                let out_idx = match pin_node {
+                    NetworkNode::Output(o) => Some(o),
+                    NetworkNode::Hidden(h) => edges
+                        .iter()
+                        .filter_map(|e| match (e.src, e.dst) {
+                            (NetworkNode::Hidden(src_h), NetworkNode::Output(o)) if src_h == h => {
+                                Some((o, e.signal.abs(), e.weight.abs()))
+                            }
+                            _ => None,
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+                        .map(|(o, _, _)| o),
+                    NetworkNode::Input(in_idx) => {
+                        let direct_best = edges
+                            .iter()
+                            .filter_map(|e| match (e.src, e.dst) {
+                                (NetworkNode::Input(src_i), NetworkNode::Output(o))
+                                    if src_i == in_idx =>
+                                {
+                                    Some((o, e.signal.abs(), e.weight.abs()))
+                                }
+                                _ => None,
+                            })
+                            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+                        let linked_hidden: Vec<usize> = edges
+                            .iter()
+                            .filter_map(|e| match (e.src, e.dst) {
+                                (NetworkNode::Input(src_i), NetworkNode::Hidden(h))
+                                    if src_i == in_idx =>
+                                {
+                                    Some(h)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let hidden_best = edges
+                            .iter()
+                            .filter_map(|e| match (e.src, e.dst) {
+                                (NetworkNode::Hidden(h), NetworkNode::Output(o))
+                                    if linked_hidden.contains(&h) =>
+                                {
+                                    Some((o, e.signal.abs(), e.weight.abs()))
+                                }
+                                _ => None,
+                            })
+                            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+                        direct_best
+                            .into_iter()
+                            .chain(hidden_best)
+                            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+                            .map(|(o, _, _)| o)
+                    }
+                }?;
+                contract.outputs.get(out_idx).map(|ax| ax.id.clone())
+            });
+            let stance_focus_id = egui::Id::new((
+                "stance-inline-path-axis",
+                &self.root,
+                &self.persona,
+                &self.work,
+            ));
+            ui.data_mut(|d| {
+                d.insert_temp(pin_id, pinned);
+                if let Some(axis_id) = carried_axis_id {
+                    d.insert_temp(stance_focus_id, axis_id);
+                }
+            });
         } else if bg_resp.clicked() && pinned.is_some() {
             pinned = None;
             ui.data_mut(|d| d.insert_temp(pin_id, pinned));
         }
 
         let active_focus = hovered_node.or(pinned);
+
+        let node_name = |node: NetworkNode| -> String {
+            match node {
+                NetworkNode::Input(i) => contract
+                    .inputs
+                    .get(i)
+                    .map(|a| title(&a.id))
+                    .unwrap_or_else(|| format!("Input {}", i + 1)),
+                NetworkNode::Hidden(i) => format!("Hidden h{}", i + 1),
+                NetworkNode::Output(i) => contract
+                    .outputs
+                    .get(i)
+                    .map(|a| title(&a.id))
+                    .unwrap_or_else(|| format!("Output {}", i + 1)),
+            }
+        };
+
+        // Direct synaptic wire hover detection in the open Bezier corridor
+        let mut hovered_edge: Option<usize> = None;
+        if hovered_node.is_none()
+            && unpin_rect.is_none_or(|(_, h)| !h)
+            && bg_resp.hovered()
+        {
+            if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
+                if ptr.x > left + 6.0_f32
+                    && ptr.x < right - 6.0_f32
+                    && ptr.y > rect.top() + 34.0_f32
+                    && ptr.y < rect.bottom() - 6.0_f32
+                {
+                    let mut best_score = f32::INFINITY;
+                    for (idx, e) in edges.iter().enumerate() {
+                        let d2 = point_to_bezier_dist_sq(ptr, e.ctrl);
+                        if d2 <= 81.0_f32 {
+                            let live_bonus =
+                                if e.signal.abs() >= 1e-4_f64 { 0.72_f32 } else { 1.0_f32 };
+                            let score = d2 * live_bonus;
+                            if score < best_score {
+                                best_score = score;
+                                hovered_edge = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(edge_idx) = hovered_edge {
+            let e = &edges[edge_idx];
+            let tensor_name = match e.tensor {
+                Tensor::Hidden => {
+                    if e.channel_known {
+                        "Input (known mask) → Hidden ReLU"
+                    } else {
+                        "Input (value) → Hidden ReLU"
+                    }
+                }
+                Tensor::Output => "Hidden ReLU → Inclination output",
+                Tensor::Direct => {
+                    if e.channel_known {
+                        "Direct bypass (known mask) → Inclination"
+                    } else {
+                        "Direct bypass (value) → Inclination"
+                    }
+                }
+                Tensor::Bias => "Output bias",
+                Tensor::HiddenBias => "Hidden bias",
+            };
+            let sig_note = if e.signal.abs() >= 1e-4_f64 {
+                format!("Live signal contribution: {:+.4}", e.signal)
+            } else {
+                "Dormant on current appraisal (signal 0.0000)".to_owned()
+            };
+            let edge_tip = format!(
+                "{} → {}\n{tensor_name}\nSigned weight: {:+.4}\n{sig_note}",
+                node_name(e.src),
+                node_name(e.dst),
+                e.weight
+            );
+            let _ = bg_resp
+                .on_hover_cursor(egui::CursorIcon::Crosshair)
+                .on_hover_text(edge_tip);
+        }
+
+        let has_spotlight = active_focus.is_some() || hovered_edge.is_some();
 
         // Compute 2-hop spotlight membership for edges and nodes
         let mut focus_hidden = vec![false; hidden_count];
@@ -6434,13 +7320,19 @@ impl App {
             None => {}
         }
 
-        let edge_direct_hit = |e: &SynapseEdge| -> bool {
+        let edge_direct_hit = |idx: usize, e: &SynapseEdge| -> bool {
+            if let Some(h_idx) = hovered_edge {
+                return idx == h_idx;
+            }
             match active_focus {
                 Some(node) => e.src == node || e.dst == node,
                 None => false,
             }
         };
-        let edge_in_spotlight = |e: &SynapseEdge| -> bool {
+        let edge_in_spotlight = |idx: usize, e: &SynapseEdge| -> bool {
+            if let Some(h_idx) = hovered_edge {
+                return idx == h_idx;
+            }
             match active_focus {
                 None => true,
                 Some(NetworkNode::Input(in_idx)) => {
@@ -6457,12 +7349,126 @@ impl App {
             }
         };
         let node_in_spotlight = |node: NetworkNode| -> bool {
+            if let Some(h_idx) = hovered_edge {
+                let e = &edges[h_idx];
+                return e.src == node || e.dst == node;
+            }
             match active_focus {
                 None => true,
                 Some(focus) if focus == node => true,
                 Some(_) => edges
                     .iter()
-                    .any(|e| edge_in_spotlight(e) && (e.src == node || e.dst == node)),
+                    .enumerate()
+                    .any(|(idx, e)| edge_in_spotlight(idx, e) && (e.src == node || e.dst == node)),
+            }
+        };
+
+        // Build live Causal Focus HUD telemetry for the Cathedral toolbar
+        let focus_hud: Option<(String, Color32)> = if let Some(edge_idx) = hovered_edge {
+            let e = &edges[edge_idx];
+            let col = if e.weight >= 0.0_f64 { pos_ink } else { neg_ink };
+            let sig_part = if e.signal.abs() >= 0.005_f64 {
+                format!(" → sig {:+.2}", e.signal)
+            } else {
+                " · dormant".to_owned()
+            };
+            Some((
+                format!(
+                    "SYNAPSE: {} → {} · w{:+.2}{}{sig_part}",
+                    excerpt(&node_name(e.src), 16),
+                    excerpt(&node_name(e.dst), 16),
+                    e.weight,
+                    if e.channel_known { "k" } else { "" },
+                ),
+                col,
+            ))
+        } else {
+            match active_focus {
+                Some(NetworkNode::Input(i)) => {
+                    let out_cnt = edges
+                        .iter()
+                        .filter(|e| e.src == NetworkNode::Input(i))
+                        .count();
+                    let peak_sig = edges
+                        .iter()
+                        .filter(|e| e.src == NetworkNode::Input(i))
+                        .map(|e| e.signal)
+                        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                        .unwrap_or(0.0_f64);
+                    let val_txt = input_values
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .map_or_else(|| "unknown".to_owned(), |v| format!("{v:+.2}"));
+                    let peak_txt = if peak_sig.abs() >= 0.01_f64 {
+                        format!(" · peak {:+.2}", peak_sig)
+                    } else {
+                        String::new()
+                    };
+                    let col = if contract
+                        .inputs
+                        .get(i)
+                        .is_some_and(|a| is_vad_axis(&a.id))
+                    {
+                        vad_rose_ink
+                    } else {
+                        pos_ink
+                    };
+                    Some((
+                        format!(
+                            "FOCUS: {} ({val_txt}) · {out_cnt} out{peak_txt}",
+                            excerpt(&node_name(NetworkNode::Input(i)), 18)
+                        ),
+                        col,
+                    ))
+                }
+                Some(NetworkNode::Hidden(h)) => {
+                    let act = evaluation.hidden.get(h).copied().unwrap_or(0.0_f64);
+                    let bias = hidden_biases.get(h).copied().unwrap_or(0.0_f64);
+                    let in_cnt = edges
+                        .iter()
+                        .filter(|e| e.dst == NetworkNode::Hidden(h))
+                        .count();
+                    let out_cnt = edges
+                        .iter()
+                        .filter(|e| e.src == NetworkNode::Hidden(h))
+                        .count();
+                    Some((
+                        format!(
+                            "FOCUS: h{} (ReLU {act:.2} · bias {bias:+.2}) · {in_cnt} in → {out_cnt} out",
+                            h + 1
+                        ),
+                        hidden_ink,
+                    ))
+                }
+                Some(NetworkNode::Output(o)) => {
+                    let out_opt = contract
+                        .outputs
+                        .get(o)
+                        .and_then(|ax| evaluation.outputs.get(&ax.id));
+                    match out_opt {
+                        Some(out) => {
+                            let col = if out.value >= 0.0_f64 {
+                                person_ink
+                            } else {
+                                neg_ink
+                            };
+                            Some((
+                                format!(
+                                    "FOCUS: {} ({:+.2}) · bias {:+.2} · dir {:+.2} · hid {:+.2}",
+                                    excerpt(&node_name(NetworkNode::Output(o)), 16),
+                                    out.value,
+                                    out.bias,
+                                    out.direct,
+                                    out.interaction
+                                ),
+                                col,
+                            ))
+                        }
+                        None => None,
+                    }
+                }
+                None => None,
             }
         };
 
@@ -6493,11 +7499,41 @@ impl App {
             FontId::monospace(10.0_f32),
             palette.muted,
         );
-        if pinned.is_none() {
+        let hud_right = if pinned.is_some() {
+            rect.right() - 218.0_f32
+        } else {
+            rect.right() - 14.0_f32
+        };
+        let hud_avail = hud_right - (rect.left() + 180.0_f32);
+        if let Some((hud_text, hud_col)) = &focus_hud {
+            if hud_avail >= 120.0_f32 {
+                let max_hud_chars = ((hud_avail - 16.0_f32) / 6.0_f32).floor().max(16.0_f32) as usize;
+                let fit_text = excerpt(hud_text, max_hud_chars);
+                let hud_w = ((fit_text.chars().count() as f32 * 5.95_f32) + 16.0_f32).min(hud_avail);
+                let hud_rect = egui::Rect::from_min_max(
+                    egui::pos2(hud_right - hud_w, rect.top() + 6.5_f32),
+                    egui::pos2(hud_right, rect.top() + 26.5_f32),
+                );
+                p.rect(
+                    hud_rect,
+                    5,
+                    hud_col.gamma_multiply(if dark { 0.14_f32 } else { 0.09_f32 }),
+                    Stroke::new(0.85_f32, hud_col.gamma_multiply(0.50_f32)),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    hud_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    fit_text,
+                    FontId::monospace(9.6_f32),
+                    *hud_col,
+                );
+            }
+        } else if pinned.is_none() {
             p.text(
                 egui::pos2(rect.right() - 14.0_f32, toolbar_y),
                 egui::Align2::RIGHT_CENTER,
-                "Hover or click any node to spotlight paths",
+                "Hover any node or wire to spotlight causal pathways · click node to pin",
                 FontId::proportional(10.5_f32),
                 palette.muted,
             );
@@ -6619,18 +7655,20 @@ impl App {
         }
 
         // --- PAINTING LAYER 2 & 3: Curved Synaptic Bezier Pathways (dimmed back, spotlighted front) ---
-        let paint_synapse = |e: &SynapseEdge, spotlight: bool| {
+        let paint_synapse = |idx: usize, e: &SynapseEdge, spotlight: bool| {
             let base_col = if e.weight >= 0.0_f64 { pos_ink } else { neg_ink };
             let sig_mag = e.signal.abs();
             let is_live = sig_mag >= 1e-4_f64;
             let base_w = 0.85_f32 + (e.weight.abs() as f32 * 1.25_f32).min(2.1_f32);
-            let direct_hit = edge_direct_hit(e);
+            let direct_hit = edge_direct_hit(idx, e);
 
-            if active_focus.is_some() && !spotlight {
+            if has_spotlight && !spotlight {
                 let dim_alpha = if e.tensor == Tensor::Direct {
-                    0.045_f32
+                    if dark { 0.032_f32 } else { 0.048_f32 }
+                } else if dark {
+                    0.048_f32
                 } else {
-                    0.07_f32
+                    0.068_f32
                 };
                 paint_bezier_curve(
                     &p,
@@ -6647,15 +7685,15 @@ impl App {
                 0.0_f32
             };
 
-            let alpha = if active_focus.is_some() {
+            let alpha = if has_spotlight {
                 if direct_hit {
                     if is_live {
-                        0.72_f32 + 0.26_f32 * energy
+                        0.76_f32 + 0.24_f32 * energy
                     } else {
-                        0.52_f32
+                        0.56_f32
                     }
                 } else if is_live {
-                    0.50_f32 + 0.30_f32 * energy
+                    0.52_f32 + 0.30_f32 * energy
                 } else {
                     0.30_f32
                 }
@@ -6675,7 +7713,7 @@ impl App {
             };
 
             let stroke_w = if direct_hit {
-                base_w + 0.65_f32
+                base_w + 0.75_f32
             } else if is_live {
                 base_w + 0.35_f32 * energy
             } else {
@@ -6684,18 +7722,32 @@ impl App {
 
             if is_live || direct_hit {
                 let glow_alpha = if direct_hit {
-                    if dark { 0.22_f32 } else { 0.14_f32 }
+                    if dark { 0.24_f32 } else { 0.15_f32 }
                 } else {
                     (if dark { 0.17_f32 } else { 0.10_f32 }) * energy
                 };
                 paint_bezier_curve(
                     &p,
                     e.ctrl,
-                    Stroke::new(stroke_w + 3.0_f32, base_col.gamma_multiply(glow_alpha)),
+                    Stroke::new(stroke_w + 3.2_f32, base_col.gamma_multiply(glow_alpha)),
                     26,
                 );
             }
             paint_bezier_curve(&p, e.ctrl, Stroke::new(stroke_w, base_col.gamma_multiply(alpha)), 26);
+
+            // Directional signal arrowhead & port anchor rings on directly spotlighted causal fibers
+            if has_spotlight && direct_hit {
+                paint_bezier_arrowhead(
+                    &p,
+                    e.ctrl,
+                    0.67_f32,
+                    if is_live { 6.4_f32 } else { 5.2_f32 },
+                    base_col.gamma_multiply(alpha),
+                );
+                let anchor_col = base_col.gamma_multiply(if is_live { 0.88_f32 } else { 0.55_f32 });
+                p.circle_stroke(e.ctrl[0], 2.5_f32, Stroke::new(1.0_f32, anchor_col));
+                p.circle_stroke(e.ctrl[3], 2.5_f32, Stroke::new(1.0_f32, anchor_col));
+            }
 
             // Live midpoint signal pip
             if sig_mag >= 0.01_f64 {
@@ -6719,32 +7771,32 @@ impl App {
         };
 
         // Pass 1: Non-spotlight edges (or bypass curves first when unfocused)
-        for e in &edges {
-            let in_spot = edge_in_spotlight(e);
-            if active_focus.is_some() {
+        for (idx, e) in edges.iter().enumerate() {
+            let in_spot = edge_in_spotlight(idx, e);
+            if has_spotlight {
                 if !in_spot {
-                    paint_synapse(e, false);
+                    paint_synapse(idx, e, false);
                 }
             } else if e.tensor == Tensor::Direct {
-                paint_synapse(e, true);
+                paint_synapse(idx, e, true);
             }
         }
         // Pass 2: Spotlight edges (or Hidden/Output curves on top when unfocused)
-        for e in &edges {
-            let in_spot = edge_in_spotlight(e);
-            if active_focus.is_some() {
-                if in_spot && !edge_direct_hit(e) {
-                    paint_synapse(e, true);
+        for (idx, e) in edges.iter().enumerate() {
+            let in_spot = edge_in_spotlight(idx, e);
+            if has_spotlight {
+                if in_spot && !edge_direct_hit(idx, e) {
+                    paint_synapse(idx, e, true);
                 }
             } else if e.tensor != Tensor::Direct {
-                paint_synapse(e, true);
+                paint_synapse(idx, e, true);
             }
         }
         // Pass 3: Directly incident spotlight edges on top
-        if active_focus.is_some() {
-            for e in &edges {
-                if edge_direct_hit(e) {
-                    paint_synapse(e, true);
+        if has_spotlight {
+            for (idx, e) in edges.iter().enumerate() {
+                if edge_direct_hit(idx, e) {
+                    paint_synapse(idx, e, true);
                 }
             }
         }
@@ -6780,7 +7832,7 @@ impl App {
                 Some(_) => neg_ink,
                 None => palette.muted.gamma_multiply(if focused { 0.85_f32 } else { 0.45_f32 }),
             };
-            let port_col_eff = if active_focus.is_some() && !focused {
+            let port_col_eff = if has_spotlight && !focused {
                 port_color.gamma_multiply(0.35_f32)
             } else {
                 port_color
@@ -6804,7 +7856,7 @@ impl App {
 
             let label_col = if is_primary {
                 palette.text
-            } else if active_focus.is_some() && !focused {
+            } else if has_spotlight && !focused {
                 palette.muted.gamma_multiply(0.45_f32)
             } else if val.is_some() {
                 palette.text
@@ -6840,7 +7892,7 @@ impl App {
             let focused = node_in_spotlight(node);
             let is_primary = active_focus == Some(node);
             let is_pinned = pinned == Some(node);
-            let dimmed = active_focus.is_some() && !focused;
+            let dimmed = has_spotlight && !focused;
             let act = evaluation.hidden.get(i).copied().unwrap_or(0.0_f64);
             let firing = act > 1e-6_f64;
 
@@ -6990,7 +8042,7 @@ impl App {
             let focused = node_in_spotlight(node);
             let is_primary = active_focus == Some(node);
             let is_pinned = pinned == Some(node);
-            let dimmed = active_focus.is_some() && !focused;
+            let dimmed = has_spotlight && !focused;
             let value = evaluation
                 .outputs
                 .get(&axis.id)
@@ -7094,17 +8146,26 @@ impl App {
             );
         }
 
-        // --- PAINTING LAYER 5: Spotlight Midpoint Weight Pills (topmost, collision-nudged) ---
-        if active_focus.is_some() {
-            let mut pill_edges: Vec<&SynapseEdge> =
-                edges.iter().filter(|e| edge_direct_hit(e)).collect();
-            if pill_edges.len() < 4 {
-                for e in &edges {
-                    if edge_in_spotlight(e) && !edge_direct_hit(e) {
-                        pill_edges.push(e);
+        // --- PAINTING LAYER 5: Spotlight Midpoint Weight + Signal Pills (topmost, collision-nudged) ---
+        if has_spotlight {
+            let mut pill_edges: Vec<&SynapseEdge> = if let Some(edge_idx) = hovered_edge {
+                vec![&edges[edge_idx]]
+            } else {
+                let mut list: Vec<&SynapseEdge> = edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, e)| edge_direct_hit(*idx, e))
+                    .map(|(_, e)| e)
+                    .collect();
+                if list.len() < 4 {
+                    for (idx, e) in edges.iter().enumerate() {
+                        if edge_in_spotlight(idx, e) && !edge_direct_hit(idx, e) {
+                            list.push(e);
+                        }
                     }
                 }
-            }
+                list
+            };
             pill_edges.sort_by(|a, b| {
                 (b.signal.abs() >= 1e-4_f64)
                     .cmp(&(a.signal.abs() >= 1e-4_f64))
@@ -7113,20 +8174,38 @@ impl App {
             });
             pill_edges.truncate(10);
 
-            let mut placed: Vec<egui::Pos2> = Vec::with_capacity(pill_edges.len());
+            let pill_bg = Color32::from_rgba_unmultiplied(
+                palette.panel.r(),
+                palette.panel.g(),
+                palette.panel.b(),
+                238,
+            );
+            let mut placed: Vec<(egui::Pos2, f32)> = Vec::with_capacity(pill_edges.len());
             for e in pill_edges {
                 let col = if e.weight >= 0.0_f64 { pos_ink } else { neg_ink };
-                let text = if e.channel_known {
-                    format!("{:+.2}k", e.weight)
+                let is_live = e.signal.abs() >= 0.01_f64;
+                let k_suf = if e.channel_known { "k" } else { "" };
+                let text = if is_live {
+                    format!("w{:+.2}{k_suf} · {:+.2}", e.weight, e.signal)
                 } else {
-                    format!("{:+.2}", e.weight)
+                    format!("w{:+.2}{k_suf}", e.weight)
                 };
-                let mut pos = e.midpoint;
-                for _ in 0..4 {
+                let pill_w = (text.chars().count() as f32 * 5.75_f32 + 12.0_f32).max(42.0_f32);
+                let x_min = left + pill_w * 0.5_f32 + 8.0_f32;
+                let x_max = (right - pill_w * 0.5_f32 - 8.0_f32).max(x_min);
+                let mut pos = egui::pos2(e.midpoint.x.clamp(x_min, x_max), e.midpoint.y);
+                for _ in 0..5 {
                     let mut bumped = false;
-                    for prev in &placed {
-                        if (pos.x - prev.x).abs() < 46.0_f32 && (pos.y - prev.y).abs() < 16.0_f32 {
-                            pos.y += if pos.y >= prev.y { 16.5_f32 } else { -16.5_f32 };
+                    for &(prev_pos, prev_w) in &placed {
+                        let min_dx = (pill_w + prev_w) * 0.5_f32 + 4.0_f32;
+                        if (pos.x - prev_pos.x).abs() < min_dx
+                            && (pos.y - prev_pos.y).abs() < 16.5_f32
+                        {
+                            pos.y += if pos.y >= prev_pos.y {
+                                17.0_f32
+                            } else {
+                                -17.0_f32
+                            };
                             pos.y = pos.y.clamp(rect.top() + 74.0_f32, rect.bottom() - 14.0_f32);
                             bumped = true;
                         }
@@ -7135,17 +8214,16 @@ impl App {
                         break;
                     }
                 }
-                placed.push(pos);
+                placed.push((pos, pill_w));
 
-                let pill_w = if e.channel_known { 44.0_f32 } else { 38.0_f32 };
-                let pill_rect = egui::Rect::from_center_size(pos, egui::vec2(pill_w, 15.0_f32));
+                let pill_rect = egui::Rect::from_center_size(pos, egui::vec2(pill_w, 16.0_f32));
                 p.rect(
                     pill_rect,
                     4,
-                    palette.panel,
+                    pill_bg,
                     Stroke::new(
-                        if e.signal.abs() >= 1e-4_f64 { 1.15_f32 } else { 0.85_f32 },
-                        col.gamma_multiply(if e.signal.abs() >= 1e-4_f64 { 0.88_f32 } else { 0.55_f32 }),
+                        if is_live { 1.15_f32 } else { 0.85_f32 },
+                        col.gamma_multiply(if is_live { 0.90_f32 } else { 0.55_f32 }),
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -7153,7 +8231,7 @@ impl App {
                     pill_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     text,
-                    FontId::monospace(9.5_f32),
+                    FontId::monospace(9.4_f32),
                     col,
                 );
             }

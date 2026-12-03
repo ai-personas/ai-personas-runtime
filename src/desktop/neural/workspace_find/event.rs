@@ -36,28 +36,56 @@ impl Address {
         app: &App,
         enter: bool,
     ) -> Option<(Kind, String, String)> {
-        ui.separator();
+        let p = theme::palette(ui);
+        ui.add_space(2.0_f32);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            Stroke::new(0.85_f32, p.hairline),
+        );
+        ui.add_space(6.0_f32);
+
         let Self::Number(seq) = self else {
-            ui.weak("Use a number like #123 (no leading zeros), or an exact address like experience:event-123@1.");
+            notice_plate(
+                ui,
+                "Invalid event address",
+                "Use a number like #123 (no leading zeros), or an exact handle like experience:event-123@1.",
+            );
             return None;
         };
         if app.snapshot.status.is_null() {
-            ui.weak(if app.error.is_some() {
-                "Workspace data is unavailable."
-            } else {
-                "Opening workspace…"
-            });
+            notice_plate(
+                ui,
+                if app.error.is_some() {
+                    "Workspace unavailable"
+                } else {
+                    "Opening workspace…"
+                },
+                if app.error.is_some() {
+                    "Workspace data is unavailable."
+                } else {
+                    "Timeline events will be searchable once the snapshot loads."
+                },
+            );
             return None;
         }
         let reference = format!("experience:event-{seq}@1");
         let Some(i) = home_navigation::event_position(&app.events, &reference) else {
-            ui.weak(format!("No event #{seq} in the loaded workspace timeline."));
+            notice_plate(
+                ui,
+                &format!("Event #{seq} not found"),
+                "No event with this sequence number exists in the loaded workspace timeline.",
+            );
             return None;
         };
         let event = &app.events[i];
         let work = s(event, "work");
         let Some(activity) = app.home_index.activity(work) else {
-            ui.weak(format!("The activity for event #{seq} is unavailable."));
+            notice_plate(
+                ui,
+                &format!("Activity unavailable for #{seq}"),
+                "The activity owning this event is not available in the current index.",
+            );
             return None;
         };
         let title = format!(
@@ -66,13 +94,52 @@ impl Address {
             app.event_heading(event)
         );
         let subtitle = format!("{}  ·  {}", s(event, "created_utc"), activity.title);
+        let badge = format!("#{seq}");
+        let meta = RowMeta {
+            actor: s(event, "actor"),
+            badge: &badge,
+            members: &[],
+            tokens: &[],
+            match_reason: None,
+        };
         let open =
-            result_row(ui, app, Kind::Event, &reference, &title, &subtitle, true).clicked()
+            result_row(ui, app, Kind::Event, &reference, &title, &subtitle, &meta, true).clicked()
                 || enter;
-        ui.separator();
-        ui.weak("Enter  Open at event    ·    Holds the timeline here, without resuming work.");
+        ui.add_space(6.0_f32);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            Stroke::new(0.85_f32, p.hairline),
+        );
+        ui.add_space(5.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            keycap_hint(ui, "Enter", "Open at event");
+            ui.label(
+                RichText::new("·  Holds the timeline here, without resuming work.")
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
+        });
         open.then(|| (Kind::Event, reference, work.to_owned()))
     }
+}
+
+fn notice_plate(ui: &mut Ui, heading: &str, detail: &str) {
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0_f32;
+            ui.label(RichText::new(heading).strong().size(13.0_f32).color(p.text));
+            ui.add(
+                egui::Label::new(RichText::new(detail).size(12.0_f32).color(p.muted)).wrap(),
+            );
+        });
 }
 
 pub(super) fn open(app: &mut App, reference: &str, work: &str) {

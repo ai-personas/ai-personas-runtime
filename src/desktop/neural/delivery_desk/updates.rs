@@ -172,6 +172,91 @@ impl Updates {
     }
 }
 
+fn lifecycle_pill(ui: &mut Ui, label: &str, color: Color32, active: bool, hover: &str) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let ink = if active { p.ink(color) } else { p.muted };
+    let galley = egui::WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(9.5_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(5.5_f32, 1.5_f32);
+    let size = egui::vec2(
+        galley.size().x + pad.x * 2.0_f32,
+        (galley.size().y + pad.y * 2.0_f32).max(16.0_f32),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (fill, stroke) = if active {
+        (
+            deliveries_hub::dual_wash(p, dark, color),
+            Stroke::new(0.8_f32, deliveries_hub::dual_border(p, dark, color)),
+        )
+    } else {
+        (p.field, Stroke::new(0.75_f32, p.border))
+    };
+    ui.painter()
+        .rect(rect, 4, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
+    }
+}
+
+fn compact_check_pill(ui: &mut Ui, tally: ReceivingCheckTally) {
+    if tally.total == 0 {
+        return;
+    }
+    if tally.issues > 0 {
+        let col = if tally.passed > 0 {
+            theme::ACCENT
+        } else {
+            deliveries_hub::PEER_CONCERN_COLOR
+        };
+        let label = format!("! {}/{} check issue", tally.issues, tally.total);
+        lifecycle_pill(
+            ui,
+            &label,
+            col,
+            true,
+            "Recorded receiving check flagged an issue on this edition",
+        );
+    } else if tally.all_passed() {
+        let label = format!("✓ {}/{} passed", tally.passed, tally.total);
+        lifecycle_pill(
+            ui,
+            &label,
+            theme::GREEN,
+            true,
+            "All recorded receiving checks passed on this edition",
+        );
+    } else {
+        let label = counted(tally.total as u64, "check", "checks");
+        lifecycle_pill(
+            ui,
+            &label,
+            theme::palette(ui).muted,
+            false,
+            "Recorded receiving checks on this edition",
+        );
+    }
+}
+
 impl App {
     pub(super) fn edition_updates(&mut self, ui: &mut Ui, p: &Package) {
         let read = self.delivery_desk.updates.load(
@@ -239,14 +324,104 @@ impl App {
             } else {
                 "across checked records"
             };
+            let check_tally = self.receiving_check_tally(&p.reference, None);
+            let op_review = &self.snapshot.status["delivery_reviews"][&p.reference];
+            let op_accepted = op_review["accepted"].as_bool();
+            let findings_n = counts.concerns + counts.supported + counts.inconclusive;
             ui.horizontal_wrapped(|ui| {
                 theme::glyph(ui, Icon::Conversation, colors.muted);
                 heading(ui, "After this edition was issued");
+                // Crisp semantic lifecycle summary strip (Issued → Checked → Reviewed)
+                let issued_hover = p
+                    .issued
+                    .as_deref()
+                    .map(|utc| format!("Issued {utc}\n{}", p.reference))
+                    .unwrap_or_else(|| p.reference.clone());
+                lifecycle_pill(ui, "ISSUED", TEAL, true, &issued_hover);
+                ui.weak("→");
+                if check_tally.issues > 0 {
+                    lifecycle_pill(
+                        ui,
+                        &format!("CHECKED · !{}", check_tally.issues),
+                        if check_tally.passed > 0 {
+                            theme::ACCENT
+                        } else {
+                            deliveries_hub::PEER_CONCERN_COLOR
+                        },
+                        true,
+                        "One or more receiving checks recorded an issue on this edition",
+                    );
+                } else if check_tally.all_passed() {
+                    lifecycle_pill(
+                        ui,
+                        &format!("CHECKED · ✓{}", check_tally.passed),
+                        theme::GREEN,
+                        true,
+                        "All recorded receiving checks passed on this edition",
+                    );
+                } else if check_tally.total > 0 {
+                    lifecycle_pill(
+                        ui,
+                        &format!("CHECKED · {}", check_tally.total),
+                        colors.muted,
+                        true,
+                        "Receiving checks recorded on this edition",
+                    );
+                } else {
+                    lifecycle_pill(
+                        ui,
+                        "UNCHECKED",
+                        colors.muted,
+                        false,
+                        "No receiving checks recorded on this edition yet",
+                    );
+                }
+                ui.weak("→");
+                match op_accepted {
+                    Some(true) => lifecycle_pill(
+                        ui,
+                        "REVIEWED · ✓",
+                        theme::GREEN,
+                        true,
+                        "Operator accepted this edition",
+                    ),
+                    Some(false) => lifecycle_pill(
+                        ui,
+                        "REVIEWED · !",
+                        deliveries_hub::PEER_CONCERN_COLOR,
+                        true,
+                        "Operator requested changes on this edition",
+                    ),
+                    None if findings_n > 0 => lifecycle_pill(
+                        ui,
+                        &format!("REVIEWED · {findings_n}"),
+                        if counts.concerns > 0 {
+                            theme::ACCENT
+                        } else if counts.supported > 0 {
+                            theme::GREEN
+                        } else {
+                            PURPLE
+                        },
+                        true,
+                        "Independent verification findings recorded after issue",
+                    ),
+                    None => lifecycle_pill(
+                        ui,
+                        "PENDING REVIEW",
+                        colors.muted,
+                        false,
+                        "No operator review or post-issue finding recorded yet",
+                    ),
+                }
+            });
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
                 if counts.concerns > 0 {
                     status_pill(
                         ui,
                         &format!("! {}", counted(counts.concerns as u64, "concern", "concerns")),
-                        theme::ACCENT,
+                        deliveries_hub::PEER_CONCERN_COLOR,
                         &format!("Verification findings flagging a concern {scope_note}"),
                     );
                 }
@@ -326,7 +501,7 @@ impl App {
                     .on_hover_text("Take the full offline sheet with verified findings and later issuers’ terms, beside this edition’s original files.")
                     .clicked();
             });
-            ui.add_space(6.0_f32);
+            ui.add_space(5.0_f32);
             for item in &report.items {
                 match item {
                     Entry::Finding {
@@ -344,10 +519,14 @@ impl App {
                         let expanded =
                             self.delivery_desk.updates.expanded.as_ref() == Some(reference);
                         let (verdict_label, verdict_tint) = match verdict {
-                            Verdict::Concern => ("! Concern", theme::ACCENT),
+                            Verdict::Concern => ("! Concern", deliveries_hub::PEER_CONCERN_COLOR),
                             Verdict::Supported => ("✓ Supported", theme::GREEN),
                             Verdict::Inconclusive => ("? Inconclusive", colors.muted),
                         };
+                        let receipt_count = sources
+                            .iter()
+                            .filter(|r| r.starts_with("command_run:"))
+                            .count();
                         let stripe_col = colors.ink(verdict_tint);
                         let mut toggle = false;
                         let card_resp = egui::Frame::new()
@@ -355,14 +534,22 @@ impl App {
                             .stroke(Stroke::new(0.8_f32, colors.border))
                             .corner_radius(6)
                             .inner_margin(egui::Margin {
-                                left: 13,
-                                right: 10,
-                                top: 8,
-                                bottom: 8,
+                                left: 11,
+                                right: 8,
+                                top: 6,
+                                bottom: 6,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                                    lifecycle_pill(
+                                        ui,
+                                        "REVIEWED",
+                                        verdict_tint,
+                                        true,
+                                        "Independent post-issue verification review",
+                                    );
                                     status_pill(
                                         ui,
                                         verdict_label,
@@ -370,18 +557,22 @@ impl App {
                                         "Reviewer verdict for this verification criterion",
                                     );
                                     if author_kind == "operator" {
-                                        status_pill(
-                                            ui,
-                                            "Operator",
+                                        let (av, _) = ui.allocate_exact_size(
+                                            egui::vec2(18.0_f32, 18.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            av.shrink(2.0_f32),
+                                            Icon::People,
                                             colors.muted,
-                                            "Human operator verification finding",
                                         );
                                         ui.strong(author);
                                     } else {
                                         let display_name =
                                             author_label.as_deref().unwrap_or(author);
                                         let (av, _) = ui.allocate_exact_size(
-                                            egui::vec2(20.0_f32, 20.0_f32),
+                                            egui::vec2(18.0_f32, 18.0_f32),
                                             egui::Sense::hover(),
                                         );
                                         let work_id = s(&p.body, "work");
@@ -393,15 +584,27 @@ impl App {
                                         );
                                         ui.strong(display_name).on_hover_text(author);
                                     }
-                                    if !sources.is_empty() {
+                                    if receipt_count > 0 {
+                                        lifecycle_pill(
+                                            ui,
+                                            &format!(
+                                                "CHECKED · {}",
+                                                counted(receipt_count as u64, "receipt", "receipts")
+                                            ),
+                                            TEAL,
+                                            true,
+                                            "Cites recorded local command check receipt(s) as evidence",
+                                        );
+                                    }
+                                    if !sources.is_empty() && sources.len() > receipt_count {
                                         ui.small(format!(
-                                            "·  {} cited",
+                                            "{} cited",
                                             counted(sources.len() as u64, "source", "sources")
                                         ));
                                     }
                                     if !attachments.is_empty() {
                                         ui.small(format!(
-                                            "·  {}",
+                                            "· {}",
                                             counted(
                                                 attachments.len() as u64,
                                                 "attachment",
@@ -418,7 +621,7 @@ impl App {
                                         .on_hover_text(reference)
                                         .clicked();
                                 });
-                                ui.add_space(3.0_f32);
+                                ui.add_space(2.0_f32);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(criterion).strong().color(colors.text),
@@ -426,7 +629,7 @@ impl App {
                                     .wrap(),
                                 );
                                 if expanded {
-                                    ui.add_space(5.0_f32);
+                                    ui.add_space(4.0_f32);
                                     ui.separator();
                                     ui.add_space(4.0_f32);
                                     ui.add(egui::Label::new(finding).wrap().selectable(true));
@@ -487,12 +690,12 @@ impl App {
                                 }
                             })
                             .response;
-                        paint_left_stripe(ui, card_resp.rect, 3.0_f32, 3.0_f32, 6.0_f32, stripe_col);
+                        paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
                         if toggle {
                             self.delivery_desk.updates.expanded =
                                 (!expanded).then(|| reference.clone());
                         }
-                        ui.add_space(6.0_f32);
+                        ui.add_space(4.0_f32);
                     }
                     Entry::Citation {
                         reference,
@@ -503,48 +706,61 @@ impl App {
                         in_review_inputs,
                         ..
                     } => {
+                        let cited_tally = self.receiving_check_tally(reference, None);
                         let stripe_col = colors.ink(PURPLE);
                         let card_resp = egui::Frame::new()
                             .fill(colors.field)
                             .stroke(Stroke::new(0.8_f32, colors.border))
                             .corner_radius(6)
                             .inner_margin(egui::Margin {
-                                left: 13,
-                                right: 10,
-                                top: 8,
-                                bottom: 8,
+                                left: 11,
+                                right: 8,
+                                top: 6,
+                                bottom: 6,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    status_pill(
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                                    lifecycle_pill(
                                         ui,
-                                        "↗ Later citation",
+                                        "ISSUED",
                                         PURPLE,
-                                        "A subsequent edition explicitly citing this delivery",
+                                        true,
+                                        "A subsequent issued edition explicitly citing this delivery",
                                     );
                                     let display_name = issuer_label.as_deref().unwrap_or(issuer);
                                     let (av, _) = ui.allocate_exact_size(
-                                        egui::vec2(20.0_f32, 20.0_f32),
+                                        egui::vec2(18.0_f32, 18.0_f32),
                                         egui::Sense::hover(),
                                     );
-                                    let work_id = s(&p.body, "work");
-                                    self.paint_persona_sigil(
-                                        ui,
-                                        av,
-                                        issuer,
-                                        (!work_id.is_empty()).then_some(work_id),
-                                    );
+                                    if issuer.starts_with("operator:") {
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            av.shrink(2.0_f32),
+                                            Icon::People,
+                                            colors.muted,
+                                        );
+                                    } else {
+                                        let work_id = s(&p.body, "work");
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            av,
+                                            issuer,
+                                            (!work_id.is_empty()).then_some(work_id),
+                                        );
+                                    }
                                     ui.strong(display_name).on_hover_text(issuer);
+                                    compact_check_pill(ui, cited_tally);
                                     ui.weak(match (in_evidence, in_review_inputs) {
                                         (true, true) => {
-                                            "cited this edition as evidence and a review input"
+                                            "cited as evidence & review input"
                                         }
-                                        (true, _) => "cited this edition as evidence",
-                                        _ => "named this edition as a review input",
+                                        (true, _) => "cited as evidence",
+                                        _ => "named as review input",
                                     });
                                 });
-                                ui.add_space(3.0_f32);
+                                ui.add_space(2.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
                                         .link(RichText::new(title).strong())
@@ -554,13 +770,13 @@ impl App {
                                         edition = Some(reference.clone());
                                     }
                                     if let Some(rev) = revision(reference) {
-                                        ui.weak(format!("·  Rev {rev}")).on_hover_text(reference);
+                                        ui.weak(format!("· Rev {rev}")).on_hover_text(reference);
                                     }
                                 });
                             })
                             .response;
-                        paint_left_stripe(ui, card_resp.rect, 3.0_f32, 3.0_f32, 6.0_f32, stripe_col);
-                        ui.add_space(6.0_f32);
+                        paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+                        ui.add_space(4.0_f32);
                     }
                     Entry::Unavailable { reason } => {
                         let stripe_col = colors.ink(theme::ACCENT);
@@ -569,18 +785,20 @@ impl App {
                             .stroke(Stroke::new(0.8_f32, colors.border))
                             .corner_radius(6)
                             .inner_margin(egui::Margin {
-                                left: 13,
-                                right: 10,
-                                top: 8,
-                                bottom: 8,
+                                left: 11,
+                                right: 8,
+                                top: 6,
+                                bottom: 6,
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
-                                    status_pill(
+                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                                    lifecycle_pill(
                                         ui,
-                                        "! Unverified",
+                                        "CHECKED · !",
                                         theme::ACCENT,
+                                        true,
                                         "This later record could not be verified",
                                     );
                                     ui.strong("A later record could not be verified");
@@ -590,8 +808,8 @@ impl App {
                                 ui.add(egui::Label::new(reason).wrap());
                             })
                             .response;
-                        paint_left_stripe(ui, card_resp.rect, 3.0_f32, 3.0_f32, 6.0_f32, stripe_col);
-                        ui.add_space(6.0_f32);
+                        paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+                        ui.add_space(4.0_f32);
                     }
                 }
             }

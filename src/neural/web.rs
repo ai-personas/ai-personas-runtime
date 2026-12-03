@@ -88,15 +88,22 @@ pub(super) struct Body {
     pub bytes: Vec<u8>,
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_REDIRECTS: usize = 15;
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 pub(super) async fn fetch(
     input: Fetch,
     mut stopped: impl FnMut() -> bool,
 ) -> Result<(Value, Option<Body>)> {
     let url = input.validate()?;
     let client = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .retry(reqwest::retry::never())
         .redirect(redirect::Policy::custom(|r| {
-            if r.previous().contains(r.url()) {
+            if r.previous().len() >= MAX_REDIRECTS || r.previous().contains(r.url()) {
                 r.stop()
             } else {
                 r.follow()
@@ -110,8 +117,13 @@ pub(super) async fn fetch(
         receipt["request_attempted"] = json!(true);
         let mut response = client
             .get(url)
+            .header(
+                header::ACCEPT,
+                "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
             .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::USER_AGENT, "ai-personas/web.fetch")
+            .header(header::USER_AGENT, DEFAULT_USER_AGENT)
             .send()
             .await?;
         let status = response.status();

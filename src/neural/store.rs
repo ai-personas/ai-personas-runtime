@@ -50,13 +50,18 @@ impl Store {
             CREATE TABLE objects(digest TEXT PRIMARY KEY, media TEXT NOT NULL, bytes BLOB NOT NULL);
             CREATE TABLE heads(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),PRIMARY KEY(kind,id));
             CREATE TABLE versions(kind TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL,PRIMARY KEY(kind,id,revision));
+            CREATE INDEX version_kind_invocation ON versions(kind,invocation);
             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,work TEXT NOT NULL,actor TEXT NOT NULL,target TEXT NOT NULL,kind TEXT NOT NULL,digest TEXT NOT NULL REFERENCES objects(digest),invocation TEXT,created INTEGER NOT NULL);
             CREATE INDEX event_delivery ON events(work,target,seq);
+            CREATE INDEX event_invocation_kind ON events(invocation,kind);
             CREATE TABLE invocations(id TEXT PRIMARY KEY,work TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,snapshot TEXT NOT NULL REFERENCES objects(digest),response TEXT REFERENCES objects(digest),receipt TEXT REFERENCES objects(digest),created INTEGER NOT NULL,updated INTEGER NOT NULL);
             CREATE UNIQUE INDEX one_decision_authority ON invocations(actor) WHERE state IN ('prepared','dispatched','responded');
             CREATE INDEX invocation_work ON invocations(work,created);
+            CREATE INDEX invocation_actor_state ON invocations(actor,state,updated);
+            CREATE INDEX invocation_state_updated ON invocations(state,updated);
             CREATE TABLE outbox(id TEXT PRIMARY KEY,invocation TEXT NOT NULL REFERENCES invocations(id),ordinal INTEGER NOT NULL,work TEXT NOT NULL,actor TEXT NOT NULL,operation TEXT NOT NULL REFERENCES objects(digest),state TEXT NOT NULL,result TEXT REFERENCES objects(digest),UNIQUE(invocation,ordinal));
             CREATE INDEX pending_outbox ON outbox(state,invocation,ordinal);
+            CREATE INDEX outbox_invocation ON outbox(invocation,ordinal);
             CREATE TABLE controls(scope TEXT PRIMARY KEY,state TEXT NOT NULL,revision INTEGER NOT NULL,reason TEXT NOT NULL,updated INTEGER NOT NULL);
             CREATE TABLE asset_index(id TEXT PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,cues TEXT NOT NULL);
             CREATE INDEX asset_paths ON asset_index(path);
@@ -86,6 +91,30 @@ impl Store {
             })?;
         if format != "neural-runtime-v2" {
             return Err(failure("unsupported neural runtime format"));
+        }
+        let journal_mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        }
+        let indexed: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (
+                'invocation_actor_state',
+                'event_invocation_kind',
+                'invocation_state_updated',
+                'version_kind_invocation',
+                'outbox_invocation'
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        if indexed < 5 {
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS invocation_actor_state ON invocations(actor,state,updated);
+                 CREATE INDEX IF NOT EXISTS event_invocation_kind ON events(invocation,kind);
+                 CREATE INDEX IF NOT EXISTS invocation_state_updated ON invocations(state,updated);
+                 CREATE INDEX IF NOT EXISTS version_kind_invocation ON versions(kind,invocation);
+                 CREATE INDEX IF NOT EXISTS outbox_invocation ON outbox(invocation,ordinal);",
+            )?;
         }
         Ok(Self { root, db })
     }

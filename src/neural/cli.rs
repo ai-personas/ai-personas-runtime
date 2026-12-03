@@ -14,9 +14,10 @@ use std::{
 };
 
 fn workspace_command_paused(store: &Store) -> bool {
-    super::controls::current(&store.db, "global")
-        .map(|state| state.is_some_and(|control| control["state"] != "running"))
-        .unwrap_or(true)
+    crate::process_control::signal().is_some()
+        || super::controls::current(&store.db, "global")
+            .map(|state| state.is_some_and(|control| control["state"] != "running"))
+            .unwrap_or(true)
 }
 
 #[derive(Subcommand, serde::Serialize)]
@@ -569,7 +570,7 @@ struct Seed {
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let value = crate::files::parse_json_unique(&std::fs::read(path)?)
-        .map_err(|e| failure(format!("JSON: {e:?}")))?;
+        .map_err(|e| failure(format!("JSON: {e}")))?;
     Ok(serde_json::from_value(value)?)
 }
 fn required<T>(value: Option<T>, flag: &str) -> Result<T> {
@@ -721,10 +722,12 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 }.canonical()?;
                 let model = required(model, "--model")?;
                 let effort = required(effort, "--effort")?;
-                let provider = route.settings(&model, &effort)?;
+                let provider = route.settings(model.trim(), effort.trim())?;
                 (provider, Some(route))
             } else if let Some(path)=&platform_key_file {
-                (super::platform_key::settings(path,&required(model,"--model")?,&required(effort,"--effort")?)?,None)
+                let model = required(model, "--model")?;
+                let effort = required(effort, "--effort")?;
+                (super::platform_key::settings(path,model.trim(),effort.trim())?,None)
             } else {
                 (
                     read_json::<crate::provider::DirectSettings>(&required(
@@ -753,10 +756,10 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
                 json!({"created":store.root,"personas":seen.len(),"model":provider.model,"effort":provider.effort,"inference_performed":false}),
             )
         }
-        Command::InstallOpenscad{source}=>super::geometry::install(root,operator,None,&super::geometry::Install{source},||false).await,
+        Command::InstallOpenscad{source}=>super::geometry::install(root,operator,None,&super::geometry::Install{source},||crate::process_control::signal().is_some()).await,
         Command::RenderScad{reference,companions,parameters}=>{
             let input=super::geometry::Render{reference,companions,parameters:serde_json::from_str(&parameters)?};
-            let result=super::geometry::render(root,&input,||false).await?;
+            let result=super::geometry::render(root,&input,||crate::process_control::signal().is_some()).await?;
             let mut store=Store::open(root)?;
             store.transaction(|db|{
                 let receipt=store::write(db,"operator_render",&id("render")?,0,&json!({"operator":operator,"at":now(),"tool":"geometry.render","input":input,"result":result}),None)?;
@@ -789,55 +792,58 @@ pub async fn execute_with_request(root: &Path, operator: &str, mut command: Comm
             };
             Ok(serde_json::to_value(report)?)
         }
+        Command::Backup{archive}=>{
+            let store = Store::open(root)?;
+            super::archive::backup(&store,&archive)
+        }
         command => {
-            let mut store = Store::open(root)?;
+            let db = store::open_inspection(root)?;
             match command {
-                Command::Status=>store.status(),
-                Command::RunnerStatus=>store.snapshot(|db|Ok(serde_json::to_value(super::live::observe_runner(root,db))?)),
-                Command::OutsideSteps{work,query}=>store.snapshot(|db| {
-                    store::required(db,"work",&work)?;
-                    super::human_requests::register::list(db,&work,query)
-                }),
-                Command::ActivityTree{work}=>store.snapshot(|db|super::activity_tree::describe(db,&work)),
-                Command::FileHistory{reference,offset,page_size}=>store.snapshot(|db|super::asset_history::history(db,&reference,offset,page_size)),
-                Command::FileDeliveries{reference,offset,page_size}=>store.snapshot(|db|super::asset_history::deliveries(db,&reference,offset,page_size)),
-                Command::RequestCorrespondence{reference,offset,page_size}=>store.snapshot(|db|super::human_requests::correspondence(db,&reference,offset,page_size)),
-                Command::DeliveryFeedback{delivery,offset,limit}=>store.snapshot(|db|super::delivery_feedback::history(db,&delivery,offset,limit)),
-                Command::OperatorReceipt{key}=>store.snapshot(|db|{
+                Command::Status=>store::status(&db),
+                Command::RunnerStatus=>Ok(serde_json::to_value(super::live::observe_runner(root,&db))?),
+                Command::OutsideSteps{work,query}=>{
+                    store::required(&db,"work",&work)?;
+                    super::human_requests::register::list(&db,&work,query)
+                }
+                Command::ActivityTree{work}=>super::activity_tree::describe(&db,&work),
+                Command::FileHistory{reference,offset,page_size}=>super::asset_history::history(&db,&reference,offset,page_size),
+                Command::FileDeliveries{reference,offset,page_size}=>super::asset_history::deliveries(&db,&reference,offset,page_size),
+                Command::RequestCorrespondence{reference,offset,page_size}=>super::human_requests::correspondence(&db,&reference,offset,page_size),
+                Command::DeliveryFeedback{delivery,offset,limit}=>super::delivery_feedback::history(&db,&delivery,offset,limit),
+                Command::OperatorReceipt{key}=>{
                     let address=operator_request_address(operator,&key)?;
-                    let receipt=store::head(db,"operator_request",&address)?.ok_or_else(||failure("No committed request with this ID for this operator"))?;
+                    let receipt=store::head(&db,"operator_request",&address)?.ok_or_else(||failure("No committed request with this ID for this operator"))?;
                     if receipt.body["operator"] != operator || receipt.body["request_id"] != key { return Err(failure("Operator receipt attribution differs")); }
                     Ok(receipt.body["result"].clone())
-                }),
-                Command::ActivitySources{work,persona,query}=>store.snapshot(|db|super::activity_sources::inspect(db,&work,persona.as_deref(),&query)),
-                Command::GeometryHistory{reference,offset,page_size}=>store.snapshot(|db|super::geometry::history::lookup(db,&super::geometry::history::Lookup{reference,offset,page_size})),
-                Command::PackageReviews{work,query}=>store.snapshot(|db|super::package_review::lookup(db,work.as_deref(),&query)),
-                Command::Relationships{observer,page}=>store.snapshot(|db|super::relationships::contacts(db,&observer,&page)),
-                Command::RelationshipHistory{observer,counterpart,page,revision_offset}=>store.snapshot(|db|super::relationships::history(db,&observer,&super::relationships::History{counterpart,page,revision_offset})),
-                Command::RelationshipUse{reference}=>store.snapshot(|db|super::relationships::trace(db,&reference)),
-                Command::AssetFeedbackHistory(query)=>store.snapshot(|db|super::asset_feedback::history(db,&query)),
-                Command::Catalog(query)=>store.snapshot(|db|super::discovery::catalog(db,&query)),
-                Command::RequestHistory{work,query}=>store.snapshot(|db|super::activity_requests::history(db,&work,None,&query)),
-                Command::PriorFileChecks{persona,query}=>store.snapshot(|db|super::activity_sources::prior_checks(db,persona.as_deref(),&query)),
-                Command::RevisionUses(query)=>store.snapshot(|db|super::revision_uses::inspect(db,None,&query)),
-                Command::CharacterPaths(query)=>store.snapshot(|db|super::character_paths::inspect(db,None,&query)),
-                Command::AppraisalContext{work,persona}=>store.snapshot(|db|{
-                    let part:Participation=serde_json::from_value(store::required(db,"participation",&format!("{work}/{persona}"))?.body)?;
-                    context::appraisal_context(db,&part)
-                }),
-                Command::VerifyAssessment{reference}=>store.snapshot(|db|super::assessment::verify(db,&store::exact(db,&reference)?)),
-                Command::ReplayInput{decision,resources,reappraisal,own_baseline}=>store.snapshot(|db|{
-                    let original=super::experience::metadata(db,None,&decision)?;
+                }
+                Command::ActivitySources{work,persona,query}=>super::activity_sources::inspect(&db,&work,persona.as_deref(),&query),
+                Command::GeometryHistory{reference,offset,page_size}=>super::geometry::history::lookup(&db,&super::geometry::history::Lookup{reference,offset,page_size}),
+                Command::PackageReviews{work,query}=>super::package_review::lookup(&db,work.as_deref(),&query),
+                Command::Relationships{observer,page}=>super::relationships::contacts(&db,&observer,&page),
+                Command::RelationshipHistory{observer,counterpart,page,revision_offset}=>super::relationships::history(&db,&observer,&super::relationships::History{counterpart,page,revision_offset}),
+                Command::RelationshipUse{reference}=>super::relationships::trace(&db,&reference),
+                Command::AssetFeedbackHistory(query)=>super::asset_feedback::history(&db,&query),
+                Command::Catalog(query)=>super::discovery::catalog(&db,&query),
+                Command::RequestHistory{work,query}=>super::activity_requests::history(&db,&work,None,&query),
+                Command::PriorFileChecks{persona,query}=>super::activity_sources::prior_checks(&db,persona.as_deref(),&query),
+                Command::RevisionUses(query)=>super::revision_uses::inspect(&db,None,&query),
+                Command::CharacterPaths(query)=>super::character_paths::inspect(&db,None,&query),
+                Command::AppraisalContext{work,persona}=>{
+                    let part:Participation=serde_json::from_value(store::required(&db,"participation",&format!("{work}/{persona}"))?.body)?;
+                    context::appraisal_context(&db,&part)
+                }
+                Command::VerifyAssessment{reference}=>super::assessment::verify(&db,&store::exact(&db,&reference)?),
+                Command::ReplayInput{decision,resources,reappraisal,own_baseline}=>{
+                    let original=super::experience::metadata(&db,None,&decision)?;
                     let actor=original["actor"].as_str().ok_or_else(||failure("Missing original actor"))?;
-                    super::assessment::inspect(db,actor,super::tools::ReplayInput{decision,references:resources,own_baseline,
+                    super::assessment::inspect(&db,actor,super::tools::ReplayInput{decision,references:resources,own_baseline,
                         reappraisal:reappraisal.as_deref().map(read_json).transpose()?})
-                }),
-                Command::Audit=>audit(&mut store),
-                Command::Responsibilities{work}=>store.snapshot(|db|super::membership::responsibilities(db,&work)),
-                Command::Usage {work}=>store.snapshot(|db|super::accounting::activity(db,&work)),
-                Command::AuthoredFiles{person,query,view,offset,page_size}=>store.snapshot(|db|super::asset_history::authored(db,&person,&query,&view,offset,page_size)),
-                Command::Footprint {archives}=>store.snapshot(|db|super::footprint::observe(db,root,&archives)),
-                Command::Backup{archive}=>super::archive::backup(&store,&archive),
+                }
+                Command::Audit=>audit_db(&db),
+                Command::Responsibilities{work}=>super::membership::responsibilities(&db,&work),
+                Command::Usage {work}=>super::accounting::activity(&db,&work),
+                Command::AuthoredFiles{person,query,view,offset,page_size}=>super::asset_history::authored(&db,&person,&query,&view,offset,page_size),
+                Command::Footprint {archives}=>super::footprint::observe(&db,root,&archives),
                 _=>unreachable!(),
             }
         }
@@ -865,8 +871,10 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
             }
             let mut person: Persona = serde_json::from_value(active.body)?;
             let previous = json!({"model":person.provider.model,"effort":person.provider.effort});
-            person.provider = person.provider.selection(model.as_deref().unwrap_or(&person.provider.model),
-                effort.as_deref().unwrap_or(&person.provider.effort))?;
+            person.provider = person.provider.selection(
+                model.as_deref().map(str::trim).unwrap_or(&person.provider.model),
+                effort.as_deref().map(str::trim).unwrap_or(&person.provider.effort),
+            )?;
             let selected = json!({"model":person.provider.model,"effort":person.provider.effort});
             if previous == selected {
                 return Ok(json!({"configuration":active.reference.handle(),"selected":selected,"changed":false}));
@@ -961,15 +969,17 @@ fn operator_action(root: &Path, db: &rusqlite::Connection, operator: &str, comma
     }
 }
 
+fn audit_db(db: &rusqlite::Connection) -> Result<Value> {
+    let calls = super::accounting::workspace_calls(db)?;
+    let coverage=super::accounting::usage_totals(calls.iter().map(|c|&c["usage"]));
+    let totals=coverage.iter().filter_map(|(key,measure)|measure["sum"].as_u64().map(|n|(*key,n))).collect::<std::collections::BTreeMap<_,_>>();
+    let missing=calls.iter().filter(|c|!c["usage"].as_object().is_some_and(|fields|fields.values().any(Value::is_u64))).count();
+    Ok(json!({"calls":calls,"reported_usage_totals":totals,"usage_coverage":coverage,"calls_without_reported_usage":missing,
+        "cost_meaning":"Only explicitly reported costs are measured charges. Each usage field has its own reporting coverage.",
+        "candidates":store::list(db,"candidate")?,"assessments":store::list(db,"assessment")?,
+        "personas":store::list(db,"persona")?,"acceptances":store::list(db,"acceptance")?}))
+}
+
 pub fn audit(store: &mut Store) -> Result<Value> {
-    store.snapshot(|db| {
-        let calls = super::accounting::workspace_calls(db)?;
-        let coverage=super::accounting::usage_totals(calls.iter().map(|c|&c["usage"]));
-        let totals=coverage.iter().filter_map(|(key,measure)|measure["sum"].as_u64().map(|n|(*key,n))).collect::<std::collections::BTreeMap<_,_>>();
-        let missing=calls.iter().filter(|c|!c["usage"].as_object().is_some_and(|fields|fields.values().any(Value::is_u64))).count();
-        Ok(json!({"calls":calls,"reported_usage_totals":totals,"usage_coverage":coverage,"calls_without_reported_usage":missing,
-            "cost_meaning":"Only explicitly reported costs are measured charges. Each usage field has its own reporting coverage.",
-            "candidates":store::list(db,"candidate")?,"assessments":store::list(db,"assessment")?,
-            "personas":store::list(db,"persona")?,"acceptances":store::list(db,"acceptance")?}))
-    })
+    store.snapshot(|db| audit_db(db))
 }

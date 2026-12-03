@@ -216,39 +216,48 @@ pub fn character_state_with_history(
             let base = base_out.map(|o| o.value).unwrap_or(0.0);
             let delta = output.value - base;
             if delta.abs() >= 0.01 {
-                let drivers = match (cur_pass.as_ref(), base_pass.as_ref()) {
-                    (Some(cp), Some(bp)) => {
-                        shift_drivers_from_passes(package, contract, cp, bp, axis, true)
-                    }
-                    _ => model_change_drivers(
-                        package,
-                        contract,
-                        cur_pass.as_ref(),
-                        axis,
-                        output,
-                        base_out,
-                    ),
-                };
-                shifts.push((
-                    delta.abs(),
-                    axis.as_str(),
-                    json!({
-                        "axis": axis,
-                        "baseline": round3(base),
-                        "current": round3(output.value),
-                        "delta": round3(delta),
-                        "reversed_from_baseline": is_sign_reversal(base, output.value),
-                        "driven_by": drivers,
-                    }),
-                ));
+                let mut entry = json!({
+                    "axis": axis,
+                    "baseline": round3(base),
+                    "current": round3(output.value),
+                    "delta": round3(delta),
+                    "reversed_from_baseline": is_sign_reversal(base, output.value),
+                });
+                if delta.abs() >= 0.05 {
+                    let drivers = match (cur_pass.as_ref(), base_pass.as_ref()) {
+                        (Some(cp), Some(bp)) => {
+                            shift_drivers_from_passes(package, contract, cp, bp, axis, true)
+                        }
+                        _ => model_change_drivers(
+                            package,
+                            contract,
+                            cur_pass.as_ref(),
+                            axis,
+                            output,
+                            base_out,
+                        ),
+                    };
+                    entry["driven_by"] = json!(drivers);
+                }
+                shifts.push((delta.abs(), axis.as_str(), entry));
             }
         }
         shifts.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     }
 
+    let prev_matches_baseline = previous.is_some_and(|prev| {
+        prev.outputs.len() == baseline.outputs.len()
+            && baseline.outputs.iter().all(|(axis, base_out)| {
+                prev.outputs
+                    .get(axis)
+                    .is_some_and(|p| (p.value - base_out.value).abs() < 1e-9)
+            })
+    });
+
     let mut recent_shifts: Vec<(f64, &str, Value)> = Vec::new();
     if let Some(prev) = previous {
-        let prev_pass = if cur_matches_pkg
+        let prev_pass = if !prev_matches_baseline
+            && cur_matches_pkg
             && pkg_digest.as_deref() == Some(prev.model.as_str())
             && prev.contract == package.contract
         {
@@ -261,45 +270,35 @@ pub fn character_state_with_history(
             let prev_val = prev_out.map(|o| o.value).unwrap_or(0.0);
             let delta = output.value - prev_val;
             if delta.abs() >= 0.03 {
-                let drivers = match (cur_pass.as_ref(), prev_pass.as_ref()) {
-                    (Some(cp), Some(pp)) => {
-                        shift_drivers_from_passes(package, contract, cp, pp, axis, false)
-                    }
-                    _ => model_change_drivers(
-                        package,
-                        contract,
-                        cur_pass.as_ref(),
-                        axis,
-                        output,
-                        prev_out,
-                    ),
-                };
-                recent_shifts.push((
-                    delta.abs(),
-                    axis.as_str(),
-                    json!({
-                        "axis": axis,
-                        "previous": round3(prev_val),
-                        "current": round3(output.value),
-                        "delta": round3(delta),
-                        "reversed_from_previous": is_sign_reversal(prev_val, output.value),
-                        "driven_by": drivers,
-                    }),
-                ));
+                let mut entry = json!({
+                    "axis": axis,
+                    "previous": round3(prev_val),
+                    "current": round3(output.value),
+                    "delta": round3(delta),
+                    "reversed_from_previous": is_sign_reversal(prev_val, output.value),
+                });
+                if !prev_matches_baseline && delta.abs() >= 0.05 {
+                    let drivers = match (cur_pass.as_ref(), prev_pass.as_ref()) {
+                        (Some(cp), Some(pp)) => {
+                            shift_drivers_from_passes(package, contract, cp, pp, axis, false)
+                        }
+                        _ => model_change_drivers(
+                            package,
+                            contract,
+                            cur_pass.as_ref(),
+                            axis,
+                            output,
+                            prev_out,
+                        ),
+                    };
+                    entry["driven_by"] = json!(drivers);
+                }
+                recent_shifts.push((delta.abs(), axis.as_str(), entry));
             }
         }
         recent_shifts.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         recent_shifts.truncate(5);
     }
-
-    let prev_matches_baseline = previous.is_some_and(|prev| {
-        prev.outputs.len() == baseline.outputs.len()
-            && baseline.outputs.iter().all(|(axis, base_out)| {
-                prev.outputs
-                    .get(axis)
-                    .is_some_and(|p| (p.value - base_out.value).abs() < 1e-9)
-            })
-    });
 
     let mut affect = serde_json::Map::new();
     if contextual {

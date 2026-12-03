@@ -48,10 +48,18 @@ pub(super) struct Preview {
     pub metadata: Value,
 }
 
+struct CachedAssetMeta {
+    blob: String,
+    size: i64,
+    media: String,
+    created: i64,
+}
+
 #[derive(Default)]
 struct SnapshotCache {
     characters: BTreeMap<(String, String), Character>,
     evaluations: BTreeMap<String, Evaluation>,
+    assets: BTreeMap<(String, i64), CachedAssetMeta>,
 }
 
 fn standard_contract() -> &'static FeatureContract {
@@ -244,11 +252,6 @@ fn wake_check(db: &Connection, body: &Value) -> neural::Result<Value> {
     Ok(json!({"matched":source.is_some(), "source":source, "entry":entry}))
 }
 
-#[allow(dead_code)]
-pub(super) fn snapshot(root: &Path, after: i64, known_decisions: &BTreeSet<String>) -> neural::Result<Snapshot> {
-    snapshot_with_cache(root, after, known_decisions, &mut SnapshotCache::default())
-}
-
 fn snapshot_with_cache(
     root: &Path,
     after: i64,
@@ -340,24 +343,57 @@ fn snapshot_with_cache(
             }
         }
     }
+    let mut active_asset_keys = BTreeSet::new();
+    let mut asset_queries: Option<(rusqlite::Statement<'_>, rusqlite::Statement<'_>)> = None;
     for asset in retained {
         let blob = asset.body["blob"]
             .as_str()
             .ok_or_else(|| neural::failure("Artifact has no retained content"))?;
-        // The registration still exists if its file is missing. Don't lose the
-        // rest of the workspace (including runner observations) with that file.
-        let (size, media) = db.query_row(
-            "SELECT length(bytes),media FROM objects WHERE digest=?1",
-            [blob],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        ).optional()?.unzip();
-        let created: i64 = db.query_row(
-            "SELECT created FROM versions WHERE kind='asset' AND id=?1 AND revision=?2",
-            rusqlite::params![asset.reference.id, asset.reference.revision],
-            |r| r.get(0),
-        )?;
-        assets.push(json!({"reference":asset.reference.handle(),"body":asset.body,"size":size,"media":media,"created":created,"revision":asset.reference.revision,"current":current.contains(&asset.reference.handle())}));
+        let key = (asset.reference.id.clone(), asset.reference.revision);
+        let (size, media, created) = if let Some(cached) = cache
+            .assets
+            .get(&key)
+            .filter(|entry| entry.blob == blob)
+        {
+            (Some(cached.size), Some(cached.media.clone()), cached.created)
+        } else {
+            let (obj_q, ver_q) = match &mut asset_queries {
+                Some(pair) => pair,
+                None => asset_queries.insert((
+                    db.prepare("SELECT length(bytes),media FROM objects WHERE digest=?1")?,
+                    db.prepare("SELECT created FROM versions WHERE kind='asset' AND id=?1 AND revision=?2")?,
+                )),
+            };
+            // The registration still exists if its file is missing. Don't lose the
+            // rest of the workspace (including runner observations) with that file.
+            let (size, media) = obj_q
+                .query_row([blob], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .optional()?
+                .unzip();
+            let created: i64 = ver_q.query_row(
+                rusqlite::params![&asset.reference.id, asset.reference.revision],
+                |r| r.get(0),
+            )?;
+            if let (Some(sz), Some(med)) = (size, media.as_ref()) {
+                cache.assets.insert(
+                    key.clone(),
+                    CachedAssetMeta {
+                        blob: blob.to_owned(),
+                        size: sz,
+                        media: med.clone(),
+                        created,
+                    },
+                );
+            }
+            (size, media, created)
+        };
+        active_asset_keys.insert(key);
+        let handle = asset.reference.handle();
+        let is_current = current.contains(&handle);
+        assets.push(json!({"reference":handle,"body":asset.body,"size":size,"media":media,"created":created,"revision":asset.reference.revision,"current":is_current}));
     }
+    drop(asset_queries);
+    cache.assets.retain(|key, _| active_asset_keys.contains(key));
     assets.sort_by_key(|a| std::cmp::Reverse(a["created"].as_i64().unwrap_or(0)));
     let mut characters = BTreeMap::new();
     let mut active_character_keys = BTreeSet::new();

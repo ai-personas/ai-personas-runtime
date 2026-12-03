@@ -330,6 +330,7 @@ impl App {
         self.show_restore_desk(ctx);
         if self.open_path {
             let mut open = true;
+            let mut submit_path = false;
             egui::Window::new("Open workspace by path")
                 .open(&mut open)
                 .collapsible(false)
@@ -347,23 +348,50 @@ impl App {
                         .wrap(),
                     );
                     ui.add_space(6.0_f32);
-                    field(ui, "Workspace folder", &mut self.existing_root);
+                    let title = ui.label(
+                        RichText::new("Workspace folder")
+                            .size(13.0_f32)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.add_space(3.0_f32);
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.existing_root)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .labelled_by(title.id);
+                    let can_open = !self.busy && !self.existing_root.trim().is_empty();
+                    if can_open
+                        && edit.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit_path = true;
+                    }
                     ui.add_space(8.0_f32);
                     if ui
-                        .add_enabled(
-                            !self.busy && !self.existing_root.trim().is_empty(),
-                            theme::primary("Open workspace"),
-                        )
+                        .add_enabled(can_open, theme::primary("Open workspace"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.open(
-                            ctx,
-                            journal::expand(&PathBuf::from(self.existing_root.trim())),
-                        );
-                        self.open_path = false;
+                        submit_path = true;
                     }
                 });
-            self.open_path &= open;
+            if submit_path {
+                self.open(
+                    ctx,
+                    journal::expand(&PathBuf::from(self.existing_root.trim())),
+                );
+                self.open_path = false;
+            } else {
+                if !egui::Popup::is_any_open(ctx)
+                    && ctx.memory(|m| m.top_modal_layer().is_none())
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    open = false;
+                }
+                self.open_path &= open;
+            }
         }
     }
 
@@ -424,6 +452,7 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let total_studios = self.saved.len();
         let total_personas: usize = self.saved.iter().map(|entry| entry.people.len()).sum();
+        let total_activities: usize = self.saved.iter().map(|entry| entry.tasks).sum();
         let total_deliveries: usize = self.saved.iter().map(|entry| entry.deliveries).sum();
         let scanning_index = self.library_read.is_some() && self.saved.is_empty();
         let busy = self.busy;
@@ -540,36 +569,56 @@ impl App {
                                     .color(index_fg),
                             );
                         } else {
-                            let items = [
-                                format!(
-                                    "{total_studios} {}",
-                                    if total_studios == 1 {
-                                        "STUDIO"
-                                    } else {
-                                        "STUDIOS"
-                                    }
+                            let items: [(String, Color32); 4] = [
+                                (
+                                    format!(
+                                        "{total_studios} {}",
+                                        if total_studios == 1 {
+                                            "STUDIO"
+                                        } else {
+                                            "STUDIOS"
+                                        }
+                                    ),
+                                    warm_dot,
                                 ),
-                                format!(
-                                    "{total_personas} {}",
-                                    if total_personas == 1 {
-                                        "PERSONA"
-                                    } else {
-                                        "PERSONAS"
-                                    }
+                                (
+                                    format!(
+                                        "{total_personas} {}",
+                                        if total_personas == 1 {
+                                            "PERSONA"
+                                        } else {
+                                            "PERSONAS"
+                                        }
+                                    ),
+                                    warm_dot,
                                 ),
-                                format!(
-                                    "{total_deliveries} {}",
-                                    if total_deliveries == 1 {
-                                        "DELIVERY"
-                                    } else {
-                                        "DELIVERIES"
-                                    }
+                                (
+                                    format!(
+                                        "{total_activities} {}",
+                                        if total_activities == 1 {
+                                            "ACTIVITY"
+                                        } else {
+                                            "ACTIVITIES"
+                                        }
+                                    ),
+                                    p.ink(theme::BLUE),
+                                ),
+                                (
+                                    format!(
+                                        "{total_deliveries} {}",
+                                        if total_deliveries == 1 {
+                                            "DELIVERY"
+                                        } else {
+                                            "DELIVERIES"
+                                        }
+                                    ),
+                                    p.ink(theme::GREEN),
                                 ),
                             ];
-                            for (idx, item) in items.iter().enumerate() {
+                            for (idx, (item, dot_col)) in items.iter().enumerate() {
                                 paint_inline_micro_dot(
                                     ui,
-                                    warm_dot,
+                                    *dot_col,
                                     if idx == 0 { 2.5_f32 } else { 2.1_f32 },
                                 );
                                 ui.label(
@@ -1615,7 +1664,7 @@ fn paint_atelier_constellation_art(
             Align2::RIGHT_BOTTOM,
             "12-AXIS  ·  ATELIER",
             FontId::monospace(9.0_f32),
-            p.muted.gamma_multiply(0.75_f32),
+            p.muted,
         );
     }
 
@@ -1912,97 +1961,131 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
         painter.galley(Pos2::new(inner_left, path_y), path_galley, p.muted);
     }
 
-    // Row 4: Quiet uppercase monospace telemetry strip with subtle 3.0_f32 status micro-dots.
-    let telemetry_cy = ((path_bottom + divider_y) * 0.5_f32).max(path_bottom + 11.0_f32);
+    // Row 4: Crisp live telemetry badges (Personas · Activities · Deliveries).
+    let telemetry_cy = ((path_bottom + divider_y) * 0.5_f32).max(path_bottom + 11.5_f32);
     let muted_dot = p.border.lerp_to_gamma(p.muted, 0.55_f32);
-    let active_ink = p.text.lerp_to_gamma(p.muted, 0.22_f32);
-    let mut telemetry: Vec<(String, Color32, Color32)> = Vec::with_capacity(3);
+    let mut badges: Vec<(Option<usize>, &'static str, Color32, bool)> = Vec::with_capacity(3);
     if entry.editable {
-        let persona_text = if entry.people.is_empty() {
-            "NO PERSONAS".to_owned()
-        } else if entry.people.len() == 1 {
-            "1 PERSONA".to_owned()
-        } else {
-            format!("{} PERSONAS", entry.people.len())
-        };
-        telemetry.push((
-            persona_text,
-            if entry.people.is_empty() {
-                muted_dot
-            } else {
-                accent_ink
-            },
-            if entry.people.is_empty() {
-                p.muted
-            } else {
-                active_ink
-            },
+        let p_n = entry.people.len();
+        badges.push((
+            Some(p_n),
+            if p_n == 1 { "Persona" } else { "Personas" },
+            accent,
+            p_n > 0,
         ));
-        let task_text = if entry.tasks == 0 {
-            "NO TASKS".to_owned()
-        } else if entry.tasks == 1 {
-            "1 TASK".to_owned()
-        } else {
-            format!("{} TASKS", entry.tasks)
-        };
-        telemetry.push((
-            task_text,
-            if entry.tasks == 0 {
-                muted_dot
-            } else {
-                p.ink(theme::BLUE)
-            },
-            if entry.tasks == 0 {
-                p.muted
-            } else {
-                active_ink
-            },
+        let a_n = entry.tasks;
+        badges.push((
+            Some(a_n),
+            if a_n == 1 { "Activity" } else { "Activities" },
+            theme::BLUE,
+            a_n > 0,
         ));
-        if entry.deliveries > 0 {
-            let delivery_text = if entry.deliveries == 1 {
-                "1 DELIVERY".to_owned()
-            } else {
-                format!("{} DELIVERIES", entry.deliveries)
-            };
-            let green_ink = p.ink(theme::GREEN);
-            telemetry.push((delivery_text, green_ink, green_ink));
-        }
+        let d_n = entry.deliveries;
+        badges.push((
+            Some(d_n),
+            if d_n == 1 { "Delivery" } else { "Deliveries" },
+            theme::GREEN,
+            d_n > 0,
+        ));
     } else {
-        telemetry.push(("READ-ONLY".to_owned(), accent_ink, accent_ink));
-        telemetry.push(("SESSION ARCHIVE".to_owned(), muted_dot, p.muted));
+        badges.push((None, "Read-only", accent, true));
+        badges.push((None, "Session archive", p.muted, false));
     }
 
-    let dot_r = 3.0_f32;
+    let badge_h = 19.0_f32;
+    let badge_pad_x = 6.0_f32;
+    let dot_r = 2.4_f32;
+    let dot_gap = 4.5_f32;
     let mut tx = inner_left;
-    for (text, dot_color, text_color) in telemetry {
-        let rt = RichText::new(text.as_str())
-            .monospace()
-            .size(10.0_f32)
-            .extra_letter_spacing(0.45_f32)
-            .color(text_color);
-        let item_galley = egui::WidgetText::from(rt).into_galley(
-            ui_ref,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Body,
-        );
-        let item_w = dot_r * 2.0_f32 + 4.5_f32 + item_galley.size().x;
-        if tx > inner_left && tx + item_w > inner_right {
+    for (count, label, hue, is_active) in badges {
+        let badge_ink = p.ink(hue);
+        let num_galley = count.map(|n| {
+            let num_col = if is_active { badge_ink } else { p.muted };
+            let mut rt = RichText::new(n.to_string())
+                .monospace()
+                .size(10.5_f32)
+                .color(num_col);
+            if is_active {
+                rt = rt.strong();
+            }
+            egui::WidgetText::from(rt).into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            )
+        });
+        let lbl_col = if is_active {
+            if count.is_some() {
+                p.text
+                    .lerp_to_gamma(badge_ink, if dark { 0.24_f32 } else { 0.16_f32 })
+            } else {
+                badge_ink
+            }
+        } else {
+            p.muted
+        };
+        let lbl_galley = egui::WidgetText::from(RichText::new(label).size(10.5_f32).color(lbl_col))
+            .into_galley(
+                ui_ref,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+        let num_span = num_galley
+            .as_ref()
+            .map_or(0.0_f32, |g| g.size().x + 3.0_f32);
+        let badge_w =
+            badge_pad_x * 2.0_f32 + dot_r * 2.0_f32 + dot_gap + num_span + lbl_galley.size().x;
+        if tx > inner_left && tx + badge_w > inner_right {
             break;
         }
-        if item_w > inner_w {
+        if badge_w > inner_w {
             break;
         }
-        painter.circle_filled(Pos2::new(tx + dot_r, telemetry_cy), dot_r, dot_color);
-        painter.galley(
-            Pos2::new(
-                tx + dot_r * 2.0_f32 + 4.5_f32,
-                telemetry_cy - item_galley.size().y * 0.5_f32,
-            ),
-            item_galley,
-            text_color,
+        let b_rect = Rect::from_min_size(
+            Pos2::new(tx, telemetry_cy - badge_h * 0.5_f32),
+            egui::vec2(badge_w, badge_h),
         );
-        tx += item_w + 10.0_f32;
+        let b_fill = if is_active {
+            p.panel
+                .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.085_f32 })
+        } else {
+            p.field.lerp_to_gamma(p.panel, 0.35_f32)
+        };
+        let b_border = if is_active {
+            if dark {
+                hue.gamma_multiply(0.38_f32)
+            } else {
+                badge_ink.gamma_multiply(0.28_f32)
+            }
+        } else {
+            p.border.gamma_multiply(0.85_f32)
+        };
+        painter.rect(
+            b_rect,
+            5,
+            b_fill,
+            Stroke::new(if is_active { 0.85_f32 } else { 0.75_f32 }, b_border),
+            egui::StrokeKind::Inside,
+        );
+        let dot_c = Pos2::new(b_rect.left() + badge_pad_x + dot_r, telemetry_cy);
+        if is_active {
+            painter.circle_filled(dot_c, dot_r, badge_ink);
+        } else {
+            painter.circle_stroke(dot_c, dot_r - 0.3_f32, Stroke::new(1.0_f32, muted_dot));
+        }
+        let mut cx = b_rect.left() + badge_pad_x + dot_r * 2.0_f32 + dot_gap;
+        if let Some(ng) = num_galley {
+            let nw = ng.size().x;
+            let nh = ng.size().y;
+            let num_col = if is_active { badge_ink } else { p.muted };
+            painter.galley(Pos2::new(cx, telemetry_cy - nh * 0.5_f32), ng, num_col);
+            cx += nw + 3.0_f32;
+        }
+        let lh = lbl_galley.size().y;
+        painter.galley(Pos2::new(cx, telemetry_cy - lh * 0.5_f32), lbl_galley, lbl_col);
+        tx += badge_w + 5.5_f32;
     }
 
     // Divider above footer persona roster.
@@ -2186,7 +2269,11 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
                             "personas"
                         },
                         entry.tasks,
-                        if entry.tasks == 1 { "task" } else { "tasks" },
+                        if entry.tasks == 1 {
+                            "activity"
+                        } else {
+                            "activities"
+                        },
                         entry.deliveries,
                         if entry.deliveries == 1 {
                             "delivery"

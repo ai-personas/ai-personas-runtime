@@ -1,6 +1,7 @@
 //! An index into the loaded rows, never a rewrite of the file. Keep equal
 //! keys in source order and unranked cells last in either direction.
-use eframe::egui::{ComboBox, Ui};
+use super::super::theme;
+use eframe::egui::{ComboBox, RichText, Ui};
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -28,6 +29,33 @@ pub(super) struct RowOrder {
     mode: Mode,
 }
 impl RowOrder {
+    pub(super) fn toggle_column(&mut self, column: usize, numeric: bool) {
+        if self.column != Some(column) {
+            self.column = Some(column);
+            self.mode = if numeric {
+                Mode::Largest
+            } else {
+                Mode::TextAscending
+            };
+        } else {
+            match self.mode {
+                Mode::Largest => self.mode = Mode::Smallest,
+                Mode::TextAscending => self.mode = Mode::TextDescending,
+                Mode::Smallest | Mode::TextDescending => self.column = None,
+            }
+        }
+    }
+
+    pub(super) fn indicator(&self, column: usize) -> Option<&'static str> {
+        if self.column != Some(column) {
+            return None;
+        }
+        Some(match self.mode {
+            Mode::Largest | Mode::TextDescending => "↓",
+            Mode::Smallest | Mode::TextAscending => "↑",
+        })
+    }
+
     pub(super) fn controls(
         &mut self,
         ui: &mut Ui,
@@ -35,26 +63,59 @@ impl RowOrder {
         name: &impl Fn(usize) -> String,
     ) -> bool {
         let before = *self;
+        let p = theme::palette(ui);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Sort rows");
-            ComboBox::from_id_salt("order-column").width(155.).truncate()
-                .selected_text(self.column.map(name).unwrap_or_else(|| "File order".into()))
+            ui.label(
+                RichText::new("Sort")
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+            );
+            ComboBox::from_id_salt("order-column")
+                .width(155.0_f32)
+                .truncate()
+                .selected_text(
+                    self.column
+                        .map(name)
+                        .unwrap_or_else(|| "File order".into()),
+                )
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.column, None, "File order");
                     for c in 0..columns {
                         let full = name(c);
                         let short = crate::desktop::document::truncate_words(&full, 34);
-                        ui.selectable_value(&mut self.column, Some(c), format!("{} · {short}", c + 1)).on_hover_text(full);
+                        ui.selectable_value(
+                            &mut self.column,
+                            Some(c),
+                            format!("{} · {short}", c + 1),
+                        )
+                        .on_hover_text(full);
                     }
                 });
             if self.column.is_some() {
-                ComboBox::from_id_salt("order-mode").width(105.).truncate().selected_text(self.mode.label()).show_ui(ui, |ui| {
-                    for m in [Mode::Largest, Mode::Smallest, Mode::TextAscending, Mode::TextDescending] {
-                        ui.selectable_value(&mut self.mode, m, m.label());
-                    }
-                }).response.on_hover_text("Largest and smallest compare decimal numbers. Text order compares the original cell strings.");
+                ComboBox::from_id_salt("order-mode")
+                    .width(116.0_f32)
+                    .truncate()
+                    .selected_text(self.mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            Mode::Largest,
+                            Mode::Smallest,
+                            Mode::TextAscending,
+                            Mode::TextDescending,
+                        ] {
+                            ui.selectable_value(&mut self.mode, m, m.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Largest and smallest compare decimal numbers. Text order compares the original cell strings.",
+                    );
             }
-        }).response.on_hover_text("Order the loaded table or matching rows. The original rows, plot and saved file do not change.");
+        })
+        .response
+        .on_hover_text(
+            "Order the loaded table or matching rows. The original rows, plot and saved file do not change.",
+        );
         before != *self
     }
 

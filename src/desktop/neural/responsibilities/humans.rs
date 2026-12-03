@@ -14,95 +14,330 @@ pub(super) fn show(
     let roles = items(report, "human_roles");
     let active = |r: &&Value| r["state"] == "active";
     let owner = roles.iter().filter(active).find(|r| r["role"] == "owner");
+    let active_list: Vec<&Value> = owner
+        .into_iter()
+        .chain(roles.iter().filter(active).filter(|r| r["role"] != "owner"))
+        .collect();
     let now = role_draft::Terms {
-        brief, body: &report["brief_terms"], mine: roles.iter().find(|r| r["operator"] == operator),
+        brief,
+        body: &report["brief_terms"],
+        mine: roles.iter().find(|r| r["operator"] == operator),
         other_owner: owner.is_some_and(|r| r["operator"] != operator),
     };
     let mut action = None;
     if drafts.get(work).is_some_and(|d| d.operator != operator) {
         drafts.remove(work);
     }
+    let editing = !operator.is_empty() && drafts.contains_key(work);
+    let compact_desk = !editing && active_list.len() <= 1;
+    let inactive: Vec<_> = roles.iter().filter(|r| r["state"] != "active").collect();
     let palette = theme::palette(ui);
-    card(ui).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            eyebrow(ui, "Human desk");
-            ui.label(RichText::new("People on this task").size(16.0_f32).strong());
-            if owner.is_none() && !ended {
-                ui.weak("No human owner · Personas can work independently.");
+    let dark = ui.visuals().dark_mode;
+    let card_accent = if owner.is_some() {
+        TEAL
+    } else if !active_list.is_empty() {
+        theme::BLUE
+    } else {
+        palette.muted
+    };
+    let rendered = egui::Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(8)
+        .inner_margin(if compact_desk {
+            egui::Margin {
+                left: 12,
+                right: 10,
+                top: 6,
+                bottom: 6,
+            }
+        } else {
+            egui::Margin {
+                left: 15,
+                right: 13,
+                top: 10,
+                bottom: 10,
+            }
+        })
+        .shadow(deliveries_hub::folio_shadow(dark))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if compact_desk {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                    let (crest_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(19.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    paint_human_crest(ui, crest_rect, card_accent, !active_list.is_empty());
+                    eyebrow(ui, "HUMAN DESK");
+                    if let Some(r) = active_list.first() {
+                        let (role_label, role_color) = if r["role"] == "owner" {
+                            ("Owner", TEAL)
+                        } else {
+                            ("Contributor", theme::BLUE)
+                        };
+                        theme::badge(ui, role_label, role_color);
+                        ui.strong(s(r, "operator"));
+                        let note = s(r, "note").trim();
+                        if !note.is_empty() {
+                            ui.label(
+                                RichText::new(format!("· {}", excerpt(note, 72)))
+                                    .size(12.0_f32)
+                                    .color(palette.muted),
+                            )
+                            .on_hover_text(note);
+                        }
+                        if ui
+                            .small_button("Role record ↗")
+                            .on_hover_text(s(r, "reference"))
+                            .clicked()
+                        {
+                            action = Some(Action::Inspect(s(r, "reference").into()));
+                        }
+                        if ui.small_button("Who received this?").clicked() {
+                            action = Some(Action::RoleReceipts(s(r, "reference").into()));
+                        }
+                        if let Some(filed) = r["brief"].as_str().filter(|filed| *filed != brief) {
+                            if ui
+                                .link(format!(
+                                    "Brief {} ↗",
+                                    brief_terms::revision(filed)
+                                ))
+                                .on_hover_text(format!("Declared under {filed}"))
+                                .clicked()
+                            {
+                                action = Some(Action::Inspect(filed.into()));
+                            }
+                        }
+                    } else if !ended {
+                        meta_chip(
+                            ui,
+                            "Autonomous ensemble · No human owner",
+                            TEAL,
+                            Some("Personas coordinate and execute independently unless a human joins"),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("No active human roles")
+                                .size(12.0_f32)
+                                .color(palette.muted),
+                        );
+                    }
+                    if !operator.is_empty() && !ended {
+                        let btn_label = if now.joined() {
+                            "Edit my part…"
+                        } else {
+                            "Choose my part…"
+                        };
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(btn_label).small())
+                            .clicked()
+                        {
+                            drafts.insert(work.into(), RoleDraft::open(work, operator, &now));
+                        }
+                    }
+                });
+                if !inactive.is_empty() {
+                    ui.add_space(2.0_f32);
+                    ui.collapsing(
+                        format!("Earlier human participants · {}", inactive.len()),
+                        |ui| {
+                            for r in &inactive {
+                                ui.horizontal_wrapped(|ui| {
+                                    let (crest, _) = ui.allocate_exact_size(
+                                        egui::Vec2::splat(16.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_human_crest(ui, crest, palette.muted, false);
+                                    ui.label(s(r, "operator"));
+                                    ui.small(if r["state"] == "left" {
+                                        "Left this task"
+                                    } else {
+                                        "Activity ended"
+                                    });
+                                    if ui.link("Record ↗").clicked() {
+                                        action = Some(Action::Inspect(s(r, "reference").into()));
+                                    }
+                                });
+                            }
+                        },
+                    );
+                }
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                let (crest_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(24.0_f32), egui::Sense::hover());
+                paint_human_crest(ui, crest_rect, card_accent, !active_list.is_empty());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0_f32;
+                    eyebrow(ui, "HUMAN ROLES  /  OPERATOR DESK");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        ui.label(
+                            RichText::new("Human desk")
+                                .size(15.5_f32)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        if owner.is_some() {
+                            meta_chip(
+                                ui,
+                                "Human owner active",
+                                TEAL,
+                                Some("A human operator has declared task ownership"),
+                            );
+                        } else if !ended {
+                            meta_chip(
+                                ui,
+                                "Autonomous ensemble · No human owner",
+                                TEAL,
+                                Some("Personas coordinate and execute independently unless a human joins"),
+                            );
+                        }
+                        if !active_list.is_empty() {
+                            meta_chip(
+                                ui,
+                                &counted(active_list.len() as u64, "human role", "human roles"),
+                                theme::BLUE,
+                                None,
+                            );
+                        }
+                    });
+                });
+            });
+            for (index, r) in active_list.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(4.0_f32);
+                    ui.painter().hline(
+                        ui.available_rect_before_wrap().x_range(),
+                        ui.cursor().min.y,
+                        Stroke::new(0.75_f32, palette.hairline),
+                    );
+                    ui.add_space(5.0_f32);
+                } else {
+                    ui.add_space(6.0_f32);
+                }
+                let (role_label, role_color) = if r["role"] == "owner" {
+                    ("Owner", TEAL)
+                } else {
+                    ("Contributor", theme::BLUE)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    let (crest, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(22.0_f32), egui::Sense::hover());
+                    paint_human_crest(ui, crest, role_color, true);
+                    theme::badge(ui, role_label, role_color);
+                    ui.strong(s(r, "operator"));
+                    if ui
+                        .small_button("Role record ↗")
+                        .on_hover_text(s(r, "reference"))
+                        .clicked()
+                    {
+                        action = Some(Action::Inspect(s(r, "reference").into()));
+                    }
+                    if ui.small_button("Who received this?").clicked() {
+                        action = Some(Action::RoleReceipts(s(r, "reference").into()));
+                    }
+                });
+                let note = s(r, "note").trim();
+                if !note.is_empty() {
+                    ui.add_space(3.0_f32);
+                    egui::Frame::new()
+                        .fill(palette.field)
+                        .stroke(Stroke::new(0.75_f32, palette.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(note).wrap());
+                        });
+                }
+                if let Some(filed) = r["brief"].as_str().filter(|filed| *filed != brief) {
+                    if ui
+                        .link(format!(
+                            "Declared under brief {} ↗",
+                            brief_terms::revision(filed)
+                        ))
+                        .on_hover_text(filed)
+                        .clicked()
+                    {
+                        action = Some(Action::Inspect(filed.into()));
+                    }
+                }
+            }
+            if !active_list.is_empty() {
+                ui.add_space(5.0_f32);
+            }
+            if !inactive.is_empty() {
+                ui.collapsing(
+                    format!("Earlier human participants · {}", inactive.len()),
+                    |ui| {
+                        for r in &inactive {
+                            ui.horizontal_wrapped(|ui| {
+                                let (crest, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(16.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                paint_human_crest(ui, crest, palette.muted, false);
+                                ui.label(s(r, "operator"));
+                                ui.small(if r["state"] == "left" {
+                                    "Left this task"
+                                } else {
+                                    "Activity ended"
+                                });
+                                if ui.link("Record ↗").clicked() {
+                                    action = Some(Action::Inspect(s(r, "reference").into()));
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            if operator.is_empty() {
+                return;
+            }
+            if let Some(d) = drafts.get_mut(work) {
+                if d.show(ui, &now, busy, saving, &mut action) {
+                    drafts.remove(work);
+                }
+            } else if !ended {
+                ui.add_space(4.0_f32);
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if now.joined() {
+                            "Edit my part…"
+                        } else {
+                            "Choose my part…"
+                        }),
+                    )
+                    .clicked()
+                {
+                    drafts.insert(work.into(), RoleDraft::open(work, operator, &now));
+                }
             }
         });
-        let mut active_count = 0usize;
-        for (index, r) in owner
-            .into_iter()
-            .chain(roles.iter().filter(active).filter(|r| r["role"] != "owner"))
-            .enumerate()
-        {
-            active_count += 1;
-            if index > 0 {
-                ui.add_space(2.0_f32);
-                ui.separator();
-                ui.add_space(2.0_f32);
-            } else {
-                ui.add_space(4.0_f32);
-            }
-            let (role_label, role_color) = if r["role"] == "owner" {
-                ("Owner", TEAL)
-            } else {
-                ("Contributor", theme::BLUE)
-            };
-            ui.horizontal_wrapped(|ui| {
-                let (crest, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(20.0_f32), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(crest.center(), 10.0_f32, palette.header);
-                ui.painter().circle_stroke(
-                    crest.center(),
-                    9.5_f32,
-                    Stroke::new(0.8_f32, palette.ink(role_color).gamma_multiply(0.55_f32)),
-                );
-                theme::paint_icon(
-                    ui.painter(),
-                    crest.shrink(4.5_f32),
-                    Icon::People,
-                    palette.ink(role_color),
-                );
-                theme::badge(ui, role_label, role_color);
-                ui.strong(s(r, "operator"));
-                if ui.small_button("Role record ↗").on_hover_text(s(r, "reference")).clicked() {
-                    action = Some(Action::Inspect(s(r, "reference").into()));
-                }
-                if ui.small_button("Who received this?").clicked() {
-                    action = Some(Action::RoleReceipts(s(r, "reference").into()));
-                }
-            });
-            ui.add(egui::Label::new(s(r, "note")).wrap());
-            if let Some(filed) = r["brief"].as_str().filter(|filed| *filed != brief) {
-                if ui.link(format!("Declared under brief {} ↗", brief_terms::revision(filed))).on_hover_text(filed).clicked() {
-                    action = Some(Action::Inspect(filed.into()));
-                }
-            }
-        }
-        if active_count > 0 {
-            ui.add_space(4.0_f32);
-        }
-        let inactive: Vec<_> = roles.iter().filter(|r| r["state"] != "active").collect();
-        if !inactive.is_empty() {
-            ui.collapsing(format!("Earlier participants · {}", inactive.len()), |ui| {
-                for r in inactive {ui.horizontal_wrapped(|ui| {
-                    ui.label(s(r,"operator"));
-                    ui.small(if r["state"] == "left" {"Left this task"} else {"Activity ended"});
-                    if ui.link("Record ↗").clicked() {action = Some(Action::Inspect(s(r,"reference").into()));}
-                });}
-            });
-        }
-        if operator.is_empty() { return; }
-        if let Some(d) = drafts.get_mut(work) {
-            if d.show(ui, &now, busy, saving, &mut action) { drafts.remove(work); }
-        } else if !ended && ui.add_enabled(!busy, egui::Button::new(if now.joined() {"Edit my part…"} else {"Choose my part…"})).clicked() {
-            drafts.insert(work.into(), RoleDraft::open(work, operator, &now));
-        }
-    });
-    ui.add_space(8.0_f32);
+    design::specimen_card_chrome(
+        ui.painter(),
+        rendered.response.rect,
+        8.0_f32,
+        None,
+        palette,
+        dark,
+    );
+    let r = rendered.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(r.left() + 1.0_f32, r.top() + 5.0_f32),
+            egui::pos2(r.left() + 3.5_f32, r.bottom() - 5.0_f32),
+        ),
+        1.5_f32,
+        palette.ink(card_accent),
+    );
+    ui.add_space(6.0_f32);
     action
 }

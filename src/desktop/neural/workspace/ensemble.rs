@@ -30,7 +30,9 @@ impl App {
             }
         }
         if let Some(call) = self.snapshot.active.iter().find(|c| {
+            let work = s(c, "work");
             c["actor"] == id
+                && self.runner_observation.has_worker(work, id)
                 && matches!(
                     c["state"].as_str(),
                     Some("dispatched" | "probe_dispatched" | "prepared" | "probe_prepared" | "responded")
@@ -42,12 +44,12 @@ impl App {
                 Some(s(call, "work").to_owned()),
             );
         }
-        if let Some(effect) = self
-            .snapshot
-            .active_effects
-            .iter()
-            .find(|e| e["actor"] == id && e["state"] == "dispatched")
-        {
+        if let Some(effect) = self.snapshot.active_effects.iter().find(|e| {
+            let work = s(e, "work");
+            e["actor"] == id
+                && e["state"] == "dispatched"
+                && self.runner_observation.has_worker(work, id)
+        }) {
             return (
                 EnsembleBeacon::Tool,
                 "Running tool",
@@ -414,6 +416,50 @@ impl App {
                                                     } else {
                                                         tip_p.ink(theme::ACCENT)
                                                     }),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                        if basis_code == "contextual" {
+                            let read_vad = |key: &str| {
+                                ev.appraisal
+                                    .features
+                                    .get(key)
+                                    .and_then(|f| f.value)
+                                    .filter(|v| v.is_finite())
+                            };
+                            if let (Some(val), Some(aro), Some(dom)) = (
+                                read_vad("valence"),
+                                read_vad("arousal"),
+                                read_vad("dominance"),
+                            ) {
+                                ui.add_space(4.0_f32);
+                                let val_col = if val >= 0.08_f64 {
+                                    tip_p.ink(tip_p.amber)
+                                } else if val <= -0.08_f64 {
+                                    tip_p.ink(theme::BLUE)
+                                } else {
+                                    tip_p.muted
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("AFFECT VAD")
+                                            .monospace()
+                                            .size(9.5_f32)
+                                            .color(tip_p.muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "V {val:+.2} · A {aro:+.2} · D {dom:+.2}"
+                                                ))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(val_col),
                                             );
                                         },
                                     );

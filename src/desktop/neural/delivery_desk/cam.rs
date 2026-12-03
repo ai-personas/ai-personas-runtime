@@ -506,10 +506,47 @@ impl Overlay {
         self.layers.iter().filter(|l| l.visible).count()
     }
 
+    /// Union bounds of any parsed board-outline (`Edge.Cuts` / profile / `.gko` / `.gm1`) layers.
+    fn outline_bounds(&self) -> Option<Bounds> {
+        let mut out: Option<Bounds> = None;
+        for l in &self.layers {
+            if l.kind.role != LayerRole::Outline {
+                continue;
+            }
+            let Some([[lx0, ly0], [lx1, ly1]]) = l.info.bounds else {
+                continue;
+            };
+            let (lw, lh) = (lx1 - lx0, ly1 - ly0);
+            if !(lw.is_finite() && lh.is_finite() && lw > 0.0_f64 && lh > 0.0_f64) {
+                continue;
+            }
+            out = Some(match out {
+                None => [[lx0, ly0], [lx1, ly1]],
+                Some([[ax0, ay0], [ax1, ay1]]) => [
+                    [ax0.min(lx0), ay0.min(ly0)],
+                    [ax1.max(lx1), ay1.max(ly1)],
+                ],
+            });
+        }
+        out
+    }
+
     fn details(&self, archive: &Archive) -> String {
         let src = &archive.source;
+        let bounds_summary = if let Some(ob) = self.outline_bounds() {
+            format!(
+                "Board outline bounds (including stroke widths): {}\nPlotted extent (all selected layers, including stroke widths): {}",
+                extent(ob),
+                extent(self.bounds),
+            )
+        } else {
+            format!(
+                "Plotted extent (including stroke widths; no board-outline layer): {}",
+                extent(self.bounds),
+            )
+        };
         let mut out = format!(
-            "CAM overlay · {}\nIssued by {}: {}\n{}\n{} · {}\nZIP SHA-256: {}\nPlot bounds (including stroke widths): {}\nSelected layers in paint order; bottom files are not mirrored.\n",
+            "CAM overlay · {}\nIssued by {}: {}\n{}\n{} · {}\nZIP SHA-256: {}\n{bounds_summary}\nSelected layers in paint order; bottom files are not mirrored.\n",
             self.renderer,
             src.at_issue.issuer,
             src.title,
@@ -517,7 +554,6 @@ impl Overlay {
             src.path,
             src.file,
             src.sha256,
-            extent(self.bounds)
         );
         for l in &self.layers {
             let _ = writeln!(
@@ -600,6 +636,7 @@ impl Overlay {
             paint.image(l.texture.id(), dest, uv, l.color.gamma_multiply(alpha));
         }
         let visible = self.visible_count();
+        let total = self.layers.len();
         if visible == 0 {
             paint.text(
                 rect.center(),
@@ -608,6 +645,222 @@ impl Overlay {
                 FontId::proportional(15.0_f32),
                 Color32::from_rgb(190, 200, 208),
             );
+        }
+
+        // Precision CAD HUD overlays on the dark optical canvas:
+        // 1) Top-right honest extent datum badge (Outline when Edge.Cuts present, else Plotted extent)
+        // 2) Bottom-left live metric Scale Bar (mm) computed from exact px/mm
+        // 3) Bottom-right Active Layer Color Swatch Key Strip
+        let outline_dims = self
+            .outline_bounds()
+            .map(|[[ox0, oy0], [ox1, oy1]]| (ox1 - ox0, oy1 - oy0));
+        let hud_bg = Color32::from_rgba_unmultiplied(12, 19, 24, 214);
+        let hud_border = Color32::from_rgba_unmultiplied(116, 174, 192, 108);
+        let hud_ice = Color32::from_rgb(226, 241, 236);
+        let hud_muted = Color32::from_rgb(154, 183, 192);
+        let hud_inset = 10.0_f32;
+
+        let hud_extent = if let Some((ow, oh)) = outline_dims {
+            Some(format!("Outline {ow:.2} × {oh:.2} mm"))
+        } else if w.is_finite() && ht.is_finite() && w > 0.0_f64 && ht > 0.0_f64 {
+            Some(format!("Extent {w:.2} × {ht:.2} mm"))
+        } else {
+            None
+        };
+        if let Some(dim_text) = hud_extent {
+            if rect.width() > 240.0_f32 {
+                let count_text = format!(" · {visible}/{total}");
+                let dim_galley = paint.layout_no_wrap(dim_text, FontId::monospace(10.5_f32), hud_ice);
+                let cnt_galley = paint.layout_no_wrap(count_text, FontId::monospace(10.0_f32), hud_muted);
+                let icon_w = 12.0_f32;
+                let pad_x = 8.0_f32;
+                let pad_y = 4.0_f32;
+                let content_w = icon_w + 5.0_f32 + dim_galley.size().x + cnt_galley.size().x;
+                let content_h = dim_galley.size().y.max(cnt_galley.size().y).max(12.0_f32);
+                let badge_size = egui::vec2(content_w + pad_x * 2.0_f32, content_h + pad_y * 2.0_f32);
+                if badge_size.x + hud_inset * 2.0_f32 < rect.width() {
+                    let badge_min = egui::pos2(
+                        rect.right() - hud_inset - badge_size.x,
+                        rect.top() + hud_inset,
+                    );
+                    let badge_rect = egui::Rect::from_min_size(badge_min, badge_size);
+                    paint.rect(
+                        badge_rect,
+                        egui::CornerRadius::same(5),
+                        hud_bg,
+                        Stroke::new(0.85_f32, hud_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    // Caliper datum L-bracket icon
+                    let ic = egui::Rect::from_center_size(
+                        egui::pos2(badge_rect.left() + pad_x + icon_w * 0.5_f32, badge_rect.center().y),
+                        egui::vec2(9.0_f32, 9.0_f32),
+                    );
+                    let datum_col = Color32::from_rgb(138, 214, 192);
+                    paint.line_segment([ic.left_top(), ic.left_bottom()], Stroke::new(1.3_f32, datum_col));
+                    paint.line_segment([ic.left_bottom(), ic.right_bottom()], Stroke::new(1.3_f32, datum_col));
+                    paint.circle_filled(ic.right_top() + egui::vec2(-1.5_f32, 1.5_f32), 1.4_f32, TOP_COPPER_HUE);
+                    let tx = badge_rect.left() + pad_x + icon_w + 5.0_f32;
+                    let dim_w = dim_galley.size().x;
+                    paint.galley(
+                        egui::pos2(tx, badge_rect.center().y - dim_galley.size().y * 0.5_f32),
+                        dim_galley,
+                        hud_ice,
+                    );
+                    paint.galley(
+                        egui::pos2(tx + dim_w, badge_rect.center().y - cnt_galley.size().y * 0.5_f32),
+                        cnt_galley,
+                        hud_muted,
+                    );
+                }
+            }
+        }
+
+        let mut scale_bar_right = rect.left() + hud_inset;
+        if let Some((step_mm, bar_px)) = nice_scale_bar_mm(scale) {
+            let label = format_scale_mm(step_mm);
+            let zero_g = paint.layout_no_wrap("0".to_owned(), FontId::monospace(9.5_f32), hud_muted);
+            let lbl_g = paint.layout_no_wrap(label, FontId::monospace(10.0_f32), hud_ice);
+            let pad_x = 9.0_f32;
+            let pad_y = 5.0_f32;
+            let inner_w = bar_px.max(zero_g.size().x + lbl_g.size().x + 12.0_f32);
+            let box_w = inner_w + pad_x * 2.0_f32;
+            let box_h = lbl_g.size().y + 11.0_f32 + pad_y * 2.0_f32;
+            if box_w + hud_inset * 2.0_f32 < rect.width() && box_h + hud_inset * 2.0_f32 < rect.height() {
+                let sb_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + hud_inset, rect.bottom() - hud_inset - box_h),
+                    egui::vec2(box_w, box_h),
+                );
+                paint.rect(
+                    sb_rect,
+                    egui::CornerRadius::same(5),
+                    hud_bg,
+                    Stroke::new(0.85_f32, hud_border),
+                    egui::StrokeKind::Inside,
+                );
+                let x0_bar = sb_rect.left() + pad_x;
+                let x1_bar = x0_bar + bar_px;
+                let x_mid = (x0_bar + x1_bar) * 0.5_f32;
+                let lbl_y = sb_rect.top() + pad_y;
+                paint.galley(egui::pos2(x0_bar, lbl_y), zero_g, hud_muted);
+                paint.galley(
+                    egui::pos2((x1_bar - lbl_g.size().x).max(x0_bar + 12.0_f32), lbl_y),
+                    lbl_g,
+                    hud_ice,
+                );
+                let bar_top = sb_rect.bottom() - pad_y - 4.5_f32;
+                let bar_bot = sb_rect.bottom() - pad_y - 1.5_f32;
+                let left_half = egui::Rect::from_min_max(
+                    egui::pos2(x0_bar, bar_top),
+                    egui::pos2(x_mid, bar_bot),
+                );
+                let right_half = egui::Rect::from_min_max(
+                    egui::pos2(x_mid, bar_top),
+                    egui::pos2(x1_bar, bar_bot),
+                );
+                paint.rect_filled(left_half, egui::CornerRadius::ZERO, Color32::from_rgb(142, 212, 190));
+                paint.rect_filled(right_half, egui::CornerRadius::ZERO, Color32::from_rgb(54, 84, 94));
+                paint.rect_stroke(
+                    egui::Rect::from_min_max(egui::pos2(x0_bar, bar_top), egui::pos2(x1_bar, bar_bot)),
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(0.8_f32, hud_ice),
+                    egui::StrokeKind::Outside,
+                );
+                let tick_stroke = Stroke::new(1.1_f32, hud_ice);
+                paint.line_segment(
+                    [egui::pos2(x0_bar, bar_top - 3.0_f32), egui::pos2(x0_bar, bar_bot + 1.5_f32)],
+                    tick_stroke,
+                );
+                paint.line_segment(
+                    [egui::pos2(x_mid, bar_top - 1.5_f32), egui::pos2(x_mid, bar_bot + 0.5_f32)],
+                    Stroke::new(0.9_f32, hud_muted),
+                );
+                paint.line_segment(
+                    [egui::pos2(x1_bar, bar_top - 3.0_f32), egui::pos2(x1_bar, bar_bot + 1.5_f32)],
+                    tick_stroke,
+                );
+                scale_bar_right = sb_rect.right();
+            }
+        }
+
+        // Bottom-right Active Layer Swatch Key Strip (shows real visible layers without crowding scale bar)
+        let avail_key_w = rect.right() - hud_inset - scale_bar_right - 14.0_f32;
+        if visible > 0 && avail_key_w >= 110.0_f32 {
+            let visible_layers: Vec<&OverlayLayer> =
+                self.layers.iter().rev().filter(|l| l.visible).collect();
+            let sw = 10.0_f32;
+            let sw_gap = 4.0_f32;
+            let item_gap = 8.0_f32;
+            let pad_x = 8.0_f32;
+            let pad_y = 5.0_f32;
+            let mut entries: Vec<(&OverlayLayer, std::sync::Arc<egui::Galley>, f32)> =
+                Vec::with_capacity(visible_layers.len());
+            let mut used_w = pad_x * 2.0_f32;
+            let mut hidden_extra = 0usize;
+            for (idx, layer) in visible_layers.iter().enumerate() {
+                let code = layer_swatch_code(layer.kind);
+                let g = paint.layout_no_wrap(code.to_owned(), FontId::monospace(9.5_f32), hud_ice);
+                let entry_w = sw + sw_gap + g.size().x;
+                let extra_gap = if entries.is_empty() { 0.0_f32 } else { item_gap };
+                let remaining = visible_layers.len().saturating_sub(idx + 1);
+                let overflow_reserve = if remaining > 0 { 26.0_f32 } else { 0.0_f32 };
+                if used_w + extra_gap + entry_w + overflow_reserve > avail_key_w {
+                    hidden_extra = visible_layers.len() - idx;
+                    break;
+                }
+                used_w += extra_gap + entry_w;
+                entries.push((layer, g, entry_w));
+            }
+            let overflow_galley = (hidden_extra > 0).then(|| {
+                paint.layout_no_wrap(
+                    format!("+{hidden_extra}"),
+                    FontId::monospace(9.5_f32),
+                    hud_muted,
+                )
+            });
+            if let Some(ref og) = overflow_galley {
+                used_w += if entries.is_empty() { 0.0_f32 } else { item_gap } + og.size().x;
+            }
+            if !entries.is_empty() {
+                let key_h = 12.0_f32 + pad_y * 2.0_f32;
+                let key_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - hud_inset - used_w, rect.bottom() - hud_inset - key_h),
+                    egui::vec2(used_w, key_h),
+                );
+                paint.rect(
+                    key_rect,
+                    egui::CornerRadius::same(5),
+                    hud_bg,
+                    Stroke::new(0.85_f32, hud_border),
+                    egui::StrokeKind::Inside,
+                );
+                let mut x = key_rect.left() + pad_x;
+                let cy = key_rect.center().y;
+                for (layer, g, entry_w) in entries {
+                    let sw_rect = egui::Rect::from_center_size(
+                        egui::pos2(x + sw * 0.5_f32, cy),
+                        egui::vec2(sw, sw),
+                    );
+                    paint_layer_swatch_glyph(
+                        &paint,
+                        sw_rect,
+                        layer.color,
+                        layer.kind,
+                        layer.info.polarity == "Negative",
+                        true,
+                        true,
+                    );
+                    paint.galley(
+                        egui::pos2(x + sw + sw_gap, cy - g.size().y * 0.5_f32),
+                        g,
+                        hud_ice,
+                    );
+                    x += entry_w + item_gap;
+                }
+                if let Some(og) = overflow_galley {
+                    paint.galley(egui::pos2(x, cy - og.size().y * 0.5_f32), og, hud_muted);
+                }
+            }
         }
         let hover = resp
             .hover_pos()
@@ -623,9 +876,21 @@ impl Overlay {
             format!("X {x:.2}  Y {y:.2} mm")
         });
         if let (Some(pos), Some(coord)) = (hover, cursor.as_deref()) {
+            let under = Stroke::new(
+                1.8_f32,
+                Color32::from_rgba_unmultiplied(8, 13, 17, 170),
+            );
             let guide = Stroke::new(
-                0.75_f32,
-                Color32::from_rgba_unmultiplied(148, 220, 196, 68),
+                0.85_f32,
+                Color32::from_rgba_unmultiplied(156, 226, 202, 138),
+            );
+            paint.line_segment(
+                [egui::pos2(rect.left(), pos.y), egui::pos2(rect.right(), pos.y)],
+                under,
+            );
+            paint.line_segment(
+                [egui::pos2(pos.x, rect.top()), egui::pos2(pos.x, rect.bottom())],
+                under,
             );
             paint.line_segment(
                 [egui::pos2(rect.left(), pos.y), egui::pos2(rect.right(), pos.y)],
@@ -695,11 +960,12 @@ impl Overlay {
         );
         ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .small_button("Fit")
-                .on_hover_text("Fit board to viewport")
-                .clicked()
-            {
+            let fit_tip = if outline_dims.is_some() {
+                "Fit board outline and plotted layers to viewport"
+            } else {
+                "Fit plotted extent to viewport"
+            };
+            if ui.small_button("Fit").on_hover_text(fit_tip).clicked() {
                 self.fit();
             }
             if ui.small_button("−").on_hover_text("Zoom out").clicked() {
@@ -709,6 +975,18 @@ impl Overlay {
                 self.zoom_by(1.5_f32);
             }
             cam_pill(ui, &format!("{:.1}×", self.zoom), theme::BLUE, true);
+            if let Some((ow, oh)) = outline_dims {
+                cam_pill(ui, &format!("Outline {ow:.2} × {oh:.2} mm"), TEAL, true).on_hover_text(
+                    format!(
+                        "Board-outline layer extent (incl. stroke widths)\nAll plotted layers extent: {w:.3} × {ht:.3} mm"
+                    ),
+                );
+            } else if w.is_finite() && ht.is_finite() && w > 0.0_f64 && ht > 0.0_f64 {
+                cam_pill(ui, &format!("Plotted extent {w:.2} × {ht:.2} mm"), TEAL, true)
+                    .on_hover_text(
+                        "Plotted artwork bounding box including stroke widths (no board-outline layer plotted)",
+                    );
+            }
             ui.label(
                 RichText::new(cursor.unwrap_or_else(|| "Drag to pan · double-click to fit".into()))
                     .monospace()
@@ -716,9 +994,25 @@ impl Overlay {
                     .color(p.muted),
             );
         });
-        ui.small(format!(
-            "Plotted extent {w:.3} × {ht:.3} mm, including stroke widths."
-        ));
+        let caption = if let Some((ow, oh)) = outline_dims {
+            if (ow - w).abs() > 0.05_f64 || (oh - ht).abs() > 0.05_f64 {
+                format!(
+                    "Board outline {ow:.3} × {oh:.3} mm · Plotted extent {w:.3} × {ht:.3} mm (incl. stroke widths) · {}",
+                    self.renderer
+                )
+            } else {
+                format!(
+                    "Board outline {ow:.3} × {oh:.3} mm (incl. stroke widths) · {}",
+                    self.renderer
+                )
+            }
+        } else {
+            format!(
+                "Plotted extent {w:.3} × {ht:.3} mm (incl. stroke widths · no outline layer) · {}",
+                self.renderer
+            )
+        };
+        ui.small(caption);
     }
 
     fn controls(&mut self, ui: &mut Ui, list_max_height: f32) {
@@ -802,7 +1096,14 @@ impl Overlay {
                                         ui.spacing_mut().item_spacing.x = 5.0_f32;
                                         ui.checkbox(&mut l.visible, "")
                                             .on_hover_text(&hover);
-                                        if layer_swatch(ui, l.color, l.visible, &hover) {
+                                        if layer_swatch(
+                                            ui,
+                                            l.color,
+                                            l.kind,
+                                            l.info.polarity == "Negative",
+                                            l.visible,
+                                            &hover,
+                                        ) {
                                             l.visible = !l.visible;
                                         }
                                         let label_resp = ui
@@ -845,11 +1146,7 @@ impl Overlay {
                                             egui::Label::new(
                                                 RichText::new(line)
                                                     .size(10.5_f32)
-                                                    .color(if l.visible {
-                                                        p.muted
-                                                    } else {
-                                                        p.muted.gamma_multiply(0.75_f32)
-                                                    }),
+                                                    .color(p.muted),
                                             )
                                             .truncate(),
                                         )
@@ -1092,10 +1389,11 @@ impl Window {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0_f32;
                                         ui.checkbox(on, "");
-                                        if layer_swatch(ui, swatch_color, *on, role_label) {
+                                        if layer_swatch(ui, swatch_color, *kind, false, *on, role_label) {
                                             *on = !*on;
                                         }
-                                        cam_pill(ui, role_label, swatch_color, true);
+                                        let row_bg = if *on { p.selection } else { p.panel };
+                                        cam_pill_on(ui, role_label, swatch_color, row_bg, true);
                                         let label_resp = ui
                                             .add(
                                                 egui::Label::new(
@@ -1446,41 +1744,226 @@ fn preset_chip(
     resp.clicked()
 }
 
-fn layer_swatch(ui: &mut Ui, color: Color32, active: bool, tooltip: &str) -> bool {
-    let p = theme::palette(ui);
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(12.0_f32, 12.0_f32), egui::Sense::click());
-    let radius = egui::CornerRadius::same(3);
-    if active {
-        ui.painter().rect_filled(rect, radius, color);
-        let border = if ui.visuals().dark_mode {
-            Color32::from_white_alpha(70)
-        } else {
-            Color32::from_black_alpha(75)
-        };
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Inside,
-        );
-    } else {
-        ui.painter()
-            .rect_filled(rect, radius, color.gamma_multiply(0.18_f32));
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, p.ink(color).gamma_multiply(0.55_f32)),
-            egui::StrokeKind::Inside,
-        );
+fn nice_scale_bar_mm(px_per_mm: f64) -> Option<(f64, f32)> {
+    if !px_per_mm.is_finite() || px_per_mm <= 0.0_f64 {
+        return None;
     }
+    const STEPS: [f64; 14] = [
+        0.05_f64, 0.1_f64, 0.2_f64, 0.5_f64, 1.0_f64, 2.0_f64, 5.0_f64, 10.0_f64, 20.0_f64,
+        25.0_f64, 50.0_f64, 100.0_f64, 200.0_f64, 500.0_f64,
+    ];
+    let mut best: Option<(f64, f32)> = None;
+    for &mm in &STEPS {
+        let px = (mm * px_per_mm) as f32;
+        if (56.0_f32..=138.0_f32).contains(&px) {
+            best = Some((mm, px));
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    STEPS
+        .iter()
+        .map(|&mm| (mm, (mm * px_per_mm) as f32))
+        .filter(|&(_, px)| (28.0_f32..=180.0_f32).contains(&px))
+        .min_by(|a, b| (a.1 - 88.0_f32).abs().total_cmp(&(b.1 - 88.0_f32).abs()))
+}
+
+fn format_scale_mm(mm: f64) -> String {
+    if mm >= 1.0_f64 && (mm - mm.round()).abs() < 1e-6_f64 {
+        format!("{:.0} mm", mm)
+    } else if mm >= 0.1_f64 {
+        format!("{mm:.1} mm")
+    } else {
+        format!("{mm:.2} mm")
+    }
+}
+
+fn layer_swatch_code(kind: LayerKind) -> &'static str {
+    match (kind.role, kind.side) {
+        (LayerRole::Copper, LayerSide::Top) => "F.Cu",
+        (LayerRole::Copper, LayerSide::Bottom) => "B.Cu",
+        (LayerRole::Copper, LayerSide::Inner) => "In.Cu",
+        (LayerRole::Copper, LayerSide::Both) => "Cu",
+        (LayerRole::Soldermask, LayerSide::Top) => "F.Msk",
+        (LayerRole::Soldermask, LayerSide::Bottom) => "B.Msk",
+        (LayerRole::Soldermask, _) => "Mask",
+        (LayerRole::Legend, LayerSide::Top) => "F.Slk",
+        (LayerRole::Legend, LayerSide::Bottom) => "B.Slk",
+        (LayerRole::Legend, _) => "Silk",
+        (LayerRole::Paste, LayerSide::Top) => "F.Pst",
+        (LayerRole::Paste, LayerSide::Bottom) => "B.Pst",
+        (LayerRole::Paste, _) => "Paste",
+        (LayerRole::Outline, _) => "Edge",
+        (LayerRole::Drill, _) => "Drill",
+        (LayerRole::Other, _) => "Aux",
+    }
+}
+
+fn paint_layer_swatch_glyph(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    kind: LayerKind,
+    negative: bool,
+    active: bool,
+    dark: bool,
+) {
+    let radius = egui::CornerRadius::same(3);
+    let well_bg = if dark {
+        Color32::from_rgb(16, 25, 31)
+    } else {
+        Color32::from_rgb(36, 44, 50)
+    };
+    let rim = if dark {
+        Color32::from_white_alpha(if active { 76 } else { 38 })
+    } else {
+        Color32::from_black_alpha(if active { 88 } else { 52 })
+    };
+    if !active {
+        painter.rect_filled(rect, radius, color.gamma_multiply(0.16_f32));
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, color.gamma_multiply(0.55_f32)),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+    match kind.role {
+        LayerRole::Drill => {
+            painter.rect_filled(rect, radius, well_bg);
+            let r = (rect.width().min(rect.height()) * 0.34_f32).max(2.2_f32);
+            painter.circle_stroke(rect.center(), r, Stroke::new(1.6_f32, color));
+            painter.circle_filled(rect.center(), (r * 0.38_f32).max(1.0_f32), well_bg);
+            painter.rect_stroke(rect, radius, Stroke::new(0.85_f32, rim), egui::StrokeKind::Inside);
+        }
+        LayerRole::Outline => {
+            painter.rect_filled(rect, radius, well_bg);
+            painter.rect_stroke(
+                rect.shrink(1.5_f32),
+                egui::CornerRadius::same(2),
+                Stroke::new(1.5_f32, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(rect, radius, Stroke::new(0.75_f32, rim), egui::StrokeKind::Inside);
+        }
+        LayerRole::Soldermask => {
+            painter.rect_filled(rect, radius, well_bg);
+            painter.rect_filled(
+                rect.shrink(0.5_f32),
+                radius,
+                color.gamma_multiply(if negative { 0.36_f32 } else { 0.62_f32 }),
+            );
+            if negative {
+                let hatch = Stroke::new(1.0_f32, color.gamma_multiply(0.90_f32));
+                let inner = rect.shrink(2.0_f32);
+                painter.line_segment([inner.left_bottom(), inner.right_top()], hatch);
+                painter.line_segment(
+                    [
+                        egui::pos2(inner.left(), inner.center().y),
+                        egui::pos2(inner.center().x, inner.top()),
+                    ],
+                    hatch,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(inner.center().x, inner.bottom()),
+                        egui::pos2(inner.right(), inner.center().y),
+                    ],
+                    hatch,
+                );
+            }
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, color.gamma_multiply(0.88_f32)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        LayerRole::Paste => {
+            painter.rect_filled(rect, radius, well_bg);
+            let inner = rect.shrink(2.2_f32);
+            let pad = ((inner.width() - 1.5_f32) * 0.5_f32).max(1.8_f32);
+            for dx in [0.0_f32, pad + 1.5_f32] {
+                for dy in [0.0_f32, pad + 1.5_f32] {
+                    let p_rect = egui::Rect::from_min_size(
+                        egui::pos2(inner.left() + dx, inner.top() + dy),
+                        egui::vec2(pad, pad),
+                    );
+                    painter.rect_filled(p_rect, egui::CornerRadius::same(1), color);
+                }
+            }
+            painter.rect_stroke(rect, radius, Stroke::new(0.85_f32, rim), egui::StrokeKind::Inside);
+        }
+        LayerRole::Legend => {
+            painter.rect_filled(rect, radius, well_bg);
+            let inner = rect.shrink(2.4_f32);
+            let st = Stroke::new(1.3_f32, color);
+            painter.line_segment([inner.left_top(), inner.right_top()], st);
+            painter.line_segment([inner.left_top(), inner.left_bottom()], st);
+            painter.line_segment(
+                [
+                    egui::pos2(inner.left() + 2.0_f32, inner.bottom()),
+                    inner.right_bottom(),
+                ],
+                Stroke::new(1.1_f32, color.gamma_multiply(0.80_f32)),
+            );
+            painter.rect_stroke(rect, radius, Stroke::new(0.85_f32, rim), egui::StrokeKind::Inside);
+        }
+        LayerRole::Copper | LayerRole::Other => {
+            painter.rect_filled(rect, radius, color);
+            if rect.width() >= 10.0_f32 {
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + 2.0_f32, rect.top() + 1.5_f32),
+                        egui::pos2(rect.right() - 2.0_f32, rect.top() + 1.5_f32),
+                    ],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(90)),
+                );
+            }
+            painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, rim), egui::StrokeKind::Inside);
+        }
+    }
+}
+
+fn layer_swatch(
+    ui: &mut Ui,
+    color: Color32,
+    kind: LayerKind,
+    negative: bool,
+    active: bool,
+    tooltip: &str,
+) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(14.0_f32, 14.0_f32), egui::Sense::click());
+    paint_layer_swatch_glyph(
+        ui.painter(),
+        rect,
+        color,
+        kind,
+        negative,
+        active,
+        ui.visuals().dark_mode,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
         .clicked()
 }
 
-fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) {
-    let ink = theme::palette(ui).ink(color);
+fn cam_pill_on(
+    ui: &mut Ui,
+    text: &str,
+    color: Color32,
+    surface: Color32,
+    mono: bool,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let fill = surface.lerp_to_gamma(
+        color,
+        if ui.visuals().dark_mode { 0.14_f32 } else { 0.10_f32 },
+    );
+    let ink = p.ink_on(color, fill);
     let mut rt = RichText::new(text).color(ink);
     rt = if mono {
         rt.monospace().size(10.5_f32)
@@ -1488,8 +1971,8 @@ fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) {
         rt.size(theme::SMALL_TEXT)
     };
     egui::Frame::new()
-        .fill(ink.gamma_multiply(0.10_f32))
-        .stroke(Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, ink.gamma_multiply(0.36_f32)))
         .inner_margin(if mono {
             egui::Margin::symmetric(5, 1)
         } else {
@@ -1498,7 +1981,13 @@ fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) {
         .corner_radius(if mono { 4 } else { 6 })
         .show(ui, |ui| {
             ui.label(rt);
-        });
+        })
+        .response
+}
+
+fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) -> egui::Response {
+    let surface = theme::palette(ui).panel;
+    cam_pill_on(ui, text, color, surface, mono)
 }
 
 impl App {
@@ -1538,6 +2027,7 @@ impl App {
                 spread: 0,
                 color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode { 140 } else { 48 }),
             });
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         egui::Window::new("CAM layer overlay")
             .id(egui::Id::new(("issued-cam", &w.edition, &w.file)))
             .title_bar(false)
@@ -1561,7 +2051,13 @@ impl App {
                     &mut open,
                 );
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && self.dialog.is_none()
+            && !self.workspace_find.open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             open = false;
         }
         if feedback {

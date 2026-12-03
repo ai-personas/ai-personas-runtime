@@ -37,6 +37,7 @@ const MIGRATION_NOTICE: &str = "A separate explicit ai-personas migrate-provider
 #[derive(Parser)]
 #[command(
     name = "personas-auth",
+    version,
     about = "Explicit host-side Personas SIWC sign-in, refresh, and status",
     after_help = "Select an explicit --vault path. Relative paths and existing aliases resolve to the same account location and lock. No credential discovery occurs. Open the authorization URL in a browser on the same host as this helper. Authentication establishes a grant, not model capability; no inference is performed by sign-in, refresh, or status. Capability digests are structural checks, not proof of actual capability. Native-run requires an explicit --state-root, --operator, and exactly one --need, --work, or --delegation. Optional --intake-delegation selects an exact grant only with --work and creates no opportunity. It performs only the fixed in-process execution-owner-bound exact saved-configuration handoff. After refresh, use a separate explicit ai-personas migrate-provider when saved expiry, model, or account bindings differ. Native-run adds no grant, refresh, probe, migration, fallback or general resume."
 )]
@@ -211,6 +212,7 @@ pub(crate) async fn run(cli: Cli) -> Result<i32> {
                 _ => return Err(AuthError::State),
             };
             let vault = cli.vault.ok_or(AuthError::Vault)?;
+            let _signals = ai_personas::process_control::install().map_err(|_| AuthError::State)?;
             match ai_personas::launch::native_run(&state_root, &operator, &vault, input).await {
                 Ok(output) => emit(serde_json::to_value(output).map_err(|_| AuthError::Protocol)?)?,
                 Err(_) => {
@@ -267,10 +269,28 @@ pub(crate) async fn run(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut sigint), Ok(mut sigterm)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) {
+            tokio::select! {
+                _ = sigint.recv() => {},
+                _ = sigterm.recv() => {},
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 async fn cancellable<T>(operation: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::select! {
         biased;
-        _ = tokio::signal::ctrl_c() => Err(AuthError::Denied),
+        _ = shutdown_signal() => Err(AuthError::Denied),
         result = operation => result,
     }
 }

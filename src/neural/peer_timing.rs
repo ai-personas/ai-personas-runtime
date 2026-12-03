@@ -4,6 +4,8 @@ use super::{failure, store, Result};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 pub(super) struct Window {
     pub input_through: i64,
@@ -52,7 +54,7 @@ pub(super) fn before_send(
             "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor<>?2
             AND seq>?3 AND seq<?4
             AND (
-                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','participation_left')
+                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left')
                 OR (target='*' AND kind IN ('delivery','package_review'))
             )
             AND invocation IS NOT NULL ORDER BY seq",
@@ -66,7 +68,7 @@ pub(super) fn before_send(
             "SELECT seq FROM events WHERE work=?1 AND target IN (?2, '*') AND actor=?3
             AND seq>?4 AND seq<?5
             AND (
-                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','participation_left','requester_message','requester_review')
+                kind IN ('message','agreement_proposed','agreement_response','handoff_offered','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left','requester_message','requester_review')
                 OR (target='*' AND kind IN ('delivery','package_review'))
             )
             AND invocation IS NOT NULL ORDER BY seq",
@@ -99,7 +101,7 @@ fn other_room_broadcasts_before_send(
         "SELECT e.seq FROM events e WHERE e.work=?1 AND e.target='*'
         AND e.actor<>?2 AND e.actor<>?3
         AND e.seq>?4 AND e.seq<?5
-        AND e.kind IN ('message','agreement_proposed','agreement_response','handoff_resolved','responsibility_accepted','commitment_changed','participation_left','delivery','package_review')
+        AND e.kind IN ('message','agreement_proposed','agreement_response','handoff_resolved','responsibility_accepted','commitment_changed','outcome_changed','participation_left','delivery','package_review')
         AND e.invocation IS NOT NULL
         AND EXISTS(SELECT 1 FROM events j WHERE j.work=e.work AND j.target=?3 AND j.kind='invitation' AND j.seq<=e.seq)
         ORDER BY e.seq",
@@ -115,13 +117,58 @@ fn other_room_broadcasts_before_send(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct InputBoundary {
     actor: String,
     work: String,
     invocation: String,
     cursor: i64,
     observation_through: Option<i64>,
+}
+
+const BOUNDARY_CACHE_CAPACITY: usize = 256;
+
+#[derive(Default)]
+struct BoundaryCache {
+    entries: HashMap<String, InputBoundary>,
+    order: VecDeque<String>,
+}
+
+/// Content-addressed snapshot headers are immutable; cache the small
+/// `InputBoundary` projection by SHA-256 digest (still checking object
+/// existence in `db`) so multi-event turns and concurrent readers do not
+/// repeatedly deserialize 140–510 KB `Snapshot` blobs.
+fn cached_boundary(db: &Connection, digest: &str) -> Result<InputBoundary> {
+    static CACHE: OnceLock<Mutex<BoundaryCache>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(BoundaryCache::default()));
+    let hit = lock
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entries
+        .get(digest)
+        .cloned();
+    if let Some(boundary) = hit {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE digest=?1)",
+            [digest],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return Ok(boundary);
+        }
+    }
+    let boundary: InputBoundary = store::object(db, digest)?;
+    let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !guard.entries.contains_key(digest) {
+        while guard.order.len() >= BOUNDARY_CACHE_CAPACITY {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.entries.remove(&evicted);
+            }
+        }
+        guard.order.push_back(digest.to_owned());
+        guard.entries.insert(digest.to_owned(), boundary.clone());
+    }
+    Ok(boundary)
 }
 
 /// Enrich this inbox projection, not the published message or its digest.
@@ -142,6 +189,7 @@ pub(super) fn annotate_incoming(
         | "handoff_resolved"
         | "responsibility_accepted"
         | "commitment_changed"
+        | "outcome_changed"
         | "participation_left"
         | "delivery"
         | "package_review" => target == "*",
@@ -163,7 +211,7 @@ pub(super) fn annotate_incoming(
     let (source, response, receipt): (String, Option<String>, Option<String>) = db.query_row(
         "SELECT snapshot,response,receipt FROM invocations WHERE id=?1 AND actor=?2 AND work=?3 AND state='accepted'",
         params![call,sender,work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let boundary: InputBoundary = store::object(db, &source)?;
+    let boundary = cached_boundary(db, &source)?;
     if boundary.actor != sender || boundary.work != work || boundary.invocation != call {
         return Err(failure("Peer message does not identify its sender’s input"));
     }

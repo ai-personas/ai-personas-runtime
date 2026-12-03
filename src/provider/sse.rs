@@ -518,6 +518,8 @@ impl Collector {
                 "rate_limit_error",
                 "insufficient_quota",
                 "service_unavailable_error",
+                "overloaded_error",
+                "api_error",
             ],
         );
         self.remote_error_code = safe_remote_error_label(
@@ -784,6 +786,18 @@ impl Collector {
                     if id.as_str() != Some(response_id) {
                         return Err(protocol("metadata_response_id_mismatch"));
                     }
+                }
+            }
+            "response.queued" => {
+                let response = event
+                    .get("response")
+                    .ok_or(protocol("queued_response_missing"))?;
+                check_response(response, &self.model, "queued")?;
+                if wire_id(response, "id")? != response_id {
+                    return Err(protocol("queued_response_id_mismatch"));
+                }
+                if !array(response, "output")?.is_empty() {
+                    return Err(protocol("queued_output_not_empty"));
                 }
             }
             "response.in_progress" => {
@@ -1153,9 +1167,11 @@ impl Collector {
     }
     fn observe_public_reply(&mut self) {
         let Some(carrier) = self.public_reply.as_mut() else { return };
-        if self.reported_effort.as_ref()
-            .is_some_and(|effort| *effort != carrier.projection.expected_effort)
-        {
+        let effort_ok = self.reported_effort.as_deref().is_none_or(|effort| {
+            effort == carrier.projection.expected_effort
+                || (carrier.projection.expected_effort == "default" && !self.decision_carrier)
+        });
+        if !effort_ok {
             self.public_reply = None;
             return;
         }

@@ -99,6 +99,15 @@ impl Listing {
             8
         };
         let palette = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let total_bytes: u64 = self.entries.iter().map(|m| m.bytes).sum();
+        let max_bytes: u64 = self
+            .entries
+            .iter()
+            .map(|m| m.bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let mut selected = None;
         egui::Frame::new()
             .fill(palette.canvas)
@@ -110,8 +119,17 @@ impl Listing {
                 ui.horizontal(|ui| {
                     eyebrow(ui, "Inside this archive");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let summary = if total_bytes > 0 {
+                            format!(
+                                "{} · {}",
+                                counted(self.entries.len() as u64, "file", "files"),
+                                size(total_bytes)
+                            )
+                        } else {
+                            counted(self.entries.len() as u64, "file", "files")
+                        };
                         ui.label(
-                            RichText::new(counted(self.entries.len() as u64, "file", "files"))
+                            RichText::new(summary)
                                 .monospace()
                                 .small()
                                 .color(palette.muted),
@@ -174,14 +192,38 @@ impl Listing {
                                     let member = &self.entries[i];
                                     let (parent, basename) = library_folders::split(&member.path);
                                     let tag = super::super::classify_artifact(&member.path);
+                                    let tag_ink = palette.ink(tag.color);
+                                    let ext_hint = basename
+                                        .rsplit_once('.')
+                                        .map(|(_, e)| format!("{} · .{e}", tag.label))
+                                        .unwrap_or_else(|| tag.label.to_owned());
+                                    let pct_of_archive = if total_bytes > 0 {
+                                        ((member.bytes as f64 / total_bytes as f64) * 100.0_f64)
+                                            .round() as u64
+                                    } else {
+                                        0
+                                    };
+                                    let rel_frac = (member.bytes as f32 / max_bytes as f32)
+                                        .clamp(0.0_f32, 1.0_f32);
+                                    let size_hover = format!(
+                                        "{} bytes uncompressed ({pct_of_archive}% of archive)",
+                                        member.bytes
+                                    );
                                     ui.push_id(member.index, |ui| {
-                                        egui::Frame::new()
+                                        let row_resp = egui::Frame::new()
                                             .fill(palette.panel)
                                             .stroke(Stroke::new(0.75_f32, palette.border))
                                             .corner_radius(5)
-                                            .inner_margin(egui::Margin::symmetric(8, 4))
+                                            .inner_margin(egui::Margin {
+                                                left: 10,
+                                                right: 8,
+                                                top: 4,
+                                                bottom: 4,
+                                            })
                                             .show(ui, |ui| {
-                                                ui.set_width(ui.available_width().max(0.0_f32));
+                                                let row_w = ui.available_width().max(0.0_f32);
+                                                ui.set_width(row_w);
+                                                let show_bar = row_w >= 260.0_f32;
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 7.0_f32;
                                                     ui.with_layout(
@@ -198,10 +240,83 @@ impl Listing {
                                                                 )
                                                                 .truncate(),
                                                             )
-                                                            .on_hover_text(format!(
-                                                                "{} bytes uncompressed in the issued ZIP",
-                                                                member.bytes
-                                                            ));
+                                                            .on_hover_text(&size_hover);
+                                                            if show_bar {
+                                                                let bar_w = 52.0_f32;
+                                                                let bar_h = 5.0_f32;
+                                                                let (bar_r, bar_resp) = ui
+                                                                    .allocate_exact_size(
+                                                                        egui::vec2(bar_w, bar_h),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                let bp = ui.painter();
+                                                                bp.rect_filled(
+                                                                    bar_r,
+                                                                    egui::CornerRadius::same(2),
+                                                                    palette.field,
+                                                                );
+                                                                let fill_w = if member.bytes > 0 {
+                                                                    (bar_w * rel_frac).max(4.0_f32)
+                                                                } else {
+                                                                    0.0_f32
+                                                                };
+                                                                if fill_w > 0.0_f32 {
+                                                                    let fill_r =
+                                                                        egui::Rect::from_min_size(
+                                                                            bar_r.min,
+                                                                            egui::vec2(fill_w, bar_h),
+                                                                        );
+                                                                    bp.rect_filled(
+                                                                        fill_r,
+                                                                        egui::CornerRadius::same(2),
+                                                                        tag_ink.gamma_multiply(
+                                                                            if dark {
+                                                                                0.86_f32
+                                                                            } else {
+                                                                                0.78_f32
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                    if fill_w > 4.0_f32 {
+                                                                        bp.line_segment(
+                                                                            [
+                                                                                egui::pos2(
+                                                                                    fill_r.left()
+                                                                                        + 1.0_f32,
+                                                                                    fill_r.top()
+                                                                                        + 0.8_f32,
+                                                                                ),
+                                                                                egui::pos2(
+                                                                                    fill_r.right()
+                                                                                        - 1.0_f32,
+                                                                                    fill_r.top()
+                                                                                        + 0.8_f32,
+                                                                                ),
+                                                                            ],
+                                                                            Stroke::new(
+                                                                                0.8_f32,
+                                                                                Color32::from_white_alpha(
+                                                                                    if dark {
+                                                                                        44
+                                                                                    } else {
+                                                                                        72
+                                                                                    },
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                bp.rect_stroke(
+                                                                    bar_r,
+                                                                    egui::CornerRadius::same(2),
+                                                                    Stroke::new(
+                                                                        0.6_f32,
+                                                                        palette.border,
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                bar_resp.on_hover_text(&size_hover);
+                                                            }
                                                             ui.with_layout(
                                                                 egui::Layout::left_to_right(
                                                                     egui::Align::Center,
@@ -213,7 +328,7 @@ impl Listing {
                                                                         ui,
                                                                         tag.label,
                                                                         tag.color,
-                                                                        "",
+                                                                        &ext_hint,
                                                                     );
                                                                     let link_color =
                                                                         ui.visuals().hyperlink_color;
@@ -281,7 +396,21 @@ impl Listing {
                                                     )
                                                     .on_hover_text(&member.path);
                                                 }
-                                            });
+                                            })
+                                            .response;
+                                        let stripe_col = if row_resp.hovered() {
+                                            tag_ink
+                                        } else {
+                                            tag_ink.gamma_multiply(0.45_f32)
+                                        };
+                                        super::super::paint_left_stripe(
+                                            ui,
+                                            row_resp.rect,
+                                            2.5_f32,
+                                            2.5_f32,
+                                            4.0_f32,
+                                            stripe_col,
+                                        );
                                     });
                                     ui.add_space(3.0_f32);
                                 }

@@ -1253,7 +1253,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        ui.menu_button("Package ▾", |ui| {
+                        ui.menu_button("Package ▼", |ui| {
                             ui.set_min_width(185.0_f32);
                             if single.is_some()
                                 && ui
@@ -1529,9 +1529,35 @@ impl App {
                 );
 
                 ui.add_space(6.0_f32);
-                // Row 3: Honest Verification Seal + Status Badges
+                // Row 3: Honest Edition Verdict (Scope + Open qualifications first, then Checks + Operator verdict)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+
+                    status_pill(
+                        ui,
+                        scope_label,
+                        scope_tint,
+                        "Issuer-declared completeness scope for this edition",
+                    );
+
+                    if !open_items.is_empty() {
+                        let label = format!("! {} open", open_items.len());
+                        let mut hover = "Open items recorded by the issuer at release:".to_owned();
+                        for item in open_items.iter().take(4) {
+                            hover.push_str("\n• ");
+                            hover.push_str(item);
+                        }
+                        if open_items.len() > 4 {
+                            hover.push_str(&format!("\n… +{} more", open_items.len() - 4));
+                        }
+                        if status_pill_button(ui, &label, theme::ACCENT, false, &hover) {
+                            jump = Some(Jump::UseAndLimits);
+                        }
+                    }
+
+                    let accepted_without_checks =
+                        check_tally.total == 0 && operator_accepted == Some(true);
+
                     if check_tally.issues > 0 {
                         let issue_col = if check_tally.passed > 0 {
                             theme::ACCENT
@@ -1549,64 +1575,69 @@ impl App {
                             .unwrap_or("Receiving check recorded an issue");
                         deliveries_hub::verification_seal_stamp(ui, &stamp_lbl, issue_col, true, hover);
                     } else if check_tally.all_passed() {
-                        let hover = check_badge
+                        let mut hover = check_badge
                             .as_ref()
-                            .map(|(_, _, h)| h.as_str())
-                            .unwrap_or("All recorded receiving checks passed");
+                            .map(|(_, _, h)| h.clone())
+                            .unwrap_or_else(|| "All recorded receiving checks passed".to_owned());
+                        if s(b, "scope") == "partial" || !open_items.is_empty() {
+                            hover.push_str(
+                                "\nNote: issuer declared this edition partial or with open items — see Use & limits.",
+                            );
+                        }
                         deliveries_hub::verification_seal_stamp(
                             ui,
                             "VERIFIED SEAL",
                             theme::GREEN,
                             false,
-                            hover,
+                            &hover,
                         );
-                    } else if check_tally.total == 0 && operator_accepted == Some(true) {
-                        let hover = review_badge
+                    } else if accepted_without_checks {
+                        let base = review_badge
                             .as_ref()
                             .map(|(_, _, h)| h.as_str())
-                            .unwrap_or("Operator accepted this edition");
-                        deliveries_hub::verification_seal_stamp(
-                            ui,
-                            "VERIFIED SEAL",
-                            theme::GREEN,
-                            false,
-                            hover,
+                            .unwrap_or("Operator verdict: Accepted");
+                        let hover = format!(
+                            "{base}\n0 receiving checks recorded for this edition — operator acceptance is distinct from a Verified Seal.\nClick to inspect Checks & reviews."
                         );
-                    }
-
-                    status_pill(
-                        ui,
-                        scope_label,
-                        scope_tint,
-                        "Issuer-declared completeness scope for this edition",
-                    );
-
-                    if let Some((label, col, hover)) = &check_badge {
-                        if status_pill_button(ui, label, *col, false, hover) {
+                        if deliveries_hub::operator_accepted_stamp(
+                            ui,
+                            "ACCEPTED · NO CHECKS",
+                            theme::BLUE,
+                            true,
+                            &hover,
+                        ) {
                             jump = Some(Jump::Updates);
                         }
-                    } else if status_pill_button(
-                        ui,
-                        "No receiving checks",
-                        colors.muted,
-                        false,
-                        "No receiving verification run has been addressed to this edition yet.\nClick to inspect Checks & reviews.",
-                    ) {
-                        jump = Some(Jump::Updates);
                     }
 
-                    if let Some((label, col, hover)) = &review_badge {
-                        if status_pill_button(ui, label, *col, false, hover) {
+                    if !accepted_without_checks {
+                        if let Some((label, col, hover)) = &check_badge {
+                            if status_pill_button(ui, label, *col, false, hover) {
+                                jump = Some(Jump::Updates);
+                            }
+                        } else if status_pill_button(
+                            ui,
+                            "No receiving checks",
+                            colors.muted,
+                            false,
+                            "No receiving verification run has been addressed to this edition yet.\nClick to inspect Checks & reviews.",
+                        ) {
                             jump = Some(Jump::Updates);
                         }
-                    } else if status_pill_button(
-                        ui,
-                        "Awaiting review",
-                        colors.muted,
-                        false,
-                        "No operator acceptance decision recorded yet.\nClick to open Operator review.",
-                    ) {
-                        jump = Some(Jump::Updates);
+
+                        if let Some((label, col, hover)) = &review_badge {
+                            if status_pill_button(ui, label, *col, false, hover) {
+                                jump = Some(Jump::Updates);
+                            }
+                        } else if status_pill_button(
+                            ui,
+                            "Awaiting review",
+                            colors.muted,
+                            false,
+                            "No operator acceptance decision recorded yet.\nClick to open Operator review.",
+                        ) {
+                            jump = Some(Jump::Updates);
+                        }
                     }
 
                     if updates_summary.concerns > 0 {
@@ -1671,21 +1702,6 @@ impl App {
                             "Independent pre-issue reviews cited by the issuer at delivery time.\nClick to inspect.",
                         ) {
                             jump = Some(Jump::Updates);
-                        }
-                    }
-
-                    if !open_items.is_empty() {
-                        let label = format!("! {} open", open_items.len());
-                        let mut hover = "Open items recorded by the issuer at release:".to_owned();
-                        for item in open_items.iter().take(4) {
-                            hover.push_str("\n• ");
-                            hover.push_str(item);
-                        }
-                        if open_items.len() > 4 {
-                            hover.push_str(&format!("\n… +{} more", open_items.len() - 4));
-                        }
-                        if status_pill_button(ui, &label, theme::ACCENT, false, &hover) {
-                            jump = Some(Jump::UseAndLimits);
                         }
                     }
                 });

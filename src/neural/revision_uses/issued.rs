@@ -154,7 +154,8 @@ pub(super) fn personal_trial(
                     &source.snapshot,
                     base,
                     &base_rec.body,
-                )?)
+                )?
+                || development::examination_source(&source.snapshot, &base_rec).is_some())
             && question.reference.id == base_rec.reference.id
             && base_rec.reference.revision.checked_add(1) == Some(question.reference.revision)
             && q["interpretation"]["base"] == json!(base)

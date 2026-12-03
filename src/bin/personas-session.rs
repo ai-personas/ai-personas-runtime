@@ -9,6 +9,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "personas-session",
+    version,
     about = "Operator-only saved-launch inspection, keyed intake and single-use sessions"
 )]
 struct Cli {

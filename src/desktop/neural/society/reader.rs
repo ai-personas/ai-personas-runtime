@@ -371,6 +371,135 @@ impl View {
         });
     }
 
+    fn bilateral_inspector_plate(
+        &self,
+        ui: &mut Ui,
+        app: &App,
+        h: &History,
+        a: usize,
+        b: usize,
+        end: usize,
+        action: &mut Option<Action>,
+    ) {
+        let summary = map::bilateral_summary(app, h, a, b, end);
+        if summary.total == 0 {
+            return;
+        }
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let col_a = h.nodes[a].color(ui);
+        let is_bcast = matches!(h.nodes[b], Identity::Shared)
+            || matches!(&h.nodes[b], Identity::Persona(id) if id == "*");
+        let col_b = if is_bcast {
+            p.ink(PURPLE)
+        } else {
+            h.nodes[b].color(ui)
+        };
+        let name_a = h.name(a);
+        let name_b = if is_bcast {
+            "Shared room"
+        } else if matches!(h.nodes[b], Identity::Inbox) {
+            "Human desk"
+        } else {
+            h.name(b)
+        };
+
+        let frame_resp = egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(0.9_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width();
+                ui.set_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(design::caption("Bilateral exchange inspector", p.muted));
+                    theme::badge(
+                        ui,
+                        &counted(summary.total as u64, "exchange", "exchanges"),
+                        col_a,
+                    );
+                    if summary.messages > 0 {
+                        theme::badge(
+                            ui,
+                            &counted(summary.messages as u64, "msg", "msgs"),
+                            p.ink(TEAL),
+                        );
+                    }
+                    if summary.broadcasts > 0 {
+                        theme::badge(
+                            ui,
+                            &counted(summary.broadcasts as u64, "broadcast", "broadcasts"),
+                            p.ink(PURPLE),
+                        );
+                    }
+                    if summary.deliveries_or_reviews > 0 {
+                        theme::badge(
+                            ui,
+                            &counted(summary.deliveries_or_reviews as u64, "folio", "folios"),
+                            p.ink(theme::ACCENT),
+                        );
+                    }
+                });
+                ui.add_space(4.0_f32);
+                map::paint_direction_split_bar(
+                    ui,
+                    inner_w,
+                    name_a,
+                    name_b,
+                    summary.a_to_b,
+                    summary.b_to_a,
+                    col_a,
+                    col_b,
+                );
+                if !summary.latest.is_empty() {
+                    ui.add_space(4.0_f32);
+                    for subj in summary.latest.iter().take(2) {
+                        let s_col = h.nodes[subj.from_node].color(ui);
+                        let arrow_to = if subj.to_node == b { name_b } else { name_a };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            ui.label(
+                                RichText::new(format!("#{}", subj.seq))
+                                    .monospace()
+                                    .size(10.0_f32)
+                                    .color(p.muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} → {arrow_to}", h.name(subj.from_node)))
+                                    .size(10.5_f32)
+                                    .strong()
+                                    .color(s_col),
+                            );
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&subj.excerpt)
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "#{} · {} · {}\nClick to open in Activity",
+                                    subj.seq, subj.kind_label, subj.excerpt
+                                ))
+                                .clicked()
+                            {
+                                *action = Some(Action::Event(subj.event_idx));
+                            }
+                        });
+                    }
+                }
+            })
+            .response;
+        design::specimen_card_chrome(ui.painter(), frame_resp.rect, 7.0_f32, Some(col_a), p, dark);
+        ui.add_space(5.0_f32);
+    }
+
     pub(super) fn reader(
         &mut self,
         ui: &mut Ui,
@@ -384,6 +513,7 @@ impl View {
             ui.set_width(ui.available_width());
             self.reader_heading(ui, app, h, end, action);
             if let (Some(a), Some(b)) = (self.scope.from, self.scope.to) {
+                self.bilateral_inspector_plate(ui, app, h, a, b, end, action);
                 if h.is_pair(self.scope) {
                     self.direction_picker(ui, app, h, a, b, end);
                 }

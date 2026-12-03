@@ -74,6 +74,7 @@ impl Encounter {
             }
         }
         let mut open = true;
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let mut inspect = None;
         let mut refresh = false;
         let preview = matches!(basis, Basis::Preview { .. });
@@ -175,6 +176,14 @@ impl Encounter {
                     }
                 });
             });
+        if open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if !open {
             self.selection = None;
             self.pending = None;
@@ -913,14 +922,15 @@ fn compass_tooltip(
 
 /// Bespoke Dual-Polygon Metamorphosis Compass with recessed observatory well,
 /// 5 calibrated rings, 36 vernier ticks, hollow-ring Before polygon, GPU radial-gradient
-/// After star, luminous polarity reversal beams, and interactive spoke hover.
+/// After star, luminous polarity reversal beams, and interactive spoke hover/pin.
 fn paint_comparison_compass(
     ui: &mut Ui,
     compass: &ComparisonCompass<'_>,
     changes: &[AxisShift<'_>],
+    external_focus: Option<usize>,
     wide: bool,
     p: theme::Palette,
-) {
+) -> Option<usize> {
     let (well_size, radius) = if wide {
         (176.0_f32, 58.0_f32)
     } else {
@@ -942,6 +952,7 @@ fn paint_comparison_compass(
             None
         }
     });
+    let active_spoke = hovered_spoke.or(external_focus);
 
     if ui.is_rect_visible(well_rect) {
         let spokes: Vec<SpokeGeometry> = compass
@@ -983,7 +994,7 @@ fn paint_comparison_compass(
             well: well_rect,
             center,
             radius,
-            hovered: hovered_spoke,
+            hovered: active_spoke,
             p,
         };
         let left_ink = p.ink(compass.left_color);
@@ -995,8 +1006,198 @@ fn paint_comparison_compass(
         paint_compass_labels(ui, painter, &frame, compass.contract, &spokes);
     }
 
-    let tip = compass_tooltip(compass, changes, hovered_spoke);
+    let tip = compass_tooltip(compass, changes, active_spoke);
     resp.on_hover_text(tip);
+    hovered_spoke
+}
+
+/// Compact single-row Top Polarity-Reversal / Behavioral Delta Strip rendered inside the
+/// `ComparisonCompass` bench (`0px` added vertical height above `y=855`), synchronized with
+/// compass spoke spotlighting on hover or click.
+#[allow(clippy::too_many_arguments)]
+fn paint_top_delta_strip(
+    ui: &mut Ui,
+    changes: &[AxisShift<'_>],
+    contract: &FeatureContract,
+    left_label: &str,
+    right_label: &str,
+    compass_hovered: Option<usize>,
+    pinned_axis: &mut Option<usize>,
+    p: theme::Palette,
+) -> Option<usize> {
+    if changes.is_empty() {
+        return None;
+    }
+    // Rank reversals first, then largest |delta|
+    let mut ranked: Vec<AxisShift<'_>> = changes.to_vec();
+    ranked.sort_by(|a, b| {
+        b.reversed()
+            .cmp(&a.reversed())
+            .then_with(|| b.delta.abs().total_cmp(&a.delta.abs()))
+            .then_with(|| a.axis.cmp(b.axis))
+    });
+    let avail_w = ui.available_width().max(120.0_f32);
+    let max_items = if avail_w >= 390.0_f32 {
+        3
+    } else if avail_w >= 250.0_f32 {
+        2
+    } else {
+        1
+    };
+    let top_n = ranked.len().min(max_items);
+    let top = &ranked[..top_n];
+
+    let strip_h = 34.0_f32;
+    let (strip_rect, _) =
+        ui.allocate_exact_size(egui::vec2(avail_w, strip_h), egui::Sense::hover());
+    let dark = palette_is_dark(p);
+    let gap = 6.0_f32;
+    let cell_w = ((avail_w - gap * (top_n.saturating_sub(1) as f32)) / top_n as f32).max(70.0_f32);
+
+    let mut hovered_idx: Option<usize> = None;
+    let mut cell_states: Vec<(egui::Rect, Option<usize>, bool)> = Vec::with_capacity(top_n);
+    for (i, shift) in top.iter().enumerate() {
+        let x0 = strip_rect.left() + i as f32 * (cell_w + gap);
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(x0, strip_rect.top()),
+            egui::vec2(cell_w, strip_h),
+        );
+        let axis_idx = contract.outputs.iter().position(|o| o.id == shift.axis);
+        let meaning = axis_idx
+            .and_then(|idx| contract.outputs.get(idx))
+            .map(|o| o.meaning.as_str())
+            .unwrap_or("");
+        let mut tip = format!(
+            "#{} {} · {} {:+.3} → {} {:+.3} (Δ {:+.3}){}",
+            i + 1,
+            title(shift.axis),
+            left_label,
+            shift.from,
+            right_label,
+            shift.to,
+            shift.delta,
+            if shift.reversed() {
+                "\n↔ Polarity reversal across neutral zero"
+            } else {
+                ""
+            }
+        );
+        if !meaning.is_empty() {
+            tip.push_str("\n\n");
+            tip.push_str(meaning);
+        }
+        tip.push_str("\nClick to pin or clear spotlight on the compass");
+        let resp = ui
+            .interact(cell_rect, ui.id().with(("cmp-top-delta", i, shift.axis)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        let is_hov = resp.hovered();
+        if is_hov {
+            hovered_idx = axis_idx;
+        }
+        if resp.clicked() {
+            if *pinned_axis == axis_idx {
+                *pinned_axis = None;
+            } else {
+                *pinned_axis = axis_idx;
+            }
+        }
+        cell_states.push((cell_rect, axis_idx, is_hov));
+    }
+
+    if !ui.is_rect_visible(strip_rect) {
+        return hovered_idx;
+    }
+
+    let painter = ui.painter_at(strip_rect);
+    let active_idx = hovered_idx.or(compass_hovered).or(*pinned_axis);
+    for (i, shift) in top.iter().enumerate() {
+        let (cr, axis_idx, is_hov) = cell_states[i];
+        let is_pinned = axis_idx.is_some() && *pinned_axis == axis_idx;
+        let is_active = axis_idx.is_some() && active_idx == axis_idx;
+        let reversed = shift.reversed();
+        let base_col = if reversed {
+            REVERSAL
+        } else if shift.delta >= 0.0_f64 {
+            TEAL
+        } else {
+            theme::ACCENT
+        };
+        let ink = p.ink(base_col);
+        let fill = if is_active || is_hov {
+            p.panel
+                .lerp_to_gamma(ink, if dark { 0.16_f32 } else { 0.11_f32 })
+        } else {
+            p.panel
+        };
+        let border = if is_pinned || is_active {
+            Stroke::new(1.1_f32, ink.gamma_multiply(0.78_f32))
+        } else {
+            Stroke::new(
+                0.85_f32,
+                if reversed {
+                    ink.gamma_multiply(0.42_f32)
+                } else {
+                    p.border
+                },
+            )
+        };
+        painter.rect(cr, 6, fill, border, egui::StrokeKind::Inside);
+
+        // Top-row: rank + axis abbr (left) & signed delta (right)
+        let top_y = cr.top() + 10.5_f32;
+        let title_txt = if reversed {
+            format!("#{} ↔ {}", i + 1, compass_axis_abbr(shift.axis))
+        } else {
+            format!("#{} {}", i + 1, compass_axis_abbr(shift.axis))
+        };
+        painter.text(
+            egui::pos2(cr.left() + 7.0_f32, top_y),
+            egui::Align2::LEFT_CENTER,
+            title_txt,
+            FontId::monospace(9.6_f32),
+            if reversed || is_active { ink } else { p.text },
+        );
+        painter.text(
+            egui::pos2(cr.right() - 7.0_f32, top_y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:+.2}", shift.delta),
+            FontId::monospace(9.8_f32),
+            ink,
+        );
+
+        // Bottom-row: painted -1 .. 0 .. +1 trajectory micro-gauge
+        let track_y = cr.bottom() - 8.5_f32;
+        let x0 = cr.left() + 8.0_f32;
+        let x1 = cr.right() - 8.0_f32;
+        let mid_x = (x0 + x1) * 0.5_f32;
+        let map_x = |v: f64| -> f32 {
+            let norm = ((v as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+            x0 + (x1 - x0) * norm
+        };
+        let fx = map_x(shift.from);
+        let tx = map_x(shift.to);
+        painter.line_segment(
+            [egui::pos2(x0, track_y), egui::pos2(x1, track_y)],
+            Stroke::new(1.1_f32, p.border),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(mid_x, track_y - 3.5_f32),
+                egui::pos2(mid_x, track_y + 3.5_f32),
+            ],
+            Stroke::new(0.9_f32, p.muted.gamma_multiply(0.75_f32)),
+        );
+        painter.line_segment(
+            [egui::pos2(fx, track_y), egui::pos2(tx, track_y)],
+            Stroke::new(2.0_f32, ink),
+        );
+        painter.circle_filled(egui::pos2(fx, track_y), 2.2_f32, fill);
+        painter.circle_stroke(egui::pos2(fx, track_y), 2.2_f32, Stroke::new(1.1_f32, ink));
+        painter.circle_filled(egui::pos2(tx, track_y), 2.6_f32, ink);
+    }
+
+    hovered_idx
 }
 
 /// Atomic inline legend entry mirroring the compass polygon encoding
@@ -2097,6 +2298,18 @@ impl App {
                                                     let dark = palette_is_dark(p);
                                                     let bench_fill = compass_bench_fill(p);
                                                     let mut open_eval: Option<String> = None;
+                                                    let focus_id = ui.make_persistent_id("cmp-compass-focus");
+                                                    let (prev_pinned, prev_strip_hov) = ui
+                                                        .data(|d| {
+                                                            d.get_temp::<(Option<usize>, Option<usize>)>(
+                                                                focus_id,
+                                                            )
+                                                        })
+                                                        .unwrap_or((None, None));
+                                                    let mut pinned_axis = prev_pinned;
+                                                    let external_focus =
+                                                        prev_strip_hov.or(pinned_axis);
+                                                    let mut strip_hovered_now: Option<usize> = None;
                                                     ui.add_space(4.0_f32);
                                                     egui::Frame::new()
                                                         .fill(bench_fill)
@@ -2105,7 +2318,10 @@ impl App {
                                                         .inner_margin(10)
                                                         .show(ui, |ui| {
                                                             ui.set_min_width(ui.available_width());
-                                                            let mut show_deltas = |ui: &mut Ui| {
+                                                            let mut show_deltas =
+                                                                |ui: &mut Ui,
+                                                                 compass_hovered: Option<usize>|
+                                                                 -> Option<usize> {
                                                                 ui.horizontal_wrapped(|ui| {
                                                                     ui.spacing_mut().item_spacing =
                                                                         egui::vec2(8.0_f32, 4.0_f32);
@@ -2125,7 +2341,8 @@ impl App {
                                                                         p,
                                                                     );
                                                                 });
-                                                                ui.add_space(5.0_f32);
+                                                                ui.add_space(4.0_f32);
+                                                                let mut strip_hov = None;
                                                                 if changes.is_empty() {
                                                                     ui.small(
                                                                         "Equal common outputs across all twelve inclination axes.",
@@ -2156,7 +2373,7 @@ impl App {
                                                                             .corner_radius(7)
                                                                             .inner_margin(
                                                                                 egui::Margin::symmetric(
-                                                                                    8, 6,
+                                                                                    8, 4,
                                                                                 ),
                                                                             )
                                                                             .show(ui, |ui| {
@@ -2170,7 +2387,7 @@ impl App {
                                                                                             .item_spacing =
                                                                                             egui::vec2(
                                                                                                 6.0_f32,
-                                                                                                4.0_f32,
+                                                                                                3.0_f32,
                                                                                             );
                                                                                         theme::badge(
                                                                                             ui,
@@ -2199,14 +2416,14 @@ impl App {
                                                                                         );
                                                                                     },
                                                                                 );
-                                                                                ui.add_space(5.0_f32);
+                                                                                ui.add_space(4.0_f32);
                                                                                 ui.horizontal_wrapped(
                                                                                     |ui| {
                                                                                         ui.spacing_mut()
                                                                                             .item_spacing =
                                                                                             egui::vec2(
                                                                                                 6.0_f32,
-                                                                                                5.0_f32,
+                                                                                                4.0_f32,
                                                                                             );
                                                                                         for shift in
                                                                                             &reversals
@@ -2226,7 +2443,7 @@ impl App {
                                                                     }
                                                                     if !other_shifts.is_empty() {
                                                                         if !reversals.is_empty() {
-                                                                            ui.add_space(6.0_f32);
+                                                                            ui.add_space(4.0_f32);
                                                                         }
                                                                         let other_limit =
                                                                             if reversals.is_empty()
@@ -2240,7 +2457,7 @@ impl App {
                                                                                 .item_spacing =
                                                                                 egui::vec2(
                                                                                     6.0_f32,
-                                                                                    5.0_f32,
+                                                                                    4.0_f32,
                                                                                 );
                                                                             for shift in
                                                                                 other_shifts
@@ -2276,6 +2493,18 @@ impl App {
                                                                             ));
                                                                         }
                                                                     }
+                                                                    ui.add_space(5.0_f32);
+                                                                    strip_hov =
+                                                                        paint_top_delta_strip(
+                                                                            ui,
+                                                                            &changes,
+                                                                            &contract,
+                                                                            left_short.as_str(),
+                                                                            right_short.as_str(),
+                                                                            compass_hovered,
+                                                                            &mut pinned_axis,
+                                                                            p,
+                                                                        );
                                                                 }
                                                                 if contextual {
                                                                     ui.add_space(4.0_f32);
@@ -2305,6 +2534,7 @@ impl App {
                                                                         }
                                                                     });
                                                                 }
+                                                                strip_hov
                                                             };
                                                             let wide =
                                                                 ui.available_width() >= 450.0_f32;
@@ -2315,13 +2545,15 @@ impl App {
                                                                     ui.spacing_mut()
                                                                         .item_spacing
                                                                         .x = 12.0_f32;
-                                                                    paint_comparison_compass(
-                                                                        ui,
-                                                                        &compass,
-                                                                        &changes,
-                                                                        true,
-                                                                        p,
-                                                                    );
+                                                                    let compass_hov =
+                                                                        paint_comparison_compass(
+                                                                            ui,
+                                                                            &compass,
+                                                                            &changes,
+                                                                            external_focus,
+                                                                            true,
+                                                                            p,
+                                                                        );
                                                                     ui.vertical(|ui| {
                                                                         ui.spacing_mut()
                                                                             .item_spacing
@@ -2330,11 +2562,16 @@ impl App {
                                                                             .available_width()
                                                                             .max(1.0_f32);
                                                                         ui.set_width(right_w);
-                                                                        show_deltas(ui);
+                                                                        strip_hovered_now =
+                                                                            show_deltas(
+                                                                                ui,
+                                                                                compass_hov,
+                                                                            );
                                                                     });
                                                                 });
                                                             } else {
                                                                 let avail = ui.available_width();
+                                                                let mut compass_hov = None;
                                                                 ui.horizontal(|ui| {
                                                                     let pad = ((avail - 152.0_f32)
                                                                         * 0.5_f32)
@@ -2342,18 +2579,32 @@ impl App {
                                                                     if pad > 0.0_f32 {
                                                                         ui.add_space(pad);
                                                                     }
-                                                                    paint_comparison_compass(
-                                                                        ui,
-                                                                        &compass,
-                                                                        &changes,
-                                                                        false,
-                                                                        p,
-                                                                    );
+                                                                    compass_hov =
+                                                                        paint_comparison_compass(
+                                                                            ui,
+                                                                            &compass,
+                                                                            &changes,
+                                                                            external_focus,
+                                                                            false,
+                                                                            p,
+                                                                        );
                                                                 });
                                                                 ui.add_space(6.0_f32);
-                                                                show_deltas(ui);
+                                                                strip_hovered_now =
+                                                                    show_deltas(ui, compass_hov);
                                                             }
                                                         });
+                                                    if pinned_axis != prev_pinned
+                                                        || strip_hovered_now != prev_strip_hov
+                                                    {
+                                                        ui.data_mut(|d| {
+                                                            d.insert_temp(
+                                                                focus_id,
+                                                                (pinned_axis, strip_hovered_now),
+                                                            );
+                                                        });
+                                                        ui.ctx().request_repaint();
+                                                    }
                                                     if let Some(r) = open_eval {
                                                         self.open_resource(ui.ctx(), r);
                                                     }

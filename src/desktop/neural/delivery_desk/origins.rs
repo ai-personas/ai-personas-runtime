@@ -34,6 +34,7 @@ impl App {
         let mut visible = true;
         let mut open = None;
         let root = self.root.clone();
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         egui::Window::new("File origins")
             .id(egui::Id::new(("delivery-file-origins", &package.reference)))
             .open(&mut visible)
@@ -83,6 +84,15 @@ impl App {
                     }
                 }
             });
+        if !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && self.dialog.is_none()
+            && !self.workspace_find.open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            visible = false;
+        }
         match open {
             Some(Open::Record(r)) => self.open_resource(ctx, r),
             Some(Open::Choice(r)) => self.open_choice_or_record(ctx, r),

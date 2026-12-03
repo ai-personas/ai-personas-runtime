@@ -13,11 +13,23 @@ impl Board {
         if let Some(report) = self.report.as_ref().filter(|r| r["work"] == work) {
             let steps = items(report, "outside_steps");
             let count = |state: &str| steps.iter().filter(|s| s["state"] == state).count();
-            ui.label(format!(
-                "Outside work last observed · {} not taken · {} in progress",
-                count("open"),
-                count("in_progress")
-            ));
+            let open = count("open");
+            let in_progress = count("in_progress");
+            ui.horizontal_wrapped(|ui| {
+                let accent = if open > 0 {
+                    theme::ACCENT
+                } else if in_progress > 0 {
+                    TEAL
+                } else {
+                    theme::palette(ui).muted
+                };
+                let (crest_r, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                paint_human_crest(ui, crest_r, accent, open + in_progress > 0);
+                ui.label(format!(
+                    "Outside work last observed · {open} not taken · {in_progress} in progress"
+                ));
+            });
             let missing = steps
                 .iter()
                 .filter(|s| s["unavailable"].is_string())
@@ -35,35 +47,63 @@ impl Board {
 fn status(
     ui: &mut Ui,
     members: &[Value],
-    sigils: Option<&BTreeMap<String, design::PersonaSigilSpec>>,
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     step: &Value,
 ) {
+    let p = theme::palette(ui);
     ui.horizontal_wrapped(|ui| {
-        let (status, color) = inbox::phase(s(step, "state"));
-        theme::badge(ui, status, color);
+        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+        let (phase_label, color) = inbox::phase(s(step, "state"));
+        theme::badge(ui, phase_label, color);
         if let Some((_, edition)) = address(step) {
-            ui.small(format!("Edition {edition}"))
-                .on_hover_text(s(step, "reference"));
+            meta_chip(
+                ui,
+                &format!("Edition {edition}"),
+                p.muted,
+                Some(s(step, "reference")),
+            );
         }
         let requester = s(step, "requester");
         let req_name = person(members, requester);
-        if let Some(sigils) = sigils {
-            if !requester.is_empty() {
-                let (sig_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
-                paint_member_sigil(ui, sig_rect, requester, req_name, sigils);
-            }
+        if !requester.is_empty() {
+            let (sig_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+            paint_member_sigil(ui, sig_rect, requester, req_name, sigils);
         }
-        ui.small(format!("Requested by {req_name}"));
+        ui.label(
+            RichText::new(req_name)
+                .size(12.0_f32)
+                .strong()
+                .color(p.ink(persona_color(requester))),
+        );
+        ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
         if let Some(who) = step["claimed_by"].as_str() {
-            let verb = if step["state"] == "in_progress" {
-                "Held by"
+            let (verb, crest_col) = if step["state"] == "in_progress" {
+                ("Held by", TEAL)
             } else {
-                "Reported by"
+                ("Reported by", theme::GREEN)
             };
-            ui.small(format!("{verb} {who}"));
+            let (crest_r, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+            paint_human_crest(ui, crest_r, crest_col, true);
+            ui.label(
+                RichText::new(format!("{verb} {who}"))
+                    .size(12.0_f32)
+                    .strong()
+                    .color(p.text),
+            );
         } else if step["state"] == "open" {
-            ui.small("Not yet taken");
+            let (crest_r, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+            paint_human_crest(ui, crest_r, theme::ACCENT, true);
+            meta_chip(
+                ui,
+                "Awaiting human pickup",
+                theme::ACCENT,
+                Some("Persona requested outside action from a human operator"),
+            );
+        } else {
+            ui.label(RichText::new("No human holder").small().color(p.muted));
         }
     });
 }
@@ -77,30 +117,148 @@ pub(super) fn current(
     if steps.is_empty() {
         return None;
     }
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let open_count = steps.iter().filter(|st| st["state"] == "open").count();
+    let in_progress_count = steps
+        .iter()
+        .filter(|st| st["state"] == "in_progress")
+        .count();
+    let done_count = steps.iter().filter(|st| st["state"] == "completed").count();
+    let card_accent = if open_count > 0 {
+        theme::ACCENT
+    } else if in_progress_count > 0 {
+        TEAL
+    } else {
+        theme::GREEN
+    };
     let mut action = None;
     ui.add_space(10.0_f32);
-    card(ui).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        eyebrow(ui, "Field desk  /  This activity");
-        ui.label(RichText::new("Current outside steps").size(19.0_f32).strong());
-        for step in steps {
-            ui.separator();
-            let Some((id, _)) = address(step) else {
-                unavailable(ui, step, "Current request unavailable");
-                continue;
-            };
-            ui.push_id(id, |ui| {
-                if ui
-                    .link(s(step, "title"))
-                    .on_hover_text(s(step, "reference"))
-                    .clicked()
-                {
-                    action = Some(Action::OpenRequest(id.into()));
-                }
-                status(ui, members, Some(sigils), step);
+    let rendered = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(
+            1.0_f32,
+            p.border.lerp_to_gamma(p.ink(card_accent), 0.28_f32),
+        ))
+        .corner_radius(8)
+        .inner_margin(egui::Margin {
+            left: 15,
+            right: 13,
+            top: 11,
+            bottom: 11,
+        })
+        .shadow(deliveries_hub::folio_shadow(dark))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+                let (crest_r, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(24.0_f32), egui::Sense::hover());
+                paint_human_crest(ui, crest_r, card_accent, open_count + in_progress_count > 0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0_f32;
+                    eyebrow(ui, "NEEDS FROM HUMAN  /  OUTSIDE STEPS");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        ui.label(
+                            RichText::new("Current outside steps")
+                                .size(17.0_f32)
+                                .strong()
+                                .color(p.text),
+                        );
+                        if open_count > 0 {
+                            meta_chip(
+                                ui,
+                                &format!("{open_count} awaiting human"),
+                                theme::ACCENT,
+                                Some("Outside steps not yet claimed by a human operator"),
+                            );
+                        }
+                        if in_progress_count > 0 {
+                            meta_chip(
+                                ui,
+                                &format!("{in_progress_count} in progress"),
+                                TEAL,
+                                Some("Outside steps currently held by a human operator"),
+                            );
+                        }
+                        if done_count > 0 {
+                            meta_chip(
+                                ui,
+                                &format!("{done_count} reported complete"),
+                                theme::GREEN,
+                                None,
+                            );
+                        }
+                    });
+                });
             });
-        }
-    });
+            ui.add_space(7.0_f32);
+            for (idx, step) in steps.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(5.0_f32);
+                }
+                let Some((id, _)) = address(step) else {
+                    unavailable(ui, step, "Current request unavailable");
+                    continue;
+                };
+                let (_, step_col) = inbox::phase(s(step, "state"));
+                ui.push_id(id, |ui| {
+                    let row = egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.8_f32, p.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 10,
+                            top: 7,
+                            bottom: 7,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if ui
+                                .link(
+                                    RichText::new(s(step, "title"))
+                                        .size(14.0_f32)
+                                        .strong(),
+                                )
+                                .on_hover_text(s(step, "reference"))
+                                .clicked()
+                            {
+                                action = Some(Action::OpenRequest(id.into()));
+                            }
+                            ui.add_space(3.0_f32);
+                            status(ui, members, sigils, step);
+                        });
+                    let rr = row.response.rect;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rr.left() + 1.0_f32, rr.top() + 5.0_f32),
+                            egui::pos2(rr.left() + 3.2_f32, rr.bottom() - 5.0_f32),
+                        ),
+                        1.0_f32,
+                        p.ink(step_col),
+                    );
+                });
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        rendered.response.rect,
+        8.0_f32,
+        Some(card_accent),
+        p,
+        dark,
+    );
+    let r = rendered.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(r.left() + 1.0_f32, r.top() + 7.0_f32),
+            egui::pos2(r.left() + 3.5_f32, r.bottom() - 7.0_f32),
+        ),
+        1.5_f32,
+        p.ink(card_accent),
+    );
     action
 }
 
@@ -129,48 +287,74 @@ pub(super) fn at_end(
         return None;
     }
     let mut action = None;
+    let p = theme::palette(ui);
     egui::CollapsingHeader::new(format!("Outside steps at closure · {}", steps.len()))
         .default_open(steps.len() == 1)
         .show(ui, |ui| {
-            for step in steps {
+            for (idx, step) in steps.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(4.0_f32);
+                }
                 let (Some((id, edition)), Some(source)) = (address(step), step["source"].as_str())
                 else {
                     unavailable(ui, step, "Outside step unavailable at closure");
                     continue;
                 };
                 ui.push_id(id, |ui| {
-                    ui.strong(s(step, "title"));
-                    status(ui, members, Some(sigils), step);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .small_button(format!("Read edition {edition} at closure ↗"))
-                            .on_hover_text(format!("{}\n{source}", s(step, "reference")))
-                            .clicked()
-                        {
-                            action = Some(Action::Inspect(source.into()));
-                        }
-                        match step["file_count"].as_u64() {
-                            Some(0) => (),
-                            Some(n) => {
-                                if ui.small_button("Save files at closure…").on_hover_text(format!("{n} attached to this edition. A later packet and a human’s return are not included.")).clicked() {
-                                    action = Some(Action::SaveOutside { reference: s(step, "reference").into(), source: source.into(), title: s(step, "title").into() });
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.strong(s(step, "title"));
+                            ui.add_space(2.0_f32);
+                            status(ui, members, sigils, step);
+                            ui.add_space(3.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .small_button(format!("Read edition {edition} at closure ↗"))
+                                    .on_hover_text(format!("{}\n{source}", s(step, "reference")))
+                                    .clicked()
+                                {
+                                    action = Some(Action::Inspect(source.into()));
                                 }
-                            }
-                            None => { ui.weak("File list unavailable"); }
-                        }
-                        if let Some((_, now)) = current
-                            .iter()
-                            .filter_map(address)
-                            .find(|(other, _)| *other == id)
-                        {
-                            if ui
-                                .link(format!("Current request · edition {now} →"))
-                                .clicked()
-                            {
-                                action = Some(Action::OpenRequest(id.into()));
-                            }
-                        }
-                    });
+                                match step["file_count"].as_u64() {
+                                    Some(0) => (),
+                                    Some(n) => {
+                                        if ui
+                                            .small_button("Save files at closure…")
+                                            .on_hover_text(format!(
+                                                "{n} attached to this edition. A later packet and a human’s return are not included."
+                                            ))
+                                            .clicked()
+                                        {
+                                            action = Some(Action::SaveOutside {
+                                                reference: s(step, "reference").into(),
+                                                source: source.into(),
+                                                title: s(step, "title").into(),
+                                            });
+                                        }
+                                    }
+                                    None => {
+                                        ui.weak("File list unavailable");
+                                    }
+                                }
+                                if let Some((_, now)) = current
+                                    .iter()
+                                    .filter_map(address)
+                                    .find(|(other, _)| *other == id)
+                                {
+                                    if ui
+                                        .link(format!("Current request · edition {now} →"))
+                                        .clicked()
+                                    {
+                                        action = Some(Action::OpenRequest(id.into()));
+                                    }
+                                }
+                            });
+                        });
                 });
             }
         });

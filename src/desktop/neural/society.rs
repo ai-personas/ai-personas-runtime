@@ -31,10 +31,19 @@ struct View {
     scope: Scope,
     direction: Direction,
     kind: RecordKind,
+    chord_filter: ChordFilter,
     reading: bool,
     expanded: Option<usize>,
     record_page: usize,
     reset_record_scroll: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChordFilter {
+    #[default]
+    All,
+    Direct,
+    Broadcast,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

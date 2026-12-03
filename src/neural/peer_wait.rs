@@ -230,8 +230,15 @@ pub(super) fn validate_with_ops(
         }
     }
     for publication in publications {
-        if !peers().any(|p| p["persona"] == publication.peer) {
-            return Err(failure("For on_peer_publication, copy the persona ID of another accepted participant from this input. A publication watch does not invite or resume that peer."));
+        let viable = peers().any(|p| {
+            p["persona"] == publication.peer
+                && p["continuation"]["kind"] != "stop"
+                && p["execution"]["persona_control"]["state"] != "paused"
+        }) || ops.iter().any(|op| {
+            op.tool == "peer.invite" && op.input["persona"] == publication.peer
+        });
+        if !viable {
+            return Err(failure("For on_peer_publication, name an active or waiting (non-stopped, non-paused) accepted peer from this activity (or invite them in this decision). A publication watch does not resume a stopped or paused peer."));
         }
     }
     Ok(())

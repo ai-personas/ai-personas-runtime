@@ -367,6 +367,90 @@ fn latest_encounters(
     action
 }
 
+fn chord_point(ctrl: [egui::Pos2; 4], t: f32) -> egui::Pos2 {
+    let u = 1.0_f32 - t;
+    let tt = t * t;
+    let uu = u * u;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    egui::pos2(
+        uuu * ctrl[0].x
+            + 3.0_f32 * uu * t * ctrl[1].x
+            + 3.0_f32 * u * tt * ctrl[2].x
+            + ttt * ctrl[3].x,
+        uuu * ctrl[0].y
+            + 3.0_f32 * uu * t * ctrl[1].y
+            + 3.0_f32 * u * tt * ctrl[2].y
+            + ttt * ctrl[3].y,
+    )
+}
+
+fn chord_tangent(ctrl: [egui::Pos2; 4], t: f32) -> egui::Vec2 {
+    let u = 1.0_f32 - t;
+    let d0 = ctrl[1] - ctrl[0];
+    let d1 = ctrl[2] - ctrl[1];
+    let d2 = ctrl[3] - ctrl[2];
+    d0 * (3.0_f32 * u * u) + d1 * (6.0_f32 * u * t) + d2 * (3.0_f32 * t * t)
+}
+
+fn point_to_chord_dist_sq(pos: egui::Pos2, ctrl: [egui::Pos2; 4]) -> f32 {
+    let mut best = f32::INFINITY;
+    const SAMPLES: usize = 12;
+    let mut prev = ctrl[0];
+    for i in 1..=SAMPLES {
+        let cur = chord_point(ctrl, i as f32 / SAMPLES as f32);
+        let seg = cur - prev;
+        let len_sq = seg.length_sq();
+        let proj = if len_sq > 1e-6_f32 {
+            ((pos - prev).dot(seg) / len_sq).clamp(0.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        best = best.min(pos.distance_sq(prev + seg * proj));
+        prev = cur;
+    }
+    best
+}
+
+fn paint_chord_curve(painter: &egui::Painter, ctrl: [egui::Pos2; 4], stroke: Stroke, dashed: bool) {
+    const STEPS: usize = 18;
+    let mut pts = Vec::with_capacity(STEPS + 1);
+    for i in 0..=STEPS {
+        pts.push(chord_point(ctrl, i as f32 / STEPS as f32));
+    }
+    if dashed {
+        painter.extend(egui::Shape::dashed_line(&pts, stroke, 4.0_f32, 3.5_f32));
+    } else {
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+fn paint_micro_chevron(
+    painter: &egui::Painter,
+    ctrl: [egui::Pos2; 4],
+    t: f32,
+    forward: bool,
+    size: f32,
+    color: Color32,
+) {
+    let pos = chord_point(ctrl, t);
+    let raw_tang = chord_tangent(ctrl, t);
+    let len = raw_tang.length();
+    if len <= 1e-4_f32 {
+        return;
+    }
+    let dir = (raw_tang / len) * if forward { 1.0_f32 } else { -1.0_f32 };
+    let perp = egui::vec2(-dir.y, dir.x);
+    let tip = pos + dir * (size * 0.55_f32);
+    let back = pos - dir * (size * 0.45_f32);
+    let wing = perp * (size * 0.48_f32);
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, back + wing, back - wing],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 fn graph(
     ui: &mut Ui,
     contacts: &[MapContact],
@@ -376,43 +460,265 @@ fn graph(
 ) -> Option<Contact> {
     let width = ui.available_width();
     let height = if contacts.len() > 2 { 224.0_f32 } else { 148.0_f32 };
-    let (bounds, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (bounds, bg_resp) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let palette = theme::palette(ui);
-    ui.painter().rect(
+    let dark = palette.panel.r() < 128;
+    let teal_ink = palette.ink(TEAL);
+    let purple_ink = palette.ink(PURPLE);
+
+    let center = bounds.center();
+    let node_width = (width * 0.32_f32).clamp(210.0_f32, 300.0_f32);
+
+    // Precompute contact cards & smooth cubic Bezier bond chords
+    struct ChordSlot {
+        node: egui::Rect,
+        ctrl: [egui::Pos2; 4],
+        mid: egui::Pos2,
+    }
+    let slots: Vec<ChordSlot> = contacts
+        .iter()
+        .enumerate()
+        .map(|(n, _)| {
+            let column = n % 2;
+            let count = (contacts.len() + 1 - column) / 2;
+            let y = bounds.top() + height * (n / 2 + 1) as f32 / (count + 1) as f32;
+            let x = if column == 0 {
+                bounds.left() + 14.0_f32 + node_width * 0.5_f32
+            } else {
+                bounds.right() - 14.0_f32 - node_width * 0.5_f32
+            };
+            let node = egui::Rect::from_center_size(
+                egui::pos2(x, y),
+                egui::vec2(node_width, 62.0_f32),
+            );
+            let edge = if column == 0 {
+                node.right_center()
+            } else {
+                node.left_center()
+            };
+            let raw_dir = edge - center;
+            let dir = if raw_dir.length_sq() > 1e-4_f32 {
+                raw_dir.normalized()
+            } else {
+                egui::vec2(1.0_f32, 0.0_f32)
+            };
+            let start = center + dir * 30.0_f32;
+            let dx = (edge.x - start.x) * 0.46_f32;
+            let ctrl = [
+                start,
+                egui::pos2(start.x + dx, start.y),
+                egui::pos2(edge.x - dx, edge.y),
+                edge,
+            ];
+            let mid = chord_point(ctrl, 0.5_f32);
+            ChordSlot { node, ctrl, mid }
+        })
+        .collect();
+
+    // Hit-test cards first, then bond chords in the open corridor so hover/click highlights on the same frame
+    let mut selected = None;
+    let mut card_hovered: Option<usize> = None;
+    for (n, (contact, slot)) in contacts.iter().zip(&slots).enumerate() {
+        let resp = ui
+            .interact(
+                slot.node,
+                ui.id().with(("contact-node", n, &contact.person.id)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "Read exchanges with {}\n↑ {} sent · ↓ {} received · {} shared",
+                contact.label, contact.sent, contact.received, contact.shared
+            ));
+        if resp.hovered() {
+            card_hovered = Some(n);
+        }
+        if resp.clicked() {
+            selected = Some(contact.person.clone());
+        }
+    }
+
+    let mut chord_hovered: Option<usize> = None;
+    if card_hovered.is_none() && bg_resp.hovered() {
+        if let Some(ptr) = ui.input(|i| i.pointer.hover_pos()) {
+            let mut best_d2 = 100.0_f32; // within 10px of chord
+            for (n, slot) in slots.iter().enumerate() {
+                let d2 = point_to_chord_dist_sq(ptr, slot.ctrl);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    chord_hovered = Some(n);
+                }
+            }
+        }
+    }
+    if let Some(ch_idx) = chord_hovered {
+        let c = &contacts[ch_idx];
+        let tip = format!(
+            "{owner_name} ↔ {} ({})\n↑ Sent: {} · ↓ Received: {} · Shared: {}\nClick to read exchanges",
+            c.name, c.role, c.sent, c.received, c.shared
+        );
+        if bg_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            selected = Some(c.person.clone());
+        }
+    }
+
+    let focused_idx = card_hovered.or(chord_hovered);
+
+    // Paint recessed well + subtle top legend strip (0px added height inside existing top margin)
+    let painter = ui.painter_at(bounds);
+    painter.rect(
         bounds,
         9.0_f32,
         palette.field,
         Stroke::new(1.0_f32, palette.border),
         egui::StrokeKind::Inside,
     );
-    let center = bounds.center();
-    let node_width = (width * 0.32_f32).clamp(210.0_f32, 300.0_f32);
-    let mut selected = None;
-    for (n, contact) in contacts.iter().enumerate() {
-        let column = n % 2;
-        let count = (contacts.len() + 1 - column) / 2;
-        let y = bounds.top() + height * (n / 2 + 1) as f32 / (count + 1) as f32;
-        let x = if column == 0 {
-            bounds.left() + 14.0_f32 + node_width * 0.5_f32
+    painter.line_segment(
+        [
+            egui::pos2(bounds.left() + 8.0_f32, bounds.top() + 1.0_f32),
+            egui::pos2(bounds.right() - 8.0_f32, bounds.top() + 1.0_f32),
+        ],
+        Stroke::new(1.0_f32, palette.specular),
+    );
+    let hdr_y = bounds.top() + 13.0_f32;
+    painter.text(
+        egui::pos2(bounds.left() + 14.0_f32, hdr_y),
+        egui::Align2::LEFT_CENTER,
+        "BOND CHORDS",
+        FontId::monospace(9.2_f32),
+        palette.muted,
+    );
+    painter.text(
+        egui::pos2(bounds.right() - 14.0_f32, hdr_y),
+        egui::Align2::RIGHT_CENTER,
+        "↑ sent   ↓ recv   ┈ shared",
+        FontId::monospace(9.0_f32),
+        palette.muted,
+    );
+
+    // Paint bond chords (unfocused first, focused chord on top)
+    let paint_bond = |n: usize, contact: &MapContact, slot: &ChordSlot| {
+        let is_focused = focused_idx == Some(n);
+        let dimmed = focused_idx.is_some() && !is_focused;
+        let alpha_scale = if dimmed {
+            0.25_f32
+        } else if is_focused {
+            1.0_f32
         } else {
-            bounds.right() - 14.0_f32 - node_width * 0.5_f32
+            0.84_f32
         };
-        let node = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(node_width, 62.0_f32));
-        let edge = if column == 0 {
-            node.right_center()
+
+        if contact.sent == 0 && contact.received == 0 {
+            if contact.shared > 0 {
+                let col = palette
+                    .muted
+                    .gamma_multiply(if is_focused { 0.92_f32 } else { 0.62_f32 * alpha_scale });
+                paint_chord_curve(
+                    &painter,
+                    slot.ctrl,
+                    Stroke::new(if is_focused { 1.5_f32 } else { 1.0_f32 }, col),
+                    true,
+                );
+                painter.circle_filled(slot.ctrl[0], 2.0_f32, col);
+                painter.circle_filled(slot.ctrl[3], 2.0_f32, col);
+            }
+            return;
+        }
+
+        let dom_col = if contact.sent >= contact.received {
+            teal_ink
         } else {
-            node.left_center()
+            purple_ink
         };
-        connection(ui, center, edge, contact);
-        let resp = ui
-            .interact(node, ui.id().with(("contact-node", n, &contact.person.id)), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("Read exchanges with {}", contact.label));
-        paint_contact_card(ui, node, contact, resp.hovered(), paint_sigil);
-        if resp.clicked() {
-            selected = Some(contact.person.clone());
+        let direct_total = (contact.sent + contact.received) as f32;
+        let base_w = 1.2_f32 + direct_total.ln_1p().min(2.2_f32) * 0.55_f32;
+        let stroke_w = if is_focused { base_w + 0.65_f32 } else { base_w };
+
+        if is_focused {
+            paint_chord_curve(
+                &painter,
+                slot.ctrl,
+                Stroke::new(
+                    stroke_w + 3.2_f32,
+                    dom_col.gamma_multiply(if dark { 0.24_f32 } else { 0.15_f32 }),
+                ),
+                false,
+            );
+        }
+        let line_col = if is_focused {
+            dom_col.gamma_multiply(0.95_f32)
+        } else {
+            palette
+                .border
+                .lerp_to_gamma(dom_col, if dark { 0.52_f32 } else { 0.48_f32 })
+                .gamma_multiply(alpha_scale)
+        };
+        paint_chord_curve(&painter, slot.ctrl, Stroke::new(stroke_w, line_col), false);
+
+        // Terminal port pips on Astrolabe rim and contact card port
+        let pip_col = dom_col.gamma_multiply(alpha_scale);
+        painter.circle_filled(slot.ctrl[0], if is_focused { 2.6_f32 } else { 2.0_f32 }, pip_col);
+        painter.circle_filled(slot.ctrl[3], if is_focused { 2.6_f32 } else { 2.0_f32 }, pip_col);
+
+        // Subtle directional micro-chevrons along the chord (outbound TEAL, inbound PURPLE)
+        let chev_size = if is_focused { 6.2_f32 } else { 5.2_f32 };
+        if contact.sent > 0 && contact.received > 0 {
+            paint_micro_chevron(
+                &painter,
+                slot.ctrl,
+                0.34_f32,
+                true,
+                chev_size,
+                teal_ink.gamma_multiply(alpha_scale),
+            );
+            paint_micro_chevron(
+                &painter,
+                slot.ctrl,
+                0.66_f32,
+                false,
+                chev_size,
+                purple_ink.gamma_multiply(alpha_scale),
+            );
+        } else if contact.sent > 0 {
+            paint_micro_chevron(
+                &painter,
+                slot.ctrl,
+                0.50_f32,
+                true,
+                chev_size,
+                teal_ink.gamma_multiply(alpha_scale),
+            );
+        } else if contact.received > 0 {
+            paint_micro_chevron(
+                &painter,
+                slot.ctrl,
+                0.50_f32,
+                false,
+                chev_size,
+                purple_ink.gamma_multiply(alpha_scale),
+            );
+        }
+    };
+
+    for (n, (contact, slot)) in contacts.iter().zip(&slots).enumerate() {
+        if focused_idx != Some(n) {
+            paint_bond(n, contact, slot);
         }
     }
+    if let Some(hi) = focused_idx {
+        paint_bond(hi, &contacts[hi], &slots[hi]);
+    }
+
+    // Paint contact cards
+    for (n, (contact, slot)) in contacts.iter().zip(&slots).enumerate() {
+        paint_contact_card(ui, slot.node, contact, focused_idx == Some(n), paint_sigil);
+    }
+
     // Center Optical Astrolabe crystal for the owner persona (zero monogram circles!)
     let sigil_rect = egui::Rect::from_center_size(center, egui::Vec2::splat(56.0_f32));
     paint_sigil(ui, sigil_rect, owner);
@@ -430,39 +736,59 @@ fn graph(
         .truncate(),
     )
     .on_hover_text(owner_name);
-    selected
-}
 
-fn connection(ui: &Ui, from: egui::Pos2, to: egui::Pos2, contact: &MapContact) {
-    let palette = theme::palette(ui);
-    let dir = (to - from).normalized();
-    let start = from + dir * 30.0_f32;
-    if contact.sent == 0 && contact.received == 0 {
-        if contact.shared > 0 {
-            ui.painter().extend(egui::Shape::dashed_line(
-                &[start, to],
-                Stroke::new(1.0_f32, palette.muted.gamma_multiply(0.70_f32)),
-                4.0_f32,
-                4.0_f32,
-            ));
-        }
-        return;
+    // Hover exchange-count badge anchored cleanly over the focused chord midpoint
+    if let Some(hi) = focused_idx {
+        let c = &contacts[hi];
+        let slot = &slots[hi];
+        let badge_text = if c.sent > 0 && c.received > 0 {
+            format!("↑{} · ↓{}", c.sent, c.received)
+        } else if c.sent > 0 {
+            format!("↑{} sent", c.sent)
+        } else if c.received > 0 {
+            format!("↓{} recv", c.received)
+        } else if c.shared > 0 {
+            format!("{} shared", c.shared)
+        } else {
+            "0 exchanges".to_owned()
+        };
+        let badge_col = if c.sent == 0 && c.received == 0 {
+            palette.muted
+        } else if c.sent >= c.received {
+            teal_ink
+        } else {
+            purple_ink
+        };
+        let badge_w = (badge_text.chars().count() as f32 * 5.9_f32 + 14.0_f32).max(52.0_f32);
+        let badge_h = 18.0_f32;
+        let bx = slot.mid.x.clamp(
+            bounds.left() + badge_w * 0.5_f32 + 6.0_f32,
+            (bounds.right() - badge_w * 0.5_f32 - 6.0_f32).max(bounds.left() + badge_w * 0.5_f32 + 6.0_f32),
+        );
+        let by = slot.mid.y.clamp(bounds.top() + 26.0_f32, bounds.bottom() - 16.0_f32);
+        let badge_rect =
+            egui::Rect::from_center_size(egui::pos2(bx, by), egui::vec2(badge_w, badge_h));
+        let badge_bg = Color32::from_rgba_unmultiplied(
+            palette.panel.r(),
+            palette.panel.g(),
+            palette.panel.b(),
+            242,
+        );
+        painter.rect(
+            badge_rect,
+            5,
+            badge_bg,
+            Stroke::new(1.0_f32, badge_col.gamma_multiply(0.80_f32)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            badge_text,
+            FontId::monospace(9.6_f32),
+            badge_col,
+        );
     }
-    ui.painter().line_segment(
-        [start, to],
-        Stroke::new(1.25_f32, palette.border.lerp_to_gamma(palette.muted, 0.45_f32)),
-    );
-    let middle = start + (to - start) * 0.5_f32;
-    for (count, direction, color) in [(contact.sent, dir, TEAL), (contact.received, -dir, PURPLE)] {
-        if count == 0 {
-            continue;
-        }
-        let base = middle + direction * 3.0_f32;
-        let normal = egui::vec2(-direction.y, direction.x) * 3.5_f32;
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![base + direction * 9.0_f32, base + normal, base - normal],
-            palette.ink(color),
-            Stroke::NONE,
-        ));
-    }
+
+    selected
 }

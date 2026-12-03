@@ -35,10 +35,173 @@ struct Chord {
     to_node: usize,
     count: usize,
     broadcast_messages: usize,
-    last_entry: usize,
     is_broadcast: bool,
     sender_live: bool,
     points: Vec<Pos2>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChordLegendStats {
+    direct_total: usize,
+    broadcast_total: usize,
+    any_live: bool,
+}
+
+pub(super) struct BilateralSubject {
+    pub(super) event_idx: usize,
+    pub(super) seq: i64,
+    pub(super) from_node: usize,
+    pub(super) to_node: usize,
+    pub(super) kind_label: String,
+    pub(super) excerpt: String,
+}
+
+pub(super) struct BilateralSummary {
+    pub(super) a_to_b: usize,
+    pub(super) b_to_a: usize,
+    pub(super) total: usize,
+    pub(super) messages: usize,
+    pub(super) broadcasts: usize,
+    pub(super) deliveries_or_reviews: usize,
+    pub(super) latest: Vec<BilateralSubject>,
+}
+
+pub(super) fn bilateral_summary(
+    app: &App,
+    h: &History<'_>,
+    a: usize,
+    b: usize,
+    end: usize,
+) -> BilateralSummary {
+    let ab = h
+        .time
+        .routes
+        .get(&(a, b))
+        .map_or(&[][..], |v| through(v, end));
+    let ba = h
+        .time
+        .routes
+        .get(&(b, a))
+        .map_or(&[][..], |v| through(v, end));
+    let a_to_b = ab.len();
+    let b_to_a = ba.len();
+    let mut indices = Vec::with_capacity(a_to_b + b_to_a);
+    indices.extend_from_slice(ab);
+    indices.extend_from_slice(ba);
+    indices.sort_unstable();
+    indices.dedup();
+
+    let mut messages = 0usize;
+    let mut broadcasts = 0usize;
+    let mut deliveries_or_reviews = 0usize;
+    for &idx in &indices {
+        let ev = &app.events[h.time.entries[idx].event];
+        let kind = s(ev, "kind");
+        if is_room_broadcast_message(ev) {
+            broadcasts += 1;
+        } else if matches!(kind, "message" | "reply" | "user_message" | "requester_message") {
+            messages += 1;
+        } else if matches!(
+            kind,
+            "delivery" | "delivery_check" | "package_review" | "user_acceptance"
+        ) {
+            deliveries_or_reviews += 1;
+        }
+    }
+
+    let mut latest = Vec::with_capacity(3);
+    for &idx in indices.iter().rev() {
+        let entry = h.time.entries[idx];
+        let ev = &app.events[entry.event];
+        let seq = ev["event"].as_i64().unwrap_or(0);
+        let kind_label = record_label(app, ev);
+        let detail = event_detail(ev).trim();
+        let excerpt = if detail.is_empty() {
+            kind_label.clone()
+        } else {
+            short_text(detail, 92)
+        };
+        latest.push(BilateralSubject {
+            event_idx: entry.event,
+            seq,
+            from_node: entry.from,
+            to_node: entry.to.unwrap_or(b),
+            kind_label,
+            excerpt,
+        });
+        if latest.len() >= 3 {
+            break;
+        }
+    }
+
+    BilateralSummary {
+        a_to_b,
+        b_to_a,
+        total: indices.len(),
+        messages,
+        broadcasts,
+        deliveries_or_reviews,
+        latest,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_direction_split_bar(
+    ui: &mut Ui,
+    width: f32,
+    label_a: &str,
+    label_b: &str,
+    a_to_b: usize,
+    b_to_a: usize,
+    col_a: Color32,
+    col_b: Color32,
+) {
+    let p = theme::palette(ui);
+    let total = (a_to_b + b_to_a).max(1);
+    let frac_a = (a_to_b as f32 / total as f32).clamp(0.0_f32, 1.0_f32);
+    let pct_a = (frac_a * 100.0_f32).round() as u32;
+    let pct_b = 100u32.saturating_sub(pct_a);
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{label_a} → {label_b}: {a_to_b} ({pct_a}%)"))
+                .monospace()
+                .size(10.0_f32)
+                .color(col_a),
+        );
+        if b_to_a > 0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{label_b} → {label_a}: {b_to_a} ({pct_b}%)"))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(col_b),
+                );
+            });
+        }
+    });
+    let (bar_r, _) = ui.allocate_exact_size(vec2(width.max(120.0_f32), 7.0_f32), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(bar_r, 3.5_f32, p.plinth);
+    let inner = bar_r.shrink(1.0_f32);
+    let iw = inner.width();
+    if a_to_b > 0 && b_to_a > 0 {
+        let split_w = (iw * frac_a).clamp(4.0_f32, iw - 4.0_f32);
+        let left_r = Rect::from_min_max(inner.min, pos2(inner.left() + split_w - 0.5_f32, inner.bottom()));
+        let right_r = Rect::from_min_max(pos2(inner.left() + split_w + 0.5_f32, inner.top()), inner.max);
+        painter.rect_filled(left_r, 2.5_f32, col_a);
+        painter.rect_filled(right_r, 2.5_f32, col_b);
+    } else if a_to_b > 0 {
+        painter.rect_filled(inner, 2.5_f32, col_a);
+    } else if b_to_a > 0 {
+        painter.rect_filled(inner, 2.5_f32, col_b);
+    }
+    painter.rect_stroke(
+        bar_r,
+        3.5_f32,
+        Stroke::new(0.75_f32, p.border.gamma_multiply(0.85_f32)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn is_broadcast_identity(identity: &Identity) -> bool {
@@ -128,17 +291,14 @@ impl OrbitalNode {
                     .iter()
                     .find(|c| s(c, "scope") == paused_scope && c["state"] != "running");
                 let lines = current_work(app, id, activity);
-                let has_live_worker = lines
-                    .first()
-                    .is_some_and(|first| app.runner_observation.has_worker(&first.work, id))
-                    || app.snapshot.active.iter().any(|c| {
-                        c["actor"] == id.as_str() && activity.is_none_or(|w| c["work"] == w)
-                    })
-                    || app.snapshot.active_effects.iter().any(|e| {
-                        e["actor"] == id.as_str()
-                            && e["state"] == "dispatched"
-                            && activity.is_none_or(|w| e["work"] == w)
-                    });
+                let has_live_worker = match &app.runner_observation {
+                    ai_personas::neural::live::RunnerObservation::Observed { workers, .. } => {
+                        workers
+                            .get(id.as_str())
+                            .is_some_and(|w| activity.is_none_or(|a| a == w))
+                    }
+                    _ => false,
+                };
 
                 if has_live_worker {
                     row.status = NodeStatus::Live;
@@ -341,8 +501,11 @@ impl View {
 
         let previous_scope = self.scope;
         let compact = ui.available_width() < 460.0_f32;
-        let picked_route = if compact {
-            self.list_map(ui, app, history, end, &nodes)
+        let (picked_route, legend_stats) = if compact {
+            (
+                self.list_map(ui, app, history, end, &nodes),
+                ChordLegendStats::default(),
+            )
         } else {
             self.draw_orbital_map(ui, app, history, end, &nodes, budget_h)
         };
@@ -352,28 +515,123 @@ impl View {
                 && self.scope != Scope::default()
                 && (compact || (self.scope.from.is_some() && self.scope.to.is_some())));
 
-        ui.add_space(4.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0_f32;
-            let p = theme::palette(ui);
-            ui.label(
-                RichText::new(if compact {
-                    "Select a participant or route to filter the chronicle."
+        ui.add_space(5.0_f32);
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        if compact {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                ui.label(
+                    RichText::new("Select a participant or route to filter the chronicle.")
+                        .size(11.0_f32)
+                        .color(p.muted),
+                );
+                if !split && self.scope != Scope::default() {
+                    if ui.small_button("Read selection").clicked() {
+                        read = true;
+                    }
+                    if ui.small_button("Clear selection").clicked() {
+                        self.select(Scope::default());
+                    }
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                let direct_active = self.chord_filter == ChordFilter::Direct;
+                if paint_chord_legend_chip(
+                    ui,
+                    LegendSwatch::Direct,
+                    &format!("Direct · {}", legend_stats.direct_total),
+                    direct_active,
+                    p.ink(TEAL),
+                    p,
+                    dark,
+                )
+                .on_hover_text(if direct_active {
+                    "Showing direct peer chords only · Click to show all chords"
                 } else {
-                    "Solid chords = direct exchanges · Dashed = room broadcasts · Click node or chord (Shift+click pairs)"
+                    "Click to spotlight direct peer-to-peer chords"
                 })
-                .size(11.0_f32)
-                .color(p.muted),
-            );
-            if !split && self.scope != Scope::default() {
-                if ui.small_button("Read selection").clicked() {
-                    read = true;
+                .clicked()
+                {
+                    self.chord_filter = if direct_active {
+                        ChordFilter::All
+                    } else {
+                        ChordFilter::Direct
+                    };
                 }
-                if ui.small_button("Clear selection").clicked() {
-                    self.select(Scope::default());
+
+                let bcast_active = self.chord_filter == ChordFilter::Broadcast;
+                if paint_chord_legend_chip(
+                    ui,
+                    LegendSwatch::Broadcast,
+                    &format!("Broadcast · {}", legend_stats.broadcast_total),
+                    bcast_active,
+                    p.ink(PURPLE),
+                    p,
+                    dark,
+                )
+                .on_hover_text(if bcast_active {
+                    "Showing room broadcasts only · Click to show all chords"
+                } else {
+                    "Click to spotlight shared room broadcast chords"
+                })
+                .clicked()
+                {
+                    self.chord_filter = if bcast_active {
+                        ChordFilter::All
+                    } else {
+                        ChordFilter::Broadcast
+                    };
                 }
-            }
-        });
+
+                if legend_stats.any_live {
+                    let _ = paint_chord_legend_chip(
+                        ui,
+                        LegendSwatch::Live,
+                        "Live flow",
+                        false,
+                        p.ink(TEAL),
+                        p,
+                        dark,
+                    )
+                    .on_hover_text("Animated flow beads indicate personas with an active worker");
+                }
+
+                if self.chord_filter != ChordFilter::All {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("All chords")
+                                    .size(10.5_f32)
+                                    .color(p.ink(theme::ACCENT)),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.chord_filter = ChordFilter::All;
+                    }
+                }
+
+                if !split && self.scope != Scope::default() {
+                    if ui.small_button("Read selection").clicked() {
+                        read = true;
+                    }
+                    if ui.small_button("Clear selection").clicked() {
+                        self.select(Scope::default());
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Hover/click chord to inspect · Shift+click pairs")
+                            .size(10.5_f32)
+                            .color(p.muted),
+                    );
+                }
+            });
+        }
         read
     }
 
@@ -426,14 +684,14 @@ impl View {
         end: usize,
         nodes: &[OrbitalNode],
         budget_h: Option<f32>,
-    ) -> bool {
+    ) -> (bool, ChordLegendStats) {
         let mut picked = false;
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let broadcast_hue = p.ink(PURPLE);
         let width = ui.available_width().max(420.0_f32);
         let stage_h = budget_h
-            .map(|b| (b - 92.0_f32).clamp(380.0_f32, 640.0_f32))
+            .map(|b| (b - 96.0_f32).clamp(380.0_f32, 636.0_f32))
             .unwrap_or(500.0_f32);
 
         let (stage, _) = ui.allocate_exact_size(vec2(width, stage_h), Sense::hover());
@@ -556,9 +814,9 @@ impl View {
                     continue;
                 };
                 let visible = through(events, end);
-                let Some(&last_entry) = visible.last() else {
+                if visible.is_empty() {
                     continue;
-                };
+                }
                 let is_bcast = is_broadcast_identity(&h.nodes[dst.node]);
                 let broadcast_messages = if is_bcast {
                     count_broadcast_messages(app, h, visible)
@@ -587,7 +845,6 @@ impl View {
                     to_node: dst.node,
                     count: visible.len(),
                     broadcast_messages,
-                    last_entry,
                     is_broadcast: is_bcast,
                     sender_live: src.status == NodeStatus::Live,
                     points,
@@ -595,6 +852,13 @@ impl View {
             }
         }
 
+        let chord_matches_filter = |ch: &Chord| -> bool {
+            match self.chord_filter {
+                ChordFilter::All => true,
+                ChordFilter::Direct => !ch.is_broadcast,
+                ChordFilter::Broadcast => ch.is_broadcast,
+            }
+        };
         let hovered_chord_idx: Option<usize> = if hovered_node_idx.is_some() {
             None
         } else {
@@ -602,6 +866,7 @@ impl View {
                 chords
                     .iter()
                     .enumerate()
+                    .filter(|(_, ch)| chord_matches_filter(ch))
                     .map(|(idx, ch)| (idx, distance(&ch.points, pos)))
                     .filter(|(_, d)| *d <= 7.5_f32)
                     .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -696,9 +961,26 @@ impl View {
         );
         painter.galley(hud_rect.min + hud_pad, hud_galley, hud_ink);
 
-        let any_focus =
+        let legend_stats = ChordLegendStats {
+            direct_total: chords
+                .iter()
+                .filter(|c| !c.is_broadcast)
+                .map(|c| c.count)
+                .sum(),
+            broadcast_total: chords
+                .iter()
+                .filter(|c| c.is_broadcast)
+                .map(|c| c.count)
+                .sum(),
+            any_live: chords.iter().any(|c| c.sender_live),
+        };
+        let explicit_focus =
             hovered_node_idx.is_some() || hovered_chord_idx.is_some() || self.scope != Scope::default();
+        let any_focus = explicit_focus || self.chord_filter != ChordFilter::All;
         let chord_is_lit = |idx: usize, ch: &Chord| -> bool {
+            if !chord_matches_filter(ch) {
+                return false;
+            }
             if let Some(hi) = hovered_node_idx {
                 ch.from_idx == hi || ch.to_idx == hi
             } else if let Some(ci) = hovered_chord_idx {
@@ -707,7 +989,7 @@ impl View {
             } else if self.scope != Scope::default() {
                 self.shows_route(h, ch.from_node, ch.to_node)
             } else {
-                false
+                self.chord_filter != ChordFilter::All
             }
         };
 
@@ -849,7 +1131,7 @@ impl View {
                     );
                 }
 
-                if lit {
+                if lit && explicit_focus {
                     let pill_idx = (ch.points.len() * 44) / 100;
                     if let Some(&pt) = ch.points.get(pill_idx) {
                         lit_pills.push((pt, ch.count, base_src));
@@ -903,10 +1185,24 @@ impl View {
             painter.galley(pr.center() - galley.size() * 0.5_f32, galley, ink);
         }
 
-        // Chord click & hover feedback
+        // Chord click & rich Bilateral Exchange Inspector hover card
         if let Some(ci) = hovered_chord_idx {
             let ch = &chords[ci];
-            let event = &app.events[h.time.entries[ch.last_entry].event];
+            let summary = bilateral_summary(app, h, ch.from_node, ch.to_node, end);
+            let col_a = h.nodes[ch.from_node].color(ui);
+            let col_b = if ch.is_broadcast {
+                broadcast_hue
+            } else {
+                h.nodes[ch.to_node].color(ui)
+            };
+            let name_a = h.name(ch.from_node);
+            let name_b = if ch.is_broadcast {
+                "Shared room"
+            } else if matches!(h.nodes[ch.to_node], Identity::Inbox) {
+                "Human desk"
+            } else {
+                h.name(ch.to_node)
+            };
             if chord_surface.clicked() {
                 picked = true;
                 self.select(Scope {
@@ -917,33 +1213,112 @@ impl View {
             chord_surface
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_ui(|ui| {
-                    if ch.is_broadcast && ch.broadcast_messages > 0 {
-                        ui.strong(format!(
-                            "{} → Room broadcast (all peers)",
-                            h.name(ch.from_node)
-                        ));
-                        ui.label(counted(
-                            ch.broadcast_messages as u64,
-                            "room broadcast",
-                            "room broadcasts",
-                        ));
+                    ui.set_max_width(340.0_f32);
+                    ui.label(design::caption("Bilateral exchange inspector", p.muted));
+                    ui.add_space(2.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        let (ra, _) = ui.allocate_exact_size(vec2(16.0_f32, 16.0_f32), Sense::hover());
+                        mark(ui, app, ra, h, ch.from_node, self.activity.as_deref());
+                        ui.label(RichText::new(name_a).strong().color(col_a));
+                        ui.label(
+                            RichText::new(if summary.b_to_a > 0 { "↔" } else { "→" })
+                                .color(p.muted),
+                        );
+                        let (rb, _) = ui.allocate_exact_size(vec2(16.0_f32, 16.0_f32), Sense::hover());
+                        mark(ui, app, rb, h, ch.to_node, self.activity.as_deref());
+                        ui.label(RichText::new(name_b).strong().color(col_b));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(
+                                ui,
+                                &counted(summary.total as u64, "exchange", "exchanges"),
+                                col_a,
+                            );
+                        });
+                    });
+                    ui.add_space(4.0_f32);
+                    if ch.is_broadcast {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                counted(summary.broadcasts as u64, "room broadcast", "room broadcasts"),
+                                counted(
+                                    summary.total.saturating_sub(summary.broadcasts) as u64,
+                                    "shared record",
+                                    "shared records"
+                                )
+                            ))
+                            .size(11.0_f32)
+                            .color(broadcast_hue),
+                        );
                     } else {
-                        ui.strong(format!(
-                            "{} → {}",
-                            h.name(ch.from_node),
-                            h.name(ch.to_node)
-                        ));
-                        ui.label(counted(ch.count as u64, "contribution", "contributions"));
+                        paint_direction_split_bar(
+                            ui,
+                            316.0_f32,
+                            name_a,
+                            name_b,
+                            summary.a_to_b,
+                            summary.b_to_a,
+                            col_a,
+                            col_b,
+                        );
                     }
-                    ui.small(format!(
-                        "Latest #{} · {}",
-                        event["event"],
-                        short_text(event_detail(event), 110)
-                    ));
+                    let mut mix_parts = Vec::new();
+                    if summary.messages > 0 {
+                        mix_parts.push(counted(summary.messages as u64, "message", "messages"));
+                    }
+                    if summary.deliveries_or_reviews > 0 {
+                        mix_parts.push(counted(
+                            summary.deliveries_or_reviews as u64,
+                            "folio/review",
+                            "folios/reviews",
+                        ));
+                    }
+                    if !mix_parts.is_empty() {
+                        ui.add_space(2.0_f32);
+                        ui.label(
+                            RichText::new(mix_parts.join(" · "))
+                                .size(10.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                    if !summary.latest.is_empty() {
+                        ui.add_space(4.0_f32);
+                        ui.label(design::caption("Latest subjects", p.muted));
+                        for subj in &summary.latest {
+                            let s_col = h.nodes[subj.from_node].color(ui);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                ui.label(
+                                    RichText::new(format!("#{}", subj.seq))
+                                        .monospace()
+                                        .size(10.0_f32)
+                                        .color(p.muted),
+                                );
+                                ui.label(
+                                    RichText::new(h.name(subj.from_node))
+                                        .size(10.5_f32)
+                                        .strong()
+                                        .color(s_col),
+                                );
+                                ui.label(
+                                    RichText::new(short_text(&subj.excerpt, 64))
+                                        .size(10.5_f32)
+                                        .color(p.text),
+                                );
+                            });
+                        }
+                    }
+                    ui.add_space(3.0_f32);
+                    ui.small("Click chord to lock Bilateral Exchange Inspector in Chronicle");
                 });
         } else {
-            if chord_surface.clicked() && self.scope != Scope::default() {
-                self.select(Scope::default());
+            if chord_surface.clicked() {
+                if self.scope != Scope::default() {
+                    self.select(Scope::default());
+                } else if self.chord_filter != ChordFilter::All {
+                    self.chord_filter = ChordFilter::All;
+                }
             }
             if chords.is_empty() {
                 painter.text(
@@ -1167,7 +1542,7 @@ impl View {
                 });
         }
 
-        picked
+        (picked, legend_stats)
     }
 
     fn list_map(
@@ -1255,6 +1630,112 @@ impl View {
             });
         }
         picked
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LegendSwatch {
+    Direct,
+    Broadcast,
+    Live,
+}
+
+fn paint_chord_legend_chip(
+    ui: &mut Ui,
+    swatch: LegendSwatch,
+    label: &str,
+    active: bool,
+    tint: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let galley = egui::WidgetText::from(
+        RichText::new(label).monospace().size(10.0_f32),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        140.0_f32,
+        egui::TextStyle::Small,
+    );
+    let swatch_w = match swatch {
+        LegendSwatch::Direct | LegendSwatch::Broadcast => 16.0_f32,
+        LegendSwatch::Live => 9.0_f32,
+    };
+    let pad_x = 6.0_f32;
+    let gap = 5.0_f32;
+    let total_w = pad_x * 2.0_f32 + swatch_w + gap + galley.size().x;
+    let total_h = 19.0_f32;
+    let sense = match swatch {
+        LegendSwatch::Live => Sense::hover(),
+        _ => Sense::click(),
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), sense);
+    let painter = ui.painter();
+    let fill = if active {
+        tint.gamma_multiply(if dark { 0.20_f32 } else { 0.14_f32 })
+    } else if resp.hovered() && !matches!(swatch, LegendSwatch::Live) {
+        p.hover
+    } else {
+        p.field
+    };
+    let border = if active {
+        tint.gamma_multiply(0.75_f32)
+    } else if resp.hovered() && !matches!(swatch, LegendSwatch::Live) {
+        p.border.lerp_to_gamma(tint, 0.45_f32)
+    } else {
+        p.border.gamma_multiply(0.75_f32)
+    };
+    painter.rect(
+        rect,
+        5,
+        fill,
+        Stroke::new(if active { 1.0_f32 } else { 0.8_f32 }, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let sx = rect.left() + pad_x;
+    let cy = rect.center().y;
+    match swatch {
+        LegendSwatch::Direct => {
+            painter.line_segment(
+                [pos2(sx, cy), pos2(sx + swatch_w - 3.0_f32, cy)],
+                Stroke::new(1.8_f32, tint),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(sx + swatch_w, cy),
+                    pos2(sx + swatch_w - 4.5_f32, cy - 2.6_f32),
+                    pos2(sx + swatch_w - 4.5_f32, cy + 2.6_f32),
+                ],
+                tint,
+                Stroke::NONE,
+            ));
+        }
+        LegendSwatch::Broadcast => {
+            painter.extend(egui::Shape::dashed_line(
+                &[pos2(sx, cy), pos2(sx + swatch_w, cy)],
+                Stroke::new(1.7_f32, tint),
+                4.0_f32,
+                3.0_f32,
+            ));
+        }
+        LegendSwatch::Live => {
+            let bc = pos2(sx + swatch_w * 0.5_f32, cy);
+            painter.circle_filled(bc, 4.2_f32, tint.gamma_multiply(0.28_f32));
+            painter.circle_filled(bc, 2.2_f32, tint);
+        }
+    }
+    let text_col = if active || resp.hovered() { tint } else { p.text };
+    painter.galley(
+        pos2(sx + swatch_w + gap, cy - galley.size().y * 0.5_f32),
+        galley,
+        text_col,
+    );
+    if matches!(swatch, LegendSwatch::Live) {
+        resp
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 }
 

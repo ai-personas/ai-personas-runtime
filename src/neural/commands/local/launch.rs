@@ -32,23 +32,70 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn executable(program: &str, cwd: &Path, environment: &[(OsString, OsString)]) -> Result<PathBuf> {
-    let path = if program.is_empty() || matches!(program, "." | "..") {
-        None
-    } else if program.contains('/') {
-        Some(cwd.join(program)).filter(|p| is_executable_file(p))
-    } else {
-        environment
-            .iter()
-            .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.as_os_str())
-            .filter(|v| !v.is_empty())
-            .and_then(|search_path| {
-                std::env::split_paths(search_path)
-                    .map(|dir| cwd.join(dir).join(program))
-                    .find(|p| is_executable_file(p))
-            })
-    };
-    path.ok_or_else(|| failure(format!("Local executable {program:?} was not found or is not executable")))
+    if program.is_empty() || matches!(program, "." | "..") {
+        return Err(failure(format!(
+            "Local executable {program:?} was not found or is not executable"
+        )));
+    }
+    if program.contains('/') {
+        let candidate = cwd.join(program);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        return match std::fs::metadata(&candidate) {
+            Ok(meta) if meta.is_dir() => Err(failure(format!(
+                "Local program {program:?} names a directory, not an executable file"
+            ))),
+            Ok(meta) if meta.is_file() => Err(failure(format!(
+                "Local file {program:?} exists but is not executable (missing +x permission; run chmod +x or invoke via sh/python3)"
+            ))),
+            Ok(_) => Err(failure(format!(
+                "Local program {program:?} is not a regular executable file"
+            ))),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if candidate.symlink_metadata().is_ok() {
+                    Err(failure(format!(
+                        "Local executable {program:?} is a broken symlink (target not found)"
+                    )))
+                } else {
+                    Err(failure(format!(
+                        "Local executable {program:?} was not found"
+                    )))
+                }
+            }
+            Err(err) => Err(failure(format!(
+                "Local executable {program:?} cannot be accessed: {err}"
+            ))),
+        };
+    }
+    let mut non_executable_hit: Option<PathBuf> = None;
+    if let Some(search_path) = environment
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_os_str())
+        .filter(|v| !v.is_empty())
+    {
+        for dir in std::env::split_paths(search_path) {
+            let candidate = cwd.join(dir).join(program);
+            if is_executable_file(&candidate) {
+                return Ok(candidate);
+            }
+            if non_executable_hit.is_none()
+                && candidate.metadata().is_ok_and(|meta| meta.is_file())
+            {
+                non_executable_hit = Some(candidate);
+            }
+        }
+    }
+    if let Some(found) = non_executable_hit {
+        return Err(failure(format!(
+            "Local executable {program:?} was found at {} but is not executable (missing +x permission)",
+            found.display()
+        )));
+    }
+    Err(failure(format!(
+        "Local executable {program:?} was not found on PATH"
+    )))
 }
 
 fn digest(file: &mut File) -> Result<String> {

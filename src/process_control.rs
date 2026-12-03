@@ -25,26 +25,46 @@ pub fn install() -> std::io::Result<Guard> {
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         tokio::spawn(async move {
-            let received = tokio::select! {
-                _ = interrupt.recv() => 1,
-                _ = terminate.recv() => 2,
+            let first = tokio::select! {
+                Some(()) = interrupt.recv() => 1_u8,
+                Some(()) = terminate.recv() => 2_u8,
+                else => return,
             };
-            SIGNAL.store(received, Ordering::Relaxed);
+            SIGNAL.store(first, Ordering::Release);
+            // A second signal escalates immediately so a wedged child or
+            // blocking syscall never traps the operator.
+            let second = tokio::select! {
+                Some(()) = interrupt.recv() => 130_i32,
+                Some(()) = terminate.recv() => 143_i32,
+                else => return,
+            };
+            std::process::exit(second);
         })
     };
     #[cfg(not(unix))]
     let task = tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
-            SIGNAL.store(1, Ordering::Relaxed);
+            SIGNAL.store(1, Ordering::Release);
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
         }
     });
     Ok(Guard(task))
 }
 
 pub fn signal() -> Option<&'static str> {
-    match SIGNAL.load(Ordering::Relaxed) {
+    match SIGNAL.load(Ordering::Acquire) {
         1 => Some("SIGINT"),
         2 => Some("SIGTERM"),
+        _ => None,
+    }
+}
+
+pub fn exit_code() -> Option<i32> {
+    match SIGNAL.load(Ordering::Acquire) {
+        1 => Some(130),
+        2 => Some(143),
         _ => None,
     }
 }

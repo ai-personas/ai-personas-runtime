@@ -172,6 +172,7 @@ fn conversation_stance_pill(
     emphasized: bool,
     hover: &str,
 ) {
+    let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let fill_alpha = if emphasized {
         if dark { 0.14_f32 } else { 0.10_f32 }
@@ -182,12 +183,14 @@ fn conversation_stance_pill(
     };
     let stroke_alpha = if emphasized { 0.38_f32 } else { 0.30_f32 };
     let stroke_width = if emphasized { 0.8_f32 } else { 0.75_f32 };
-    let mut rich = RichText::new(text).size(11.5_f32).color(color);
+    let fill = color.gamma_multiply(fill_alpha);
+    let ink = p.ink_on(color, fill);
+    let mut rich = RichText::new(text).size(11.5_f32).color(ink);
     if emphasized {
         rich = rich.strong();
     }
     let frame = egui::Frame::new()
-        .fill(color.gamma_multiply(fill_alpha))
+        .fill(fill)
         .stroke(Stroke::new(stroke_width, color.gamma_multiply(stroke_alpha)))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .corner_radius(10);
@@ -243,7 +246,10 @@ fn artifact_cam_eda_badge(ext_lower: &str) -> Option<(&'static str, Color32)> {
 }
 
 fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
-    let ink = theme::palette(ui).ink(color);
+    let p = theme::palette(ui);
+    let tint = p.ink(color);
+    let fill = tint.gamma_multiply(0.14_f32);
+    let ink = p.ink_on(color, fill);
     let galley = egui::WidgetText::from(
         RichText::new(tag)
             .monospace()
@@ -265,8 +271,8 @@ fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
     ui.painter().rect(
         rect,
         4,
-        ink.gamma_multiply(0.14_f32),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.42_f32)),
+        fill,
+        Stroke::new(0.75_f32, tint.gamma_multiply(0.42_f32)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -283,11 +289,14 @@ fn compact_artifact_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
 }
 
 fn room_broadcast_badge(ui: &mut Ui) -> egui::Response {
-    let color = theme::palette(ui).ink(theme::BLUE);
+    let p = theme::palette(ui);
+    let tint = p.ink(theme::BLUE);
     let dark = ui.visuals().dark_mode;
+    let fill = tint.gamma_multiply(if dark { 0.10_f32 } else { 0.14_f32 });
+    let ink = p.ink_on(theme::BLUE, fill);
     egui::Frame::new()
-        .fill(color.gamma_multiply(if dark { 0.10_f32 } else { 0.14_f32 }))
-        .stroke(Stroke::new(0.8_f32, color.gamma_multiply(0.42_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.8_f32, tint.gamma_multiply(0.42_f32)))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .corner_radius(6)
         .show(ui, |ui| {
@@ -297,7 +306,7 @@ fn room_broadcast_badge(ui: &mut Ui) -> egui::Response {
                     RichText::new("Room broadcast")
                         .size(theme::SMALL_TEXT)
                         .strong()
-                        .color(color),
+                        .color(ink),
                 )
                 .selectable(false),
             );
@@ -328,6 +337,123 @@ fn workspace_display_name(path: &std::path::Path) -> String {
     }
 }
 
+const CADENCE_BINS: usize = 12;
+
+struct EnsembleCadence {
+    bins: [u32; CADENCE_BINS],
+    peak: u32,
+    total_turns: u32,
+    window_secs: i64,
+    is_live_window: bool,
+    anchor_end_unix: i64,
+}
+
+fn cadence_window_label(secs: i64) -> String {
+    if secs >= 3_600 && secs % 3_600 == 0 {
+        format!("{}h", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{}m", (secs + 30) / 60)
+    } else {
+        format!("{}s", secs.max(1))
+    }
+}
+
+fn paint_heartbeat_waveform(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    cadence: &EnsembleCadence,
+    ink: Color32,
+    p: theme::Palette,
+    dark: bool,
+    pulsing: bool,
+    pulse_phase: f32,
+) {
+    if !(rect.width() > 6.0_f32 && rect.height() > 4.0_f32) {
+        return;
+    }
+    let base_y = rect.bottom() - 1.5_f32;
+    let top_y = rect.top() + 1.5_f32;
+    let usable_h = (base_y - top_y).max(2.0_f32);
+    let x0 = rect.left() + 1.0_f32;
+    let x1 = (rect.right() - 2.0_f32).max(x0 + 2.0_f32);
+
+    // Subtle calibration baseline hairline.
+    painter.line_segment(
+        [egui::pos2(x0, base_y), egui::pos2(x1, base_y)],
+        Stroke::new(
+            0.7_f32,
+            p.hairline.gamma_multiply(if dark { 0.80_f32 } else { 0.72_f32 }),
+        ),
+    );
+
+    if cadence.peak == 0 {
+        // Honest flat baseline when no turns have been recorded yet (zero fabricated oscillation).
+        painter.line_segment(
+            [
+                egui::pos2(x0, base_y - 0.5_f32),
+                egui::pos2(x1, base_y - 0.5_f32),
+            ],
+            Stroke::new(1.0_f32, p.muted.gamma_multiply(0.45_f32)),
+        );
+        return;
+    }
+
+    let step = (x1 - x0) / ((CADENCE_BINS - 1) as f32);
+    let peak_f = cadence.peak as f32;
+    let mut pts = Vec::with_capacity(CADENCE_BINS);
+    for (i, &count) in cadence.bins.iter().enumerate() {
+        let x = x0 + (i as f32) * step;
+        let y = if count == 0 {
+            base_y - 0.4_f32
+        } else {
+            let norm = (count as f32 / peak_f).clamp(0.0_f32, 1.0_f32).powf(0.78_f32);
+            base_y - norm * usable_h
+        };
+        pts.push(egui::pos2(x, y));
+    }
+
+    // Translucent under-curve gradient ribbon mesh.
+    let fill_top = ink.gamma_multiply(if dark { 0.26_f32 } else { 0.20_f32 });
+    let fill_bot = ink.gamma_multiply(0.02_f32);
+    let mut mesh = egui::Mesh::default();
+    for &pt in &pts {
+        mesh.colored_vertex(pt, fill_top);
+        mesh.colored_vertex(egui::pos2(pt.x, base_y), fill_bot);
+    }
+    for i in 0u32..((CADENCE_BINS - 1) as u32) {
+        let a = i * 2;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        mesh.add_triangle(a, b, c);
+        mesh.add_triangle(b, d, c);
+    }
+    painter.add(mesh);
+
+    // Crisp anti-aliased cadence waveform polyline.
+    painter.add(egui::Shape::line(
+        pts.clone(),
+        Stroke::new(
+            1.3_f32,
+            ink.gamma_multiply(if dark { 0.94_f32 } else { 0.88_f32 }),
+        ),
+    ));
+
+    // Leading sample dot (breathing gently ONLY when already pulsing).
+    if let Some(&tip) = pts.last() {
+        if pulsing {
+            painter.circle_filled(
+                tip,
+                2.4_f32 + 1.1_f32 * pulse_phase,
+                ink.gamma_multiply(0.20_f32 + 0.18_f32 * pulse_phase),
+            );
+            painter.circle_filled(tip, 1.65_f32, ink);
+        } else {
+            painter.circle_filled(tip, 1.45_f32, ink.gamma_multiply(0.85_f32));
+        }
+    }
+}
+
 struct EnsemblePulse {
     streaming: usize,
     active_calls: usize,
@@ -353,6 +479,100 @@ fn ribbon_divider(ui: &mut Ui, p: theme::Palette) {
 }
 
 impl App {
+    fn ensemble_cadence(&self, pulse: &EnsemblePulse) -> EnsembleCadence {
+        let mut seen_invocations: BTreeSet<&str> = BTreeSet::new();
+        let mut turn_times: Vec<i64> = Vec::with_capacity(64);
+        for ev in self.events.iter().rev().take(900) {
+            let inv = s(ev, "invocation");
+            if inv.is_empty() {
+                continue;
+            }
+            if seen_invocations.insert(inv) {
+                let ts = ev["created"].as_i64().unwrap_or(0);
+                if ts > 0 {
+                    turn_times.push(ts);
+                    if turn_times.len() >= 96 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Fallback for bootstrap/operator-only workspaces before first persona invocation.
+        if turn_times.is_empty() {
+            for ev in self.events.iter().rev().take(64) {
+                let ts = ev["created"].as_i64().unwrap_or(0);
+                if ts > 0 {
+                    turn_times.push(ts);
+                }
+            }
+        }
+        if turn_times.is_empty() {
+            return EnsembleCadence {
+                bins: [0_u32; CADENCE_BINS],
+                peak: 0,
+                total_turns: 0,
+                window_secs: 0,
+                is_live_window: false,
+                anchor_end_unix: 0,
+            };
+        }
+        let latest_ts = turn_times.iter().copied().max().unwrap_or(0);
+        let oldest_ts = turn_times.iter().copied().min().unwrap_or(latest_ts);
+        let now = ai_personas::neural::now();
+        let is_live_window = pulse.streaming > 0 || now.saturating_sub(latest_ts).abs() <= 1_800;
+        let anchor_end = if is_live_window {
+            now.max(latest_ts)
+        } else {
+            latest_ts
+        };
+        let span = anchor_end.saturating_sub(oldest_ts);
+        let window_secs = if is_live_window {
+            let recent_12m = turn_times
+                .iter()
+                .filter(|&&t| anchor_end.saturating_sub(t) <= 720)
+                .count();
+            if span <= 720 || recent_12m >= 6 {
+                720
+            } else if span <= 2_160 {
+                2_160
+            } else {
+                3_600
+            }
+        } else if span <= 720 {
+            span.clamp(120, 720)
+        } else if span <= 1_800 {
+            1_800
+        } else if span <= 3_600 {
+            3_600
+        } else {
+            7_200
+        }
+        .max(12);
+
+        let window_start = anchor_end - window_secs;
+        let mut bins = [0_u32; CADENCE_BINS];
+        let mut total_turns = 0_u32;
+        for &ts in &turn_times {
+            if ts < window_start || ts > anchor_end {
+                continue;
+            }
+            let rel = (ts - window_start).clamp(0, window_secs);
+            let idx = ((rel * (CADENCE_BINS as i64)) / window_secs)
+                .min((CADENCE_BINS - 1) as i64) as usize;
+            bins[idx] = bins[idx].saturating_add(1);
+            total_turns = total_turns.saturating_add(1);
+        }
+        let peak = bins.iter().copied().max().unwrap_or(0);
+        EnsembleCadence {
+            bins,
+            peak,
+            total_turns,
+            window_secs,
+            is_live_window,
+            anchor_end_unix: anchor_end,
+        }
+    }
+
     fn ensemble_pulse(&self) -> EnsemblePulse {
         let mut streaming_actors: BTreeSet<String> = BTreeSet::new();
         let mut active_calls = 0usize;
@@ -369,18 +589,20 @@ impl App {
                 call["state"].as_str(),
                 Some("dispatched" | "probe_dispatched" | "prepared" | "probe_prepared" | "responded")
             ) {
-                active_calls += 1;
                 let actor = s(call, "actor");
-                if !actor.is_empty() {
+                let work = s(call, "work");
+                if !actor.is_empty() && self.runner_observation.has_worker(work, actor) {
+                    active_calls += 1;
                     streaming_actors.insert(actor.to_owned());
                 }
             }
         }
         for effect in &self.snapshot.active_effects {
             if effect["state"] == "dispatched" {
-                active_tools += 1;
                 let actor = s(effect, "actor");
-                if !actor.is_empty() {
+                let work = s(effect, "work");
+                if !actor.is_empty() && self.runner_observation.has_worker(work, actor) {
+                    active_tools += 1;
                     streaming_actors.insert(actor.to_owned());
                 }
             }
@@ -637,8 +859,10 @@ impl App {
         let mut start_workspace_run = false;
 
         if pulse.paused > 0 {
-            let coral = p.ink(Color32::from_rgb(237, 133, 130));
-            let fill = coral.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
+            let raw_coral = Color32::from_rgb(237, 133, 130);
+            let coral_tint = p.ink(raw_coral);
+            let fill = coral_tint.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
+            let coral = p.ink_on(raw_coral, fill);
             if pulse.paused == 1 {
                 let (scope, summary, _) = &pulse.paused_scopes[0];
                 let btn_label = scope
@@ -649,7 +873,7 @@ impl App {
                     RichText::new(btn_label).size(12.0_f32).strong().color(coral),
                 )
                 .fill(fill)
-                .stroke(Stroke::new(0.9_f32, coral.gamma_multiply(0.55_f32)))
+                .stroke(Stroke::new(0.9_f32, coral_tint.gamma_multiply(0.55_f32)))
                 .corner_radius(6)
                 .small()
                 .wrap_mode(egui::TextWrapMode::Extend);
@@ -665,7 +889,8 @@ impl App {
                 ui.scope(|ui| {
                     let v = &mut ui.visuals_mut().widgets;
                     v.inactive.weak_bg_fill = fill;
-                    v.inactive.bg_stroke = Stroke::new(0.9_f32, coral.gamma_multiply(0.55_f32));
+                    v.inactive.bg_stroke =
+                        Stroke::new(0.9_f32, coral_tint.gamma_multiply(0.55_f32));
                     v.inactive.fg_stroke.color = coral;
                     ui.spacing_mut().button_padding = egui::vec2(8.0_f32, 3.0_f32);
                     ui.menu_button(
@@ -707,15 +932,17 @@ impl App {
                 });
             }
         } else if let Some(res_work) = pulse.resumable_work.clone() {
-            let amber = p.ink(p.amber);
+            let amber_tint = p.ink(p.amber);
+            let fill = amber_tint.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 });
+            let amber = p.ink_on(p.amber, fill);
             let label = if pulse.waiting > 0 {
                 "Wake / Resume"
             } else {
                 "Resume"
             };
             let btn = egui::Button::new(RichText::new(label).size(12.0_f32).strong().color(amber))
-                .fill(amber.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 }))
-                .stroke(Stroke::new(0.9_f32, amber.gamma_multiply(0.55_f32)))
+                .fill(fill)
+                .stroke(Stroke::new(0.9_f32, amber_tint.gamma_multiply(0.55_f32)))
                 .corner_radius(6)
                 .small()
                 .wrap_mode(egui::TextWrapMode::Extend);
@@ -731,10 +958,12 @@ impl App {
                 trigger_resume_all = Some(res_work);
             }
         } else if self.can_start_run() && pulse.ready > 0 {
-            let teal = p.ink(TEAL);
+            let teal_tint = p.ink(TEAL);
+            let fill = teal_tint.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 });
+            let teal = p.ink_on(TEAL, fill);
             let btn = egui::Button::new(RichText::new("Run").size(12.0_f32).strong().color(teal))
-                .fill(teal.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 }))
-                .stroke(Stroke::new(0.9_f32, teal.gamma_multiply(0.50_f32)))
+                .fill(fill)
+                .stroke(Stroke::new(0.9_f32, teal_tint.gamma_multiply(0.50_f32)))
                 .corner_radius(6)
                 .small()
                 .wrap_mode(egui::TextWrapMode::Extend);
@@ -788,22 +1017,32 @@ impl App {
             ("Connected".to_owned(), p.muted, false, false)
         };
 
-        let ink = p.ink(tone);
-        let text_galley = ui.painter().layout_no_wrap(
-            capsule_text,
-            FontId::monospace(10.8_f32),
-            ink,
-        );
-        let capsule_w = text_galley.size().x + 28.0_f32;
-        let capsule_h = 22.0_f32;
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(capsule_w, capsule_h), egui::Sense::hover());
         let bg = if tone == p.muted {
             p.field
         } else {
             p.panel
                 .lerp_to_gamma(tone, if dark { 0.11_f32 } else { 0.08_f32 })
         };
+        let ink = p.ink_on(tone, bg);
+        let cadence = self.ensemble_cadence(&pulse);
+        let text_galley = ui.painter().layout_no_wrap(
+            capsule_text,
+            FontId::monospace(10.8_f32),
+            ink,
+        );
+        let text_w = text_galley.size().x;
+        let wave_w = 42.0_f32;
+        let base_capsule_w = text_w + 28.0_f32;
+        let full_capsule_w = base_capsule_w + wave_w + 11.0_f32;
+        let show_waveform = ui.available_width() >= full_capsule_w + 6.0_f32;
+        let capsule_w = if show_waveform {
+            full_capsule_w
+        } else {
+            base_capsule_w
+        };
+        let capsule_h = 22.0_f32;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(capsule_w, capsule_h), egui::Sense::hover());
         let border = if tone == p.muted {
             p.border
         } else {
@@ -814,14 +1053,15 @@ impl App {
             .rect_stroke(rect, 11, Stroke::new(0.85_f32, border), egui::StrokeKind::Inside);
 
         let beacon = egui::pos2(rect.left() + 11.0_f32, rect.center().y);
+        let mut pulse_phase = 0.0_f32;
         if pulsing {
             // Calm breathing pulse ONLY while genuinely streaming (strict 0Hz when static).
-            let phase = ((ui.input(|i| i.time) * 2.4_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
+            pulse_phase = ((ui.input(|i| i.time) * 2.4_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
             ui.painter().circle_filled(
                 beacon,
-                4.2_f32 + 1.8_f32 * phase,
-                ink.gamma_multiply(0.16_f32 + 0.16_f32 * phase),
+                4.2_f32 + 1.8_f32 * pulse_phase,
+                ink.gamma_multiply(0.16_f32 + 0.16_f32 * pulse_phase),
             );
             ui.painter().circle_filled(beacon, 3.0_f32, ink);
         } else if hollow_beacon {
@@ -830,18 +1070,69 @@ impl App {
         } else {
             ui.painter().circle_filled(beacon, 3.0_f32, ink);
         }
+        let text_left = rect.left() + 19.0_f32;
         ui.painter().galley(
             egui::pos2(
-                rect.left() + 19.0_f32,
+                text_left,
                 rect.center().y - text_galley.size().y * 0.5_f32,
             ),
             text_galley,
             ink,
         );
 
+        if show_waveform {
+            let sep_x = text_left + text_w + 6.5_f32;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep_x, rect.top() + 5.0_f32),
+                    egui::pos2(sep_x, rect.bottom() - 5.0_f32),
+                ],
+                Stroke::new(0.85_f32, p.hairline),
+            );
+            let wave_rect = egui::Rect::from_min_size(
+                egui::pos2(sep_x + 4.5_f32, rect.center().y - 7.0_f32),
+                egui::vec2(wave_w, 14.0_f32),
+            );
+            paint_heartbeat_waveform(
+                ui.painter(),
+                wave_rect,
+                &cadence,
+                ink,
+                p,
+                dark,
+                pulsing,
+                pulse_phase,
+            );
+        }
+
+        let cadence_note = if cadence.total_turns > 0 && cadence.window_secs > 0 {
+            let win_label = cadence_window_label(cadence.window_secs);
+            let per_min = (cadence.total_turns as f64) / ((cadence.window_secs as f64) / 60.0_f64);
+            if cadence.is_live_window {
+                format!(
+                    "Recent turn cadence: {} / {} (peak {}/bin · {:.1}/min)",
+                    counted(u64::from(cadence.total_turns), "turn", "turns"),
+                    win_label,
+                    cadence.peak,
+                    per_min,
+                )
+            } else {
+                let end_stamp = time_label(cadence.anchor_end_unix);
+                let hhmm = end_stamp.get(..5).unwrap_or(end_stamp.as_str());
+                format!(
+                    "Last session cadence: {} / {} ending {hhmm} UTC (peak {}/bin)",
+                    counted(u64::from(cadence.total_turns), "turn", "turns"),
+                    win_label,
+                    cadence.peak,
+                )
+            }
+        } else {
+            "Turn cadence: no recorded turns yet".to_owned()
+        };
+
         let runner_note = self.runner_status_text();
         let hover = format!(
-            "Live Ensemble Heartbeat\n{runner_note}\nStreaming: {} (calls {}, tools {})\nWaiting: {} · Ready: {} · Stopped: {} · Paused: {}",
+            "Live Ensemble Heartbeat\n{runner_note}\n{cadence_note}\nStreaming: {} (calls {}, tools {})\nWaiting: {} · Ready: {} · Stopped: {} · Paused: {}",
             pulse.streaming,
             pulse.active_calls,
             pulse.active_tools,
@@ -896,7 +1187,11 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                         let parent = workspace_display_name(&self.root);
-                        let crumb_w = (ui.available_width() * 0.22_f32).clamp(140.0_f32, 235.0_f32);
+                        let crumb_w = if workspace {
+                            (ui.available_width() * 0.22_f32).clamp(140.0_f32, 235.0_f32)
+                        } else {
+                            (ui.available_width() * 0.19_f32).clamp(132.0_f32, 204.0_f32)
+                        };
                         ui.allocate_ui(egui::vec2(crumb_w, 26.0_f32), |ui| {
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 design::breadcrumb(ui, &parent, self.editor_name());
@@ -1717,10 +2012,140 @@ impl App {
             ui.add(title.truncate()).on_hover_text(self.task_title());
         }
     }
+    fn strip_markdown_links(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            let is_image = bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[');
+            let is_link = bytes[i] == b'[';
+            if is_image || is_link {
+                let bracket_start = if is_image { i + 1 } else { i };
+                let mut j = bracket_start + 1;
+                let mut depth = 1usize;
+                let mut bracket_end = None;
+                while j < len {
+                    match bytes[j] {
+                        b'\n' | b'\r' => break,
+                        b'\\' => {
+                            j += 1;
+                            if j < len {
+                                j += raw[j..].chars().next().map_or(0, char::len_utf8);
+                            }
+                        }
+                        b'[' => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                bracket_end = Some(j);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        _ => {
+                            j += raw[j..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                }
+                if let Some(b_end) = bracket_end {
+                    if bytes.get(b_end + 1) == Some(&b'(') {
+                        let mut k = b_end + 2;
+                        let mut pdepth = 1usize;
+                        let mut paren_end = None;
+                        while k < len {
+                            match bytes[k] {
+                                b'\n' | b'\r' => break,
+                                b'\\' => {
+                                    k += 1;
+                                    if k < len {
+                                        k += raw[k..].chars().next().map_or(0, char::len_utf8);
+                                    }
+                                }
+                                b'(' => {
+                                    pdepth += 1;
+                                    k += 1;
+                                }
+                                b')' => {
+                                    pdepth -= 1;
+                                    if pdepth == 0 {
+                                        paren_end = Some(k);
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                _ => {
+                                    k += raw[k..].chars().next().map_or(1, char::len_utf8);
+                                }
+                            }
+                        }
+                        if let Some(p_end) = paren_end {
+                            let target = raw[b_end + 2..p_end].trim();
+                            let prev_is_ident = !is_image
+                                && raw[..i]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                            let target_is_explicit_url = target.starts_with("http://")
+                                || target.starts_with("https://")
+                                || target.starts_with("file://")
+                                || target.starts_with('/')
+                                || target.starts_with("./")
+                                || target.starts_with("../")
+                                || target.starts_with('#');
+                            if !prev_is_ident || target_is_explicit_url {
+                                let label = &raw[bracket_start + 1..b_end];
+                                out.push_str(&Self::strip_markdown_links(label));
+                                i = p_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ch) = raw[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
     fn strip_inline_ticker_markdown(raw: &str) -> String {
-        let cleaned = raw
+        let mut lines = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            let mut trimmed = line.trim_start();
+            // Strip leading blockquote markers (`> `) and ATX heading prefixes (`# `..`###### `),
+            // preserving numeric issue/event references like `#123`.
+            while let Some(rest) = trimmed.strip_prefix('>') {
+                trimmed = rest.trim_start();
+            }
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) {
+                let after = &trimmed[hashes..];
+                if after.starts_with(' ') || after.starts_with('\t') {
+                    trimmed = after.trim_start();
+                }
+            }
+            if !trimmed.is_empty() {
+                let de_linked = Self::strip_markdown_links(trimmed);
+                if !de_linked.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(' ');
+                    }
+                    lines.push_str(&de_linked);
+                }
+            }
+        }
+        let cleaned = lines
             .replace("**", "")
             .replace("__", "")
+            .replace("~~", "")
             .replace('`', "");
         cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
     }
@@ -1770,15 +2195,19 @@ impl App {
         {
             let clean = Self::strip_inline_ticker_markdown(text);
             let dir = if Self::is_room_broadcast(ev) {
-                " → room".to_owned()
+                "→ room".to_owned()
             } else if target == "user" {
-                " → you".to_owned()
+                "→ you".to_owned()
             } else if !target.is_empty() && target != actor {
-                format!(" → {}", self.label(target))
+                format!("→ {}", self.label(target))
             } else {
                 String::new()
             };
-            format!("{dir}  {}", excerpt(&clean, 84))
+            if dir.is_empty() {
+                excerpt(&clean, 84)
+            } else {
+                format!("{dir} · {}", excerpt(&clean, 84))
+            }
         } else {
             title(kind)
         };
@@ -2502,18 +2931,21 @@ impl App {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.work.is_empty() {
+                    let teal_tint = p.ink(TEAL);
+                    let msg_fill = teal_tint.gamma_multiply(if ui.visuals().dark_mode {
+                        0.12_f32
+                    } else {
+                        0.09_f32
+                    });
+                    let msg_ink = p.ink_on(TEAL, msg_fill);
                     let msg_btn = egui::Button::new(
                         RichText::new("Write message")
                             .size(12.5_f32)
                             .strong()
-                            .color(p.ink(TEAL)),
+                            .color(msg_ink),
                     )
-                    .fill(p.ink(TEAL).gamma_multiply(if ui.visuals().dark_mode {
-                        0.12_f32
-                    } else {
-                        0.09_f32
-                    }))
-                    .stroke(Stroke::new(0.9_f32, p.ink(TEAL).gamma_multiply(0.45_f32)))
+                    .fill(msg_fill)
+                    .stroke(Stroke::new(0.9_f32, teal_tint.gamma_multiply(0.45_f32)))
                     .corner_radius(6)
                     .wrap_mode(egui::TextWrapMode::Extend);
                     if ui
@@ -2539,38 +2971,6 @@ impl App {
             {
                 self.conversation_page = 0;
             }
-            let selected = if self.conversation_persona.is_empty() {
-                "All personas"
-            } else {
-                self.label(&self.conversation_persona)
-            }
-            .to_owned();
-            egui::ComboBox::from_id_salt("conversation-person")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(
-                            &mut self.conversation_persona,
-                            String::new(),
-                            "All personas",
-                        )
-                        .changed()
-                    {
-                        self.conversation_page = 0;
-                    }
-                    for p in self.records("personas").to_vec() {
-                        if ui
-                            .selectable_value(
-                                &mut self.conversation_persona,
-                                s(&p["body"], "id").into(),
-                                s(&p["body"], "label"),
-                            )
-                            .changed()
-                        {
-                            self.conversation_page = 0;
-                        }
-                    }
-                });
             for (i, label) in [
                 "All exchanges",
                 "Direct peer",
@@ -2599,85 +2999,318 @@ impl App {
                 self.conversation_page = 0;
             }
         });
-        ui.add_space(10.0_f32);
         let query = self.conversation_filter.trim().to_lowercase();
-        let events: Vec<Value> = self
-            .events
+        let mut base_indices: Vec<usize> = Vec::new();
+        let mut speaker_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, e) in self.events.iter().enumerate().rev() {
+            let kind = s(e, "kind");
+            let actor = s(e, "actor");
+            let target = Self::message_recipient(e);
+            let broadcast = Self::is_room_broadcast(e);
+            if e["work"] != self.work
+                || !matches!(
+                    kind,
+                    "message"
+                        | "reply"
+                        | "user_message"
+                        | "delivery"
+                        | "initialization_note"
+                        | "invitation"
+                        | "contribution_proposal"
+                        | "asset_feedback"
+                        | "request_reply"
+                        | "request_delivery"
+                        | "request_message_sent"
+                        | "request_review_sent"
+                        | "requester_message"
+                        | "requester_review"
+                        | "request_joined"
+                        | "request_declined"
+                        | "request_left"
+                )
+                || (kind == "delivery" && target == "*")
+            {
+                continue;
+            }
+            let channel_match = match self.conversation_channel {
+                1 => Self::peer_exchange(e),
+                2 => broadcast,
+                3 => {
+                    kind == "user_message"
+                        || target == "user"
+                        || (kind == "asset_feedback"
+                            && (e["body"]["author_kind"] == "operator"
+                                || e["body"]["recipient_kind"] == "operator"))
+                        || (kind == "invitation" && e["invocation"].is_null())
+                }
+                4 => matches!(
+                    kind,
+                    "delivery"
+                        | "request_delivery"
+                        | "requester_review"
+                        | "request_review_sent"
+                ),
+                _ => true,
+            };
+            if !channel_match {
+                continue;
+            }
+            let query_match = query.is_empty()
+                || e["body"].to_string().to_lowercase().contains(&query)
+                || self.label(actor).to_lowercase().contains(&query)
+                || (broadcast
+                    && ("room broadcast".contains(&query)
+                        || "all participants".contains(&query)))
+                || (!broadcast
+                    && target == "user"
+                    && ("workspace inbox".contains(&query)
+                        || "reply to you".contains(&query)
+                        || "with you".contains(&query)))
+                || (!broadcast
+                    && target != "user"
+                    && self.label(target).to_lowercase().contains(&query));
+            if !query_match {
+                continue;
+            }
+            base_indices.push(idx);
+            let raw_target = s(e, "target");
+            let body_to = s(&e["body"], "to");
+            let mut counted_here = [""; 4];
+            let mut n_here = 0usize;
+            for who in [actor, target, raw_target, body_to] {
+                if who.is_empty()
+                    || who == "*"
+                    || who == "user"
+                    || counted_here[..n_here].contains(&who)
+                {
+                    continue;
+                }
+                counted_here[n_here] = who;
+                n_here += 1;
+                *speaker_counts.entry(who.to_owned()).or_default() += 1;
+            }
+        }
+
+        // Compact Speaker Filter Bar: All + 16px Optical Astrolabe persona chips.
+        let people: Vec<(String, String)> = self
+            .records("personas")
             .iter()
-            .rev()
-            .filter(|e| {
-                let kind = s(e, "kind");
-                let actor = s(e, "actor");
-                let target = Self::message_recipient(e);
-                let broadcast = Self::is_room_broadcast(e);
-                e["work"] == self.work
-                    && matches!(
-                        kind,
-                        "message"
-                            | "reply"
-                            | "user_message"
-                            | "delivery"
-                            | "initialization_note"
-                            | "invitation"
-                            | "contribution_proposal"
-                            | "asset_feedback"
-                            | "request_reply"
-                            | "request_delivery"
-                            | "request_message_sent"
-                            | "request_review_sent"
-                            | "requester_message"
-                            | "requester_review"
-                            | "request_joined"
-                            | "request_declined"
-                            | "request_left"
-                    )
-                    && !(kind == "delivery" && target == "*")
-                    && (self.conversation_persona.is_empty()
-                        || actor == self.conversation_persona
-                        || target == self.conversation_persona
-                        || s(e, "target") == self.conversation_persona
-                        || e["body"]["to"] == self.conversation_persona)
-                    && match self.conversation_channel {
-                        1 => Self::peer_exchange(e),
-                        2 => broadcast,
-                        3 => {
-                            kind == "user_message"
-                                || target == "user"
-                                || (kind == "asset_feedback"
-                                    && (e["body"]["author_kind"] == "operator"
-                                        || e["body"]["recipient_kind"] == "operator"))
-                                || (kind == "invitation" && e["invocation"].is_null())
-                        }
-                        4 => matches!(
-                            kind,
-                            "delivery"
-                                | "request_delivery"
-                                | "requester_review"
-                                | "request_review_sent"
-                        ),
-                        _ => true,
-                    }
-                    && (query.is_empty()
-                        || e["body"].to_string().to_lowercase().contains(&query)
-                        || self.label(actor).to_lowercase().contains(&query)
-                        || (broadcast
-                            && ("room broadcast".contains(&query)
-                                || "all participants".contains(&query)))
-                        || (!broadcast
-                            && target == "user"
-                            && ("workspace inbox".contains(&query)
-                                || "reply to you".contains(&query)
-                                || "with you".contains(&query)))
-                        || (!broadcast
-                            && target != "user"
-                            && self.label(target).to_lowercase().contains(&query)))
+            .filter_map(|rec| {
+                let id = s(&rec["body"], "id");
+                if id.is_empty() {
+                    None
+                } else {
+                    Some((id.to_owned(), self.label(id).to_owned()))
+                }
             })
-            .cloned()
             .collect();
-        let pages = events.len().div_ceil(40).max(1);
+        if !people.is_empty() {
+            let dark = ui.visuals().dark_mode;
+            let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
+            let mut next_speaker: Option<String> = None;
+            ui.add_space(5.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                ui.label(
+                    RichText::new("SPEAKERS")
+                        .monospace()
+                        .size(9.5_f32)
+                        .extra_letter_spacing(0.8_f32)
+                        .color(p.muted),
+                );
+                // "All" speaker chip
+                {
+                    let selected = self.conversation_persona.is_empty();
+                    let accent_tint = p.ink(p.accent);
+                    let selected_fill =
+                        accent_tint.gamma_multiply(if dark { 0.15_f32 } else { 0.10_f32 });
+                    let accent = p.ink_on(p.accent, selected_fill);
+                    let lbl_galley = ui.painter().layout_no_wrap(
+                        "All".to_owned(),
+                        FontId::proportional(12.0_f32),
+                        if selected { accent } else { p.text },
+                    );
+                    let cnt_galley = ui.painter().layout_no_wrap(
+                        base_indices.len().to_string(),
+                        FontId::monospace(10.0_f32),
+                        if selected { accent } else { p.muted },
+                    );
+                    let chip_w = 9.0_f32 + lbl_galley.size().x + 5.0_f32 + cnt_galley.size().x + 9.0_f32;
+                    let chip_h = 24.0_f32;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::click());
+                    let fill = if selected {
+                        selected_fill
+                    } else if resp.hovered() {
+                        p.hover
+                    } else {
+                        p.field
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.0_f32, accent_tint.gamma_multiply(0.65_f32))
+                    } else if resp.hovered() {
+                        Stroke::new(0.85_f32, p.border.lerp_to_gamma(accent_tint, 0.35_f32))
+                    } else {
+                        Stroke::new(0.75_f32, p.border)
+                    };
+                    ui.painter().rect_filled(rect, 12, fill);
+                    ui.painter()
+                        .rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
+                    let lbl_x = rect.left() + 9.0_f32;
+                    let lbl_w = lbl_galley.size().x;
+                    ui.painter().galley(
+                        egui::pos2(lbl_x, rect.center().y - lbl_galley.size().y * 0.5_f32),
+                        lbl_galley,
+                        if selected { accent } else { p.text },
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            lbl_x + lbl_w + 5.0_f32,
+                            rect.center().y - cnt_galley.size().y * 0.5_f32,
+                        ),
+                        cnt_galley,
+                        if selected { accent } else { p.muted },
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "Show exchanges from all speakers ({})",
+                            counted(base_indices.len() as u64, "exchange", "exchanges")
+                        ))
+                        .clicked()
+                    {
+                        next_speaker = Some(String::new());
+                    }
+                }
+
+                let chip_limit = people.len().min(8);
+                for (pid, pname) in &people[..chip_limit] {
+                    let selected = self.conversation_persona == *pid;
+                    let count = speaker_counts.get(pid).copied().unwrap_or(0);
+                    let hue = persona_color(pid);
+                    let hue_tint = p.ink(hue);
+                    let selected_fill =
+                        hue_tint.gamma_multiply(if dark { 0.16_f32 } else { 0.10_f32 });
+                    let ink = p.ink_on(hue, selected_fill);
+                    let name_col = if selected { ink } else { p.text };
+                    let count_col = if selected { ink } else { p.muted };
+                    let name_galley = ui.painter().layout_no_wrap(
+                        pname.clone(),
+                        FontId::proportional(12.0_f32),
+                        name_col,
+                    );
+                    let count_galley = ui.painter().layout_no_wrap(
+                        count.to_string(),
+                        FontId::monospace(10.0_f32),
+                        count_col,
+                    );
+                    let name_w = name_galley.size().x;
+                    let chip_w =
+                        4.0_f32 + 16.0_f32 + 5.0_f32 + name_w + 5.0_f32 + count_galley.size().x + 8.0_f32;
+                    let chip_h = 24.0_f32;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::click());
+                    let fill = if selected {
+                        selected_fill
+                    } else if resp.hovered() {
+                        p.hover
+                    } else {
+                        p.field
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.0_f32, hue_tint.gamma_multiply(0.68_f32))
+                    } else if resp.hovered() {
+                        Stroke::new(0.85_f32, hue_tint.gamma_multiply(0.45_f32))
+                    } else {
+                        Stroke::new(0.75_f32, p.border)
+                    };
+                    ui.painter().rect_filled(rect, 12, fill);
+                    ui.painter()
+                        .rect_stroke(rect, 12, stroke, egui::StrokeKind::Inside);
+                    let sig_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 12.0_f32, rect.center().y),
+                        egui::Vec2::splat(16.0_f32),
+                    );
+                    self.paint_persona_sigil(ui, sig_rect, pid, work_filter);
+                    let text_x = rect.left() + 25.0_f32;
+                    ui.painter().galley(
+                        egui::pos2(text_x, rect.center().y - name_galley.size().y * 0.5_f32),
+                        name_galley,
+                        name_col,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            text_x + name_w + 5.0_f32,
+                            rect.center().y - count_galley.size().y * 0.5_f32,
+                        ),
+                        count_galley,
+                        count_col,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "{pname} ({pid}) · {}\nClick to isolate discourse (click again for all)",
+                            counted(count as u64, "matching exchange", "matching exchanges")
+                        ))
+                        .clicked()
+                    {
+                        next_speaker = Some(if selected {
+                            String::new()
+                        } else {
+                            pid.clone()
+                        });
+                    }
+                }
+                if people.len() > chip_limit {
+                    let overflow_label = format!("+{} more ▾", people.len() - chip_limit);
+                    ui.menu_button(overflow_label, |ui| {
+                        for (pid, pname) in &people[chip_limit..] {
+                            let count = speaker_counts.get(pid).copied().unwrap_or(0);
+                            let selected = self.conversation_persona == *pid;
+                            if ui
+                                .selectable_label(selected, format!("{pname}  ·  {count}"))
+                                .clicked()
+                            {
+                                next_speaker = Some(if selected {
+                                    String::new()
+                                } else {
+                                    pid.clone()
+                                });
+                                ui.close_kind(egui::UiKind::Menu);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(speaker) = next_speaker {
+                self.conversation_persona = speaker;
+                self.conversation_page = 0;
+            }
+        }
+        ui.add_space(8.0_f32);
+        let filtered_indices: Vec<usize> = if self.conversation_persona.is_empty() {
+            base_indices
+        } else {
+            let wanted = self.conversation_persona.as_str();
+            base_indices
+                .into_iter()
+                .filter(|&idx| {
+                    let e = &self.events[idx];
+                    s(e, "actor") == wanted
+                        || Self::message_recipient(e) == wanted
+                        || s(e, "target") == wanted
+                        || e["body"]["to"] == wanted
+                })
+                .collect()
+        };
+        let total_matches = filtered_indices.len();
+        let pages = total_matches.div_ceil(40).max(1);
         self.conversation_page = self.conversation_page.min(pages - 1);
         ui.horizontal(|ui| {
-            ui.small(format!("{} · newest first", counted(events.len() as u64, "exchange", "exchanges")));
+            ui.small(format!(
+                "{} · newest first",
+                counted(total_matches as u64, "exchange", "exchanges")
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(
@@ -2698,10 +3331,11 @@ impl App {
             });
         });
         ui.separator();
-        let page_events: Vec<Value> = events
+        let page_events: Vec<Value> = filtered_indices
             .into_iter()
             .skip(self.conversation_page * 40)
             .take(40)
+            .map(|idx| self.events[idx].clone())
             .collect();
         let page_stances: Vec<Option<Arc<ConversationStance>>> = {
             let page_invocations: BTreeSet<&str> = page_events
@@ -3234,9 +3868,14 @@ impl App {
             None => ecosystem::format_pill(path),
         };
         let palette = theme::palette(ui);
-        let pill_ink = palette.ink(pill_color);
         let show_work = compact && self.home_index.activities.len() > 1 && self.asset_work.is_empty();
         let selected = asset["reference"] == self.selected_reference;
+        let row_fill = if selected {
+            palette.selection.gamma_multiply(0.7_f32)
+        } else {
+            palette.header
+        };
+        let pill_ink = palette.ink_on(pill_color, row_fill);
         let owner = s(b, "owner");
         let author = b["last_content_author"].as_str().unwrap_or(owner);
         let credit = if author == owner {
@@ -3245,11 +3884,7 @@ impl App {
             format!("By {} · owner {}", self.label(author), self.label(owner))
         };
         let response = egui::Frame::new()
-            .fill(if selected {
-                palette.selection.gamma_multiply(0.7_f32)
-            } else {
-                palette.header
-            })
+            .fill(row_fill)
             .inner_margin(if compact { COMPACT_ARTIFACT_PADDING } else { 10 })
             .corner_radius(4)
             .show(ui, |ui| {
@@ -3836,20 +4471,23 @@ impl App {
                                     } else {
                                         "Save file…"
                                     };
+                                    let teal_tint = p.ink(TEAL);
+                                    let save_fill = teal_tint.gamma_multiply(if dark {
+                                        0.12_f32
+                                    } else {
+                                        0.09_f32
+                                    });
+                                    let save_ink = p.ink_on(TEAL, save_fill);
                                     let save_btn = egui::Button::new(
                                         RichText::new(save_label)
                                             .size(12.0_f32)
                                             .strong()
-                                            .color(p.ink(TEAL)),
+                                            .color(save_ink),
                                     )
-                                    .fill(p.ink(TEAL).gamma_multiply(if dark {
-                                        0.12_f32
-                                    } else {
-                                        0.09_f32
-                                    }))
+                                    .fill(save_fill)
                                     .stroke(Stroke::new(
                                         0.85_f32,
-                                        p.ink(TEAL).gamma_multiply(0.45_f32),
+                                        teal_tint.gamma_multiply(0.45_f32),
                                     ))
                                     .corner_radius(5)
                                     .small()
@@ -4196,11 +4834,24 @@ impl App {
                                 ui.add_space(6.0_f32);
                                 ui.horizontal_wrapped(|ui| {
                                     for &(tag, count, color) in &tags {
-                                        let ink = palette.ink(color);
                                         let active = self
                                             .asset_filter
                                             .trim()
                                             .eq_ignore_ascii_case(&format!("type:{tag}"));
+                                        let fill = if active {
+                                            palette.panel.lerp_to_gamma(
+                                                color,
+                                                if dark { 0.22_f32 } else { 0.14_f32 },
+                                            )
+                                        } else {
+                                            palette.field
+                                        };
+                                        let ink = palette.ink_on(color, fill);
+                                        let count_ink = if active {
+                                            palette.ink_on(palette.text, fill)
+                                        } else {
+                                            palette.text
+                                        };
                                         let mut job = egui::text::LayoutJob::default();
                                         job.append(
                                             tag,
@@ -4215,17 +4866,9 @@ impl App {
                                             0.0_f32,
                                             egui::TextFormat::simple(
                                                 FontId::proportional(12.0_f32),
-                                                palette.text,
+                                                count_ink,
                                             ),
                                         );
-                                        let fill = if active {
-                                            palette.panel.lerp_to_gamma(
-                                                color,
-                                                if dark { 0.22_f32 } else { 0.14_f32 },
-                                            )
-                                        } else {
-                                            palette.field
-                                        };
                                         let stroke = Stroke::new(
                                             if active { 1.4_f32 } else { 0.8_f32 },
                                             ink.gamma_multiply(if active { 0.85_f32 } else { 0.42_f32 }),

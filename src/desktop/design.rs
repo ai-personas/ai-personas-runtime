@@ -3,7 +3,6 @@ use super::theme::{self, Icon};
 use eframe::egui::{self, Align, Color32, FontFamily, FontId, Pos2, Rect, RichText, Stroke, Ui};
 
 pub const RAIL_WIDTH: f32 = 202.0;
-pub const INK: Color32 = Color32::from_rgb(37, 36, 34);
 const RAIL: Color32 = Color32::from_rgb(22, 23, 25);
 const RAIL_TEXT: Color32 = Color32::from_rgb(242, 240, 231);
 const RAIL_MUTED: Color32 = Color32::from_rgb(181, 182, 172);
@@ -374,166 +373,6 @@ pub fn breadcrumb(ui: &mut Ui, parent: &str, page: &str) {
     });
 }
 
-/// The picture sits behind real, keyboard-accessible widgets. Measure the content
-/// first so long workspace names and translated labels can grow the cover.
-#[allow(dead_code)]
-pub fn cover(ui: &mut Ui, label: &str, title: &str, detail: &str, actions: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width();
-    let dark = ui.visuals().dark_mode;
-    let heading = if dark {
-        Color32::from_rgb(247, 240, 225)
-    } else {
-        INK
-    };
-    let muted = if dark {
-        Color32::from_rgb(194, 192, 185)
-    } else {
-        Color32::from_rgb(71, 59, 47)
-    };
-    let small = width < 520.0;
-    let full = !detail.is_empty() && !small;
-    let inset = if small {
-        16
-    } else if full {
-        32
-    } else {
-        24
-    };
-    let radius = 12;
-    let mut frame = egui::Frame::new()
-        .fill(if dark {
-            Color32::from_rgb(34, 37, 39)
-        } else {
-            Color32::from_rgb(250, 226, 199)
-        })
-        .corner_radius(radius)
-        .inner_margin(egui::Margin::symmetric(
-            inset,
-            if small {
-                14
-            } else if full {
-                32
-            } else {
-                16
-            },
-        ))
-        .begin(ui);
-    let body = &mut frame.content_ui;
-    let painter = body.painter().clone();
-    let cover = painter.add(egui::Shape::Noop);
-    body.set_min_width(body.available_width());
-    if full {
-        body.set_min_height(190.0);
-    }
-    let text_width = if small {
-        body.available_width()
-    } else {
-        body.available_width() * 0.51
-    };
-    body.vertical(|ui| {
-        ui.set_width(text_width);
-        ui.visuals_mut().override_text_color = Some(heading);
-        ui.visuals_mut().weak_text_color = Some(muted);
-        ui.spacing_mut().item_spacing.y = 3.0;
-        ui.label(caption(
-            label,
-            if dark {
-                CORAL
-            } else {
-                Color32::from_rgb(109, 64, 47)
-            },
-        ));
-        ui.add_space(if small { 2.0 } else { 7.0 });
-        ui.add(
-            egui::Label::new(
-                display(
-                    title,
-                    if small {
-                        36.0
-                    } else if full {
-                        61.0
-                    } else {
-                        50.0
-                    },
-                )
-                .color(heading),
-            )
-            .wrap(),
-        );
-        if !detail.is_empty() {
-            ui.add_space(3.0);
-            ui.add(egui::Label::new(RichText::new(detail).size(15.0).color(muted)).wrap());
-        }
-        ui.add_space(if small { 10.0 } else { 15.0 });
-        ui.scope(|ui| {
-            ui.visuals_mut().override_text_color = None;
-            let v = &mut ui.visuals_mut().widgets;
-            if !dark {
-                v.inactive.weak_bg_fill = Color32::from_rgb(255, 242, 224);
-                v.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(180, 146, 118));
-                v.inactive.fg_stroke.color = INK;
-                v.hovered.weak_bg_fill = Color32::from_rgb(255, 248, 231);
-                v.hovered.fg_stroke.color = INK;
-                v.noninteractive.fg_stroke.color = INK;
-            }
-            ui.spacing_mut().button_padding = egui::vec2(13.0, 8.0);
-            ui.horizontal_wrapped(actions);
-        });
-    });
-    let rect = frame.end(ui).rect;
-    if !small {
-        let picture = if dark {
-            egui::Image::new(egui::include_image!("art/studio-glass-graphite.jpg"))
-        } else {
-            egui::Image::new(egui::include_image!("art/studio-glass.jpg"))
-        };
-        if let Ok(egui::load::TexturePoll::Ready { texture }) =
-            picture.load_for_size(ui.ctx(), rect.size())
-        {
-            // Stretch only the quiet half of the photograph; preserve the actual profiles' proportions.
-            let split = 0.46_f32;
-            let subject_width = (rect.height() * texture.size.x / texture.size.y * (1.0 - split))
-                .min(rect.width() * 0.52);
-            let x = rect.right() - subject_width;
-            let left = Rect::from_min_max(rect.min, egui::pos2(x + 0.3, rect.bottom()));
-            let right = Rect::from_min_max(egui::pos2(x, rect.top()), rect.max);
-            let parts = [
-                (
-                    left,
-                    egui::CornerRadius {
-                        nw: radius,
-                        sw: radius,
-                        ..Default::default()
-                    },
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(split, 1.0)),
-                ),
-                (
-                    right,
-                    egui::CornerRadius {
-                        ne: radius,
-                        se: radius,
-                        ..Default::default()
-                    },
-                    Rect::from_min_max(egui::pos2(split, 0.0), egui::pos2(1.0, 1.0)),
-                ),
-            ];
-            painter.set(
-                cover,
-                egui::Shape::Vec(
-                    parts
-                        .into_iter()
-                        .map(|(r, corners, uv)| {
-                            egui::epaint::RectShape::filled(r, corners, Color32::WHITE)
-                                .with_texture(texture.id, uv)
-                                .into()
-                        })
-                        .collect(),
-                ),
-            );
-        }
-    }
-}
-
 pub fn page_frame(ctx: &egui::Context, margin: i8) -> egui::Frame {
     egui::Frame::new()
         .fill(theme::Palette::new(ctx.style().visuals.dark_mode).canvas)
@@ -790,12 +629,33 @@ fn crystal_star_points(
     pts
 }
 
+fn vad_aura_color(valence: f32, base_color: Color32, p: theme::Palette, dark: bool) -> Color32 {
+    let warm = if dark {
+        Color32::from_rgb(246, 198, 108)
+    } else {
+        p.ink(Color32::from_rgb(176, 114, 24))
+    };
+    let cool = if dark {
+        Color32::from_rgb(112, 168, 236)
+    } else {
+        p.ink(Color32::from_rgb(56, 98, 174))
+    };
+    let neutral = if dark {
+        base_color.lerp_to_gamma(Color32::from_rgb(236, 230, 218), 0.36_f32)
+    } else {
+        p.ink(base_color).lerp_to_gamma(Color32::from_rgb(138, 146, 142), 0.34_f32)
+    };
+    let t = (valence.abs() * 1.15_f32).clamp(0.0_f32, 1.0_f32);
+    let pole = if valence >= 0.0_f32 { warm } else { cool };
+    neutral.lerp_to_gamma(pole, t)
+}
+
 /// "The Optical Astrolabe" — a generative, trait-driven persona identity instrument.
 /// Renders four automatic LOD tiers across micro badges through portrait studies:
-/// 1. Recessed optical squircle housing & aperture plinth with studio catchlight
-/// 2. 25-vertex studio-lit refractive character crystal (or deterministic seed constellation)
-/// 3. Orbital epoch astrolabe bezel with swept growth arcs & constellation pearls
-/// 4. Calm breathing activity halo when the persona has a live worker or active call
+/// 1. Recessed optical squircle housing, outer calibration vernier ticks & warm specular rim
+/// 2. Real-data-only VAD Emotional Aura Halo when finite contextual VAD is recorded
+/// 3. 25-vertex studio-lit refractive character crystal (or deterministic seed constellation)
+/// 4. Orbital epoch astrolabe bezel with swept growth arcs, constellation pearls & live halo
 pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &PersonaSigilSpec) {
     let size = rect.width().min(rect.height());
     if !(size.is_finite() && size > 1.0_f32) {
@@ -814,33 +674,95 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
     let radius = (size * 0.22_f32).round().clamp(3.0_f32, 16.0_f32) as u8;
     let painter = ui.painter().with_clip_rect(clip);
 
-    // Layer 1: Squircle optical housing + recessed circular aperture well.
+    // Strictly real-data-only finite VAD (never fabricated when absent or non-finite).
+    let finite_vad = spec
+        .vad
+        .filter(|[v, a, d]| v.is_finite() && a.is_finite() && d.is_finite())
+        .map(|[v, a, d]| {
+            [
+                v.clamp(-1.0_f32, 1.0_f32),
+                a.clamp(-1.0_f32, 1.0_f32),
+                d.clamp(-1.0_f32, 1.0_f32),
+            ]
+        });
+
+    // Dominant axis angle (drives epoch pearl alignment and arousal corona symmetry).
+    let dom_idx = if let Some(vals) = spec.inclinations {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &raw) in vals.iter().enumerate() {
+            let v = if raw.is_finite() { raw } else { -2.0_f32 };
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i
+    } else {
+        (spec.seed as usize) % 12
+    };
+    let dom_angle = std::f32::consts::TAU * (dom_idx as f32) / 12.0_f32 - std::f32::consts::FRAC_PI_2;
+
+    // Layer 1: Squircle optical housing + warm specular bevel + recessed circular aperture well.
     let housing = p
         .panel
         .lerp_to_gamma(color, if dark { 0.12_f32 } else { 0.08_f32 });
     painter.rect_filled(rect, radius, housing);
 
-    if size >= 28.0_f32 {
+    if size >= 24.0_f32 {
         let inset = (f32::from(radius) * 0.72_f32).max(2.0_f32);
         let x0 = rect.left() + inset;
         let x1 = rect.right() - inset;
+        let warm_top = if dark {
+            Color32::from_rgba_unmultiplied(255, 243, 218, 46)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 253, 246, 215)
+        };
         if x1 > x0 {
             painter.line_segment(
                 [
                     egui::pos2(x0, rect.top() + 1.0_f32),
                     egui::pos2(x1, rect.top() + 1.0_f32),
                 ],
-                Stroke::new(1.0_f32, p.specular),
+                Stroke::new(1.0_f32, warm_top),
             );
+        }
+        // Subtle upper-right side catchlight echoing the studio keylight direction.
+        if size >= 34.0_f32 {
+            let y0 = rect.top() + inset;
+            let y1 = (rect.center().y - size * 0.05_f32).max(y0);
+            if y1 > y0 {
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.right() - 1.0_f32, y0),
+                        egui::pos2(rect.right() - 1.0_f32, y1),
+                    ],
+                    Stroke::new(
+                        0.85_f32,
+                        if dark {
+                            Color32::from_rgba_unmultiplied(255, 236, 198, 30)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 252, 244, 155)
+                        },
+                    ),
+                );
+            }
         }
     }
 
     if size >= 20.0_f32 {
-        let bezel = if spec.active {
-            ink.gamma_multiply(if dark { 0.72_f32 } else { 0.64_f32 })
+        let mut bezel = if spec.active {
+            ink.gamma_multiply(if dark { 0.76_f32 } else { 0.66_f32 })
         } else {
             housing.lerp_to_gamma(ink, if dark { 0.30_f32 } else { 0.24_f32 })
         };
+        if !spec.active && size >= 24.0_f32 {
+            if let Some([v, a, _]) = finite_vad {
+                let aura_col = vad_aura_color(v, color, p, dark);
+                let glaze = (0.20_f32 + 0.18_f32 * v.abs().max(a.abs())).clamp(0.20_f32, 0.38_f32);
+                bezel = bezel.lerp_to_gamma(aura_col, glaze);
+            }
+        }
         painter.rect_stroke(
             rect,
             radius,
@@ -852,60 +774,264 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
     let well_r = size
         * match lod {
             SigilLod::Micro => 0.43_f32,
-            SigilLod::Compact => 0.41_f32,
-            SigilLod::Standard => 0.405_f32,
-            SigilLod::Portrait => 0.40_f32,
+            SigilLod::Compact => 0.405_f32,
+            SigilLod::Standard => 0.395_f32,
+            SigilLod::Portrait => 0.390_f32,
         };
     let plinth = p
         .plinth
         .lerp_to_gamma(color, if dark { 0.05_f32 } else { 0.04_f32 });
     painter.circle_filled(center, well_r, plinth);
 
-    if size >= 22.0_f32 {
-        let well_rim = if dark {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 105)
-        } else {
-            p.hairline.lerp_to_gamma(p.muted, 0.24_f32)
-        };
-        painter.circle_stroke(center, well_r, Stroke::new(0.75_f32, well_rim));
+    // Outer calibration vernier bezel scale (machined watchmaker divisions outside well_r).
+    // Strictly LOD-gated at `size >= 36.0_f32` and bounded inside `radius <= 0.475 * size`.
+    if size >= 36.0_f32 {
+        let max_outer_r = (size * 0.475_f32)
+            .min(size * 0.5_f32 - 1.45_f32)
+            .max(well_r + 0.8_f32);
+        let channel_span = (max_outer_r - well_r).max(0.0_f32);
+        if channel_span >= 0.85_f32 {
+            let tick_r0 = (well_r + 0.55_f32).min(max_outer_r - 0.35_f32);
+            let cardinal_col = if dark {
+                p.amber
+                    .lerp_to_gamma(Color32::from_rgb(248, 240, 224), 0.52_f32)
+                    .gamma_multiply(0.74_f32)
+            } else {
+                p.muted
+                    .lerp_to_gamma(p.amber, 0.32_f32)
+                    .gamma_multiply(0.76_f32)
+            };
+            let major_col = p
+                .muted
+                .gamma_multiply(if dark { 0.48_f32 } else { 0.50_f32 });
+            let minor_col = p
+                .hairline
+                .lerp_to_gamma(p.muted, 0.36_f32)
+                .gamma_multiply(if dark { 0.58_f32 } else { 0.56_f32 });
+
+            let divisions: usize = match lod {
+                SigilLod::Micro | SigilLod::Compact => 0,
+                SigilLod::Standard => 24,
+                SigilLod::Portrait => 36,
+            };
+            if lod == SigilLod::Portrait {
+                let channel_r = (well_r + channel_span * 0.52_f32).min(max_outer_r - 0.7_f32);
+                painter.circle_stroke(
+                    center,
+                    channel_r,
+                    Stroke::new(
+                        0.6_f32,
+                        p.hairline.gamma_multiply(if dark { 0.62_f32 } else { 0.54_f32 }),
+                    ),
+                );
+            }
+            if divisions > 0 {
+                let cardinal_mod = divisions / 4;
+                let major_mod = divisions / 12;
+                let step = std::f32::consts::TAU / (divisions as f32);
+                for k in 0..divisions {
+                    let a = (k as f32) * step - std::f32::consts::FRAC_PI_2;
+                    let (ca, sa) = (a.cos(), a.sin());
+                    let is_cardinal = k % cardinal_mod == 0;
+                    let is_major = k % major_mod == 0;
+                    let (len_frac, width, col) = if is_cardinal {
+                        (
+                            0.88_f32,
+                            if lod == SigilLod::Portrait {
+                                1.05_f32
+                            } else {
+                                0.85_f32
+                            },
+                            cardinal_col,
+                        )
+                    } else if is_major {
+                        (
+                            0.64_f32,
+                            if lod == SigilLod::Portrait {
+                                0.8_f32
+                            } else {
+                                0.7_f32
+                            },
+                            major_col,
+                        )
+                    } else {
+                        (0.40_f32, 0.6_f32, minor_col)
+                    };
+                    let tick_r1 = (tick_r0 + (max_outer_r - tick_r0) * len_frac).min(max_outer_r);
+                    if tick_r1 > tick_r0 + 0.25_f32 {
+                        let p0 = center + egui::vec2(ca * tick_r0, sa * tick_r0);
+                        let p1 = center + egui::vec2(ca * tick_r1, sa * tick_r1);
+                        painter.line_segment([p0, p1], Stroke::new(width, col));
+                    }
+                }
+            }
+            if lod == SigilLod::Portrait {
+                // Warm 12-o'clock index pip for instant astrolabe orientation.
+                let pip_r = (well_r + channel_span * 0.92_f32).min(max_outer_r);
+                let north = center + egui::vec2(0.0_f32, -pip_r);
+                painter.circle_filled(north, 1.05_f32, cardinal_col);
+            }
+        }
     }
 
-    if size >= 34.0_f32 {
-        let catchlight = if dark {
-            Color32::from_rgba_unmultiplied(255, 250, 240, 44)
+    if size >= 22.0_f32 {
+        let well_rim = if dark {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 118)
         } else {
-            p.specular
+            p.hairline.lerp_to_gamma(p.muted, 0.26_f32)
+        };
+        painter.circle_stroke(center, well_r, Stroke::new(0.8_f32, well_rim));
+
+        // Two-stage warm specular rim highlight along upper-right optical aperture bevel.
+        let warm_outer = if dark {
+            Color32::from_rgb(248, 214, 152).gamma_multiply(0.32_f32)
+        } else {
+            p.amber.gamma_multiply(0.28_f32)
         };
         paint_arc(
             &painter,
             center,
-            (well_r - 0.75_f32).max(1.0_f32),
-            -1.22_f32,
-            -0.20_f32,
-            10,
+            (well_r + 0.2_f32).max(1.0_f32),
+            -1.60_f32,
+            -0.08_f32,
+            if size >= 34.0_f32 { 16 } else { 10 },
             Stroke::new(
-                if lod == SigilLod::Portrait {
-                    1.15_f32
-                } else {
-                    0.9_f32
+                match lod {
+                    SigilLod::Micro => 0.8_f32,
+                    SigilLod::Compact => 1.05_f32,
+                    SigilLod::Standard => 1.35_f32,
+                    SigilLod::Portrait => 1.75_f32,
                 },
-                catchlight,
+                warm_outer,
             ),
         );
-    }
 
-    if lod == SigilLod::Portrait {
-        let tick_stroke = Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.65_f32));
-        for k in 0..4 {
-            let a = (k as f32) * std::f32::consts::FRAC_PI_2;
-            let (ca, sa) = (a.cos(), a.sin());
-            let p0 = center + egui::vec2(ca * (well_r - 2.6_f32), sa * (well_r - 2.6_f32));
-            let p1 = center + egui::vec2(ca * (well_r - 0.4_f32), sa * (well_r - 0.4_f32));
-            painter.line_segment([p0, p1], tick_stroke);
+        let warm_core = if dark {
+            Color32::from_rgba_unmultiplied(255, 246, 224, if size >= 34.0_f32 { 128 } else { 96 })
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 252, 232)
+        };
+        paint_arc(
+            &painter,
+            center,
+            (well_r - 0.65_f32).max(1.0_f32),
+            -1.26_f32,
+            -0.30_f32,
+            if size >= 34.0_f32 { 14 } else { 8 },
+            Stroke::new(
+                match lod {
+                    SigilLod::Micro => 0.7_f32,
+                    SigilLod::Compact => 0.85_f32,
+                    SigilLod::Standard => 1.05_f32,
+                    SigilLod::Portrait => 1.30_f32,
+                },
+                warm_core,
+            ),
+        );
+
+        // Delicate opposite cool bounce reflection on lower-left lens wall.
+        if size >= 34.0_f32 {
+            let cool_bounce = if dark {
+                Color32::from_rgba_unmultiplied(184, 206, 236, 36)
+            } else {
+                p.hairline
+                    .lerp_to_gamma(p.muted, 0.26_f32)
+                    .gamma_multiply(0.55_f32)
+            };
+            paint_arc(
+                &painter,
+                center,
+                (well_r - 0.65_f32).max(1.0_f32),
+                1.76_f32,
+                2.68_f32,
+                10,
+                Stroke::new(0.75_f32, cool_bounce),
+            );
         }
     }
 
-    // Calm active breathing halo (2.2 rad/s, 50ms cadence).
+    // Real-data-only VAD Emotional Aura Halo (strictly hidden when spec.vad is None or non-finite).
+    if let Some([valence, arousal, dominance]) = finite_vad {
+        let aura_col = vad_aura_color(valence, color, p, dark);
+        let valence_mag = valence.abs();
+        let arousal_norm = (arousal + 1.0_f32) * 0.5_f32;
+        let dom_norm = (dominance + 1.0_f32) * 0.5_f32;
+        let intensity = (0.36_f32 + 0.44_f32 * valence_mag + 0.20_f32 * arousal.abs())
+            .clamp(0.30_f32, 1.0_f32);
+
+        // Soft 3-tier concentric radial emotional glow behind the crystal.
+        let r_outer = well_r * (0.90_f32 + 0.05_f32 * arousal_norm);
+        let r_mid = well_r * (0.74_f32 + 0.06_f32 * dom_norm);
+        let r_inner = well_r * 0.52_f32;
+        painter.circle_filled(
+            center,
+            r_outer,
+            aura_col.gamma_multiply(intensity * if dark { 0.11_f32 } else { 0.09_f32 }),
+        );
+        painter.circle_filled(
+            center,
+            r_mid,
+            aura_col.gamma_multiply(intensity * if dark { 0.13_f32 } else { 0.10_f32 }),
+        );
+        painter.circle_filled(
+            center,
+            r_inner,
+            aura_col.gamma_multiply(intensity * if dark { 0.10_f32 } else { 0.07_f32 }),
+        );
+
+        // Calibrated emotional corona ring (dominance modulates boundary firmness).
+        let corona_r = (well_r - (size * 0.028_f32).clamp(0.85_f32, 1.8_f32)).max(1.0_f32);
+        let corona_w =
+            (size * 0.028_f32 * (0.75_f32 + 0.65_f32 * dom_norm)).clamp(0.85_f32, 2.2_f32);
+        painter.circle_stroke(
+            center,
+            corona_r,
+            Stroke::new(
+                corona_w,
+                aura_col.gamma_multiply(intensity * if dark { 0.46_f32 } else { 0.42_f32 }),
+            ),
+        );
+
+        // Arousal energy corona brackets (high activation) or calm mist ring (composed low arousal).
+        if size >= 26.0_f32 && arousal > 0.18_f32 {
+            let span = (0.34_f32 + 0.46_f32 * ((arousal - 0.18_f32) / 0.82_f32)).clamp(0.34_f32, 0.80_f32);
+            let arc_r = (corona_r - 0.6_f32).max(1.0_f32);
+            let arc_stroke = Stroke::new(
+                if size >= 34.0_f32 { 1.35_f32 } else { 1.0_f32 },
+                aura_col.gamma_multiply((0.52_f32 + 0.28_f32 * arousal).clamp(0.52_f32, 0.80_f32)),
+            );
+            paint_arc(
+                &painter,
+                center,
+                arc_r,
+                dom_angle - span * 0.5_f32,
+                dom_angle + span * 0.5_f32,
+                10,
+                arc_stroke,
+            );
+            let opp = dom_angle + std::f32::consts::PI;
+            paint_arc(
+                &painter,
+                center,
+                arc_r,
+                opp - span * 0.42_f32,
+                opp + span * 0.42_f32,
+                10,
+                arc_stroke,
+            );
+        } else if size >= 34.0_f32 && arousal < -0.25_f32 {
+            painter.circle_stroke(
+                center,
+                well_r * 0.68_f32,
+                Stroke::new(
+                    0.7_f32,
+                    aura_col.gamma_multiply(if dark { 0.24_f32 } else { 0.22_f32 }),
+                ),
+            );
+        }
+    }
+
+    // Calm active breathing halo (2.2 rad/s, 50ms cadence — strictly 0Hz when inactive).
     if spec.active {
         let t = ui.input(|i| i.time);
         let phase = ((t * 2.2_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
@@ -930,23 +1056,6 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
             ),
         );
     }
-
-    // Dominant axis angle (drives epoch pearl alignment).
-    let dom_idx = if let Some(vals) = spec.inclinations {
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &raw) in vals.iter().enumerate() {
-            let v = if raw.is_finite() { raw } else { -2.0_f32 };
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        best_i
-    } else {
-        (spec.seed as usize) % 12
-    };
-    let dom_angle = std::f32::consts::TAU * (dom_idx as f32) / 12.0_f32 - std::f32::consts::FRAC_PI_2;
 
     // Layer 3 (under-track): Orbital Epoch Astrolabe tracks & swept growth arc (`size >= 22`).
     let orbit_r = well_r
@@ -1093,7 +1202,7 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
         }
     }
 
-    // Studio upper-right sidelight direction matching `studio-glass*.jpg`.
+    // Studio upper-right sidelight direction.
     let light_x = 0.68_f32;
     let light_y = -0.73_f32;
 
@@ -1106,15 +1215,11 @@ pub fn persona_sigil(ui: &Ui, rect: Rect, _label: &str, color: Color32, spec: &P
                 SigilLod::Standard => 0.76_f32,
                 SigilLod::Portrait => 0.75_f32,
             };
-        let (valence, arousal, dominance) = match spec.vad {
-            Some([v, a, d]) => (
-                if v.is_finite() { v.clamp(-1.0_f32, 1.0_f32) } else { 0.0_f32 },
-                if a.is_finite() { a.clamp(-1.0_f32, 1.0_f32) } else { 0.0_f32 },
-                if d.is_finite() { d.clamp(-1.0_f32, 1.0_f32) } else { 0.0_f32 },
-            ),
+        let (valence, arousal, dominance) = match finite_vad {
+            Some([v, a, d]) => (v, a, d),
             None => (0.0_f32, 0.0_f32, 0.0_f32),
         };
-        let has_vad = spec.vad.is_some();
+        let has_vad = finite_vad.is_some();
 
         // Baseline ghost silhouette beneath live crystal when viewing contextual state.
         if spec.contextual && size >= 34.0_f32 {
@@ -1546,36 +1651,5 @@ pub fn specimen_card_chrome(
             ],
             Stroke::new(1.0_f32, p.specular),
         );
-    }
-}
-
-#[allow(dead_code)]
-pub fn workspace_heading(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
-    let p = theme::palette(ui);
-    let wide = ui.available_width() >= 700.0_f32;
-    let title_block = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing.y = 1.0_f32;
-        ui.label(caption("Workspace", p.accent));
-        ui.add(egui::Label::new(display(title, if wide { 32.0_f32 } else { 26.0_f32 })).wrap());
-    };
-    let width = ui.available_width();
-    if wide {
-        ui.horizontal(|ui| {
-            let (emblem_rect, _) =
-                ui.allocate_exact_size(egui::vec2(46.0_f32, 46.0_f32), egui::Sense::hover());
-            let spec = PersonaSigilSpec::seeded(title);
-            persona_sigil(ui, emblem_rect, title, theme::ACCENT, &spec);
-            ui.add_space(6.0_f32);
-            ui.vertical(|ui| {
-                ui.set_width((width - 360.0_f32).max(140.0_f32));
-                title_block(ui);
-            });
-            action_at_right(ui, |ui| {
-                ui.horizontal_wrapped(actions);
-            });
-        });
-    } else {
-        title_block(ui);
-        ui.horizontal_wrapped(actions);
     }
 }

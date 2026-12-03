@@ -82,6 +82,14 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+pub(super) fn inline_terms(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_INLINE_TERMS_BYTES {
+        (text, true)
+    } else {
+        (truncate_utf8(text, MAX_INLINE_TERMS_BYTES), false)
+    }
+}
+
 pub(super) enum Author<'a> {
     Operator(&'a str),
     Participant(&'a context::Snapshot),
@@ -132,7 +140,20 @@ impl Author<'_> {
                         && event["body"]["scope"] == record.body["scope"]
                         && event["body"]["terms"] == record.body["terms"]
                 });
-            if !s.data["context_recovery"].is_null() || (!supplied_resource && !supplied_by_event) {
+            let supplied_in_agreements = s.data["agreements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| {
+                    entry["reference"] == reference
+                        && entry["full_terms_supplied"] == json!(true)
+                        && entry["title"] == record.body["title"]
+                        && entry["scope"] == record.body["scope"]
+                        && entry["terms"] == record.body["terms"]
+                });
+            if !s.data["context_recovery"].is_null()
+                || (!supplied_resource && !supplied_by_event && !supplied_in_agreements)
+            {
                 return Err(failure(format!("Read the complete terms of {reference} with work.agreements or asset.read before acting on them")));
             }
         }
@@ -195,13 +216,9 @@ pub(super) fn propose(
     if let Some(base) = &proposal.base {
         notice["previous"] = json!(base);
     }
-    if proposal.terms.len() <= MAX_INLINE_TERMS_BYTES {
-        notice["terms"] = json!(proposal.terms);
-        notice["full_terms_supplied"] = json!(true);
-    } else {
-        notice["terms"] = json!(truncate_utf8(&proposal.terms, MAX_INLINE_TERMS_BYTES));
-        notice["full_terms_supplied"] = json!(false);
-    }
+    let (terms_view, full_terms_supplied) = inline_terms(&proposal.terms);
+    notice["terms"] = json!(terms_view);
+    notice["full_terms_supplied"] = json!(full_terms_supplied);
     let seq = store::event(
         db,
         work,

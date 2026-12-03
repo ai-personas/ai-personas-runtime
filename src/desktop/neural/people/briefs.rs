@@ -129,39 +129,121 @@ impl ReceivedBriefs {
             }
         });
         let mut open = None;
+        let p = theme::palette(ui);
         for hit in &page.items {
             ui.push_id((&self.owner, &hit.reference), |ui| {
-                card(ui).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let badge = if hit.kind == "social" {
-                        "Conversation"
-                    } else {
-                        "Task"
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        theme::badge(ui, badge, PURPLE);
-                        ui.strong(&hit.requester);
-                        ui.weak(format!("Revision {}", hit.revision))
-                            .on_hover_text(&hit.reference);
-                    });
-                    if !self.term.is_empty()
-                        && (hit.preview_bytes[0] > 0 || hit.amendment_number.is_some())
-                    {
-                        ui.strong(home::short_text(s(&hit.record, "original_need"), 96));
-                    }
-                    if let Some(n) = hit.amendment_number {
-                        ui.small(format!("Match in amendment {n}"));
-                    }
-                    preview(ui, hit);
-                    if ui
-                        .link("Receiving decision ↗")
-                        .on_hover_text(&hit.receiving_decision)
-                        .clicked()
-                    {
-                        open = Some(hit.receiving_decision.clone());
-                    }
-                    ui.collapsing("Read this edition", |ui| full_brief(ui, hit));
-                });
+                let is_social = hit.kind == "social";
+                let kind_tint = if is_social { PURPLE } else { TEAL };
+                let kind_label = if is_social { "Conversation" } else { "Task" };
+                let resp = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin {
+                        left: 15,
+                        right: 11,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            brief_pill(
+                                ui,
+                                kind_label,
+                                kind_tint,
+                                false,
+                                "Activity type for this received brief edition",
+                            );
+                            if !hit.requester.trim().is_empty() {
+                                brief_pill(
+                                    ui,
+                                    &format!("From {}", hit.requester.trim()),
+                                    theme::BLUE,
+                                    false,
+                                    &format!("Source requester · {}", hit.requester.trim()),
+                                );
+                            }
+                            brief_pill(
+                                ui,
+                                &format!("Rev {}", hit.revision),
+                                p.muted,
+                                true,
+                                &hit.reference,
+                            );
+                            if hit.amendment_count > 0 {
+                                brief_pill(
+                                    ui,
+                                    &format!(
+                                        "+{}",
+                                        counted(
+                                            hit.amendment_count as u64,
+                                            "amendment",
+                                            "amendments"
+                                        )
+                                    ),
+                                    theme::ACCENT,
+                                    true,
+                                    "Amendments included in this received edition",
+                                );
+                            }
+                            if !hit.work.trim().is_empty() {
+                                brief_pill(
+                                    ui,
+                                    &home::short_text(hit.work.trim(), 22),
+                                    p.muted,
+                                    true,
+                                    &format!("Activity scope: {}", hit.work.trim()),
+                                );
+                            }
+                            if !hit.binding.trim().is_empty() {
+                                brief_pill(
+                                    ui,
+                                    &title(hit.binding),
+                                    p.muted,
+                                    false,
+                                    "Receiving a brief does not imply commitment",
+                                );
+                            }
+                        });
+                        if !self.term.is_empty()
+                            && (hit.preview_bytes[0] > 0 || hit.amendment_number.is_some())
+                        {
+                            ui.strong(home::short_text(s(&hit.record, "original_need"), 96));
+                        }
+                        if let Some(n) = hit.amendment_number {
+                            brief_pill(
+                                ui,
+                                &format!("Match in amendment #{n}"),
+                                theme::ACCENT,
+                                true,
+                                "Search match appears inside this amendment",
+                            );
+                        }
+                        preview(ui, hit);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                            if ui
+                                .link("Receiving decision ↗")
+                                .on_hover_text(&hit.receiving_decision)
+                                .clicked()
+                            {
+                                open = Some(hit.receiving_decision.clone());
+                            }
+                        });
+                        ui.collapsing("Read this edition", |ui| full_brief(ui, hit));
+                    })
+                    .response;
+                let r = resp.rect;
+                if r.height() > 16.0_f32 {
+                    let stripe = egui::Rect::from_min_max(
+                        egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
+                        egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
+                    );
+                    ui.painter().rect_filled(stripe, 2.0_f32, p.ink(kind_tint));
+                }
                 ui.add_space(5.0_f32);
             });
         }
@@ -221,5 +303,45 @@ fn full_brief(ui: &mut Ui, hit: &Hit) {
         .clicked()
     {
         ui.ctx().copy_text(hit.reference.clone());
+    }
+}
+
+fn brief_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: &str) {
+    let ink = theme::palette(ui).ink(color);
+    let rt = if mono {
+        RichText::new(text).monospace().strong().size(10.5_f32)
+    } else {
+        RichText::new(text).size(11.5_f32)
+    };
+    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(6.5_f32, 2.0_f32);
+    let size = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        5.0_f32,
+        ink.gamma_multiply(0.11_f32),
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.34_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if !hover.is_empty() {
+        resp.on_hover_text(hover);
     }
 }

@@ -40,6 +40,7 @@ pub struct OutputPath<'a> {
     total: Output,
     preactivation: f64,
     tanh_at_limit: bool,
+    tanh_compressed: bool,
     direct_terms: Vec<InputTerm<'a>>,
     hidden_paths: Vec<HiddenPath<'a>>,
 }
@@ -146,6 +147,7 @@ impl ModelPackage {
             row,
             preactivation: clean_zero(total.bias + total.direct + total.interaction),
             tanh_at_limit: total.value.abs() == 1.0,
+            tanh_compressed: total.value.abs() >= 0.90,
             total,
             direct_terms,
             hidden_paths: hidden_paths.into_values().collect(),

@@ -550,12 +550,16 @@ fn command(
                 "Local project receipt differs from the selected program or intent",
             ));
         }
-        for item in [&r["stdout"], &r["stderr"]].into_iter().chain(
-            r["outputs"]
-                .as_object()
-                .into_iter()
-                .flat_map(|map| map.values()),
-        ) {
+        for item in [&r["stdout"], &r["stderr"]]
+            .into_iter()
+            .chain(r.get("stdin_text").filter(|v| v.is_object()))
+            .chain(
+                r["outputs"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.values()),
+            )
+        {
             checked_bytes(
                 catalog,
                 named(&item["object"])?,

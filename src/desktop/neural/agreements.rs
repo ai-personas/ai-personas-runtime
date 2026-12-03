@@ -219,6 +219,7 @@ impl Book {
         people: &[Value],
         decisions: &[Value],
         sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+        participant_count: usize,
     ) -> Option<Action> {
         let mut action = None;
         let wide = ui.available_width() >= 730.0_f32;
@@ -360,6 +361,7 @@ impl Book {
                                 selected,
                                 people,
                                 sigils,
+                                participant_count,
                                 &mut action,
                             );
                         });
@@ -375,6 +377,7 @@ impl Book {
                                     people,
                                     decisions,
                                     sigils,
+                                    participant_count,
                                     self.history,
                                     &mut action,
                                 );
@@ -390,6 +393,7 @@ impl Book {
                             people,
                             decisions,
                             sigils,
+                            participant_count,
                             self.history,
                             &mut action,
                         );
@@ -402,6 +406,7 @@ impl Book {
                         selected,
                         people,
                         sigils,
+                        participant_count,
                         &mut action,
                     );
                 }
@@ -413,7 +418,6 @@ impl Book {
 
 impl App {
     pub(super) fn show_agreements(&mut self, edition: Option<String>) {
-        self.compact_browser = false;
         self.agreement_book.open(&self.work, edition);
         self.layout.editor = Editor::Agreements;
     }
@@ -442,6 +446,14 @@ impl App {
                 Some((id.to_owned(), self.persona_sigil_spec(id, Some(&self.work))))
             })
             .collect();
+        let participant_count = self
+            .records("participation")
+            .iter()
+            .filter(|r| {
+                let b = &r["body"];
+                b["work"] == self.work && b["accepted"] == true && b["departure"].is_null()
+            })
+            .count();
         let people = self.snapshot.status["personas"]
             .as_array()
             .map_or(&[][..], |p| p.as_slice());
@@ -451,6 +463,7 @@ impl App {
             people,
             &self.character_decisions,
             &sigils,
+            participant_count,
         ) {
             Some(Action::Edition(reference)) => {
                 self.agreement_book.open(&self.work, Some(reference))
@@ -569,20 +582,170 @@ fn author_chip(
     });
 }
 
-fn position_summary_text(counts: PositionCounts) -> String {
-    if counts.withdraw > 0 {
+fn position_summary_text(counts: PositionCounts, participant_count: usize) -> String {
+    let signed = counts.total() as usize;
+    let denom = signed.max(participant_count);
+    let unsigned = denom.saturating_sub(signed);
+    let mut base = if counts.withdraw > 0 {
         format!(
             "{} endorsed · {} dissented · {} withdrew",
             counts.endorse, counts.dissent, counts.withdraw
         )
     } else {
         format!("{} endorsed · {} dissented", counts.endorse, counts.dissent)
+    };
+    if unsigned > 0 {
+        base.push_str(&format!(
+            " · {unsigned} unsigned ({signed}/{denom} recorded; silence is not endorsement)"
+        ));
+    } else if denom > 0 {
+        let pct = ((counts.endorse as f64 / denom as f64) * 100.0_f64).round() as u64;
+        base.push_str(&format!(" ({pct}% endorsed of {denom})"));
+    }
+    base
+}
+
+fn consensus_readout(counts: PositionCounts, participant_count: usize) -> Option<(String, Option<Color32>)> {
+    let signed = counts.total() as usize;
+    let denom = signed.max(participant_count);
+    if denom == 0 {
+        return None;
+    }
+    let pct = ((counts.endorse as f64 / denom as f64) * 100.0_f64).round() as u64;
+    if counts.dissent > 0 {
+        Some((format!("{pct}% · {} dissent", counts.dissent), Some(PURPLE)))
+    } else if counts.endorse > 0 && counts.endorse as usize == denom && counts.withdraw == 0 {
+        Some((format!("100% · {}/{denom}", counts.endorse), Some(theme::GREEN)))
+    } else if counts.endorse > 0 {
+        Some((format!("{pct}% · {signed}/{denom}"), Some(theme::GREEN)))
+    } else if counts.withdraw > 0 {
+        Some((format!("{}/{denom} withdrew", counts.withdraw), None))
+    } else {
+        Some((format!("0/{denom} signed"), None))
     }
 }
 
-fn position_progress(ui: &mut Ui, counts: PositionCounts, bar_height: f32, compact: bool) {
+fn paint_consensus_bar(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    counts: PositionCounts,
+    participant_count: usize,
+    show_tooltip: bool,
+) {
     let palette = theme::palette(ui);
-    let text_size = if compact { 12.0_f32 } else { theme::SMALL_TEXT };
+    let (bar, bar_resp) =
+        ui.allocate_exact_size(egui::vec2(width.max(24.0_f32), height), egui::Sense::hover());
+    let radius = (height * 0.45_f32).round().max(2.0_f32) as u8;
+    let painter = ui.painter();
+    painter.rect(
+        bar,
+        radius,
+        palette.plinth,
+        Stroke::new(0.8_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = bar.shrink(1.0_f32);
+    let signed = counts.total() as usize;
+    let denom = signed.max(participant_count);
+    let unsigned = denom.saturating_sub(signed);
+
+    if denom > 0 && inner.width() > 2.0_f32 && inner.height() > 1.0_f32 {
+        let mut active = [(0u64, Color32::TRANSPARENT, false); 3];
+        let mut active_len = 0usize;
+        for (n, color, specular) in [
+            (counts.endorse, palette.ink(theme::GREEN), true),
+            (counts.dissent, palette.ink(PURPLE), true),
+            (counts.withdraw, palette.muted.gamma_multiply(0.74_f32), false),
+        ] {
+            if n > 0 {
+                active[active_len] = (n, color, specular);
+                active_len += 1;
+            }
+        }
+        let gap = if active_len > 1 && inner.width() > 30.0_f32 {
+            1.2_f32
+        } else {
+            0.0_f32
+        };
+        let usable = (inner.width() - gap * (active_len.saturating_sub(1) as f32)).max(0.0_f32);
+        let seg_r = radius.saturating_sub(1).max(1);
+        let mut x = inner.left();
+        for (idx, &(n, color, specular)) in active[..active_len].iter().enumerate() {
+            let is_last_filled = idx + 1 == active_len && unsigned == 0;
+            let seg_w = if is_last_filled {
+                (inner.right() - x).max(0.0_f32)
+            } else {
+                (usable * (n as f32 / denom as f32)).max(2.0_f32)
+            };
+            if seg_w > 0.0_f32 {
+                let x_end = (x + seg_w).min(inner.right());
+                let seg_rect = egui::Rect::from_min_max(
+                    egui::pos2(x, inner.top()),
+                    egui::pos2(x_end, inner.bottom()),
+                );
+                let corners = egui::CornerRadius {
+                    nw: if idx == 0 { seg_r } else { 1 },
+                    sw: if idx == 0 { seg_r } else { 1 },
+                    ne: if is_last_filled { seg_r } else { 1 },
+                    se: if is_last_filled { seg_r } else { 1 },
+                };
+                painter.rect_filled(seg_rect, corners, color);
+                if specular && seg_rect.height() >= 4.5_f32 && seg_rect.width() > 4.0_f32 {
+                    painter.hline(
+                        (seg_rect.left() + 1.5_f32)..=(seg_rect.right() - 1.5_f32),
+                        seg_rect.top() + 0.6_f32,
+                        Stroke::new(0.8_f32, palette.specular),
+                    );
+                }
+            }
+            x += seg_w + gap;
+        }
+        if unsigned > 0 && x < inner.right() - 2.0_f32 {
+            let hatch_col = palette.hairline.gamma_multiply(0.95_f32);
+            let mut hx = x + 3.0_f32;
+            let dy = inner.height();
+            while hx < inner.right() - 1.5_f32 {
+                let x0 = hx.min(inner.right() - 1.0_f32);
+                let x1 = (hx - dy * 0.65_f32).max(x + 1.0_f32);
+                painter.line_segment(
+                    [egui::pos2(x0, inner.top() + 0.5_f32), egui::pos2(x1, inner.bottom() - 0.5_f32)],
+                    Stroke::new(0.65_f32, hatch_col),
+                );
+                hx += 5.5_f32;
+            }
+        }
+        if denom > 1 && denom <= 12 {
+            let tick_col = if ui.visuals().dark_mode {
+                palette.canvas.gamma_multiply(0.65_f32)
+            } else {
+                palette.text.gamma_multiply(0.24_f32)
+            };
+            for seat in 1..denom {
+                let tx = inner.left() + inner.width() * (seat as f32 / denom as f32);
+                painter.vline(
+                    tx,
+                    inner.top()..=inner.bottom(),
+                    Stroke::new(0.85_f32, tick_col),
+                );
+            }
+        }
+    }
+    if show_tooltip {
+        bar_resp.on_hover_text(position_summary_text(counts, participant_count));
+    }
+}
+
+fn consensus_meter_block(
+    ui: &mut Ui,
+    counts: PositionCounts,
+    participant_count: usize,
+    bar_height: f32,
+    compact: bool,
+) {
+    let palette = theme::palette(ui);
+    let text_size = if compact { 11.5_f32 } else { theme::SMALL_TEXT };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0_f32;
         let endorse_text = RichText::new(format!("{} endorsed", counts.endorse))
@@ -627,60 +790,56 @@ fn position_progress(ui: &mut Ui, counts: PositionCounts, bar_height: f32, compa
                 .wrap(),
             );
         }
+        if let Some((tag, tint)) = consensus_readout(counts, participant_count) {
+            let ink = tint.map_or(palette.muted, |c| palette.ink(c));
+            ui.label(RichText::new("·").size(text_size).color(palette.muted));
+            ui.label(
+                RichText::new(tag)
+                    .monospace()
+                    .size(if compact { 10.5_f32 } else { 11.0_f32 })
+                    .strong()
+                    .color(ink),
+            );
+        }
     });
     ui.add_space(if compact { 3.0_f32 } else { 4.0_f32 });
-    let bar_width = ui.available_width().max(1.0_f32);
-    let (bar, bar_resp) =
-        ui.allocate_exact_size(egui::vec2(bar_width, bar_height), egui::Sense::hover());
-    let radius = (bar_height * 0.5_f32).round() as u8;
-    ui.painter()
-        .rect_filled(bar, radius, palette.muted.gamma_multiply(0.18_f32));
-    let total = counts.total();
-    if total > 0 {
-        let mut active = [(0u64, Color32::TRANSPARENT); 3];
-        let mut active_len = 0usize;
-        for (n, color) in [
-            (counts.endorse, palette.ink(theme::GREEN)),
-            (counts.dissent, palette.ink(PURPLE)),
-            (counts.withdraw, palette.muted),
-        ] {
-            if n > 0 {
-                active[active_len] = (n, color);
-                active_len += 1;
-            }
-        }
-        let gap = if active_len > 1 && bar.width() > 24.0_f32 {
-            1.5_f32
-        } else {
-            0.0_f32
-        };
-        let usable = (bar.width() - gap * (active_len.saturating_sub(1) as f32)).max(0.0_f32);
-        let mut x = bar.left();
-        for (idx, &(n, color)) in active[..active_len].iter().enumerate() {
-            let seg_w = if idx + 1 == active_len {
-                (bar.right() - x).max(0.0_f32)
-            } else {
-                usable * (n as f32 / total as f32)
-            };
-            if seg_w > 0.0_f32 {
-                let seg_rect = egui::Rect::from_min_max(
-                    egui::pos2(x, bar.top()),
-                    egui::pos2((x + seg_w).min(bar.right()), bar.bottom()),
-                );
-                let corners = egui::CornerRadius {
-                    nw: if idx == 0 { radius } else { 1 },
-                    sw: if idx == 0 { radius } else { 1 },
-                    ne: if idx + 1 == active_len { radius } else { 1 },
-                    se: if idx + 1 == active_len { radius } else { 1 },
-                };
-                ui.painter().rect_filled(seg_rect, corners, color);
-            }
-            x += seg_w + gap;
+    let bar_width = ui.available_width().max(24.0_f32);
+    paint_consensus_bar(ui, bar_width, bar_height, counts, participant_count, !compact);
+}
+
+fn split_agreement_clauses(terms: &str) -> Vec<&str> {
+    let paragraphs: Vec<&str> = terms
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if paragraphs.len() > 1 {
+        return paragraphs;
+    }
+    let lines: Vec<&str> = terms
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.len() > 1 {
+        let structured = lines
+            .iter()
+            .filter(|l| {
+                l.starts_with("- ")
+                    || l.starts_with("* ")
+                    || l.starts_with("• ")
+                    || l.as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                        && l.get(1..3)
+                            .is_some_and(|s| s.starts_with('.') || s.starts_with(')'))
+            })
+            .count();
+        if structured >= 2 {
+            return lines;
         }
     }
-    if !compact {
-        bar_resp.on_hover_text(position_summary_text(counts));
-    }
+    paragraphs
 }
 
 fn version(reference: &str) -> &str {
@@ -723,6 +882,7 @@ fn index(
     selected: Option<&str>,
     people: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    participant_count: usize,
     action: &mut Option<Action>,
 ) {
     eyebrow(ui, "Editions");
@@ -814,7 +974,7 @@ fn index(
                 );
                 author_chip(ui, &row["author"], people, sigils, 20.0_f32, true, false);
                 ui.add_space(2.0_f32);
-                position_progress(ui, counts, 5.0_f32, true);
+                consensus_meter_block(ui, counts, participant_count, 7.0_f32, true);
             });
             if selected {
                 let r = inner.response.rect;
@@ -827,7 +987,10 @@ fn index(
                     palette.accent,
                 );
             }
-            let hover_tip = format!("{label}\n{}", position_summary_text(counts));
+            let hover_tip = format!(
+                "{label}\n{}",
+                position_summary_text(counts, participant_count)
+            );
             let response = inner
                 .response
                 .interact(egui::Sense::click())
@@ -898,6 +1061,7 @@ fn signatory_seal_strip(
     people: &[Value],
     decisions: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    participant_count: usize,
     action: &mut Option<Action>,
 ) {
     let palette = theme::palette(ui);
@@ -958,33 +1122,22 @@ fn signatory_seal_strip(
                             .color(palette.muted),
                     );
                 }
-                let total = counts.total();
-                if total > 0 && ui.available_width() >= 76.0_f32 {
-                    let bar_w = ui.available_width().clamp(64.0_f32, 130.0_f32);
-                    let (bar, bar_resp) = ui.allocate_exact_size(
-                        egui::vec2(bar_w, 6.0_f32),
-                        egui::Sense::hover(),
+                if let Some((tag, tint)) = consensus_readout(counts, participant_count) {
+                    let ink = tint.map_or(palette.muted, |c| palette.ink(c));
+                    ui.label(RichText::new("·").size(12.0_f32).color(palette.muted));
+                    ui.label(
+                        RichText::new(tag)
+                            .monospace()
+                            .size(11.0_f32)
+                            .strong()
+                            .color(ink),
                     );
-                    ui.painter()
-                        .rect_filled(bar, 3, palette.muted.gamma_multiply(0.18_f32));
-                    let mut x = bar.left();
-                    for (n, col) in [
-                        (counts.endorse, palette.ink(theme::GREEN)),
-                        (counts.dissent, palette.ink(PURPLE)),
-                        (counts.withdraw, palette.muted),
-                    ] {
-                        if n == 0 {
-                            continue;
-                        }
-                        let seg_w = (bar.width() * (n as f32 / total as f32)).max(2.0_f32);
-                        let seg = egui::Rect::from_min_max(
-                            egui::pos2(x, bar.top()),
-                            egui::pos2((x + seg_w).min(bar.right()), bar.bottom()),
-                        );
-                        ui.painter().rect_filled(seg, 3, col);
-                        x += seg_w;
-                    }
-                    bar_resp.on_hover_text(position_summary_text(counts));
+                }
+                if (counts.total() > 0 || participant_count > 0)
+                    && ui.available_width() >= 84.0_f32
+                {
+                    let bar_w = ui.available_width().clamp(84.0_f32, 168.0_f32);
+                    paint_consensus_bar(ui, bar_w, 9.0_f32, counts, participant_count, true);
                 }
             });
             ui.add_space(6.0_f32);
@@ -1014,7 +1167,7 @@ fn signatory_seal_strip(
                         let pos = s(item, "position");
                         let (seal_tag, seal_col) = match pos {
                             "endorse" => ("✓ Endorsed", theme::GREEN),
-                            "dissent" => ("✕ Dissented", PURPLE),
+                            "dissent" => ("× Dissented", PURPLE),
                             _ => ("− Withdrew", palette.muted),
                         };
                         let seal_ink = palette.ink(seal_col);
@@ -1097,6 +1250,7 @@ fn reader(
     people: &[Value],
     decisions: &[Value],
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    participant_count: usize,
     history: bool,
     action: &mut Option<Action>,
 ) {
@@ -1193,23 +1347,113 @@ fn reader(
                 ui.label(RichText::new("Proposed by").small().color(palette.muted));
                 author_chip_inline(ui, &record["author"], people, sigils, 22.0_f32, true, true);
             });
+            ui.add_space(7.0_f32);
+            signatory_seal_strip(
+                ui,
+                detail,
+                counts,
+                people,
+                decisions,
+                sigils,
+                participant_count,
+                action,
+            );
             ui.add_space(8.0_f32);
-            signatory_seal_strip(ui, detail, counts, people, decisions, sigils, action);
-            ui.add_space(10.0_f32);
             eyebrow(ui, "Scope");
             ui.add_space(2.0_f32);
             ui.add(egui::Label::new(s(record, "scope")).wrap());
-            ui.add_space(8.0_f32);
-            eyebrow(ui, "Terms");
-            ui.add_space(2.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(s(record, "terms"))
-                        .size(15.5_f32)
-                        .color(palette.text),
-                )
-                .wrap(),
-            );
+            ui.add_space(7.0_f32);
+            let terms_text = s(record, "terms");
+            let clauses = split_agreement_clauses(terms_text);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                eyebrow(ui, "Terms");
+                if clauses.len() > 1 {
+                    ui.label(
+                        RichText::new(format!(
+                            "· {}",
+                            counted(clauses.len() as u64, "clause", "clauses")
+                        ))
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(palette.muted),
+                    );
+                }
+            });
+            ui.add_space(3.0_f32);
+            let clause_rail = if counts.dissent > 0 {
+                palette.ink(PURPLE)
+            } else if counts.endorse > 0 {
+                palette.ink(theme::GREEN)
+            } else {
+                palette.border
+            };
+            let terms_rect = egui::Frame::new()
+                .fill(palette.field)
+                .stroke(Stroke::new(0.85_f32, palette.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 10,
+                    top: 7,
+                    bottom: 7,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(1.0_f32));
+                    if clauses.len() > 1 {
+                        for (idx, clause) in clauses.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(4.0_f32);
+                                let div = ui.available_rect_before_wrap();
+                                ui.painter().hline(
+                                    div.left()..=div.right(),
+                                    div.top(),
+                                    Stroke::new(0.6_f32, palette.hairline),
+                                );
+                                ui.add_space(4.0_f32);
+                            }
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                ui.label(
+                                    RichText::new(format!("{:02}", idx + 1))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .strong()
+                                        .color(palette.muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(*clause)
+                                            .size(14.5_f32)
+                                            .color(palette.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(terms_text)
+                                    .size(14.5_f32)
+                                    .color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                    }
+                })
+                .response
+                .rect;
+            if terms_rect.height() > 10.0_f32 {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(terms_rect.left() + 1.0_f32, terms_rect.top() + 5.0_f32),
+                        egui::pos2(terms_rect.left() + 3.0_f32, terms_rect.bottom() - 5.0_f32),
+                    ),
+                    1.0_f32,
+                    clause_rail,
+                );
+            }
         })
         .response
         .rect;
@@ -1221,7 +1465,7 @@ fn reader(
         1.5_f32,
         palette.ink(theme::ACCENT),
     );
-    ui.add_space(12.0_f32);
+    ui.add_space(8.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0_f32;
         ui.heading("Signed responses");
@@ -1234,9 +1478,9 @@ fn reader(
             }
         }
     });
-    ui.add_space(4.0_f32);
-    position_progress(ui, counts, 6.0_f32, false);
-    ui.add_space(6.0_f32);
+    ui.add_space(3.0_f32);
+    consensus_meter_block(ui, counts, participant_count, 7.0_f32, false);
+    ui.add_space(5.0_f32);
     if detail["total"] == 0 {
         ui.add(
             egui::Label::new(

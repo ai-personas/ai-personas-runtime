@@ -187,8 +187,9 @@ fn trial_auto_assess_op(
             "The proposed trial candidate was not written by this accepted decision",
         ));
     }
+    let auto_probe = cand_rec.body["probes"]["auto_contextual_probe"]["decision"].as_str();
     Ok(Some(super::development::trial::auto_assess_input(
-        candidate, &trial,
+        candidate, &trial, auto_probe,
     )))
 }
 
@@ -386,7 +387,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
              WHERE e.kind IN ('personal_trial_proposed','model_changed','tool_result')
                AND (e.digest=?1 OR json_extract(CAST(o.bytes AS TEXT),'$.result')=?2)
                AND (e.kind IN ('personal_trial_proposed','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','development.update','development.close','persona.read')))",
             rusqlite::params![digest, reference],
             |r| r.get(0),
         )?;
@@ -401,7 +402,7 @@ fn is_isolated_leak_reference(db: &Connection, reference: &str) -> Result<bool> 
             "SELECT EXISTS(SELECT 1 FROM events e JOIN objects o ON o.digest=e.digest
              WHERE e.seq=?1 AND e.kind IN ('personal_trial_proposed','model_changed','tool_result')
                AND (e.kind IN ('personal_trial_proposed','model_changed')
-                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize')))",
+                 OR json_extract(CAST(o.bytes AS TEXT),'$.tool') IN ('persona.assess','persona.patch','persona.initialize','development.update','development.close','persona.read')))",
             [seq],
             |r| r.get(0),
         )?;

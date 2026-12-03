@@ -230,6 +230,101 @@ pub(super) fn verification_seal_stamp(
     }
 }
 
+/// Framed monospace operator-acceptance stamp used when an operator accepted an edition
+/// that has zero recorded receiving checks — visually and verbally distinct from `VERIFIED SEAL`.
+pub(super) fn operator_accepted_stamp(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    clickable: bool,
+    hover: &str,
+) -> bool {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let mark_d = 12.0_f32;
+    let pad = egui::vec2(6.0_f32, 3.0_f32);
+    let gap = 5.0_f32;
+    let max_text_w =
+        (ui.max_rect().width() - mark_d - gap - pad.x * 2.0_f32).max(40.0_f32);
+    let galley = egui::WidgetText::from(
+        RichText::new(label)
+            .monospace()
+            .size(10.0_f32)
+            .strong()
+            .extra_letter_spacing(0.5_f32),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Small,
+    );
+    let text_w = galley.size().x;
+    let text_h = galley.size().y;
+    let size = egui::vec2(
+        (pad.x * 2.0_f32 + mark_d + gap + text_w).min(ui.max_rect().width().max(60.0_f32)),
+        mark_d.max(text_h) + pad.y * 2.0_f32,
+    );
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(size, sense);
+    let hovered = clickable && resp.hovered();
+    let wash = if hovered {
+        p.panel
+            .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        dual_wash(p, dark, color)
+    };
+    let ink = p.ink_on(color, wash);
+    let stroke_col = p.border.lerp_to_gamma(
+        ink,
+        if hovered {
+            if dark { 0.72_f32 } else { 0.62_f32 }
+        } else if dark {
+            0.52_f32
+        } else {
+            0.44_f32
+        },
+    );
+    ui.painter().rect(
+        rect,
+        5,
+        wash,
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    let center = egui::pos2(rect.left() + pad.x + mark_d * 0.5_f32, rect.center().y);
+    let outer_r = mark_d * 0.5_f32;
+    ui.painter().circle_stroke(center, outer_r, Stroke::new(1.05_f32, ink));
+    let d = 2.4_f32;
+    let diamond = vec![
+        egui::pos2(center.x, center.y - d),
+        egui::pos2(center.x + d, center.y),
+        egui::pos2(center.x, center.y + d),
+        egui::pos2(center.x - d, center.y),
+    ];
+    ui.painter()
+        .add(egui::Shape::closed_line(diamond, Stroke::new(1.05_f32, ink)));
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x + mark_d + gap,
+            rect.center().y - text_h * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    if clickable {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if !hover.is_empty() {
+        resp = resp.on_hover_text(hover);
+    }
+    clickable && resp.clicked()
+}
+
 struct AssetMeta {
     path: String,
     bytes: Option<u64>,
@@ -435,55 +530,71 @@ fn classify_discipline(path: &str) -> DisciplineSlot {
     }
 }
 
-fn paint_discipline_slot(ui: &mut Ui, slot: DisciplineSlot, count: usize) {
+fn paint_discipline_slot(ui: &mut Ui, slot: DisciplineSlot, count: usize, total: usize) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let active = count > 0;
+    let hue = slot.color();
+    let text_color = if active {
+        p.ink(hue)
+    } else {
+        p.panel
+            .lerp_to_gamma(p.muted, if dark { 0.42_f32 } else { 0.36_f32 })
+    };
     let text = if active {
         format!("{} {count}", slot.code())
     } else {
         slot.code().to_owned()
-    };
-    let text_color = if active {
-        p.ink(slot.color())
-    } else {
-        p.panel
-            .lerp_to_gamma(p.muted, if dark { 0.42_f32 } else { 0.36_f32 })
     };
     let galley = ui
         .painter()
         .layout_no_wrap(text, FontId::monospace(10.0_f32), text_color);
     let gw = galley.size().x;
     let gh = galley.size().y;
-    let size = egui::vec2(gw + 4.0_f32, gh + 5.0_f32);
+    let sw = 5.0_f32;
+    let pad_x = 4.5_f32;
+    let gap = 4.0_f32;
+    let size = egui::vec2(pad_x * 2.0_f32 + sw + gap + gw, (gh + 4.0_f32).max(16.0_f32));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter()
-        .galley(egui::pos2(rect.left() + 2.0_f32, rect.top()), galley, text_color);
-    let y = rect.bottom() - 1.0_f32;
     if active {
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + 1.0_f32, y),
-                egui::pos2(rect.right() - 1.0_f32, y),
-            ],
-            Stroke::new(2.0_f32, text_color),
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(4),
+            dual_wash(p, dark, hue),
+            Stroke::new(0.75_f32, dual_border(p, dark, hue)),
+            egui::StrokeKind::Inside,
         );
     } else {
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left() + 2.0_f32, y),
-                egui::pos2(rect.right() - 2.0_f32, y),
-            ],
-            Stroke::new(
-                1.0_f32,
-                p.panel
-                    .lerp_to_gamma(p.border, if dark { 0.55_f32 } else { 0.65_f32 }),
-            ),
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(4),
+            p.field,
+            Stroke::new(0.75_f32, p.border),
+            egui::StrokeKind::Inside,
         );
     }
+    let sw_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + pad_x + sw * 0.5_f32, rect.center().y),
+        egui::vec2(sw, sw),
+    );
+    ui.painter()
+        .rect_filled(sw_rect, egui::CornerRadius::same(1), text_color);
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad_x + sw + gap,
+            rect.center().y - gh * 0.5_f32,
+        ),
+        galley,
+        text_color,
+    );
+    let pct = if total > 0 {
+        ((count as f32 / total as f32) * 100.0_f32).round() as usize
+    } else {
+        0
+    };
     let hover = if active {
         format!(
-            "{} — {} in this edition",
+            "{} — {} ({pct}% of edition)",
             slot.label(),
             counted(count as u64, "file", "files")
         )
@@ -493,18 +604,106 @@ fn paint_discipline_slot(ui: &mut Ui, slot: DisciplineSlot, count: usize) {
     resp.on_hover_text(hover);
 }
 
-fn paint_spectrum_sep(ui: &mut Ui) {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let col = p
-        .panel
-        .lerp_to_gamma(p.muted, if dark { 0.45_f32 } else { 0.40_f32 });
-    let galley = ui
-        .painter()
-        .layout_no_wrap("·".to_owned(), FontId::monospace(10.0_f32), col);
-    let size = egui::vec2(galley.size().x, galley.size().y + 5.0_f32);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().galley(rect.min, galley, col);
+fn paint_discipline_spectrum_bar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    discipline_counts: &BTreeMap<DisciplineSlot, usize>,
+    total_files: usize,
+    p: theme::Palette,
+    dark: bool,
+    machined: bool,
+) {
+    if total_files == 0 || discipline_counts.is_empty() || rect.width() < 8.0_f32 {
+        return;
+    }
+    let radius = if machined { 3_u8 } else { 1_u8 };
+    if machined {
+        painter.rect_filled(rect, egui::CornerRadius::same(radius), p.field);
+    }
+    let inner = if machined { rect.shrink(0.75_f32) } else { rect };
+    let bar_w = inner.width().max(1.0_f32);
+    let total_f = total_files as f32;
+    let min_seg = if machined { 7.0_f32 } else { 5.0_f32 };
+    let raw: Vec<(DisciplineSlot, usize, f32)> = discipline_counts
+        .iter()
+        .map(|(&slot, &n)| (slot, n, (bar_w * (n as f32 / total_f)).max(min_seg)))
+        .collect();
+    let sum_w: f32 = raw.iter().map(|r| r.2).sum::<f32>().max(1.0_f32);
+    let scale = if sum_w > bar_w { bar_w / sum_w } else { 1.0_f32 };
+    let seg_count = raw.len();
+    let seg_r = if machined { 2_u8 } else { 1_u8 };
+    let mut x = inner.left();
+    for (idx, &(slot, _n, w)) in raw.iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = idx + 1 == seg_count;
+        let next_x = if is_last {
+            inner.right()
+        } else {
+            (x + w * scale).min(inner.right())
+        };
+        let seg = egui::Rect::from_min_max(
+            egui::pos2(x, inner.top()),
+            egui::pos2(next_x, inner.bottom()),
+        );
+        let rounding = match (is_first, is_last) {
+            (true, true) => egui::CornerRadius::same(seg_r),
+            (true, false) => egui::CornerRadius {
+                nw: seg_r,
+                sw: seg_r,
+                ne: 0,
+                se: 0,
+            },
+            (false, true) => egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: seg_r,
+                se: seg_r,
+            },
+            (false, false) => egui::CornerRadius::ZERO,
+        };
+        let fill_col = p.ink(slot.color());
+        painter.rect_filled(seg, rounding, fill_col);
+        if machined && seg.width() > 3.0_f32 {
+            painter.line_segment(
+                [
+                    egui::pos2(seg.left() + 1.0_f32, seg.top() + 0.75_f32),
+                    egui::pos2(seg.right() - 1.0_f32, seg.top() + 0.75_f32),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_white_alpha(if dark { 42 } else { 74 }),
+                ),
+            );
+        }
+        if !is_last && next_x < inner.right() {
+            painter.vline(next_x, inner.y_range(), Stroke::new(1.5_f32, p.panel));
+        }
+        x = next_x;
+    }
+    if machined {
+        // Subtle quarter-span architectural calibration ticks along bottom rim
+        let tick_col = if dark {
+            Color32::from_white_alpha(36)
+        } else {
+            Color32::from_black_alpha(38)
+        };
+        for frac in [0.25_f32, 0.50_f32, 0.75_f32] {
+            let tx = inner.left() + inner.width() * frac;
+            painter.line_segment(
+                [
+                    egui::pos2(tx, inner.bottom() - 2.0_f32),
+                    egui::pos2(tx, inner.bottom()),
+                ],
+                Stroke::new(0.8_f32, tick_col),
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(radius),
+            Stroke::new(0.75_f32, p.border.gamma_multiply(0.85_f32)),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 fn file_chip(ui: &mut Ui, short_name: &str, color: Color32, hover: &str) -> bool {
@@ -1659,7 +1858,8 @@ impl App {
         let check_has_issues = check_summary
             .as_ref()
             .is_some_and(DeliveryCheckSummary::has_issues);
-        let seal_via_operator = check_summary.is_none() && operator_accepted == Some(true);
+        let no_receiving_checks = check_summary.as_ref().is_none_or(|sum| sum.total == 0);
+        let accepted_without_checks = no_receiving_checks && operator_accepted == Some(true);
 
         let mut file_meta_parts = Vec::new();
         if known_size_count > 0 {
@@ -1891,9 +2091,23 @@ impl App {
                 }
                 ui.add_space(2.5_f32);
 
-                // Row 3: Verification Seal medallion stamp, trust verdicts, and open items
+                // Row 3: Honest edition verdict (Scope + Open qualifications first, then Checks + Operator verdict)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                    micro_badge(
+                        ui,
+                        scope_label,
+                        scope_tint,
+                        "Issuer's declared scope for this edition",
+                    );
+                    if gaps > 0 {
+                        micro_badge(
+                            ui,
+                            &counted(gaps as u64, "open item", "open items"),
+                            theme::ACCENT,
+                            &open_hover,
+                        );
+                    }
                     if check_has_issues {
                         if let Some(ref sum) = check_summary {
                             let issue_col = if sum.passed > 0 {
@@ -1916,20 +2130,35 @@ impl App {
                         }
                     } else if check_all_passed {
                         if let Some(ref sum) = check_summary {
+                            let mut seal_hover = sum.hover_text();
+                            if s(b, "scope") == "partial" || gaps > 0 {
+                                seal_hover.push_str(
+                                    "\nNote: issuer declared this edition partial or with open items.",
+                                );
+                            }
                             verification_seal_stamp(
                                 ui,
                                 "VERIFIED SEAL",
                                 theme::GREEN,
                                 false,
-                                &sum.hover_text(),
+                                &seal_hover,
                             );
                         }
-                    } else if seal_via_operator {
-                        let hover = review_badge
+                    } else if accepted_without_checks {
+                        let base = review_badge
                             .as_ref()
                             .map(|(_, _, h, _)| h.as_str())
-                            .unwrap_or("Operator accepted this edition");
-                        verification_seal_stamp(ui, "VERIFIED SEAL", theme::GREEN, false, hover);
+                            .unwrap_or("Operator verdict: Accepted");
+                        let hover = format!(
+                            "{base}\n0 receiving checks recorded for this edition — operator acceptance is distinct from a Verified Seal."
+                        );
+                        operator_accepted_stamp(
+                            ui,
+                            "ACCEPTED · NO CHECKS",
+                            theme::BLUE,
+                            false,
+                            &hover,
+                        );
                     } else if let Some(ref sum) = check_summary {
                         if sum.is_partially_resolved() {
                             micro_badge(
@@ -1947,13 +2176,7 @@ impl App {
                             );
                         }
                     }
-                    micro_badge(
-                        ui,
-                        scope_label,
-                        scope_tint,
-                        "Issuer's declared scope for this edition",
-                    );
-                    if !seal_via_operator {
+                    if !accepted_without_checks {
                         if let Some((ref label, color, ref hover, _)) = review_badge {
                             micro_badge(ui, label, color, hover);
                         }
@@ -1961,16 +2184,8 @@ impl App {
                     if let Some((ref label, color, ref hover)) = peer_review_badge {
                         micro_badge(ui, label, color, hover);
                     }
-                    if gaps > 0 {
-                        micro_badge(
-                            ui,
-                            &counted(gaps as u64, "open item", "open items"),
-                            theme::ACCENT,
-                            &open_hover,
-                        );
-                    }
                 });
-                ui.add_space(2.5_f32);
+                ui.add_space(1.5_f32);
 
                 // Row 4: Aligned file-count summary + 3px architectural hairline + Discipline Spectrum Strip
                 ui.scope(|ui| {
@@ -2017,77 +2232,40 @@ impl App {
                 });
 
                 if !files.is_empty() {
-                    ui.add_space(2.0_f32);
+                    ui.add_space(1.0_f32);
                     let bar_w = inner_w.max(40.0_f32);
                     let (bar_r, bar_resp) =
-                        ui.allocate_exact_size(egui::vec2(bar_w, 3.0_f32), egui::Sense::hover());
-                    let bp = ui.painter();
-                    bp.rect_filled(bar_r, egui::CornerRadius::same(1), p.field);
-                    let total_f = files.len() as f32;
-                    let raw: Vec<(DisciplineSlot, usize, f32)> = discipline_counts
-                        .iter()
-                        .map(|(&slot, &n)| {
-                            (slot, n, (bar_w * (n as f32 / total_f)).max(6.0_f32))
-                        })
-                        .collect();
-                    let sum_w: f32 = raw.iter().map(|r| r.2).sum::<f32>().max(1.0_f32);
-                    let scale = if sum_w > bar_w { bar_w / sum_w } else { 1.0_f32 };
-                    let seg_count = raw.len();
-                    let mut x = bar_r.left();
-                    for (idx, &(slot, _n, w)) in raw.iter().enumerate() {
-                        let is_first = idx == 0;
-                        let is_last = idx + 1 == seg_count;
-                        let next_x = if is_last {
-                            bar_r.right()
-                        } else {
-                            (x + w * scale).min(bar_r.right())
-                        };
-                        let seg = egui::Rect::from_min_max(
-                            egui::pos2(x, bar_r.top()),
-                            egui::pos2(next_x, bar_r.bottom()),
-                        );
-                        let rounding = match (is_first, is_last) {
-                            (true, true) => egui::CornerRadius::same(1),
-                            (true, false) => egui::CornerRadius {
-                                nw: 1,
-                                sw: 1,
-                                ne: 0,
-                                se: 0,
-                            },
-                            (false, true) => egui::CornerRadius {
-                                nw: 0,
-                                sw: 0,
-                                ne: 1,
-                                se: 1,
-                            },
-                            (false, false) => egui::CornerRadius::ZERO,
-                        };
-                        bp.rect_filled(seg, rounding, p.ink(slot.color()));
-                        if !is_last && next_x < bar_r.right() {
-                            bp.vline(next_x, bar_r.y_range(), Stroke::new(1.0_f32, p.panel));
-                        }
-                        x = next_x;
-                    }
-                    let summary = discipline_counts
-                        .iter()
-                        .map(|(slot, n)| format!("{n} {}", slot.code()))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    bar_resp.on_hover_text(format!(
-                        "{} — {summary}",
+                        ui.allocate_exact_size(egui::vec2(bar_w, 5.5_f32), egui::Sense::hover());
+                    paint_discipline_spectrum_bar(
+                        ui.painter(),
+                        bar_r,
+                        &discipline_counts,
+                        files.len(),
+                        p,
+                        dark,
+                        true,
+                    );
+                    let mut breakdown = format!(
+                        "Discipline composition — {}",
                         counted(files.len() as u64, "file", "files")
-                    ));
+                    );
+                    for (&slot, &n) in &discipline_counts {
+                        let pct = ((n as f32 / files.len() as f32) * 100.0_f32).round() as usize;
+                        breakdown.push_str(&format!(
+                            "\n• {}: {} ({pct}%)",
+                            slot.label(),
+                            counted(n as u64, "file", "files")
+                        ));
+                    }
+                    bar_resp.on_hover_text(breakdown);
 
                     // Dynamic Discipline Spectrum Strip: strictly reflects real file disciplines present
                     // in this package (zero hardcoded hardware ghost slots).
-                    ui.add_space(2.0_f32);
+                    ui.add_space(1.5_f32);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 2.0_f32);
-                        for (idx, (&slot, &n)) in discipline_counts.iter().enumerate() {
-                            if idx > 0 {
-                                paint_spectrum_sep(ui);
-                            }
-                            paint_discipline_slot(ui, slot, n);
+                        for (&slot, &n) in &discipline_counts {
+                            paint_discipline_slot(ui, slot, n, files.len());
                         }
                     });
                 }
@@ -2246,17 +2424,33 @@ impl App {
                 }
             });
 
-        // Blueprint 4-corner registration ticks + inset issuer accent bar
+        // Blueprint 4-corner registration ticks + top-edge Folio Discipline Mini-Spectrum Rail
         let r = frame.response.rect;
         paint_blueprint_ticks(ui.painter(), r, p.border, ink);
         if r.width() > 36.0_f32 {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(r.left() + 14.0_f32, r.top() + 1.5_f32),
-                    egui::pos2(r.right() - 14.0_f32, r.top() + 1.5_f32),
-                ],
-                Stroke::new(2.0_f32, ink),
-            );
+            if !discipline_counts.is_empty() && !files.is_empty() {
+                let rail_rect = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 14.0_f32, r.top() + 1.0_f32),
+                    egui::pos2(r.right() - 14.0_f32, r.top() + 3.5_f32),
+                );
+                paint_discipline_spectrum_bar(
+                    ui.painter(),
+                    rail_rect,
+                    &discipline_counts,
+                    files.len(),
+                    p,
+                    dark,
+                    false,
+                );
+            } else {
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(r.left() + 14.0_f32, r.top() + 1.5_f32),
+                        egui::pos2(r.right() - 14.0_f32, r.top() + 1.5_f32),
+                    ],
+                    Stroke::new(2.0_f32, ink),
+                );
+            }
         }
     }
 }

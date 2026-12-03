@@ -292,15 +292,19 @@ pub fn list(
     Ok(result)
 }
 
-fn is_workspace_bin_script(path: &str, bytes: &[u8]) -> bool {
-    (path.starts_with(".bin/")
-        || path.starts_with(".local/bin/")
-        || path.starts_with(".local/usr/bin/"))
-        && bytes.starts_with(b"#!")
+fn is_shebang_script(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"#!") else {
+        return false;
+    };
+    let line = rest
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
+    !line.trim_ascii().is_empty()
 }
 
-fn file_write_mode(path: &str, bytes: &[u8], existing_mode: Option<u32>) -> u32 {
-    if is_workspace_bin_script(path, bytes) {
+fn file_write_mode(bytes: &[u8], existing_mode: Option<u32>) -> u32 {
+    if is_shebang_script(bytes) {
         match existing_mode {
             Some(mode) if mode & 0o111 != 0 => mode,
             _ => 0o755,
@@ -365,7 +369,7 @@ pub fn write_file(
     for part in parents {
         let c = CString::new(part.as_bytes())?;
         // A concurrent creator may win; open_relative refuses symlinks.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
             let err = io::Error::last_os_error();
             if err.kind() != io::ErrorKind::AlreadyExists {
                 return Err(err.into());
@@ -379,7 +383,7 @@ pub fn write_file(
     let bytes = text.as_bytes();
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
-    let mode = file_write_mode(path, bytes, existing_mode);
+    let mode = file_write_mode(bytes, existing_mode);
     temp.as_file()
         .set_permissions(Permissions::from_mode(mode))?;
     temp.write_all(bytes)?;
@@ -450,7 +454,7 @@ pub fn edit_file(
         (content.replacen(old_text, new_text, 1), 1)
     };
     let bytes = updated.as_bytes();
-    let mode = file_write_mode(path, bytes, Some(existing_mode));
+    let mode = file_write_mode(bytes, Some(existing_mode));
     let dir = descriptor_path(&parent);
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     temp.as_file()

@@ -45,7 +45,122 @@ const WORKSPACE_LIB_DIRS: &[&str] = &[
     ".local/usr/lib",
     ".local/usr/lib64",
 ];
-const MAX_WORKSPACE_LIB_DIRS: usize = 32;
+const MAX_WORKSPACE_LIB_DIRS: usize = 48;
+const MAX_PYVENV_CFG_BYTES: usize = 16 * 1024;
+
+fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_executable_path(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn venv_site_package_dirs(venv_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for lib_rel in ["lib", "lib64"] {
+        let lib_dir = venv_dir.join(lib_rel);
+        let Ok(entries) = std::fs::read_dir(&lib_dir) else {
+            continue;
+        };
+        let mut py_dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("python"))
+                    && e.path().is_dir()
+            })
+            .map(|e| e.path())
+            .collect();
+        py_dirs.sort();
+        for py in py_dirs {
+            let sp = py.join("site-packages");
+            if let Ok(canon) = sp.canonicalize() {
+                if canon.is_dir() && canon.starts_with(venv_dir) && seen.insert(canon.clone()) {
+                    dirs.push(canon);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn venv_has_installed_packages(venv_dir: &Path) -> bool {
+    for sp in venv_site_package_dirs(venv_dir) {
+        let Ok(entries) = std::fs::read_dir(&sp) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') || name == "__pycache__" {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true iff `.venv` is usable and safe to activate on `PATH` / `VIRTUAL_ENV`.
+/// Rejects half-created virtualenvs left behind when `python3 -m venv` fails on missing
+/// `ensurepip` (which have `pyvenv.cfg` + `bin/python3` but `include-system-site-packages = false`,
+/// no `pip`, and an empty `site-packages/`).
+pub(in crate::neural) fn is_usable_venv(venv_dir: &Path) -> bool {
+    let bin_dir = venv_dir.join("bin");
+    if !bin_dir.is_dir() {
+        return false;
+    }
+    let has_python = ["python3", "python"]
+        .iter()
+        .any(|name| is_executable_path(&bin_dir.join(name)));
+    if !has_python {
+        return false;
+    }
+    if ["pip", "pip3"]
+        .iter()
+        .any(|name| is_executable_path(&bin_dir.join(name)))
+    {
+        return true;
+    }
+    if let Some(cfg) =
+        read_small_regular_file_nofollow(&venv_dir.join("pyvenv.cfg"), MAX_PYVENV_CFG_BYTES)
+    {
+        let includes_system = cfg.lines().any(|line| {
+            let mut parts = line.splitn(2, '=');
+            let key = parts.next().map(str::trim);
+            let val = parts.next().map(str::trim);
+            key.is_some_and(|k| k.eq_ignore_ascii_case("include-system-site-packages"))
+                && val.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        });
+        if includes_system {
+            return true;
+        }
+    }
+    venv_has_installed_packages(venv_dir)
+}
 
 fn canonical_workspace_dir(workspace_root: &Path, relative: &str) -> Option<PathBuf> {
     let candidate = workspace_root.join(relative);
@@ -56,10 +171,57 @@ fn canonical_workspace_dir(workspace_root: &Path, relative: &str) -> Option<Path
     (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some(canonical)
 }
 
+/// Create and open a nested directory strictly inside `workspace_root` using
+/// descriptor-anchored `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+/// Refuses symlinks at any component so workspace symlinks can never redirect
+/// host directory creation, symlink writes, or file writes outside the workspace.
+fn ensure_workspace_subdir(workspace_root: &Path, components: &[&str]) -> Option<(File, PathBuf)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(workspace_root)
+        .ok()?;
+    let mut joined = workspace_root.to_path_buf();
+    for &part in components {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        let cname = CString::new(part.as_bytes()).ok()?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), cname.as_ptr(), 0o755) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != ErrorKind::AlreadyExists {
+                return None;
+            }
+        }
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        parent = unsafe { File::from_raw_fd(fd) };
+        joined.push(part);
+    }
+    let canonical = joined.canonicalize().ok()?;
+    (canonical.is_dir() && canonical.starts_with(workspace_root)).then_some((parent, canonical))
+}
+
 fn is_multiarch_lib_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.contains("-linux-") || name.contains("-gnu"))
+}
+
+fn skip_lib_subdir(name: &str) -> bool {
+    name.starts_with('.')
+        || name.starts_with("python")
+        || matches!(name, "node_modules" | "__pycache__" | "pkgconfig" | "cmake")
 }
 
 fn contains_shared_lib_file(dir: &Path) -> bool {
@@ -94,13 +256,20 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
     }
     let mut multiarch_subdirs = Vec::new();
     let mut other_subdirs = Vec::new();
+    let mut depth1_walk = Vec::new();
+    let mut seen_walk = BTreeSet::new();
     for dir in base_dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut dir_multiarch = Vec::new();
         let mut dir_other = Vec::new();
+        let mut dir_walk = Vec::new();
         for entry in entries.filter_map(|entry| entry.ok()) {
+            let file_name = entry.file_name();
+            if file_name.to_str().is_some_and(skip_lib_subdir) {
+                continue;
+            }
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -112,17 +281,54 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             if is_multiarch_lib_dir(&path) || is_multiarch_lib_dir(&canonical) {
-                dir_multiarch.push(canonical);
+                dir_multiarch.push(canonical.clone());
             } else if contains_shared_lib_file(&canonical) {
-                dir_other.push(canonical);
+                dir_other.push(canonical.clone());
+            }
+            if seen_walk.insert(canonical.clone()) {
+                dir_walk.push(canonical);
             }
         }
         dir_multiarch.sort();
         dir_other.sort();
+        dir_walk.sort();
         multiarch_subdirs.extend(dir_multiarch);
         other_subdirs.extend(dir_other);
+        depth1_walk.extend(dir_walk);
     }
-    for sub in multiarch_subdirs.into_iter().chain(other_subdirs) {
+    let mut depth2_subdirs = Vec::new();
+    for dir in depth1_walk {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_sub = Vec::new();
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let file_name = entry.file_name();
+            if file_name.to_str().is_some_and(skip_lib_subdir) {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical.is_dir() || !canonical.starts_with(workspace_root) {
+                continue;
+            }
+            if contains_shared_lib_file(&canonical) {
+                dir_sub.push(canonical);
+            }
+        }
+        dir_sub.sort();
+        depth2_subdirs.extend(dir_sub);
+    }
+    for sub in multiarch_subdirs
+        .into_iter()
+        .chain(other_subdirs)
+        .chain(depth2_subdirs)
+    {
         if lib_paths.len() >= MAX_WORKSPACE_LIB_DIRS {
             break;
         }
@@ -131,6 +337,176 @@ fn collect_workspace_lib_dirs(workspace_root: &Path) -> Vec<PathBuf> {
         }
     }
     lib_paths
+}
+
+fn collect_workspace_data_dirs(workspace_root: &Path) -> Vec<PathBuf> {
+    const DATA_DIRS: &[&str] = &[".local/share", ".local/usr/share"];
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &rel in DATA_DIRS {
+        if let Some(dir) = canonical_workspace_dir(workspace_root, rel) {
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+fn collect_workspace_pkgconfig_dirs(workspace_root: &Path, lib_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for base in lib_paths {
+        let pc = base.join("pkgconfig");
+        if let Ok(canon) = pc.canonicalize() {
+            if canon.is_dir() && canon.starts_with(workspace_root) && seen.insert(canon.clone()) {
+                out.push(canon);
+            }
+        }
+    }
+    for rel in [".local/share/pkgconfig", ".local/usr/share/pkgconfig"] {
+        if let Some(dir) = canonical_workspace_dir(workspace_root, rel) {
+            if seen.insert(dir.clone()) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn write_file_if_changed(dir_fd: &File, name: &str, body: &str) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let dir = Path::new("/proc/self/fd").join(dir_fd.as_raw_fd().to_string());
+    let target = dir.join(name);
+    if let Ok(meta) = target.symlink_metadata() {
+        if !meta.is_file() {
+            return false;
+        }
+    }
+    if read_small_regular_file_nofollow(&target, body.len().max(MAX_PYVENV_CFG_BYTES)).as_deref()
+        == Some(body)
+    {
+        return true;
+    }
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(&dir) else {
+        return false;
+    };
+    if temp.write_all(body.as_bytes()).is_err() {
+        return false;
+    }
+    temp.persist(&target).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_wire_workspace_apt_config(
+    workspace_root: &Path,
+    program: &str,
+    environment: &mut Vec<(OsString, OsString)>,
+) {
+    use std::os::fd::AsRawFd;
+
+    if unsafe { libc::geteuid() } == 0
+        || environment.iter().any(|(k, _)| k == "APT_CONFIG")
+        || !Path::new("/usr/bin/apt-get").is_file()
+        || is_dir_writable(Path::new("/var/lib/apt/lists"))
+        || !is_dir_writable(workspace_root)
+    {
+        return;
+    }
+    let prog_name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    let may_invoke_apt = matches!(
+        prog_name,
+        "apt" | "apt-get" | "apt-cache" | "sh" | "bash" | "dash" | "zsh"
+    );
+    let existing_conf = canonical_workspace_dir(workspace_root, ".cache/apt")
+        .map(|apt| apt.join("apt.conf"))
+        .filter(|p| p.symlink_metadata().ok().is_some_and(|m| m.is_file()));
+    if !may_invoke_apt && existing_conf.is_none() {
+        return;
+    }
+    let Some((apt_root_fd, apt_root)) = ensure_workspace_subdir(workspace_root, &[".cache", "apt"])
+    else {
+        return;
+    };
+    if ensure_workspace_subdir(workspace_root, &[".cache", "apt", "lists", "partial"]).is_none()
+        || ensure_workspace_subdir(workspace_root, &[".cache", "apt", "archives", "partial"])
+            .is_none()
+    {
+        return;
+    }
+    let Some((conf_d_fd, conf_d)) =
+        ensure_workspace_subdir(workspace_root, &[".cache", "apt", "conf.d"])
+    else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir("/etc/apt/apt.conf.d") {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            if name.to_str() == Some("docker-clean") {
+                continue;
+            }
+            let Ok(c_name) = CString::new(name.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let Ok(c_src) = CString::new(entry.path().as_os_str().as_bytes()) else {
+                continue;
+            };
+            // Anchored to `conf_d_fd` (O_DIRECTORY | O_NOFOLLOW); atomic EEXIST skips
+            // existing entries without following symlinks.
+            unsafe {
+                let _ = libc::symlinkat(c_src.as_ptr(), conf_d_fd.as_raw_fd(), c_name.as_ptr());
+            }
+        }
+    }
+    let esc = |p: &Path| -> Option<String> {
+        let s = p.to_str()?;
+        if s.contains(['"', '\\', '\n', '\r', '\0']) {
+            return None;
+        }
+        Some(s.to_owned())
+    };
+    let (Some(lists_s), Some(archives_s), Some(pkgcache_s), Some(srcpkgcache_s), Some(conf_d_s)) = (
+        esc(&apt_root.join("lists")),
+        esc(&apt_root.join("archives")),
+        esc(&apt_root.join("pkgcache.bin")),
+        esc(&apt_root.join("srcpkgcache.bin")),
+        esc(&conf_d),
+    ) else {
+        return;
+    };
+    let conf_body = format!(
+        "Dir::Etc::parts \"{conf_d_s}\";\n\
+         Dir::State::lists \"{lists_s}\";\n\
+         Dir::Cache::archives \"{archives_s}\";\n\
+         Dir::Cache::pkgcache \"{pkgcache_s}\";\n\
+         Dir::Cache::srcpkgcache \"{srcpkgcache_s}\";\n\
+         Debug::NoLocking \"true\";\n\
+         APT::Get::List-Cleanup \"false\";\n"
+    );
+    let override_body = format!(
+        "Dir::State::lists \"{lists_s}\";\n\
+         Dir::Cache::archives \"{archives_s}\";\n\
+         Dir::Cache::pkgcache \"{pkgcache_s}\";\n\
+         Dir::Cache::srcpkgcache \"{srcpkgcache_s}\";\n\
+         Debug::NoLocking \"true\";\n\
+         APT::Get::List-Cleanup \"false\";\n\
+         #clear APT::Update::Post-Invoke;\n\
+         #clear DPkg::Post-Invoke;\n"
+    );
+    if write_file_if_changed(&conf_d_fd, "99zz-ai-personas-workspace", &override_body)
+        && write_file_if_changed(&apt_root_fd, "apt.conf", &conf_body)
+    {
+        set_env_var(
+            environment,
+            "APT_CONFIG",
+            apt_root.join("apt.conf").into_os_string(),
+        );
+    }
 }
 
 fn collect_workspace_python_site_dirs(workspace_root: &Path) -> Vec<PathBuf> {
@@ -322,23 +698,72 @@ struct TruncatedText {
     omitted_bytes: usize,
 }
 
+fn collapse_cr_overwrites(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let (body, newline) = match segment.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (segment, ""),
+        };
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        let cleaned = if body.contains('\r') {
+            body.rsplit('\r')
+                .find(|part| !part.is_empty())
+                .unwrap_or("")
+        } else {
+            body
+        };
+        out.push_str(cleaned);
+        out.push_str(newline);
+    }
+    out
+}
+
 fn truncate_head_tail(text: &str, max_bytes: usize) -> Option<TruncatedText> {
     if text.len() <= max_bytes {
         return None;
     }
-    let max_marker_len = format!("\n... [truncated {} bytes] ...\n", text.len()).len();
+    let max_marker_len = format!(
+        "\n... [truncated {} bytes, ~{} lines; bytes {}..{}] ...\n",
+        text.len(),
+        text.len(),
+        text.len(),
+        text.len()
+    )
+    .len();
     let content_budget = max_bytes.saturating_sub(max_marker_len);
     let head_budget = content_budget / 4;
     let tail_budget = content_budget.saturating_sub(head_budget);
-    let head_end = utf8_floor_boundary(text, head_budget);
-    let tail_start = utf8_ceil_boundary(text, text.len().saturating_sub(tail_budget))
+    let mut head_end = utf8_floor_boundary(text, head_budget);
+    if let Some(pos) = text[..head_end].rfind('\n') {
+        if pos >= head_budget / 2 {
+            head_end = pos + 1;
+        }
+    }
+    let mut tail_start = utf8_ceil_boundary(text, text.len().saturating_sub(tail_budget))
         .max(head_end);
+    if let Some(rel) = text[tail_start..].find('\n') {
+        if tail_start + rel + 1 < text.len() && rel <= tail_budget / 2 {
+            tail_start = tail_start + rel + 1;
+        }
+    }
     let omitted_bytes = tail_start.saturating_sub(head_end);
-    let marker = format!("\n... [truncated {omitted_bytes} bytes] ...\n");
-    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
-    out.push_str(&text[..head_end]);
+    let omitted_lines = text[head_end..tail_start]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let marker = format!(
+        "\n... [truncated {omitted_bytes} bytes, ~{omitted_lines} lines; bytes {head_end}..{tail_start}] ...\n"
+    );
+    let head_display = collapse_cr_overwrites(&text[..head_end]);
+    let tail_display = collapse_cr_overwrites(&text[tail_start..]);
+    let mut out = String::with_capacity(head_display.len() + marker.len() + tail_display.len());
+    out.push_str(&head_display);
     out.push_str(&marker);
-    out.push_str(&text[tail_start..]);
+    out.push_str(&tail_display);
     Some(TruncatedText {
         text: out,
         head_end,
@@ -468,13 +893,14 @@ fn read_stream(mut file: File) -> Result<Vec<u8>> {
 fn stream(db: &Connection, bytes: &[u8]) -> Result<Value> {
     let mut v = store_output_bytes(db, bytes)?;
     if let Ok(text) = std::str::from_utf8(bytes) {
-        match truncate_head_tail(text, DEFAULT_EXCERPT_BYTES) {
+        let display = collapse_cr_overwrites(text);
+        match truncate_head_tail(&display, DEFAULT_EXCERPT_BYTES) {
             Some(truncated) => {
                 v["excerpt"] = json!(truncated.text);
                 v["excerpt_complete"] = json!(false);
             }
             None => {
-                v["excerpt"] = json!(text);
+                v["excerpt"] = json!(display);
                 v["excerpt_complete"] = json!(true);
             }
         }
@@ -555,6 +981,19 @@ pub(crate) fn project_streams(db: &Connection, result: &mut Value) -> Result<()>
     Ok(())
 }
 
+fn shebang_interpreter(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    let rest = buf[..n].strip_prefix(b"#!")?;
+    let line = rest
+        .split(|&b| b == b'\n' || b == b'\r')
+        .next()
+        .unwrap_or(&[]);
+    let text = std::str::from_utf8(line).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 /// Only called by the runner after pending → dispatched. In particular there
 /// is no command retry on an error, cancellation or interrupted process.
 pub(crate) fn run(
@@ -617,9 +1056,15 @@ pub(crate) fn run(
             OsString::from("1"),
         );
         if let Ok(workspace_root) = project.canonicalize() {
+            let usable_venv = canonical_workspace_dir(&workspace_root, ".venv")
+                .filter(|venv_dir| is_usable_venv(venv_dir));
+
             let mut bin_paths = Vec::new();
             let mut seen_bins = BTreeSet::new();
             for &rel in WORKSPACE_BIN_DIRS {
+                if rel == ".venv/bin" && usable_venv.is_none() {
+                    continue;
+                }
                 if let Some(dir) = canonical_workspace_dir(&workspace_root, rel) {
                     if seen_bins.insert(dir.clone()) {
                         bin_paths.push(dir);
@@ -638,18 +1083,10 @@ pub(crate) fn run(
                 }
             }
 
-            let has_valid_venv = match canonical_workspace_dir(&workspace_root, ".venv") {
-                Some(venv_dir)
-                    if venv_dir.join("pyvenv.cfg").is_file() || venv_dir.join("bin").is_dir() =>
-                {
-                    set_env_var(&mut environment, "VIRTUAL_ENV", venv_dir.into_os_string());
-                    environment.retain(|(k, _)| k != "PYTHONHOME");
-                    true
-                }
-                _ => false,
-            };
-
-            if !has_valid_venv {
+            if let Some(venv_dir) = usable_venv {
+                set_env_var(&mut environment, "VIRTUAL_ENV", venv_dir.into_os_string());
+                environment.retain(|(k, _)| k != "PYTHONHOME");
+            } else {
                 let python_site_dirs = collect_workspace_python_site_dirs(&workspace_root);
                 prepend_env_paths(&mut environment, "PYTHONPATH", &python_site_dirs);
             }
@@ -659,19 +1096,36 @@ pub(crate) fn run(
             #[cfg(target_os = "macos")]
             prepend_env_paths(&mut environment, "DYLD_LIBRARY_PATH", &lib_paths);
 
+            let data_dirs = collect_workspace_data_dirs(&workspace_root);
+            if !data_dirs.is_empty() {
+                let xdg_unset = environment
+                    .iter()
+                    .find(|(k, _)| k == "XDG_DATA_DIRS")
+                    .is_none_or(|(_, v)| v.is_empty());
+                if xdg_unset {
+                    set_env_var(
+                        &mut environment,
+                        "XDG_DATA_DIRS",
+                        OsString::from("/usr/local/share:/usr/share"),
+                    );
+                }
+                prepend_env_paths(&mut environment, "XDG_DATA_DIRS", &data_dirs);
+            }
+
+            let pkgconfig_dirs = collect_workspace_pkgconfig_dirs(&workspace_root, &lib_paths);
+            prepend_env_paths(&mut environment, "PKG_CONFIG_PATH", &pkgconfig_dirs);
+
             if is_dir_writable(&workspace_root) {
                 set_env_var_default(
                     &mut environment,
                     "PIP_CACHE_DIR",
                     workspace_root.join(".cache/pip").into_os_string(),
                 );
-                if !host_local_writable {
-                    set_env_var_default(
-                        &mut environment,
-                        "PYTHONUSERBASE",
-                        workspace_root.join(".local").into_os_string(),
-                    );
-                }
+                set_env_var_default(
+                    &mut environment,
+                    "PYTHONUSERBASE",
+                    workspace_root.join(".local").into_os_string(),
+                );
                 set_env_var_default_ci(
                     &mut environment,
                     "NPM_CONFIG_CACHE",
@@ -694,13 +1148,24 @@ pub(crate) fn run(
                         workspace_root.join(".cache/cargo").into_os_string(),
                     );
                 }
-                if !host_dir_writable(&environment, ".cache") {
-                    set_env_var_default(
-                        &mut environment,
-                        "XDG_CACHE_HOME",
-                        workspace_root.join(".cache").into_os_string(),
-                    );
+                set_env_var_default(
+                    &mut environment,
+                    "XDG_CACHE_HOME",
+                    workspace_root.join(".cache").into_os_string(),
+                );
+                let tmpdir_unset = environment
+                    .iter()
+                    .find(|(k, _)| k == "TMPDIR")
+                    .is_none_or(|(_, v)| v.is_empty());
+                if tmpdir_unset {
+                    if let Some((_, tmp_dir)) =
+                        ensure_workspace_subdir(&workspace_root, &[".cache", "tmp"])
+                    {
+                        set_env_var(&mut environment, "TMPDIR", tmp_dir.into_os_string());
+                    }
                 }
+                #[cfg(target_os = "linux")]
+                maybe_wire_workspace_apt_config(&workspace_root, &input.program, &mut environment);
             }
         }
     }
@@ -767,7 +1232,21 @@ pub(crate) fn run(
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?)
             .process_group(0)
-            .spawn()?;
+            .spawn()
+            .map_err(|err| -> crate::neural::Error {
+                if err.kind() == ErrorKind::NotFound {
+                    if let Some(interp) = host["resolved_executable"]
+                        .as_str()
+                        .and_then(|p| shebang_interpreter(Path::new(p)))
+                    {
+                        return failure(format!(
+                            "Failed to execute {:?}: shebang interpreter {:?} was not found (or ELF dynamic loader is missing): {err}",
+                            input.program, interp
+                        ));
+                    }
+                }
+                err.into()
+            })?;
         process_started = true;
         let launched = Instant::now();
         loop {

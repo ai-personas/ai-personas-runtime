@@ -775,11 +775,13 @@ impl App {
         if back_to_map {
             return;
         }
+        let allow_escape = self.dialog.is_none() && !self.workspace_find.open;
         let reading = reader::show(
             &ctx,
             &self.snapshot.status,
             &self.events,
             &mut self.relationships.exchanges,
+            allow_escape,
         );
         match reading.or(selected) {
             Some(Action::Inspect(reference))

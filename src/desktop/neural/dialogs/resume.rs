@@ -79,7 +79,10 @@ impl Choice {
     }
 
     fn deciding(&self, app: &App) -> bool {
-        app.snapshot.active.iter().any(|call| call["actor"] == self.person && call["work"] == self.work)
+        app.snapshot
+            .active
+            .iter()
+            .any(|call| call["actor"] == self.person && call["work"] == self.work)
     }
 
     fn current<'a>(&self, app: &'a App) -> Option<&'a Value> {
@@ -119,8 +122,11 @@ impl Choice {
 }
 
 pub(super) fn any_available(app: &App) -> bool {
-    app.records("participation").iter().filter(|r| r["body"]["work"] == app.work)
-        .filter_map(Choice::read).any(|choice| !choice.deciding(app))
+    app.records("participation")
+        .iter()
+        .filter(|r| r["body"]["work"] == app.work)
+        .filter_map(Choice::read)
+        .any(|choice| !choice.deciding(app))
 }
 
 struct Target {
@@ -181,62 +187,212 @@ impl Form {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, app: &App) -> Option<Command> {
-        ui.add(egui::Label::new(RichText::new(&self.title).small().weak()).truncate())
-            .on_hover_text(&self.title);
+        let p = theme::palette(ui);
+        ui.add(
+            egui::Label::new(RichText::new(&self.title).small().color(p.muted)).truncate(),
+        )
+        .on_hover_text(&self.title);
         if self.targets.is_empty() {
-            ui.label("No participant has a wait or stop available to resume.");
+            ui.add_space(4.0_f32);
+            modal_plate(ui, None, |ui| {
+                ui.label("No participant has a wait or stop available to resume.");
+            });
             return None;
         }
+        ui.add_space(4.0_f32);
         if self.targets.len() > 1 {
-            egui::ComboBox::from_id_salt("resume-target")
-                .selected_text(&self.targets[self.selected].label)
-                .show_ui(ui, |ui| {
-                    for (i, target) in self.targets.iter().enumerate() {
-                        ui.selectable_value(&mut self.selected, i, &target.label);
-                    }
-                });
+            let current_person = self.targets[self.selected].choice.person.clone();
+            let current_work = self.targets[self.selected].choice.work.clone();
+            let current_label = self.targets[self.selected].label.clone();
+            let current_stop = self.targets[self.selected].choice.stop;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                let (sig_rect, _) = ui.allocate_exact_size(
+                    egui::Vec2::splat(24.0_f32),
+                    egui::Sense::hover(),
+                );
+                app.paint_persona_sigil(
+                    ui,
+                    sig_rect,
+                    &current_person,
+                    Some(current_work.as_str()),
+                );
+                let combo_w = ui.available_width().min(250.0_f32);
+                egui::ComboBox::from_id_salt("resume-target")
+                    .width(combo_w)
+                    .selected_text(current_label)
+                    .show_ui(ui, |ui| {
+                        let pal = theme::palette(ui);
+                        for (i, target) in self.targets.iter().enumerate() {
+                            let selected = self.selected == i;
+                            let ink = pal.ink(persona_color(&target.choice.person));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                let (sr, sr_resp) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(20.0_f32),
+                                    egui::Sense::click(),
+                                );
+                                app.paint_persona_sigil(
+                                    ui,
+                                    sr,
+                                    &target.choice.person,
+                                    Some(target.choice.work.as_str()),
+                                );
+                                let resp = ui.selectable_label(
+                                    selected,
+                                    RichText::new(&target.label)
+                                        .strong()
+                                        .color(if selected { pal.text } else { ink }),
+                                );
+                                modal_pill(
+                                    ui,
+                                    if target.choice.stop { "STOP" } else { "WAIT" },
+                                    if target.choice.stop {
+                                        theme::ACCENT
+                                    } else {
+                                        pal.amber
+                                    },
+                                );
+                                if sr_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.selected = i;
+                                    ui.close();
+                                } else if resp.clicked() {
+                                    self.selected = i;
+                                }
+                            });
+                        }
+                    });
+                modal_pill(
+                    ui,
+                    if current_stop { "STOPPED" } else { "WAITING" },
+                    if current_stop { theme::ACCENT } else { p.amber },
+                );
+            });
         } else {
-            ui.label(RichText::new(&self.targets[0].label).strong().size(19.0_f32));
+            let person = &self.targets[0].choice.person;
+            let work = &self.targets[0].choice.work;
+            let stop = self.targets[0].choice.stop;
+            let hue = persona_color(person);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                let (sig_rect, _) = ui.allocate_exact_size(
+                    egui::Vec2::splat(28.0_f32),
+                    egui::Sense::hover(),
+                );
+                app.paint_persona_sigil(ui, sig_rect, person, Some(work.as_str()));
+                ui.label(
+                    RichText::new(&self.targets[0].label)
+                        .strong()
+                        .size(17.0_f32)
+                        .color(p.ink(hue)),
+                );
+                modal_pill(
+                    ui,
+                    if stop { "STOPPED" } else { "WAITING" },
+                    if stop { theme::ACCENT } else { p.amber },
+                );
+            });
         }
+
         let target = &mut self.targets[self.selected];
         let choice = &target.choice;
-        ui.label(if choice.stop {
-            "Last choice: stop"
-        } else {
-            "Last choice: wait"
-        });
-        ui.label(&target.reason);
-        if !choice.stop {
-            let triggers = if target.wake.is_empty() {
-                "any new arrival".into()
+        let status_tone = if choice.stop { theme::ACCENT } else { p.amber };
+        ui.add_space(6.0_f32);
+        modal_plate(ui, Some(status_tone), |ui| {
+            let pal = theme::palette(ui);
+            ui.label(design::caption(
+                if choice.stop {
+                    "Last choice · stop"
+                } else {
+                    "Last choice · wait"
+                },
+                pal.ink(status_tone),
+            ));
+            ui.add_space(3.0_f32);
+            if !target.reason.trim().is_empty() {
+                ui.add(egui::Label::new(RichText::new(&target.reason).color(pal.text)).wrap());
             } else {
-                target.wake.join(" or ")
-            };
-            ui.small(format!("Wake on: {triggers}"));
-            if let Some(at) = target.time {
-                ui.small(format!("Or at: {} (Unix time {at})", time_label(at)));
+                ui.label(
+                    RichText::new("No continuation note recorded.")
+                        .size(theme::SMALL_TEXT)
+                        .color(pal.muted),
+                );
             }
-        }
-        ui.small(&choice.participation);
+            if !choice.stop {
+                ui.add_space(4.0_f32);
+                let triggers = if target.wake.is_empty() {
+                    "any new arrival".into()
+                } else {
+                    target.wake.join(" or ")
+                };
+                ui.label(
+                    RichText::new(format!("Wake on: {triggers}"))
+                        .size(theme::SMALL_TEXT)
+                        .color(pal.muted),
+                );
+                if let Some(at) = target.time {
+                    ui.label(
+                        RichText::new(format!("Or at: {} (Unix time {at})", time_label(at)))
+                            .size(theme::SMALL_TEXT)
+                            .color(pal.muted),
+                    );
+                }
+            }
+            ui.add_space(3.0_f32);
+            ui.label(
+                RichText::new(&choice.participation)
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(pal.muted),
+            );
+        });
+
         let current = choice.current(app).is_some();
         let deciding = choice.deciding(app);
         if !current {
-            let accent = theme::palette(ui).ink(theme::ACCENT);
-            ui.colored_label(accent, "This choice is no longer current or available. Close and inspect the current participation.");
+            ui.add_space(6.0_f32);
+            modal_notice(
+                ui,
+                theme::ACCENT,
+                "This choice is no longer current or available. Close and inspect the current participation.",
+            );
         } else if deciding {
-            ui.weak("A decision is already in flight. Wait for its result.");
+            ui.add_space(6.0_f32);
+            modal_notice(
+                ui,
+                TEAL,
+                "A decision is already in flight. Wait for its result.",
+            );
         }
-        ui.separator();
+
+        ui.add_space(8.0_f32);
         ui.strong("Request another decision");
-        ui.small("The participant chooses what follows. This request does not send a message, change the brief or start a runner.");
+        ui.label(
+            RichText::new(
+                "The participant chooses what follows. This request does not send a message, change the brief or start a runner.",
+            )
+            .size(theme::SMALL_TEXT)
+            .color(p.muted),
+        );
         if !app.running && matches!(app.runner_observation, RunnerObservation::Unobserved) {
-            ui.small("No runner observed. Use Run activity separately when you want eligible work to run.");
+            ui.label(
+                RichText::new(
+                    "No runner observed. Use Run activity separately when you want eligible work to run.",
+                )
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+            );
         }
+        ui.add_space(4.0_f32);
         multiline(
             ui,
             &mut target.draft,
             "Your reason for requesting another decision…",
         );
+        ui.add_space(6.0_f32);
         ui.add_enabled(
             current && !deciding && !target.draft.trim().is_empty(),
             theme::primary("Request decision"),

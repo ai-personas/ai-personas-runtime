@@ -198,48 +198,100 @@ impl Document {
         let count = self.sections.len();
         n = n.min(count - 1);
         let mut follow = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut source, false, "Reading view");
-            ui.selectable_value(&mut source, true, "Section source");
-            if !self.named.is_empty() {
-                egui::ComboBox::from_id_salt(id.with("files"))
-                    .selected_text(format!("Files named here · {}", self.named.len()))
-                    .height((ui.ctx().content_rect().height() * 0.5).clamp(140., 360.))
-                    .width(ui.available_width().clamp(110., 185.))
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        ui.set_max_width((ui.ctx().content_rect().width() - 42.).clamp(160., 600.));
-                        ui.small(
-                            "Open a listed path in this edition. Its bytes are checked on open.",
-                        );
-                        for (path, file) in &self.named {
-                            if ui
-                                .add(egui::Button::selectable(false, path).wrap())
-                                .on_hover_text(file)
-                                .clicked()
-                            {
-                                follow = Some((path.clone(), file.clone()));
-                                ui.close();
-                            }
-                        }
-                    });
-            }
-        });
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let mut copy_section = false;
+
+        egui::Frame::new()
+            .fill(p.header)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    ui.selectable_value(&mut source, false, "Reading view");
+                    ui.selectable_value(&mut source, true, "Section source");
+                    if !self.named.is_empty() {
+                        egui::ComboBox::from_id_salt(id.with("files"))
+                            .selected_text(format!("Files named here · {}", self.named.len()))
+                            .height(
+                                (ui.ctx().content_rect().height() * 0.5_f32)
+                                    .clamp(140.0_f32, 360.0_f32),
+                            )
+                            .width(ui.available_width().clamp(110.0_f32, 185.0_f32))
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                ui.set_max_width(
+                                    (ui.ctx().content_rect().width() - 42.0_f32)
+                                        .clamp(160.0_f32, 600.0_f32),
+                                );
+                                ui.small(
+                                    "Open a listed path in this edition. Its bytes are checked on open.",
+                                );
+                                for (path, file) in &self.named {
+                                    if ui
+                                        .add(egui::Button::selectable(false, path).wrap())
+                                        .on_hover_text(file)
+                                        .clicked()
+                                    {
+                                        follow = Some((path.clone(), file.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    }
+                    if count > 1 {
+                        let sec_ink = p.ink(theme::BLUE);
+                        egui::Frame::new()
+                            .fill(p.panel.lerp_to_gamma(
+                                theme::BLUE,
+                                if dark { 0.16_f32 } else { 0.09_f32 },
+                            ))
+                            .stroke(egui::Stroke::new(
+                                0.75_f32,
+                                sec_ink.gamma_multiply(if dark { 0.40_f32 } else { 0.28_f32 }),
+                            ))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("§ {}/{count}", n + 1))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(sec_ink),
+                                );
+                            });
+                    }
+                    if ui
+                        .small_button("Copy source")
+                        .on_hover_text("Copy raw Markdown for the current section")
+                        .clicked()
+                    {
+                        copy_section = true;
+                    }
+                });
+            });
         if count > 1 {
-            ui.small(format!("Section {} of {count}", n + 1));
+            ui.add_space(3.0_f32);
             egui::ComboBox::from_id_salt(id.with("sections"))
-                .selected_text(&self.sections[n].title)
-                .height((ui.ctx().content_rect().height() * 0.5).clamp(140., 360.))
+                .selected_text(format!("{} · {}", n + 1, self.sections[n].title))
+                .height(
+                    (ui.ctx().content_rect().height() * 0.5_f32).clamp(140.0_f32, 360.0_f32),
+                )
                 .width(ui.available_width())
                 .truncate()
                 .show_ui(ui, |ui| {
-                    ui.set_max_width((ui.ctx().content_rect().width() - 42.).clamp(160., 600.));
-                    for (i, section) in self.sections.iter().enumerate() {
+                    ui.set_max_width(
+                        (ui.ctx().content_rect().width() - 42.0_f32).clamp(160.0_f32, 600.0_f32),
+                    );
+                    for (i, section_item) in self.sections.iter().enumerate() {
                         if ui
                             .add(
                                 egui::Button::selectable(
                                     n == i,
-                                    format!("{} · {}", i + 1, section.title),
+                                    format!("{} · {}", i + 1, section_item.title),
                                 )
                                 .wrap(),
                             )
@@ -252,15 +304,19 @@ impl Document {
                 });
         }
         let section = self.range(n);
-        let p = theme::palette(ui);
-        egui::Frame::new()
+        ui.add_space(4.0_f32);
+        let plate_resp = egui::Frame::new()
             .fill(p.canvas)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
             .inner_margin(10)
             .corner_radius(6)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let height = stage_height
-                    .map(|h| (h - if count > 1 { 120.0_f32 } else { 78.0_f32 }).clamp(220.0_f32, 680.0_f32))
+                    .map(|h| {
+                        (h - if count > 1 { 126.0_f32 } else { 86.0_f32 })
+                            .clamp(220.0_f32, 680.0_f32)
+                    })
                     .unwrap_or_else(|| {
                         (ui.ctx().content_rect().height() * 0.44_f32).clamp(155.0_f32, 450.0_f32)
                     });
@@ -295,26 +351,42 @@ impl Document {
                             }
                         }
                     });
-            });
-        ui.horizontal_wrapped(|ui| {
-            if count > 1 {
+            })
+            .response;
+        let pr = plate_resp.rect;
+        if pr.width() > 28.0_f32 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(pr.left() + 8.0_f32, pr.top() + 1.0_f32),
+                    egui::pos2(pr.right() - 8.0_f32, pr.top() + 1.0_f32),
+                ],
+                egui::Stroke::new(
+                    1.25_f32,
+                    p.ink(p.accent).gamma_multiply(if dark { 0.45_f32 } else { 0.35_f32 }),
+                ),
+            );
+        }
+        if count > 1 {
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
                 if ui
-                    .add_enabled(n > 0, egui::Button::new("Previous section").small())
+                    .add_enabled(n > 0, egui::Button::new("← Previous section").small())
                     .clicked()
                 {
                     n -= 1;
                 }
                 if ui
-                    .add_enabled(n + 1 < count, egui::Button::new("Next section").small())
+                    .add_enabled(n + 1 < count, egui::Button::new("Next section →").small())
                     .clicked()
                 {
                     n += 1;
                 }
-            }
-            if ui.small_button("Copy section source").clicked() {
-                ui.ctx().copy_text(self.text[section].into());
-            }
-        });
+            });
+        }
+        if copy_section {
+            ui.ctx().copy_text(self.text[section].into());
+        }
         ui.data_mut(|d| d.insert_temp(id, (n, source)));
         follow
     }

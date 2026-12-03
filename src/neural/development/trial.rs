@@ -2,8 +2,8 @@
 //! or without a separately observed outcome. Nothing picks a trait, fits a weight, activates a
 //! model, runs an assessment or compares the persona with another owner.
 use super::{
-    consequence_for_trial, observed_development_input, observed_experience, observed_record,
-    retained_evidence, Revisit, Update,
+    consequence_for_trial, examination_source, observed_development_input, observed_experience,
+    observed_record, retained_evidence, Revisit, Update,
 };
 use crate::neural::{
     context::{self, Snapshot},
@@ -95,6 +95,7 @@ pub struct Trial {
 pub(in crate::neural) fn auto_assess_input(
     candidate: &str,
     trial: &Trial,
+    auto_contextual_probe: Option<&str>,
 ) -> crate::neural::tools::AssessModel {
     use crate::neural::tools::{AssessModel, Probe};
     let reappraisal = trial.probe_appraisal.clone().map(|mut a| {
@@ -131,6 +132,18 @@ pub(in crate::neural) fn auto_assess_input(
                 reappraisal: None,
                 references: vec![],
                 replay_decision: Some(decision.clone()),
+                include_no_character: false,
+            });
+        }
+    }
+    if let Some(decision) = auto_contextual_probe {
+        if seen.insert(decision.to_owned()) {
+            probes.push(Probe {
+                situation: String::new(),
+                appraisal: None,
+                reappraisal: None,
+                references: vec![],
+                replay_decision: Some(decision.to_owned()),
                 include_no_character: false,
             });
         }
@@ -462,7 +475,7 @@ pub(in crate::neural) fn material(
     snapshot: &Snapshot,
     before: &ModelPackage,
     trial: &Trial,
-    considered: &[String],
+    _considered: &[String],
 ) -> Result<(ModelPackage, Value)> {
     if snapshot.development_version < 6
         || snapshot.model.is_none()
@@ -512,7 +525,9 @@ pub(in crate::neural) fn material(
                 "trial.base must be an exact revision of one of your own development questions (received {base_ref})"
             )));
         }
-        if !observed_development_input(db, snapshot, base_ref, &base_rec.body)? {
+        if !observed_development_input(db, snapshot, base_ref, &base_rec.body)?
+            && examination_source(snapshot, &base_rec).is_none()
+        {
             return Err(failure(format!(
                 "Read your current development question {base_ref} with asset.read before attaching a trial to it (or omit base to open a new question)"
             )));
@@ -530,17 +545,6 @@ pub(in crate::neural) fn material(
         .chain(outcome)
         .cloned()
         .collect();
-    let missing_considered: Vec<&str> = evidence
-        .iter()
-        .filter(|r| !retained(r.as_str()) && !considered.contains(*r))
-        .map(String::as_str)
-        .collect();
-    if !missing_considered.is_empty() {
-        return Err(failure(format!(
-            "Include the trial's choice and any newly cited outcome in considered_experience (missing: {})",
-            missing_considered.join(", ")
-        )));
-    }
     if trial.edits.is_empty() {
         return Err(failure(
             "A personal trial requires at least one literal edit in edits (or choose no_change / defer)",
@@ -704,7 +708,71 @@ pub(in crate::neural) fn material(
             .as_array()
             .is_some_and(|a| !a.is_empty())
     });
-    if trial.assess && effective_changed.is_empty() && !protect_distinct_changed && !extra_changed {
+    let mut auto_contextual_probe: Option<Value> = None;
+    if trial.assess
+        && effective_changed.is_empty()
+        && !protect_distinct_changed
+        && !extra_changed
+        && trial.probe_appraisal.is_none()
+        && trigger["original_basis"] == "baseline"
+        && trial.extra_decisions.is_empty()
+    {
+        if let Some(active_model) = snapshot.model.as_deref() {
+            let mut stmt = db.prepare(
+                "SELECT i.id FROM invocations i JOIN objects s ON i.snapshot=s.digest
+                 WHERE i.actor=?1 AND i.work=?2 AND i.state='accepted' AND i.response IS NOT NULL
+                   AND i.rowid < (SELECT rowid FROM invocations WHERE id=?3 AND actor=?1 AND work=?2)
+                   AND json_extract(CAST(s.bytes AS TEXT),'$.model')=?4
+                   AND json_type(CAST(s.bytes AS TEXT),'$.data.last_contextual_evaluation.outputs')='object'
+                 ORDER BY i.rowid DESC LIMIT 12",
+            )?;
+            let candidates: Vec<String> = stmt
+                .query_map(
+                    params![
+                        snapshot.actor,
+                        snapshot.work,
+                        snapshot.invocation,
+                        active_model
+                    ],
+                    |r| r.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            for call_id in candidates {
+                let decision_ref = format!("experience:{call_id}@1");
+                if seen_extra.contains(decision_ref.as_str()) {
+                    continue;
+                }
+                if provider_evidence::accepted(db, &snapshot.actor, &call_id, true).is_err() {
+                    continue;
+                }
+                if let Ok((case, _)) = replay(
+                    db,
+                    snapshot,
+                    &decision_ref,
+                    before,
+                    &after,
+                    &contract,
+                    false,
+                    false,
+                    true,
+                ) {
+                    if case["changed_outputs"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        auto_contextual_probe = Some(case);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if trial.assess
+        && effective_changed.is_empty()
+        && !protect_distinct_changed
+        && !extra_changed
+        && auto_contextual_probe.is_none()
+    {
         let guidance = if trial.probe_appraisal.is_some() {
             format!(
                 "Your literal edits change no numerical inclination on {} even under your probe_appraisal (and no other auto-assessed probe changed). Check that the edited input axes are nonzero in probe_appraisal, and that any edited hidden unit has positive pre-activation (Uv + c > 0) and a nonzero output<-hidden_unit weight.",
@@ -732,6 +800,9 @@ pub(in crate::neural) fn material(
         "scope":"Forward arithmetic on recorded inputs, not a behavioral assessment or proof of improvement."});
     if !extra_cases.is_empty() {
         probes["extra_decisions"] = json!(extra_cases);
+    }
+    if let Some(case) = auto_contextual_probe {
+        probes["auto_contextual_probe"] = case;
     }
     if let Some((relation, boundary)) = consequence {
         probes["relation"] = json!(relation);
@@ -822,7 +893,8 @@ pub(crate) fn propose(
         &json!({"candidate":&candidate,"development":result["development"],"result":format!("object:{digest}"),"auto_assess":trial.assess}),
         Some(&snapshot.invocation),
     )?;
+    let auto_probe = result["probes"]["auto_contextual_probe"]["decision"].as_str();
     let assess = (snapshot.development_version >= 19 && trial.assess)
-        .then(|| auto_assess_input(&candidate, trial));
+        .then(|| auto_assess_input(&candidate, trial, auto_probe));
     Ok((candidate, assess))
 }

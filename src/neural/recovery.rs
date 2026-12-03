@@ -1,14 +1,20 @@
 //! Fresh inference after an observed transport or temporary service failure. This never retries an
 //! external operation or adopts an incomplete provider response.
 use super::{failure, now, store, Result};
-use crate::provider::{Failure, ProviderError};
+use crate::provider::{Failure, ProviderError, ReportedTerminalStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
     d.stage == "event"
-        && matches!(d.event_type, Some("error" | "response.error"))
-        && matches!(d.rule, "provider_error" | "remote_or_unsupported_output")
+        && matches!(
+            d.event_type,
+            Some("error" | "response.error" | "response.failed")
+        )
+        && matches!(
+            d.rule,
+            "provider_error" | "provider_failed" | "remote_or_unsupported_output"
+        )
         && d.remote_error_code != Some("insufficient_quota")
         && d.remote_error_type != Some("insufficient_quota")
         && (matches!(
@@ -24,6 +30,10 @@ fn temporary_overload(d: &crate::provider::StreamDiagnostic) -> bool {
                     | "api_error"
             )
         ))
+}
+
+fn premature_stream_eof(d: &crate::provider::StreamDiagnostic) -> bool {
+    d.stage == "stream_eof" && d.rule == "eof_unfinished_or_uncompleted"
 }
 
 fn non_retryable_http_error(d: &crate::provider::HttpErrorDiagnostic) -> bool {
@@ -91,14 +101,48 @@ pub fn schedule(
     let ProviderError::Attempt { failure: kind, receipt } = error else {
         return Ok(false);
     };
-    if probe || receipt.response_completed || receipt.reported_terminal_status.is_some() {
+    if probe || receipt.response_completed {
+        return Ok(false);
+    }
+    let transient_terminal_failed = matches!(
+        receipt.reported_terminal_status,
+        Some(ReportedTerminalStatus::Failed)
+    ) && matches!(kind, Failure::RemoteFailure)
+        && receipt.http_status == Some(200)
+        && receipt
+            .stream_diagnostic
+            .as_ref()
+            .is_some_and(temporary_overload);
+    if receipt.reported_terminal_status.is_some() && !transient_terminal_failed {
         return Ok(false);
     }
     let cause = match (kind, receipt.http_status) {
-        (Failure::Network, None | Some(200 | 429 | 500 | 502..=504 | 520..=524 | 529)) => "network",
+        (
+            Failure::Network | Failure::Timeout,
+            None | Some(200 | 408 | 429 | 500 | 502..=504 | 520..=526 | 529 | 530),
+        ) if !receipt
+            .http_diagnostic
+            .as_ref()
+            .is_some_and(non_retryable_http_error) =>
+        {
+            "network"
+        }
+        // An upstream proxy/gateway can close an established HTTP 200 SSE stream
+        // with a clean TCP FIN before response completion. Treat that premature
+        // EOF identically to a mid-stream transport drop (zero response adopted).
+        (Failure::Protocol, Some(200))
+            if receipt.stream_eof
+                && receipt
+                    .stream_diagnostic
+                    .as_ref()
+                    .is_some_and(premature_stream_eof) =>
+        {
+            "network"
+        }
         // An established SSE stream can explicitly reject a request because
         // the service is overloaded, rate-limited, or encountering a transient
-        // server error. Quota, authentication, and request errors keep their disposition.
+        // server error (via standalone error or response.failed). Quota,
+        // authentication, and request errors keep their disposition.
         (Failure::RemoteFailure, Some(200))
             if receipt
                 .stream_diagnostic
@@ -119,10 +163,10 @@ pub fn schedule(
             "rate_limit"
         }
         // A proxy or upstream can return a non-JSON error page or a structured
-        // temporary server/unavailable/overloaded JSON error (including HTTP 529
-        // and OpenRouter/ChatGPT/Anthropic 5xx JSON payloads) before any SSE
-        // event arrives. Exclude explicit quota, auth, permission, and request errors.
-        (Failure::HttpStatus, Some(500 | 502..=504 | 520..=524 | 529))
+        // temporary server/unavailable/overloaded JSON error (including HTTP 408,
+        // 529, and Cloudflare 520-526/530 payloads) before any SSE event arrives.
+        // Exclude explicit quota, auth, permission, and request errors.
+        (Failure::HttpStatus, Some(408 | 500 | 502..=504 | 520..=526 | 529 | 530))
             if receipt.event_count == 0
                 && receipt
                     .http_diagnostic
@@ -153,10 +197,14 @@ pub fn schedule(
             .ok_or_else(|| failure("invalid retained inference recovery count"))
     }).transpose()?.unwrap_or(0).checked_add(1)
         .ok_or_else(|| failure("inference recovery count overflow"))?;
-    // Space attempts during an outage; the interval saturates, not the number
-    // of attempts. Scheduling remains subject to all controls and explicit stops.
-    let delay_seconds = 5_i64 * (1_i64 << (failures - 1).min(4));
-    let delay_seconds = delay_seconds.min(60);
+    // Space attempts during sustained outages without hammering storage or
+    // providers; the interval saturates at 300s, not the number of attempts.
+    // Scheduling remains subject to all controls and explicit stops.
+    const BACKOFF_SECONDS: &[i64] = &[5, 10, 20, 40, 60, 120, 300];
+    let idx = usize::try_from(failures - 1)
+        .unwrap_or(BACKOFF_SECONDS.len() - 1)
+        .min(BACKOFF_SECONDS.len() - 1);
+    let delay_seconds = BACKOFF_SECONDS[idx];
     let not_before_unix = now().checked_add(delay_seconds)
         .ok_or_else(|| failure("inference recovery time overflow"))?;
     store::event(db, work, "runtime", actor, "inference_recovery_scheduled", &json!({

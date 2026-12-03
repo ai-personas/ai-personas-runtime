@@ -194,14 +194,46 @@ pub(super) fn select_appraisal(
             if snapshot.data["last_contextual_evaluation"]["shared_input"] == "all_unknown" {
                 return Err(failure("Route responses apply to one choice. Use baseline or appraise current facts rather than reusing an all-unknown common input."));
             }
+            if !matches!(decision.next_model, NextModel::Preserve) {
+                if snapshot.model.is_none() || reason.trim().is_empty() || evaluated {
+                    return Err(failure("Reuse needs an active model and a nonblank reason without a competing persona.evaluate operation"));
+                }
+                return Ok(None);
+            }
+            let supplied_ref = snapshot.data["last_contextual_evaluation"]["reference"].as_str();
+            let resolved = match evaluation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "current")
+            {
+                Some(explicit) => Some(explicit),
+                None => supplied_ref,
+            };
             if reason.trim().is_empty()
                 || evaluated
-                || !matches!(decision.next_model, NextModel::Preserve)
-                || part.last_evaluation.as_ref() != Some(evaluation)
-                || snapshot.data["last_contextual_evaluation"]["reference"] != *evaluation
+                || resolved.is_none()
+                || part.last_evaluation.as_deref() != resolved
+                || supplied_ref != resolved
                 || !snapshot.data["last_contextual_evaluation"]["outputs"].is_object()
             {
-                return Err(failure("Reuse needs the supplied current evaluation and your reason for its continuing applicability"));
+                let hint = match (
+                    snapshot.data["last_contextual_evaluation"]["status"].as_str(),
+                    supplied_ref,
+                    evaluation.as_deref(),
+                ) {
+                    (Some("refresh_appraisal"), _, _) => {
+                        "Reuse is unavailable because last_contextual_evaluation requires refresh_appraisal (outputs_supplied=false); choose baseline or evaluate a fresh appraisal"
+                            .to_owned()
+                    }
+                    (_, Some(exp), Some(got)) if got.trim() != exp => format!(
+                        "Reuse evaluation digest '{got}' did not match supplied last_contextual_evaluation.reference '{exp}' (omit evaluation to reuse the supplied current evaluation automatically)"
+                    ),
+                    _ => {
+                        "Reuse needs the supplied current evaluation and your reason for its continuing applicability"
+                            .to_owned()
+                    }
+                };
+                return Err(failure(hint));
             }
             reason.clone()
         }

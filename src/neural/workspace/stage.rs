@@ -24,7 +24,7 @@ pub(crate) fn input(root: &File, name: &str, digest: &str, bytes: &[u8]) -> Resu
         }
         let c = CString::new(part.as_bytes())?;
         // A concurrent creator may win; open_relative refuses symlinks.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) } != 0 {
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(e.into());

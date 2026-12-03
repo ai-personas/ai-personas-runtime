@@ -164,16 +164,28 @@ pub(super) fn show(
     focus: &mut usize,
     mut pinned: Option<u64>,
     source: Option<&model::Recorded>,
+    pair_spotlight: Option<bool>,
 ) -> (Option<u64>, Option<Action>) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let ink = p.ink(hue);
     let mut action = None;
 
-    let mut prepared = card(ui)
+    let mut frame = card(ui)
         .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(12, 7))
-        .begin(ui);
+        .inner_margin(egui::Margin::symmetric(12, 7));
+    if pair_spotlight == Some(true) {
+        frame = frame.stroke(Stroke::new(
+            1.4_f32,
+            ink.gamma_multiply(if dark { 0.78_f32 } else { 0.68_f32 }),
+        ));
+    } else if pair_spotlight == Some(false) {
+        frame = frame.stroke(Stroke::new(
+            0.85_f32,
+            p.border.gamma_multiply(0.55_f32),
+        ));
+    }
+    let mut prepared = frame.begin(ui);
     let body_painter = prepared.content_ui.painter().clone();
     let wash_slot = body_painter.add(egui::Shape::Noop);
 
@@ -574,12 +586,17 @@ pub(super) fn show(
     })(&mut prepared.content_ui);
 
     let card_rect = prepared.end(ui).rect;
+    let crest_ink = if pair_spotlight == Some(false) {
+        ink.gamma_multiply(0.42_f32)
+    } else {
+        ink
+    };
     paint_archival_crest(
         ui.painter(),
         &body_painter,
         wash_slot,
         card_rect,
-        ink,
+        crest_ink,
         p,
         dark,
     );
@@ -2181,8 +2198,8 @@ fn origin(ui: &mut Ui, profile: &Profile, action: &mut Option<Action>) {
     }
 }
 
-/// Compact 66px 12-axis inclination waveform ribbon in contract order (not elapsed time).
-/// Shapes, text equivalents and a keyboard-operable selector accompany colour.
+/// Compact 42px 12-axis discrete inclination stem-and-dot specimen chart in contract order
+/// (discrete categorical channels, not elapsed time). Missing/non-finite axes stay blank gaps.
 #[allow(clippy::too_many_arguments)]
 fn chart(
     ui: &mut Ui,
@@ -2213,19 +2230,17 @@ fn chart(
         return;
     }
 
-    let left = rect.left() + 22.0_f32;
-    let right = (rect.right() - 9.0_f32).max(left + 1.0_f32);
+    let left = rect.left() + 24.0_f32;
+    let right = (rect.right() - 10.0_f32).max(left + 1.0_f32);
     let top = rect.top() + 5.0_f32;
     let bottom = rect.bottom() - 5.0_f32;
     let denom = count.saturating_sub(1).max(1) as f32;
     let x = |i: usize| egui::lerp(left..=right, i as f32 / denom);
     let y = |v: f64| {
-        let finite = if v.is_finite() { v } else { 0.0_f64 };
-        let clamped = (finite as f32).clamp(-1.0_f32, 1.0_f32);
+        let clamped = (v as f32).clamp(-1.0_f32, 1.0_f32);
         egui::lerp(bottom..=top, (clamped + 1.0_f32) * 0.5_f32)
     };
     let y_zero = y(0.0_f64);
-    let half_span = (y_zero - top).max(1.0_f32);
 
     let nearest = |pos: egui::Pos2| {
         (((pos.x - left) / (right - left)).clamp(0.0_f32, 1.0_f32) * denom).round() as usize
@@ -2242,7 +2257,7 @@ fn chart(
     for (value, sign) in [(-1.0_f64, "−1"), (0.0_f64, "0"), (1.0_f64, "+1")] {
         let gy = y(value);
         painter.text(
-            egui::pos2(left - 4.0_f32, gy),
+            egui::pos2(left - 5.0_f32, gy),
             egui::Align2::RIGHT_CENTER,
             sign,
             FontId::monospace(8.5_f32),
@@ -2250,106 +2265,33 @@ fn chart(
         );
         if value == 0.0_f64 {
             painter.extend(egui::Shape::dashed_line(
-                &[egui::pos2(left, gy), egui::pos2(right, gy)],
+                &[egui::pos2(left - 2.0_f32, gy), egui::pos2(right + 2.0_f32, gy)],
                 Stroke::new(
                     0.95_f32,
                     p.muted.gamma_multiply(if dark { 0.50_f32 } else { 0.62_f32 }),
                 ),
-                4.0_f32,
+                3.5_f32,
                 3.0_f32,
             ));
         } else {
             painter.line_segment(
-                [egui::pos2(left, gy), egui::pos2(right, gy)],
+                [egui::pos2(left - 2.0_f32, gy), egui::pos2(right + 2.0_f32, gy)],
                 Stroke::new(0.75_f32, p.hairline),
             );
         }
     }
 
-    let v_first_series: Vec<f64> = contract
+    // Strict finite extraction — no synthetic 0.0 substitution for missing axes.
+    let v_first_series: Vec<Option<f64>> = contract
         .outputs
         .iter()
-        .map(|a| first.inclinations.get(&a.id).copied().unwrap_or(0.0_f64))
+        .map(|a| first.inclinations.get(&a.id).copied().filter(|v| v.is_finite()))
         .collect();
-    let v_chosen_series: Vec<f64> = contract
+    let v_chosen_series: Vec<Option<f64>> = contract
         .outputs
         .iter()
-        .map(|a| chosen.inclinations.get(&a.id).copied().unwrap_or(0.0_f64))
+        .map(|a| chosen.inclinations.get(&a.id).copied().filter(|v| v.is_finite()))
         .collect();
-    let base: Vec<egui::Pos2> = v_first_series
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| egui::pos2(x(i), y(v)))
-        .collect();
-    let active: Vec<egui::Pos2> = v_chosen_series
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| egui::pos2(x(i), y(v)))
-        .collect();
-
-    // Subtle GPU Mesh translucent fill between active polyline and 0.0 meridian
-    if active.len() >= 2 {
-        let max_alpha = if dark { 0.22_f32 } else { 0.16_f32 };
-        let zero_col = ink.gamma_multiply(0.02_f32);
-        let color_at = |py: f32| -> Color32 {
-            let frac = ((py - y_zero).abs() / half_span).clamp(0.0_f32, 1.0_f32);
-            ink.gamma_multiply(0.02_f32 + (max_alpha - 0.02_f32) * frac)
-        };
-        let mut mesh = egui::Mesh::default();
-        for seg in active.windows(2) {
-            let p0 = seg[0];
-            let p1 = seg[1];
-            let d0 = p0.y - y_zero;
-            let d1 = p1.y - y_zero;
-            let b0 = egui::pos2(p0.x, y_zero);
-            let b1 = egui::pos2(p1.x, y_zero);
-            if d0 * d1 < 0.0_f32 {
-                let t = (y_zero - p0.y) / (p1.y - p0.y);
-                let cross = egui::pos2(egui::lerp(p0.x..=p1.x, t), y_zero);
-                let idx = mesh.vertices.len() as u32;
-                mesh.colored_vertex(p0, color_at(p0.y));
-                mesh.colored_vertex(cross, zero_col);
-                mesh.colored_vertex(b0, zero_col);
-                mesh.add_triangle(idx, idx + 1, idx + 2);
-
-                let idx2 = mesh.vertices.len() as u32;
-                mesh.colored_vertex(cross, zero_col);
-                mesh.colored_vertex(p1, color_at(p1.y));
-                mesh.colored_vertex(b1, zero_col);
-                mesh.add_triangle(idx2, idx2 + 1, idx2 + 2);
-            } else {
-                let idx = mesh.vertices.len() as u32;
-                mesh.colored_vertex(p0, color_at(p0.y));
-                mesh.colored_vertex(p1, color_at(p1.y));
-                mesh.colored_vertex(b1, zero_col);
-                mesh.colored_vertex(b0, zero_col);
-                mesh.add_triangle(idx, idx + 1, idx + 2);
-                mesh.add_triangle(idx, idx + 2, idx + 3);
-            }
-        }
-        painter.add(mesh);
-    }
-
-    // Vertical E1 → E{n} delta stems (gold when crossing 0.0!) — ONLY when distinct E1 baseline exists
-    let rev_ink = p.ink(REVERSAL_GOLD);
-    if show_e1_baseline {
-        for i in 0..count {
-            let v1 = v_first_series[i];
-            let vn = v_chosen_series[i];
-            if v1.is_finite() && vn.is_finite() && (vn - v1).abs() >= 1e-4_f64 {
-                let reversed = v1 * vn < 0.0_f64;
-                let stem_stroke = if reversed {
-                    Stroke::new(1.65_f32, rev_ink)
-                } else {
-                    Stroke::new(1.15_f32, ink.gamma_multiply(0.50_f32))
-                };
-                painter.line_segment([base[i], active[i]], stem_stroke);
-                if reversed {
-                    painter.circle_filled(egui::pos2(x(i), y_zero), 1.8_f32, rev_ink);
-                }
-            }
-        }
-    }
 
     // Tactile hover preview crosshair + focused axis vertical spotlight cursor
     let focus_idx = (*focus).min(count - 1);
@@ -2363,6 +2305,7 @@ fn chart(
         );
     }
     let accent_ink = p.ink(theme::ACCENT);
+    let rev_ink = p.ink(REVERSAL_GOLD);
     painter.line_segment(
         [
             egui::pos2(x(focus_idx), rect.top() + 3.0_f32),
@@ -2371,49 +2314,120 @@ fn chart(
         Stroke::new(1.2_f32, accent_ink.gamma_multiply(0.65_f32)),
     );
 
-    // Faint E1 baseline polyline (ONLY when distinct E1 baseline exists) + active polyline
-    if show_e1_baseline {
-        for segment in base.windows(2) {
-            painter.line_segment(
-                [segment[0], segment[1]],
-                Stroke::new(0.95_f32, p.muted.gamma_multiply(0.65_f32)),
-            );
-        }
-    }
-    for segment in active.windows(2) {
-        painter.line_segment([segment[0], segment[1]], Stroke::new(1.9_f32, ink));
-    }
-
-    // Hollow E1 marks (ONLY when distinct E1 baseline exists) + glowing solid chosen marks
+    // 12 discrete calibrated stem-and-dot specimen marks (never connected as a time series)
     for i in 0..count {
-        let a = active[i];
-        let v1 = v_first_series[i];
-        let vn = v_chosen_series[i];
-        let reversed = show_e1_baseline
-            && v1.is_finite()
-            && vn.is_finite()
-            && v1 * vn < 0.0_f64
-            && (vn - v1).abs() >= 1e-4_f64;
-        if show_e1_baseline {
-            painter.circle_filled(base[i], 2.5_f32, p.field);
+        let xi = x(i);
+        let is_focus = i == focus_idx;
+        let is_hover = hover_idx == Some(i);
+        // Baseline meridian tick for every discrete trait column
+        painter.line_segment(
+            [egui::pos2(xi, y_zero - 2.0_f32), egui::pos2(xi, y_zero + 2.0_f32)],
+            Stroke::new(0.8_f32, p.border.gamma_multiply(0.75_f32)),
+        );
+
+        let v1_opt = if show_e1_baseline {
+            v_first_series[i]
+        } else {
+            None
+        };
+        let vn_opt = v_chosen_series[i];
+        let reversed = match (v1_opt, vn_opt) {
+            (Some(v1), Some(vn)) => v1 * vn < 0.0_f64 && (vn - v1).abs() >= 1e-4_f64,
+            _ => false,
+        };
+        let shifted = match (v1_opt, vn_opt) {
+            (Some(v1), Some(vn)) => (vn - v1).abs() >= 1e-4_f64,
+            _ => false,
+        };
+
+        // 1. Discrete value stem from 0.0 meridian to chosen value
+        if let Some(vn) = vn_opt {
+            let yn = y(vn);
+            let p_zero = egui::pos2(xi, y_zero);
+            let p_n = egui::pos2(xi, yn);
+            if (yn - y_zero).abs() >= 1.2_f32 {
+                if is_focus || is_hover || vn.abs() >= 0.55_f64 {
+                    painter.line_segment(
+                        [p_zero, p_n],
+                        Stroke::new(
+                            4.2_f32,
+                            ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 }),
+                        ),
+                    );
+                }
+                let stem_w = if is_focus { 2.35_f32 } else { 1.85_f32 };
+                let stem_alpha = if is_focus || is_hover {
+                    0.92_f32
+                } else if dark {
+                    0.68_f32
+                } else {
+                    0.62_f32
+                };
+                painter.line_segment(
+                    [p_zero, p_n],
+                    Stroke::new(stem_w, ink.gamma_multiply(stem_alpha)),
+                );
+            }
+        }
+
+        // 2. E1 -> En evolution bridge stem (gold across 0.0 when polarity reversed!)
+        if shifted {
+            if let (Some(v1), Some(vn)) = (v1_opt, vn_opt) {
+                let p1 = egui::pos2(xi, y(v1));
+                let pn = egui::pos2(xi, y(vn));
+                if reversed {
+                    painter.line_segment([p1, pn], Stroke::new(1.8_f32, rev_ink));
+                    let dr = 2.4_f32;
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(xi, y_zero - dr),
+                            egui::pos2(xi + dr, y_zero),
+                            egui::pos2(xi, y_zero + dr),
+                            egui::pos2(xi - dr, y_zero),
+                        ],
+                        rev_ink,
+                        Stroke::NONE,
+                    ));
+                } else {
+                    painter.line_segment(
+                        [p1, pn],
+                        Stroke::new(1.25_f32, ink.gamma_multiply(0.75_f32)),
+                    );
+                }
+            }
+        }
+
+        // 3. Hollow E1 origin mark (ONLY when distinct E1 baseline exists & axis is finite)
+        if let Some(v1) = v1_opt {
+            let p1 = egui::pos2(xi, y(v1));
+            painter.circle_filled(p1, 2.5_f32, p.field);
             painter.circle_stroke(
-                base[i],
-                3.1_f32,
-                Stroke::new(0.95_f32, p.muted.gamma_multiply(0.80_f32)),
+                p1,
+                3.0_f32,
+                Stroke::new(1.0_f32, p.muted.gamma_multiply(0.88_f32)),
             );
         }
-        if i == focus_idx {
-            painter.circle_stroke(
-                a,
-                5.4_f32,
-                Stroke::new(1.2_f32, accent_ink.gamma_multiply(0.75_f32)),
-            );
-            painter.circle_filled(a, 3.3_f32, ink);
-        } else if reversed {
-            painter.circle_stroke(a, 3.3_f32, Stroke::new(1.0_f32, rev_ink));
-            painter.circle_filled(a, 2.1_f32, ink);
-        } else {
-            painter.circle_filled(a, 2.1_f32, ink);
+
+        // 4. Crisp solid chosen-epoch specimen dot (omitted if axis has no finite reading)
+        if let Some(vn) = vn_opt {
+            let pn = egui::pos2(xi, y(vn));
+            if is_focus {
+                painter.circle_stroke(
+                    pn,
+                    5.4_f32,
+                    Stroke::new(1.2_f32, accent_ink.gamma_multiply(0.80_f32)),
+                );
+                painter.circle_filled(pn, 3.6_f32, p.field);
+                painter.circle_filled(pn, 3.1_f32, ink);
+            } else if reversed {
+                painter.circle_filled(pn, 3.6_f32, p.field);
+                painter.circle_stroke(pn, 3.4_f32, Stroke::new(1.1_f32, rev_ink));
+                painter.circle_filled(pn, 2.3_f32, ink);
+            } else {
+                let r = if is_hover { 3.0_f32 } else { 2.5_f32 };
+                painter.circle_filled(pn, r + 0.8_f32, p.field);
+                painter.circle_filled(pn, r, ink);
+            }
         }
     }
 
@@ -2421,35 +2435,39 @@ fn chart(
         let axis = &contract.outputs[idx].id;
         let v_first = v_first_series[idx];
         let v_chosen = v_chosen_series[idx];
-        let tip = if show_e1_baseline {
-            let rev_line = if v_first.is_finite()
-                && v_chosen.is_finite()
-                && v_first * v_chosen < 0.0_f64
-                && (v_chosen - v_first).abs() >= 1e-4_f64
-            {
-                "\nPolarity reversal across 0.0"
-            } else {
-                ""
-            };
-            format!(
-                "{}\nE{} {v_first:+.6} → E{} {v_chosen:+.6}{rev_line}\nClick to spotlight across portraits",
+        let tip = match (show_e1_baseline, v_first, v_chosen) {
+            (true, Some(v1), Some(vn)) => {
+                let rev_line = if v1 * vn < 0.0_f64 && (vn - v1).abs() >= 1e-4_f64 {
+                    "\nPolarity reversal across 0.0"
+                } else {
+                    ""
+                };
+                format!(
+                    "{}\nE{} {v1:+.6} → E{} {vn:+.6}{rev_line}\nClick to spotlight across portraits",
+                    title(axis),
+                    first.epoch,
+                    chosen.epoch,
+                )
+            }
+            (_, _, Some(vn)) if chosen.epoch > first.epoch && !show_e1_baseline => {
+                format!(
+                    "{}\nEpoch {} {vn:+.6} (same package as E{})\nClick to spotlight across portraits",
+                    title(axis),
+                    chosen.epoch,
+                    first.epoch,
+                )
+            }
+            (_, _, Some(vn)) => {
+                format!(
+                    "{}\nEpoch {} {vn:+.6}\nClick to spotlight across portraits",
+                    title(axis),
+                    chosen.epoch,
+                )
+            }
+            _ => format!(
+                "{}\nNo finite output recorded on this axis\nClick to spotlight across portraits",
                 title(axis),
-                first.epoch,
-                chosen.epoch,
-            )
-        } else if chosen.epoch > first.epoch {
-            format!(
-                "{}\nEpoch {} {v_chosen:+.6} (same package as E{})\nClick to spotlight across portraits",
-                title(axis),
-                chosen.epoch,
-                first.epoch,
-            )
-        } else {
-            format!(
-                "{}\nEpoch {} {v_chosen:+.6}\nClick to spotlight across portraits",
-                title(axis),
-                chosen.epoch,
-            )
+            ),
         };
         response
             .on_hover_cursor(egui::CursorIcon::Crosshair)

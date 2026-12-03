@@ -66,7 +66,7 @@ impl Filter<'_> {
             None,
         );
         self.add(&mut hits, "program", None, None, body["program"].as_str());
-        for role in ["stdin", "stdout", "stderr"] {
+        for role in ["stdin", "stdin_text", "stdout", "stderr"] {
             let stream = &body[role];
             self.add(
                 &mut hits,

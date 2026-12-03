@@ -15,8 +15,13 @@ pub struct Diagnostic {
     pub message_redacted: bool,
 }
 
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 pub(super) struct Capture {
     bytes: Vec<u8>,
+    observed: usize,
+    truncated: bool,
     hash: Sha256,
     secrets: [Secret; 2],
     private_input: bool,
@@ -24,17 +29,46 @@ pub(super) struct Capture {
 
 impl Capture {
     pub fn new(secrets: [Secret; 2], private_input: bool) -> Self {
-        Self { bytes: Vec::new(), hash: Sha256::new(), secrets, private_input }
+        Self {
+            bytes: Vec::new(),
+            observed: 0,
+            truncated: false,
+            hash: Sha256::new(),
+            secrets,
+            private_input,
+        }
     }
 
-    pub fn push(&mut self, bytes: &[u8]) {
-        self.hash.update(bytes);
-        self.bytes.extend_from_slice(bytes);
+    /// Buffers up to `MAX_CAPTURE_BYTES` for structured JSON diagnostics while
+    /// hashing up to `MAX_ERROR_BODY_BYTES`. Returns `false` once the stream
+    /// exceeds `MAX_ERROR_BODY_BYTES` so callers stop reading unbounded errors.
+    pub fn push(&mut self, bytes: &[u8]) -> bool {
+        let remaining_stream = MAX_ERROR_BODY_BYTES.saturating_sub(self.observed);
+        let accepted = bytes.len().min(remaining_stream);
+        if accepted > 0 {
+            let chunk = &bytes[..accepted];
+            self.hash.update(chunk);
+            self.observed += accepted;
+            let remaining_buf = MAX_CAPTURE_BYTES.saturating_sub(self.bytes.len());
+            if remaining_buf > 0 {
+                let copy = chunk.len().min(remaining_buf);
+                self.bytes.extend_from_slice(&chunk[..copy]);
+            }
+            if self.bytes.len() < self.observed {
+                self.truncated = true;
+            }
+        }
+        if bytes.len() > accepted {
+            self.truncated = true;
+            return false;
+        }
+        true
     }
 
     pub fn diagnostic(&self, complete: bool) -> Diagnostic {
+        let complete = complete && !self.truncated;
         let mut result = Diagnostic {
-            body_bytes_observed: self.bytes.len(),
+            body_bytes_observed: self.observed,
             body_sha256: hex::encode(self.hash.clone().finalize()),
             body_complete: complete,
             json_observed: false,

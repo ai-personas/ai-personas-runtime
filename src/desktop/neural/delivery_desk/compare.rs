@@ -551,6 +551,7 @@ impl App {
         let bounds = (rect.size() - egui::vec2(32., 76.)).max(egui::vec2(1., 1.));
         let initial = egui::vec2(620., 560.).min(bounds);
         let mut open = true;
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         egui::Window::new("Compare issued ZIPs")
             .id(egui::Id::new(("issued-zip-comparison", &p.reference)))
             .open(&mut open)
@@ -564,6 +565,15 @@ impl App {
                 ui.set_max_width(ui.available_width());
                 w.show(self, ui, p);
             });
+        if !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && self.dialog.is_none()
+            && !self.workspace_find.open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if let Some((edition, file, member)) = w.open_member.take() {
             // Re-open the real edition on the chosen side (which can belong to
             // a different activity). The Save and Back actions must follow it.

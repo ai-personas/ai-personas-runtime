@@ -48,7 +48,15 @@ fn link(ui: &mut Ui, label: &str, address: &Value, action: &mut Option<Action>) 
     }
 }
 
-fn entry(ui: &mut Ui, e: &Value, members: &[Value], subject: &str, action: &mut Option<Action>) {
+fn entry(
+    ui: &mut Ui,
+    e: &Value,
+    members: &[Value],
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    subject: &str,
+    action: &mut Option<Action>,
+) {
+    let p = theme::palette(ui);
     let kind = s(e, "kind");
     let b = &e["record"];
     let (label, ink) = match kind {
@@ -61,21 +69,54 @@ fn entry(ui: &mut Ui, e: &Value, members: &[Value], subject: &str, action: &mut 
         "participation_left" => ("Departure notice", theme::ACCENT),
         _ => ("Terms unavailable", theme::ACCENT),
     };
-    ui.separator();
+    ui.add_space(3.0_f32);
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.cursor().min.y,
+        Stroke::new(0.75_f32, p.hairline),
+    );
+    ui.add_space(4.0_f32);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
         theme::badge(ui, label, ink);
         if let Some(author) = e["author"].as_str() {
             if e["author_kind"] == "operator" {
-                ui.label(format!("Operator · {author}"));
+                let (crest_r, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+                paint_human_crest(ui, crest_r, theme::ACCENT, false);
+                ui.label(
+                    RichText::new(format!("Operator · {author}"))
+                        .size(12.5_f32)
+                        .strong(),
+                );
             } else {
-                ui.label(format!("Persona · {}", person(members, author)))
-                    .on_hover_text(author);
+                let author_name = person(members, author);
+                let (sig_r, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+                paint_member_sigil(ui, sig_r, author, author_name, sigils);
+                ui.label(
+                    RichText::new(author_name)
+                        .size(12.5_f32)
+                        .strong()
+                        .color(p.ink(persona_color(author))),
+                )
+                .on_hover_text(author);
             }
         } else if matches!(
             kind,
             "invitation_response" | "commitment_changed" | "participation_left"
         ) {
-            ui.label(person(members, subject)).on_hover_text(subject);
+            let subj_name = person(members, subject);
+            let (sig_r, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+            paint_member_sigil(ui, sig_r, subject, subj_name, sigils);
+            ui.label(
+                RichText::new(subj_name)
+                    .size(12.5_f32)
+                    .strong()
+                    .color(p.ink(persona_color(subject))),
+            )
+            .on_hover_text(subject);
         }
         link(ui, &format!("#{} ↗", e["event"]), &e["reference"], action);
         if e["decision"].is_string() {
@@ -95,7 +136,7 @@ fn entry(ui: &mut Ui, e: &Value, members: &[Value], subject: &str, action: &mut 
         }
     });
     if let Some(offer) = e["contribution"].as_str() {
-        ui.label(offer);
+        ui.add(egui::Label::new(offer).wrap());
     }
     if e["previous_participation"].is_string() {
         link(
@@ -117,20 +158,20 @@ fn entry(ui: &mut Ui, e: &Value, members: &[Value], subject: &str, action: &mut 
         });
     }
     if kind == "unavailable" {
-        ui.label(s(e, "reason"));
+        ui.add(egui::Label::new(s(e, "reason")).wrap());
         return;
     }
     if let Some(text) = b["commitment"]
         .as_str()
         .filter(|t| !t.is_empty() && b["accept"] != false)
     {
-        ui.label(text);
+        ui.add(egui::Label::new(text).wrap());
     }
     if kind == "commitment_changed" {
         link(ui, "Previous wording ↗", &b["previous"], action);
     }
     if let Some(reason) = b["reason"].as_str() {
-        ui.small(format!("Reason · {reason}"));
+        ui.add(egui::Label::new(RichText::new(format!("Reason · {reason}")).small()).wrap());
     }
     for seq in items(e, "unmatched_incoming") {
         ui.small(format!(
@@ -167,7 +208,16 @@ pub(super) fn show(
     let mut select = None;
     let palette = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    ui.small("Persona participation · Select a persona to inspect terms");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        eyebrow(ui, "AI PERSONA PARTICIPATION");
+        ui.label(
+            RichText::new("Select an Optical Astrolabe to inspect posted terms")
+                .small()
+                .color(palette.muted),
+        );
+    });
+    ui.add_space(3.0_f32);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
         for m in members {
@@ -175,32 +225,32 @@ pub(super) fn show(
             let label = person(members, actor);
             let hue = persona_color(actor);
             let ink = palette.ink(hue);
-            let status = if m["pending_resume"].is_object() {
-                "resume requested"
+            let (status, pip_col) = if m["pending_resume"].is_object() {
+                ("resume requested", palette.amber)
             } else if m["state"] == "accepted" {
                 match s(&m["continuation"], "kind") {
-                    "stop" => "accepted · stopped",
-                    "wait" => "accepted · chose to wait",
-                    _ => "accepted",
+                    "stop" => ("accepted · stopped", palette.muted),
+                    "wait" => ("accepted · waiting", TEAL),
+                    _ => ("accepted", theme::GREEN),
                 }
             } else {
-                s(m, "state")
+                (s(m, "state"), palette.muted)
             };
             let on = panel.as_ref().is_some_and(|p| p.actor == actor);
             let fill = if on {
-                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 })
+                deliveries_hub::dual_wash(palette, dark, hue)
             } else {
                 palette.panel
             };
             let stroke = if on {
-                Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32))
+                Stroke::new(1.0_f32, deliveries_hub::dual_border(palette, dark, hue))
             } else {
                 Stroke::new(0.9_f32, palette.border)
             };
             let pill = egui::Frame::new()
                 .fill(fill)
                 .stroke(stroke)
-                .corner_radius(6)
+                .corner_radius(7)
                 .inner_margin(egui::Margin::symmetric(7, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -219,9 +269,15 @@ pub(super) fn show(
                             )
                             .selectable(false),
                         );
+                        let (pip_r, _) = ui.allocate_exact_size(
+                            egui::vec2(6.0_f32, 12.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .circle_filled(pip_r.center(), 2.5_f32, palette.ink(pip_col));
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("· {status}"))
+                                RichText::new(status)
                                     .size(11.5_f32)
                                     .color(palette.muted),
                             )
@@ -249,105 +305,147 @@ pub(super) fn show(
     p.receive();
     let mut refresh = false;
     let mut close = false;
-    card(ui).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        eyebrow(ui, "Participation  /  Posted terms");
-        ui.horizontal_wrapped(|ui| {
-            let label = person(members, &p.actor);
-            let (sig_rect, _) =
-                ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
-            paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
-            ui.label(
-                RichText::new(label)
-                    .size(19.0_f32)
-                    .strong()
-                    .color(palette.ink(persona_color(&p.actor))),
-            )
-            .on_hover_text(&p.actor);
-            link(
-                ui,
-                "Current participation ↗",
-                &member["participation"],
-                &mut action,
-            );
-            close = ui.small_button("Close terms").clicked();
-        });
-        if member["state"] == "accepted" {
-            let c = &member["continuation"];
-            if let Some(reason) = c["purpose"].as_str().or(c["reason"].as_str()) {
-                ui.collapsing(format!("Recorded continuation · {}", s(c, "kind")), |ui| {
-                    ui.label(reason);
-                    if c["kind"] == "wait" {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small("Wake on:");
-                            let triggers = items(c, "on_events");
-                            let peers: Vec<_> = live_board::peer_wakes(c, |id| person(members, id)).collect();
-                            if triggers.is_empty() && peers.is_empty() {
-                                ui.label("Any new arrival");
-                            }
-                            for (index, trigger) in
-                                triggers.iter().filter_map(Value::as_str).enumerate()
-                            {
-                                if index != 0 {
-                                    ui.weak("or");
+    let actor_hue = persona_color(&p.actor);
+    ui.add_space(6.0_f32);
+    let terms_card = egui::Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(
+            1.0_f32,
+            deliveries_hub::dual_border(palette, dark, actor_hue),
+        ))
+        .corner_radius(8)
+        .inner_margin(egui::Margin {
+            left: 15,
+            right: 13,
+            top: 11,
+            bottom: 11,
+        })
+        .shadow(deliveries_hub::folio_shadow(dark))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            eyebrow(ui, "Participation  /  Posted terms");
+            ui.horizontal_wrapped(|ui| {
+                let label = person(members, &p.actor);
+                let (sig_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
+                paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
+                ui.label(
+                    RichText::new(label)
+                        .size(19.0_f32)
+                        .strong()
+                        .color(palette.ink(actor_hue)),
+                )
+                .on_hover_text(&p.actor);
+                link(
+                    ui,
+                    "Current participation ↗",
+                    &member["participation"],
+                    &mut action,
+                );
+                close = ui.small_button("Close terms").clicked();
+            });
+            if member["state"] == "accepted" {
+                let c = &member["continuation"];
+                if let Some(reason) = c["purpose"].as_str().or(c["reason"].as_str()) {
+                    ui.collapsing(format!("Recorded continuation · {}", s(c, "kind")), |ui| {
+                        ui.add(egui::Label::new(reason).wrap());
+                        if c["kind"] == "wait" {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small("Wake on:");
+                                let triggers = items(c, "on_events");
+                                let peers: Vec<_> =
+                                    live_board::peer_wakes(c, |id| person(members, id)).collect();
+                                if triggers.is_empty() && peers.is_empty() {
+                                    ui.label("Any new arrival");
                                 }
-                                if trigger.starts_with("human_request:") {
-                                    if ui
-                                        .small_button("Outside step changes ↗")
-                                        .on_hover_text(trigger)
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Inspect(trigger.into()));
+                                for (index, trigger) in
+                                    triggers.iter().filter_map(Value::as_str).enumerate()
+                                {
+                                    if index != 0 {
+                                        ui.weak("or");
                                     }
-                                } else {
-                                    ui.label(live_board::wake_event_name(trigger));
+                                    if trigger.starts_with("human_request:") {
+                                        if ui
+                                            .small_button("Outside step changes ↗")
+                                            .on_hover_text(trigger)
+                                            .clicked()
+                                        {
+                                            action = Some(Action::Inspect(trigger.into()));
+                                        }
+                                    } else {
+                                        ui.label(live_board::wake_event_name(trigger));
+                                    }
                                 }
-                            }
-                            for (index, peer) in peers.iter().enumerate() {
-                                if index != 0 || !triggers.is_empty() { ui.weak("or"); }
-                                ui.label(peer);
-                            }
-                            if let Some(time) = c["wake_at_unix"].as_i64() {
-                                ui.label(format!("or {}", time_label(time)));
-                            }
-                        });
-                    }
-                });
-            }
-        }
-        ui.small("An offered part is not a commitment. Neither establishes that work was done.");
-        match &p.result {
-            None => {
-                ui.spinner();
-            }
-            Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                refresh = ui.small_button("Retry terms").clicked();
-            }
-            Some(Ok(page)) => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(format!("Journal through #{}", page["through_event"]));
-                    let newer = page["through_event"].as_i64().is_some_and(|n| n < cursor)
-                        || member["participation"] != page["participation"];
-                    if newer {
-                        ui.small("Activity has changed");
-                        if member["participation"] != page["participation"] {
-                            link(ui, "At snapshot ↗", &page["participation"], &mut action);
+                                for (index, peer) in peers.iter().enumerate() {
+                                    if index != 0 || !triggers.is_empty() {
+                                        ui.weak("or");
+                                    }
+                                    ui.label(peer);
+                                }
+                                if let Some(time) = c["wake_at_unix"].as_i64() {
+                                    ui.label(format!("or {}", time_label(time)));
+                                }
+                            });
                         }
-                    }
-                    refresh = ui.small_button("Refresh terms").clicked();
-                });
-                if items(page, "entries").is_empty() {
-                    ui.weak("No scope notices or results indexed for this participation.");
-                }
-                for e in items(page, "entries") {
-                    ui.push_id(e["event"].as_i64(), |ui| {
-                        entry(ui, e, members, &p.actor, &mut action)
                     });
                 }
             }
-        }
-    });
+            ui.label(
+                RichText::new(
+                    "An offered part is not a commitment. Neither establishes that work was done.",
+                )
+                .small()
+                .color(palette.muted),
+            );
+            match &p.result {
+                None => {
+                    ui.spinner();
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    refresh = ui.small_button("Retry terms").clicked();
+                }
+                Some(Ok(page)) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!("Journal through #{}", page["through_event"]));
+                        let newer = page["through_event"].as_i64().is_some_and(|n| n < cursor)
+                            || member["participation"] != page["participation"];
+                        if newer {
+                            meta_chip(ui, "Activity has changed", theme::ACCENT, None);
+                            if member["participation"] != page["participation"] {
+                                link(ui, "At snapshot ↗", &page["participation"], &mut action);
+                            }
+                        }
+                        refresh = ui.small_button("Refresh terms").clicked();
+                    });
+                    if items(page, "entries").is_empty() {
+                        ui.weak("No scope notices or results indexed for this participation.");
+                    }
+                    for e in items(page, "entries") {
+                        ui.push_id(e["event"].as_i64(), |ui| {
+                            entry(ui, e, members, sigils, &p.actor, &mut action)
+                        });
+                    }
+                }
+            }
+        });
+    design::specimen_card_chrome(
+        ui.painter(),
+        terms_card.response.rect,
+        8.0_f32,
+        None,
+        palette,
+        dark,
+    );
+    let tr = terms_card.response.rect;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(tr.left() + 1.0_f32, tr.top() + 7.0_f32),
+            egui::pos2(tr.left() + 3.5_f32, tr.bottom() - 7.0_f32),
+        ),
+        1.5_f32,
+        palette.ink(actor_hue),
+    );
     if close {
         *panel = None;
     } else if refresh {
