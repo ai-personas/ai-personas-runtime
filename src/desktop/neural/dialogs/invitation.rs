@@ -148,7 +148,7 @@ impl Roster {
         }
     }
 
-    fn address_line(&mut self, ui: &mut Ui, app: &App) {
+    pub(super) fn address_line(&mut self, ui: &mut Ui, app: &App) {
         let names: Vec<_> = self.selected.iter().map(|id| app.label(id)).collect();
         let summary = match names.as_slice() {
             [] => "No invitees yet".to_owned(),
@@ -185,9 +185,17 @@ impl Roster {
     }
 }
 
+pub(super) struct FooterState {
+    pub action: &'static str,
+    pub detail: &'static str,
+    pub can_start: bool,
+    pub eligible: bool,
+    pub shortcut_submit: bool,
+}
+
 /// Some actions submit to a listener already in place. Saving an invitation
 /// never creates another executor or clears a pause.
-pub(super) fn form(
+pub(super) fn show_body(
     app: &App,
     ui: &mut Ui,
     social: bool,
@@ -195,135 +203,111 @@ pub(super) fn form(
     roster: &mut Roster,
     sources: &mut SourceFiles,
     edition: Option<&SourceEdition>,
-) -> Option<bool> {
+) -> FooterState {
     let accent = if social { TEAL } else { theme::ACCENT };
     let can_submit_shortcut = !sources.picker.busy()
         && !roster.selected.is_empty()
         && (social || !brief.trim().is_empty());
     let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_shortcut);
-    let body = |ui: &mut Ui| {
+
+    if let Some(source) = edition {
         modal_plate(ui, Some(accent), |ui| {
             let p = theme::palette(ui);
-            if let Some(source) = edition {
-                eyebrow(ui, "Starting edition");
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&source.title)
-                            .size(17.0_f32)
-                            .strong()
-                            .color(p.text),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(3.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    let issuer_is_ai = app.is_persona(&source.issuer);
-                    let issuer_label = app.label(&source.issuer);
-                    if issuer_is_ai {
-                        let (sig_rect, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(22.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        app.paint_persona_sigil(ui, sig_rect, &source.issuer, None);
-                    } else {
-                        human_crest(ui, 22.0_f32);
-                    }
-                    ui.label(
-                        RichText::new("Issued by")
-                            .size(theme::SMALL_TEXT)
-                            .color(p.muted),
+            eyebrow(ui, "Starting edition");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&source.title)
+                        .size(17.0_f32)
+                        .strong()
+                        .color(p.text),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let issuer_is_ai = app.is_persona(&source.issuer);
+                let issuer_label = app.label(&source.issuer);
+                if issuer_is_ai {
+                    let (sig_rect, _) = ui.allocate_exact_size(
+                        egui::Vec2::splat(22.0_f32),
+                        egui::Sense::hover(),
                     );
-                    ui.label(
-                        RichText::new(issuer_label)
-                            .strong()
-                            .color(if issuer_is_ai {
-                                p.ink(persona_color(&source.issuer))
-                            } else {
-                                p.text
-                            }),
-                    );
-                    if !issuer_is_ai {
-                        modal_pill(ui, "OPERATOR", theme::ACCENT);
-                    }
-                    if let Some((_, rev)) = source.reference.rsplit_once('@') {
-                        ui.scope(|ui| {
-                            modal_pill(ui, &format!("rev {rev}"), theme::ACCENT);
-                        })
-                        .response
-                        .on_hover_text(&source.reference);
-                    }
-                });
-                ui.add_space(2.0_f32);
+                    app.paint_persona_sigil(ui, sig_rect, &source.issuer, None);
+                } else {
+                    human_crest(ui, 22.0_f32);
+                }
                 ui.label(
-                    RichText::new(
-                        "Invite personas to check or revise this edition in a new activity.",
-                    )
-                    .size(11.5_f32)
-                    .color(p.muted),
-                );
-            } else {
-                eyebrow(ui, "Persona Studio  /  Invitation");
-                ui.label(
-                    RichText::new(if social {
-                        "Start a conversation"
-                    } else {
-                        "Brief your ensemble"
-                    })
-                    .size(18.0_f32)
-                    .strong()
-                    .color(p.text),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if social {
-                            "An opening topic is optional. Each persona decides whether and how to join."
-                        } else {
-                            "Describe what you want to receive. Each persona chooses its contribution, tools and collaborators."
-                        })
+                    RichText::new("Issued by")
                         .size(theme::SMALL_TEXT)
                         .color(p.muted),
-                    )
-                    .wrap(),
                 );
-            }
+                ui.label(
+                    RichText::new(issuer_label)
+                        .strong()
+                        .color(if issuer_is_ai {
+                            p.ink(persona_color(&source.issuer))
+                        } else {
+                            p.text
+                        }),
+                );
+                if !issuer_is_ai {
+                    modal_pill(ui, "OPERATOR", theme::ACCENT);
+                }
+                if let Some((_, rev)) = source.reference.rsplit_once('@') {
+                    ui.scope(|ui| {
+                        modal_pill(ui, &format!("rev {rev}"), theme::ACCENT);
+                    })
+                    .response
+                    .on_hover_text(&source.reference);
+                }
+            });
+            ui.add_space(2.0_f32);
+            ui.label(
+                RichText::new(
+                    "Invite personas to check or revise this edition in a new activity.",
+                )
+                .size(11.5_f32)
+                .color(p.muted),
+            );
         });
         ui.add_space(6.0_f32);
-        ui.strong(if social {
-            "Opening topic"
-        } else {
-            "Requested result"
-        });
-        multiline(
-            ui,
-            brief,
-            if social {
-                "Leave open for participants to choose…"
-            } else {
-                "What should you be able to use when the work is done?"
-            },
-        );
-        sources.picker.show(ui, &mut sources.files);
-        ui.add_space(7.0_f32);
-        roster.show(ui, app);
-        ui.add_space(4.0_f32);
-    };
-    if ui.ctx().content_rect().height() >= 370.0_f32 {
-        let address_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        let max_body_h =
-            (ui.ctx().content_rect().height() - 216.0_f32 - address_height).max(96.0_f32);
-        let height = (ui.available_height() - 94.0_f32 - address_height).clamp(96.0_f32, max_body_h);
-        egui::ScrollArea::vertical()
-            .id_salt("invitation-body")
-            .max_height(height)
-            .auto_shrink([false, true])
-            .show(ui, body);
     } else {
-        let mut body = body;
-        body(ui);
+        let p = theme::palette(ui);
+        ui.add(
+            egui::Label::new(
+                RichText::new(if social {
+                    "An opening topic is optional. Each persona decides whether and how to join."
+                } else {
+                    "Describe what you want to receive. Each persona chooses its contribution, tools and collaborators."
+                })
+                .size(theme::SMALL_TEXT)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0_f32);
     }
-    ui.separator();
-    roster.address_line(ui, app);
+
+    ui.strong(if social {
+        "Opening topic"
+    } else {
+        "Requested result"
+    });
+    multiline(
+        ui,
+        brief,
+        if social {
+            "Leave open for participants to choose…"
+        } else {
+            "What should you be able to use when the work is done?"
+        },
+    );
+    sources.picker.show(ui, &mut sources.files);
+    ui.add_space(7.0_f32);
+    roster.show(ui, app);
+    ui.add_space(4.0_f32);
+
     let held = app
         .records("controls")
         .iter()
@@ -363,35 +347,15 @@ pub(super) fn form(
             "Invitations are saved to the activity. Run the workspace to follow all eligible work.",
         )
     };
-    ui.label(
-        RichText::new(detail)
-            .small()
-            .color(theme::palette(ui).muted),
-    );
     let eligible = !sources.picker.busy()
         && !roster.selected.is_empty()
         && (social || !brief.trim().is_empty());
-    let mut submit = None;
-    ui.horizontal_wrapped(|ui| {
-        let primary_clicked = ui.add_enabled(eligible, theme::primary(action)).clicked();
-        if primary_clicked || shortcut_submit {
-            submit = Some(can_start);
-        }
-        if can_start
-            && ui
-                .add_enabled(eligible, egui::Button::new("Save without starting"))
-                .clicked()
-        {
-            submit = Some(false);
-        }
-        ui.label(
-            RichText::new(format!(
-                "{} to submit",
-                ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
-            ))
-            .size(11.0_f32)
-            .color(theme::palette(ui).muted),
-        );
-    });
-    submit
+
+    FooterState {
+        action,
+        detail,
+        can_start,
+        eligible,
+        shortcut_submit,
+    }
 }

@@ -11,11 +11,16 @@ pub(in super::super) struct ReceivedBriefs {
     root: PathBuf,
     term: String,
     regex: bool,
+    applied_term: String,
+    applied_regex: bool,
     pending: Option<mpsc::Receiver<Result<Page, String>>>,
     result: Option<Result<Page, String>>,
 }
+
 impl ReceivedBriefs {
     fn read(&mut self, ctx: &egui::Context, offset: usize) {
+        self.applied_term = self.term.clone();
+        self.applied_regex = self.regex;
         let query = Query {
             query: self.term.clone(),
             regex: self.regex,
@@ -24,7 +29,6 @@ impl ReceivedBriefs {
         };
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.result = None;
         let (ctx, root, owner) = (ctx.clone(), self.root.clone(), self.owner.clone());
         std::thread::spawn(move || {
             let page = data::open(&root)
@@ -34,6 +38,7 @@ impl ReceivedBriefs {
             ctx.request_repaint();
         });
     }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -62,214 +67,401 @@ impl ReceivedBriefs {
                 self.pending = None;
             }
         }
-        section(ui, "Received briefs", name);
-        ui.small("Search the requests and amendments that reached this person’s decisions. Receiving a brief doesn’t mean agreeing to do the work.");
+
+        let p = theme::palette(ui);
+        design::section_header(ui, "Received briefs", Some(name));
+        ui.label(
+            RichText::new(
+                "Search the requests and amendments that reached this person’s decisions. Receiving a brief doesn’t mean agreeing to do the work.",
+            )
+            .size(12.0_f32)
+            .color(p.muted),
+        );
+        ui.add_space(6.0_f32);
+
         let mut submit = false;
+        let is_loading = self.pending.is_some();
+        let has_result = self.result.is_some();
         ui.horizontal_wrapped(|ui| {
-            let input_w = (ui.available_width() - 210.0_f32).clamp(160.0_f32, 620.0_f32);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.term)
-                    .desired_width(input_w)
-                    .hint_text("Words from a request or amendment…"),
+            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
+            let input_w = (ui.available_width() - 185.0_f32).clamp(160.0_f32, 540.0_f32);
+            let (changed, enter_pressed) = search_field_sized(
+                ui,
+                &mut self.term,
+                "Words from a request or amendment…",
+                ("received-briefs", self.owner.as_str()),
+                input_w,
             );
-            submit |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let changed = ui.checkbox(&mut self.regex, "Regex").changed();
-            if changed || edit.changed() {
-                self.result = None;
-                self.pending = None;
+            let _ = regex_pill_toggle(ui, &mut self.regex);
+            submit |= enter_pressed;
+            if changed && self.term.is_empty() && !self.applied_term.is_empty() {
+                submit = true;
             }
-            let caption = if self.result.is_some() {
-                "Refresh"
+            let dirty = self.term != self.applied_term || self.regex != self.applied_regex;
+            if dirty && !is_loading {
+                if theme::tinted_btn(ui, "Search", theme::ACCENT).clicked() {
+                    submit = true;
+                }
             } else {
-                "Search"
-            };
-            submit |= ui
-                .add_enabled(self.pending.is_none(), egui::Button::new(caption))
-                .clicked();
+                let caption = if dirty || !has_result {
+                    "Search"
+                } else {
+                    "Refresh"
+                };
+                let mut btn = ui.add_enabled(
+                    !is_loading,
+                    egui::Button::new(caption).wrap_mode(egui::TextWrapMode::Extend),
+                );
+                if !is_loading {
+                    btn = btn.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                submit |= btn.clicked();
+            }
+            if is_loading && has_result {
+                ui.spinner();
+                ui.label(RichText::new("Updating…").size(11.5_f32).color(p.muted));
+            }
         });
         if submit {
             self.read(ui.ctx(), 0);
         }
-        if self.pending.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Checking received editions…");
-            });
-        }
-        let page = match self.result.as_ref()? {
-            Ok(page) => page,
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                return None;
+        ui.add_space(6.0_f32);
+
+        if self.result.is_none() {
+            if self.pending.is_some() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Checking received briefs",
+                    "Scanning request editions supplied to accepted decisions…",
+                    |_| {},
+                );
             }
-        };
-        if page.total == 0 {
-            ui.weak(if self.term.is_empty() {
-                "No brief edition found in this person’s accepted decisions."
-            } else {
-                "No received brief matches these words."
-            });
             return None;
         }
-        let mut next = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.weak(format!(
-                "{}–{} of {} · newest editions first",
-                page.offset + 1,
-                page.offset + page.items.len(),
-                page.total
-            ));
-            if page.offset > 0 && ui.small_button("← Previous").clicked() {
-                next = Some(page.offset.saturating_sub(PER_PAGE));
-            }
-            if let Some(offset) = page.next_offset {
-                if ui.small_button("Next →").clicked() {
-                    next = Some(offset);
-                }
-            }
-        });
+
+        let mut next: Option<usize> = None;
+        let mut retry = false;
+        let mut clear_search = false;
         let mut open = None;
-        let p = theme::palette(ui);
-        for hit in &page.items {
-            ui.push_id((&self.owner, &hit.reference), |ui| {
-                let is_social = hit.kind == "social";
-                let kind_tint = if is_social { PURPLE } else { TEAL };
-                let kind_label = if is_social { "Conversation" } else { "Task" };
-                let resp = egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin {
-                        left: 15,
-                        right: 11,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 4.0_f32;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            brief_pill(
-                                ui,
-                                kind_label,
-                                kind_tint,
-                                false,
-                                "Activity type for this received brief edition",
-                            );
-                            if !hit.requester.trim().is_empty() {
-                                brief_pill(
-                                    ui,
-                                    &format!("From {}", hit.requester.trim()),
-                                    theme::BLUE,
-                                    false,
-                                    &format!("Source requester · {}", hit.requester.trim()),
-                                );
-                            }
-                            brief_pill(
-                                ui,
-                                &format!("Rev {}", hit.revision),
-                                p.muted,
-                                true,
-                                &hit.reference,
-                            );
-                            if hit.amendment_count > 0 {
-                                brief_pill(
-                                    ui,
-                                    &format!(
-                                        "+{}",
-                                        counted(
-                                            hit.amendment_count as u64,
-                                            "amendment",
-                                            "amendments"
-                                        )
-                                    ),
-                                    theme::ACCENT,
-                                    true,
-                                    "Amendments included in this received edition",
-                                );
-                            }
-                            if !hit.work.trim().is_empty() {
-                                brief_pill(
-                                    ui,
-                                    &widgets::short_text(hit.work.trim(), 22),
-                                    p.muted,
-                                    true,
-                                    &format!("Activity scope: {}", hit.work.trim()),
-                                );
-                            }
-                            if !hit.binding.trim().is_empty() {
-                                brief_pill(
-                                    ui,
-                                    &title(hit.binding),
-                                    p.muted,
-                                    false,
-                                    "Receiving a brief does not imply commitment",
-                                );
-                            }
-                        });
-                        if !self.term.is_empty()
-                            && (hit.preview_bytes[0] > 0 || hit.amendment_number.is_some())
-                        {
-                            ui.strong(widgets::short_text(s(&hit.record, "original_need"), 96));
-                        }
-                        if let Some(n) = hit.amendment_number {
-                            brief_pill(
-                                ui,
-                                &format!("Match in amendment #{n}"),
-                                theme::ACCENT,
-                                true,
-                                "Search match appears inside this amendment",
-                            );
-                        }
-                        preview(ui, hit);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+        if let Some(res) = self.result.as_ref() {
+            match res {
+                Err(error) => {
+                    design::state_card(
+                        ui,
+                        design::StateKind::Error,
+                        "Received briefs unavailable",
+                        error,
+                        |ui| {
                             if ui
-                                .link("Receiving decision ↗")
-                                .on_hover_text(&hit.receiving_decision)
+                                .small_button("Retry")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                open = Some(hit.receiving_decision.clone());
+                                retry = true;
                             }
-                        });
-                        ui.collapsing("Read this edition", |ui| full_brief(ui, hit));
-                    })
-                    .response;
-                let r = resp.rect;
-                if r.height() > 16.0_f32 {
-                    let stripe = egui::Rect::from_min_max(
-                        egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
-                        egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
+                        },
                     );
-                    ui.painter().rect_filled(stripe, 2.0_f32, p.ink(kind_tint));
                 }
-                ui.add_space(5.0_f32);
-            });
+                Ok(page) => {
+                    if page.total == 0 {
+                        let detail = if self.applied_term.is_empty() {
+                            "No brief edition found in this person’s accepted decisions."
+                        } else {
+                            "No received brief matches these words."
+                        };
+                        design::state_card(
+                            ui,
+                            design::StateKind::Empty,
+                            "No matching briefs",
+                            detail,
+                            |ui| {
+                                if !self.term.is_empty()
+                                    && ui
+                                        .small_button("Clear search")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                {
+                                    clear_search = true;
+                                }
+                            },
+                        );
+                    } else {
+                        let range_text = format!(
+                            "{}–{} of {} · newest first",
+                            page.offset + 1,
+                            page.offset + page.items.len(),
+                            page.total
+                        );
+                        let (prev_clicked, next_clicked) = design::editorial_pager(
+                            ui,
+                            &range_text,
+                            page.offset > 0,
+                            page.next_offset.is_some(),
+                        );
+                        if prev_clicked {
+                            next = Some(page.offset.saturating_sub(PER_PAGE));
+                        } else if next_clicked {
+                            next = page.next_offset;
+                        }
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(8.0_f32);
+
+                        for hit in &page.items {
+                            ui.push_id((&self.owner, &hit.reference), |ui| {
+                                let is_social = hit.kind == "social";
+                                let kind_tint = if is_social { PURPLE } else { TEAL };
+                                let kind_label = if is_social { "Conversation" } else { "Task" };
+                                let resp = egui::Frame::new()
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .shadow(p.shadow())
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(14, 11))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = 5.0_f32;
+
+                                        // 1. Lead with request title / excerpt FIRST
+                                        let original_need =
+                                            s(&hit.record, "original_need").trim();
+                                        let deep_excerpt = hit.amendment_number.is_some()
+                                            || hit.preview_bytes[0] > 0;
+                                        if deep_excerpt {
+                                            if !original_need.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(widgets::short_text(
+                                                            original_need,
+                                                            116,
+                                                        ))
+                                                        .size(14.5_f32)
+                                                        .strong()
+                                                        .color(p.text),
+                                                    )
+                                                    .wrap(),
+                                                )
+                                                .on_hover_text(original_need);
+                                            }
+                                            if let Some(n) = hit.amendment_number {
+                                                ui.label(design::caption(
+                                                    &format!("Match in amendment #{n}"),
+                                                    p.ink(theme::ACCENT),
+                                                ));
+                                            }
+                                            preview(ui, hit, false);
+                                        } else {
+                                            preview(ui, hit, true);
+                                        }
+
+                                        // 2. Quiet metadata footer (max 3 WCAG AA pills using p.ink_on) + action
+                                        ui.add_space(2.0_f32);
+                                        design::divider_h(ui);
+                                        ui.add_space(2.0_f32);
+
+                                        let draw_meta = |ui: &mut Ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    egui::vec2(6.0_f32, 4.0_f32);
+                                                // Pill 1: Kind
+                                                design::pill_tag(
+                                                    ui, kind_label, kind_tint, false, false,
+                                                )
+                                                .on_hover_text(
+                                                    "Activity type for this received brief edition",
+                                                );
+
+                                                // Pill 2: Amendments (if any) or Requester
+                                                let requester = hit.requester.trim();
+                                                let mut quiet_notes: Vec<String> = Vec::new();
+                                                if hit.amendment_count > 0 {
+                                                    design::pill_tag(
+                                                        ui,
+                                                        &format!(
+                                                            "+{}",
+                                                            counted(
+                                                                hit.amendment_count as u64,
+                                                                "amendment",
+                                                                "amendments",
+                                                            )
+                                                        ),
+                                                        theme::ACCENT,
+                                                        true,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(
+                                                        "Amendments included in this received edition",
+                                                    );
+                                                    if !requester.is_empty() {
+                                                        quiet_notes.push(format!("From {requester}"));
+                                                    }
+                                                } else if !requester.is_empty() {
+                                                    design::pill_tag(
+                                                        ui,
+                                                        &format!("From {requester}"),
+                                                        theme::BLUE,
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Source requester · {requester}"
+                                                    ));
+                                                }
+
+                                                // Pill 3: Revision
+                                                design::pill_tag(
+                                                    ui,
+                                                    &format!("Rev {}", hit.revision),
+                                                    p.muted,
+                                                    true,
+                                                    false,
+                                                )
+                                                .on_hover_text(&hit.reference);
+
+                                                // Remaining secondary metadata as quiet muted text
+                                                if !hit.work.trim().is_empty() {
+                                                    quiet_notes.push(widgets::short_text(
+                                                        hit.work.trim(),
+                                                        26,
+                                                    ));
+                                                }
+                                                if !hit.binding.trim().is_empty() {
+                                                    quiet_notes.push(title(hit.binding));
+                                                }
+                                                if !quiet_notes.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(quiet_notes.join(" · "))
+                                                            .size(11.5_f32)
+                                                            .color(p.muted),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Activity scope: {}\nReceiving a brief does not imply commitment",
+                                                        hit.work.trim()
+                                                    ));
+                                                }
+                                            });
+                                        };
+
+                                        if ui.available_width() >= 440.0_f32 {
+                                            egui::Sides::new()
+                                                .height(22.0_f32)
+                                                .shrink_left()
+                                                .spacing(8.0_f32)
+                                                .show(
+                                                    ui,
+                                                    |ui| {
+                                                        ui.spacing_mut().interact_size.y = 22.0_f32;
+                                                        draw_meta(ui);
+                                                    },
+                                                    |ui| {
+                                                        if ui
+                                                            .link(
+                                                                RichText::new(
+                                                                    "Receiving decision ↗",
+                                                                )
+                                                                .size(12.0_f32),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(&hit.receiving_decision)
+                                                            .clicked()
+                                                        {
+                                                            open = Some(
+                                                                hit.receiving_decision.clone(),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                        } else {
+                                            draw_meta(ui);
+                                            if ui
+                                                .link(
+                                                    RichText::new("Receiving decision ↗")
+                                                        .size(12.0_f32),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(&hit.receiving_decision)
+                                                .clicked()
+                                            {
+                                                open = Some(hit.receiving_decision.clone());
+                                            }
+                                        }
+
+                                        ui.collapsing("Read this edition", |ui| {
+                                            full_brief(ui, hit)
+                                        });
+                                    })
+                                    .response;
+                                design::specimen_card_chrome(
+                                    ui.painter(),
+                                    resp.rect,
+                                    8.0_f32,
+                                    Some(kind_tint),
+                                    p,
+                                    p.dark,
+                                );
+                                ui.add_space(7.0_f32);
+                            });
+                        }
+                    }
+                }
+            }
         }
-        if let Some(offset) = next {
+
+        if clear_search {
+            self.term.clear();
+            self.read(ui.ctx(), 0);
+        } else if retry {
+            self.read(ui.ctx(), 0);
+        } else if let Some(offset) = next {
             self.read(ui.ctx(), offset);
         }
         open
     }
 }
-fn preview(ui: &mut Ui, hit: &Hit) {
+
+fn preview(ui: &mut Ui, hit: &Hit, lead: bool) {
+    let p = theme::palette(ui);
     let [left, right] = hit.preview_bytes;
-    let start = hit.match_bytes[0] - left;
-    let end = hit.match_bytes[1].min(right) - left;
-    let normal = egui::TextFormat::simple(
-        egui::TextStyle::Body.resolve(ui.style()),
-        ui.visuals().text_color(),
-    );
+    let start = hit
+        .match_bytes[0]
+        .saturating_sub(left)
+        .min(hit.preview.len());
+    let end = hit
+        .match_bytes[1]
+        .min(right)
+        .saturating_sub(left)
+        .min(hit.preview.len());
+    let font = if lead {
+        FontId::proportional(14.5_f32)
+    } else {
+        egui::TextStyle::Body.resolve(ui.style())
+    };
+    let normal = egui::TextFormat::simple(font, p.text);
     let mut mark = normal.clone();
-    mark.underline = egui::Stroke::new(1.0_f32, theme::ACCENT);
+    let wash = p.wash(theme::ACCENT);
+    mark.background = wash;
+    mark.color = p.ink_on(p.text, wash);
+    mark.expand_bg = 1.5_f32;
+    mark.underline = egui::Stroke::new(1.5_f32, p.ink(theme::ACCENT));
+
     let mut text = egui::text::LayoutJob::default();
     if left > 0 {
         text.append("…", 0.0_f32, normal.clone());
     }
-    text.append(&hit.preview[..start], 0.0_f32, normal.clone());
-    text.append(&hit.preview[start..end], 0.0_f32, mark);
-    text.append(&hit.preview[end..], 0.0_f32, normal.clone());
+    if start < end
+        && hit.preview.is_char_boundary(start)
+        && hit.preview.is_char_boundary(end)
+    {
+        text.append(&hit.preview[..start], 0.0_f32, normal.clone());
+        text.append(&hit.preview[start..end], 0.0_f32, mark);
+        text.append(&hit.preview[end..], 0.0_f32, normal.clone());
+    } else {
+        text.append(&hit.preview, 0.0_f32, normal.clone());
+    }
     if right < hit.field_bytes {
         text.append("…", 0.0_f32, normal);
     }
@@ -277,71 +469,78 @@ fn preview(ui: &mut Ui, hit: &Hit) {
 }
 
 fn full_brief(ui: &mut Ui, hit: &Hit) {
-    ui.strong("Original request");
-    let need = s(&hit.record, "original_need");
-    ui.add(
-        egui::Label::new(if need.is_empty() {
-            "No opening topic."
-        } else {
-            need
-        })
-        .wrap()
-        .selectable(true),
-    );
-    for (index, item) in hit.record["amendments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        ui.strong(format!("Amendment {} · {}", index + 1, s(item, "author")));
-        ui.add(egui::Label::new(s(item, "text")).wrap().selectable(true));
-    }
-    if ui
-        .small_button("Copy edition reference")
-        .on_hover_text(&hit.reference)
-        .clicked()
-    {
-        ui.ctx().copy_text(hit.reference.clone());
-    }
-}
-
-fn brief_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: &str) {
-    let ink = theme::palette(ui).ink(color);
-    let rt = if mono {
-        RichText::new(text).monospace().strong().size(10.5_f32)
-    } else {
-        RichText::new(text).size(11.5_f32)
-    };
-    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
-    let galley = egui::WidgetText::from(rt).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(6.5_f32, 2.0_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        5.0_f32,
-        ink.gamma_multiply(0.11_f32),
-        Stroke::new(0.8_f32, ink.gamma_multiply(0.34_f32)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
-    if !hover.is_empty() {
-        resp.on_hover_text(hover);
-    }
+    let p = theme::palette(ui);
+    let accent_ink = p.ink_on(theme::ACCENT, p.field);
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 5.0_f32;
+            ui.label(design::caption("Original request", p.muted));
+            let need = s(&hit.record, "original_need");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(if need.is_empty() {
+                        "No opening topic."
+                    } else {
+                        need
+                    })
+                    .size(13.5_f32)
+                    .color(if need.is_empty() { p.muted } else { p.text }),
+                )
+                .wrap()
+                .selectable(true),
+            );
+            for (index, item) in hit.record["amendments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                ui.add_space(4.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
+                ui.label(design::caption(
+                    &format!("Amendment {} · {}", index + 1, s(item, "author")),
+                    accent_ink,
+                ));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(s(item, "text"))
+                            .size(13.5_f32)
+                            .color(p.text),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+            ui.add_space(4.0_f32);
+            design::divider_h(ui);
+            ui.add_space(3.0_f32);
+            let copy_id = ui.id().with(("brief-edition-copy", &hit.reference));
+            let now = ui.input(|i| i.time);
+            let just_copied = ui
+                .ctx()
+                .data(|d| d.get_temp::<f64>(copy_id))
+                .is_some_and(|t| now >= t && (now - t) < 1.5_f64);
+            if just_copied {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            let copy_label = if just_copied {
+                "Copied reference"
+            } else {
+                "Copy edition reference"
+            };
+            if theme::ghost_btn(ui, copy_label)
+                .on_hover_text(&hit.reference)
+                .clicked()
+            {
+                ui.ctx().copy_text(hit.reference.clone());
+                ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
+            }
+        });
 }

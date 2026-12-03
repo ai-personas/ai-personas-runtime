@@ -14,17 +14,6 @@ pub fn caption(text: &str, color: Color32) -> RichText {
         .color(color)
 }
 
-pub fn breadcrumb(ui: &mut Ui, parent: &str, page: &str) {
-    let p = theme::palette(ui);
-    ui.horizontal(|ui| {
-        theme::glyph(ui, Icon::Workspaces, p.muted);
-        ui.label(RichText::new(parent).size(13.0).color(p.muted));
-        ui.label(RichText::new("/").size(13.0).color(p.muted));
-        ui.add(egui::Label::new(RichText::new(page).size(13.0).strong()).truncate())
-            .on_hover_text(page);
-    });
-}
-
 pub fn page_frame(ctx: &egui::Context, margin: i8) -> egui::Frame {
     egui::Frame::new()
         .fill(theme::Palette::new(ctx.style().visuals.dark_mode).canvas)
@@ -1302,4 +1291,1004 @@ pub fn specimen_card_chrome(
             Stroke::new(1.0_f32, p.specular),
         );
     }
+}
+
+/// Atomic semantic pill tag with WCAG-AA contrast (`p.ink_on`) on a calibrated surface wash.
+#[allow(dead_code)]
+pub fn pill_tag(
+    ui: &mut Ui,
+    text: &str,
+    tone: Color32,
+    mono: bool,
+    dot: bool,
+) -> egui::Response {
+    let p = theme::palette(ui);
+    let fill = p.wash(tone);
+    let ink = p.ink_on(tone, fill);
+    let border = p.border_for(tone);
+    let rich = if mono {
+        RichText::new(text).monospace().size(11.0_f32).color(ink)
+    } else {
+        RichText::new(text).size(12.0_f32).color(ink)
+    };
+    let pad_l = if dot { 15.0_f32 } else { 7.0_f32 };
+    let pad_r = 7.0_f32;
+    let pad_y = 2.5_f32;
+    let row_cap = ui.max_rect().width().max(60.0_f32);
+    let max_text_w = (row_cap - pad_l - pad_r).max(24.0_f32);
+    let natural = egui::WidgetText::from(rich.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let clipped = natural.size().x > max_text_w;
+    let galley = if clipped {
+        egui::WidgetText::from(rich).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_text_w,
+            egui::FontSelection::Default,
+        )
+    } else {
+        natural
+    };
+    let desired = egui::vec2(
+        (galley.size().x + pad_l + pad_r).ceil().min(row_cap),
+        (galley.size().y + pad_y * 2.0_f32).ceil(),
+    );
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        5.0_f32,
+        fill,
+        Stroke::new(0.85_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    if dot {
+        let dot_c = egui::pos2(rect.left() + 7.5_f32, rect.center().y);
+        painter.circle_filled(dot_c, 3.5_f32, ink.gamma_multiply(0.22_f32));
+        painter.circle_filled(dot_c, 2.1_f32, ink);
+    }
+    let gh = galley.size().y;
+    painter.galley(
+        egui::pos2(rect.left() + pad_l, rect.center().y - gh * 0.5_f32),
+        galley,
+        ink,
+    );
+    if clipped {
+        resp = resp.on_hover_text(text);
+    }
+    resp
+}
+
+/// Recessed segmented tab rail with optional per-tab numeric badges and semantic tinting.
+/// Returns `true` when the active selection changed.
+#[allow(dead_code)]
+pub fn segmented_tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    current: &mut T,
+    items: &[(T, &str, Option<usize>)],
+    tone: Option<Color32>,
+) -> bool {
+    let p = theme::palette(ui);
+    let rail_fill = if p.dark { p.plinth } else { p.header };
+    let mut changed = false;
+    ui.push_id(id, |ui| {
+        egui::Frame::new()
+            .fill(rail_fill)
+            .stroke(Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(3.0_f32, 3.0_f32);
+                    for &(value, label, count) in items {
+                        let active = *current == value;
+                        let count_text = count.map(|n| n.to_string());
+                        let label_rich = if active {
+                            RichText::new(label).size(13.0_f32).strong()
+                        } else {
+                            RichText::new(label).size(13.0_f32)
+                        };
+                        let label_galley = egui::WidgetText::from(label_rich).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let count_galley = count_text.as_deref().map(|txt| {
+                            egui::WidgetText::from(RichText::new(txt).monospace().size(10.5_f32))
+                                .into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Extend),
+                                    f32::INFINITY,
+                                    egui::FontSelection::Default,
+                                )
+                        });
+                        let pad_x = 10.0_f32;
+                        let pad_y = 4.5_f32;
+                        let count_w = count_galley
+                            .as_ref()
+                            .map_or(0.0_f32, |g| g.size().x + 14.0_f32);
+                        let total_w = (pad_x * 2.0_f32 + label_galley.size().x + count_w).ceil();
+                        let total_h = (label_galley.size().y + pad_y * 2.0_f32)
+                            .max(26.0_f32)
+                            .ceil();
+                        let (rect, resp) = ui
+                            .allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+                        let focused = resp.has_focus();
+                        let (fill, stroke, text_col) = if active {
+                            if let Some(accent_tone) = tone {
+                                let f = p.wash(accent_tone);
+                                let ink = p.ink_on(accent_tone, f);
+                                (f, Stroke::new(1.0_f32, p.border_for(accent_tone)), ink)
+                            } else {
+                                (p.panel, Stroke::new(1.0_f32, p.border), p.text)
+                            }
+                        } else if hovered {
+                            (
+                                p.hover.gamma_multiply(0.78_f32),
+                                Stroke::NONE,
+                                p.text,
+                            )
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                        };
+                        let painter = ui.painter();
+                        if fill != Color32::TRANSPARENT {
+                            painter.rect_filled(rect, 5.0_f32, fill);
+                        }
+                        let final_stroke = if focused {
+                            Stroke::new(
+                                1.2_f32,
+                                tone.map(|t| p.ink(t)).unwrap_or(p.accent),
+                            )
+                        } else {
+                            stroke
+                        };
+                        if final_stroke != Stroke::NONE {
+                            painter.rect_stroke(
+                                rect,
+                                5.0_f32,
+                                final_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if active && tone.is_none() && rect.width() > 10.0_f32 {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.left() + 4.0_f32, rect.top() + 1.0_f32),
+                                    egui::pos2(rect.right() - 4.0_f32, rect.top() + 1.0_f32),
+                                ],
+                                Stroke::new(1.0_f32, p.specular),
+                            );
+                        }
+                        let label_x = rect.left() + pad_x;
+                        let label_w = label_galley.size().x;
+                        let label_h = label_galley.size().y;
+                        painter.galley(
+                            egui::pos2(label_x, rect.center().y - label_h * 0.5_f32),
+                            label_galley,
+                            text_col,
+                        );
+                        if let Some(cg) = count_galley {
+                            let badge_w = cg.size().x + 9.0_f32;
+                            let badge_h = (cg.size().y + 3.0_f32).min(rect.height() - 6.0_f32);
+                            let badge_rect = Rect::from_center_size(
+                                egui::pos2(
+                                    label_x + label_w + 5.0_f32 + badge_w * 0.5_f32,
+                                    rect.center().y,
+                                ),
+                                egui::vec2(badge_w, badge_h),
+                            );
+                            let (badge_fill, badge_ink) = if active {
+                                let bf = if let Some(accent_tone) = tone {
+                                    p.panel.lerp_to_gamma(
+                                        accent_tone,
+                                        if p.dark { 0.28_f32 } else { 0.18_f32 },
+                                    )
+                                } else {
+                                    p.header
+                                };
+                                let bi = if let Some(accent_tone) = tone {
+                                    p.ink_on(accent_tone, bf)
+                                } else {
+                                    p.text
+                                };
+                                (bf, bi)
+                            } else {
+                                (p.field, p.muted)
+                            };
+                            painter.rect_filled(badge_rect, 4.0_f32, badge_fill);
+                            let cg_sz = cg.size();
+                            painter.galley(
+                                egui::pos2(
+                                    badge_rect.center().x - cg_sz.x * 0.5_f32,
+                                    badge_rect.center().y - cg_sz.y * 0.5_f32,
+                                ),
+                                cg,
+                                badge_ink,
+                            );
+                        }
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                active,
+                                label,
+                            )
+                        });
+                        if resp.clicked() && !active {
+                            *current = value;
+                            changed = true;
+                        }
+                    }
+                });
+            });
+    });
+    changed
+}
+
+/// Editorial uppercase tracked section header with optional right-aligned metadata and hairline rule.
+#[allow(dead_code)]
+pub fn section_header(ui: &mut Ui, title: &str, meta: Option<&str>) {
+    let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        if let Some(m) = meta.filter(|s| !s.is_empty()) {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(m).size(11.5_f32).color(p.muted)).truncate(),
+                );
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(caption(title, p.muted)).truncate());
+                });
+            });
+        } else {
+            ui.add(egui::Label::new(caption(title, p.muted)).truncate());
+        }
+    });
+    ui.add_space(2.0_f32);
+    divider_h(ui);
+    ui.add_space(4.0_f32);
+}
+
+/// Crisp 1px horizontal hairline divider spanning available width.
+#[allow(dead_code)]
+pub fn divider_h(ui: &mut Ui) {
+    let p = theme::palette(ui);
+    let w = ui.available_width().max(1.0_f32);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0_f32), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+}
+
+/// Crisp 1px vertical hairline divider of the given height.
+#[allow(dead_code)]
+pub fn divider_v(ui: &mut Ui, height: f32) {
+    let p = theme::palette(ui);
+    let h = height.max(1.0_f32);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0_f32, h), egui::Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.center().x, rect.top()),
+            egui::pos2(rect.center().x, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+}
+
+/// Recessed Studio search input with leading magnifying-glass icon and trailing clear button.
+/// Returns `true` when the query text changed.
+#[allow(dead_code)]
+pub fn search_field(
+    ui: &mut Ui,
+    query: &mut String,
+    hint: &str,
+    id_salt: impl std::hash::Hash,
+) -> bool {
+    let p = theme::palette(ui);
+    let edit_id = ui.id().with(("studio-search-field", id_salt));
+    let focused = ui.memory(|m| m.has_focus(edit_id));
+    let has_text = !query.is_empty();
+    let mut changed = false;
+    let stroke = if focused {
+        Stroke::new(1.2_f32, p.accent)
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    };
+    egui::Frame::new()
+        .fill(p.field)
+        .stroke(stroke)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let (icon_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(13.0_f32, 13.0_f32),
+                    egui::Sense::hover(),
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    Icon::Search,
+                    if focused { p.accent } else { p.muted },
+                );
+                let clear_reserve = if has_text { 22.0_f32 } else { 0.0_f32 };
+                let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(query)
+                        .id(edit_id)
+                        .frame(false)
+                        .hint_text(hint)
+                        .desired_width(edit_w),
+                );
+                if resp.changed() {
+                    changed = true;
+                }
+                if has_text {
+                    let (clear_rect, clear_resp) = ui.allocate_exact_size(
+                        egui::vec2(18.0_f32, 18.0_f32),
+                        egui::Sense::click(),
+                    );
+                    let clear_resp = clear_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Clear search");
+                    if clear_resp.hovered() || clear_resp.has_focus() {
+                        ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                    }
+                    theme::paint_icon(
+                        ui.painter(),
+                        clear_rect.shrink(4.0_f32),
+                        Icon::Close,
+                        if clear_resp.hovered() { p.text } else { p.muted },
+                    );
+                    if clear_resp.clicked() {
+                        query.clear();
+                        changed = true;
+                        ui.memory_mut(|m| m.request_focus(edit_id));
+                    }
+                }
+            });
+        });
+    changed
+}
+
+/// Visual state classification for [`state_card`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateKind {
+    Empty,
+    Loading,
+    Error,
+}
+
+/// Studio status surface for empty states, in-flight loading, or error recovery with action slot.
+#[allow(dead_code)]
+pub fn state_card(
+    ui: &mut Ui,
+    kind: StateKind,
+    title: &str,
+    detail: &str,
+    add_actions: impl FnOnce(&mut Ui),
+) {
+    let p = theme::palette(ui);
+    let (fill, border_col, accent_opt, title_col, detail_col, well_fill) = match kind {
+        StateKind::Empty => (
+            p.field,
+            p.border,
+            None,
+            p.text,
+            p.muted,
+            if p.dark { p.plinth } else { p.header },
+        ),
+        StateKind::Loading => {
+            let f = p.wash(theme::TEAL);
+            let ink = p.ink_on(theme::TEAL, f);
+            (
+                f,
+                p.border_for(theme::TEAL),
+                Some(theme::TEAL),
+                p.text,
+                p.muted,
+                p.panel.lerp_to_gamma(ink, if p.dark { 0.14_f32 } else { 0.08_f32 }),
+            )
+        }
+        StateKind::Error => {
+            let f = p.wash(theme::CORAL);
+            let ink = p.ink_on(theme::CORAL, f);
+            (
+                f,
+                p.border_for(theme::CORAL),
+                Some(theme::CORAL),
+                ink,
+                p.ink_on(p.text, f),
+                p.panel.lerp_to_gamma(theme::CORAL, if p.dark { 0.18_f32 } else { 0.12_f32 }),
+            )
+        }
+    };
+    let radius = 8.0_f32;
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0_f32;
+                let (well, _) =
+                    ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
+                ui.painter().rect(
+                    well,
+                    7.0_f32,
+                    well_fill,
+                    Stroke::new(0.85_f32, p.hairline),
+                    egui::StrokeKind::Inside,
+                );
+                match kind {
+                    StateKind::Empty => {
+                        let c = well.center();
+                        ui.painter().circle_stroke(
+                            c,
+                            7.0_f32,
+                            Stroke::new(1.25_f32, p.muted.gamma_multiply(0.75_f32)),
+                        );
+                        ui.painter()
+                            .circle_filled(c, 2.0_f32, p.muted.gamma_multiply(0.75_f32));
+                    }
+                    StateKind::Loading => {
+                        let ink = p.ink_on(theme::TEAL, well_fill);
+                        egui::Spinner::new()
+                            .color(ink)
+                            .paint_at(ui, well.shrink(5.0_f32));
+                    }
+                    StateKind::Error => {
+                        let ink = p.ink_on(theme::CORAL, well_fill);
+                        theme::paint_icon(ui.painter(), well.shrink(6.0_f32), Icon::Alert, ink);
+                    }
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .size(15.0_f32)
+                                .strong()
+                                .color(title_col),
+                        )
+                        .wrap(),
+                    );
+                    if !detail.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(detail)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(detail_col),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(3.0_f32);
+                    ui.horizontal_wrapped(add_actions);
+                });
+            });
+        })
+        .response;
+    specimen_card_chrome(ui.painter(), resp.rect, radius, accent_opt, p, p.dark);
+}
+
+/// Recessed monospace code / command / data surface with optional header bar and copy button.
+#[allow(dead_code)]
+pub fn code_block(ui: &mut Ui, header: Option<&str>, text: &str, copyable: bool) {
+    let p = theme::palette(ui);
+    let body_fill = if p.dark { p.plinth } else { p.field };
+    let show_bar = header.is_some_and(|h| !h.is_empty()) || copyable;
+    egui::Frame::new()
+        .fill(body_fill)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if show_bar {
+                egui::Frame::new()
+                    .fill(p.header)
+                    .corner_radius(egui::CornerRadius {
+                        nw: 7,
+                        ne: 7,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if copyable {
+                                let copy_id = ui.id().with((
+                                    "studio-code-copy",
+                                    header,
+                                    text.len(),
+                                    sigil_seed(text),
+                                ));
+                                let now = ui.input(|i| i.time);
+                                let copied_at =
+                                    ui.ctx().data(|d| d.get_temp::<f64>(copy_id));
+                                let just_copied =
+                                    copied_at.is_some_and(|t| now >= t && (now - t) < 1.5_f64);
+                                if just_copied {
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(250),
+                                    );
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    let btn_label = if just_copied { "Copied" } else { "Copy" };
+                                    let btn_col = if just_copied {
+                                        p.ink_on(theme::GREEN, p.header)
+                                    } else {
+                                        p.muted
+                                    };
+                                    let galley = egui::WidgetText::from(
+                                        RichText::new(btn_label).size(11.5_f32),
+                                    )
+                                    .into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::FontSelection::Default,
+                                    );
+                                    let icon_w = 12.0_f32;
+                                    let gap = 4.0_f32;
+                                    let pad_x = 6.0_f32;
+                                    let pad_y = 2.5_f32;
+                                    let btn_size = egui::vec2(
+                                        (pad_x * 2.0_f32 + icon_w + gap + galley.size().x).ceil(),
+                                        (galley.size().y.max(icon_w) + pad_y * 2.0_f32).ceil(),
+                                    );
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(btn_size, egui::Sense::click());
+                                    let resp = resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Copy to clipboard");
+                                    if resp.hovered() || resp.has_focus() {
+                                        ui.painter().rect_filled(rect, 4.0_f32, p.hover);
+                                    }
+                                    let fg = if resp.hovered() && !just_copied {
+                                        p.text
+                                    } else {
+                                        btn_col
+                                    };
+                                    let icon_rect = Rect::from_center_size(
+                                        egui::pos2(
+                                            rect.left() + pad_x + icon_w * 0.5_f32,
+                                            rect.center().y,
+                                        ),
+                                        egui::vec2(icon_w, icon_w),
+                                    );
+                                    theme::paint_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        if just_copied { Icon::Check } else { Icon::Copy },
+                                        fg,
+                                    );
+                                    let gh = galley.size().y;
+                                    ui.painter().galley(
+                                        egui::pos2(
+                                            icon_rect.right() + gap,
+                                            rect.center().y - gh * 0.5_f32,
+                                        ),
+                                        galley,
+                                        fg,
+                                    );
+                                    if resp.clicked() {
+                                        ui.ctx().copy_text(text.to_owned());
+                                        ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            if let Some(h) = header.filter(|s| !s.is_empty()) {
+                                                ui.add(
+                                                    egui::Label::new(caption(h, p.muted))
+                                                        .truncate(),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            } else if let Some(h) = header.filter(|s| !s.is_empty()) {
+                                ui.add(egui::Label::new(caption(h, p.muted)).truncate());
+                            }
+                        });
+                    });
+                divider_h(ui);
+            }
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(12.5_f32)
+                                .color(p.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+        });
+}
+
+/// Full-viewport modal / sheet backdrop scrim calibrated to the active Studio theme.
+#[allow(dead_code)]
+pub fn backdrop_scrim(ctx: &egui::Context, id: egui::Id, order: egui::Order) -> egui::Response {
+    let screen = ctx.content_rect();
+    let scrim_color = theme::Palette::new(ctx.style().visuals.dark_mode).backdrop_scrim();
+    egui::Area::new(id)
+        .order(order)
+        .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (_rect, resp) =
+                ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(screen, 0.0_f32, scrim_color);
+            resp
+        })
+        .inner
+}
+
+/// Understated editorial pagination control returning `(prev_clicked, next_clicked)`.
+#[allow(dead_code)]
+pub fn editorial_pager(
+    ui: &mut Ui,
+    range_text: &str,
+    has_prev: bool,
+    has_next: bool,
+) -> (bool, bool) {
+    let p = theme::palette(ui);
+    let mut prev = false;
+    let mut next = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        ui.label(
+            RichText::new(range_text)
+                .monospace()
+                .size(11.5_f32)
+                .color(p.muted),
+        );
+        let mut step_btn = |text: &str, enabled: bool| -> bool {
+            let mut resp = ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(text).size(12.0_f32))
+                    .small()
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if enabled {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            resp.clicked()
+        };
+        prev = step_btn("‹ Prev", has_prev);
+        next = step_btn("Next ›", has_next);
+    });
+    (prev, next)
+}
+
+/// Recessed `-1.0..+1.0` bipolar precision fader with `0.0` calibration notch,
+/// hollow dashed track when `None`, and double-click (or right-click / Delete) to clear.
+/// Returns `true` when `*value` changed.
+#[allow(dead_code)]
+pub fn bipolar_fader(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    value: &mut Option<f32>,
+    label: &str,
+    tone: Color32,
+) -> bool {
+    let p = theme::palette(ui);
+    let ink = p.ink(tone);
+    let mut changed = false;
+    let current = value.map(|v| {
+        if v.is_finite() {
+            v.clamp(-1.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        }
+    });
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0_f32;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let readout = match current {
+                    Some(v) => format!("{v:+.2}"),
+                    None => "—".to_owned(),
+                };
+                let readout_col = if current.is_some() { ink } else { p.muted };
+                ui.label(
+                    RichText::new(readout)
+                        .monospace()
+                        .size(11.5_f32)
+                        .strong()
+                        .color(readout_col),
+                );
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .size(12.5_f32)
+                                .color(if current.is_some() { p.text } else { p.muted }),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+
+        let track_w = ui.available_width().max(80.0_f32);
+        let track_h = 22.0_f32;
+        let (track_rect, _) =
+            ui.allocate_exact_size(egui::vec2(track_w, track_h), egui::Sense::hover());
+        let interact_id = ui.id().with(("studio-bipolar-fader", id));
+        let mut resp = ui.interact(track_rect, interact_id, egui::Sense::click_and_drag());
+        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+
+        let pad_x = 7.0_f32;
+        let x_min = track_rect.left() + pad_x;
+        let x_max = (track_rect.right() - pad_x).max(x_min + 1.0_f32);
+        let x_mid = (x_min + x_max) * 0.5_f32;
+        let cy = track_rect.center().y;
+        let slot_h = 8.0_f32;
+        let slot = Rect::from_min_max(
+            egui::pos2(x_min, cy - slot_h * 0.5_f32),
+            egui::pos2(x_max, cy + slot_h * 0.5_f32),
+        );
+
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        if resp.double_clicked() || resp.secondary_clicked() {
+            if value.is_some() {
+                *value = None;
+                changed = true;
+            }
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - x_min) / (x_max - x_min)).clamp(0.0_f32, 1.0_f32);
+                let raw = t * 2.0_f32 - 1.0_f32;
+                let snapped = if !shift_held && raw.abs() < 0.03_f32 {
+                    0.0_f32
+                } else {
+                    (raw * 100.0_f32).round() / 100.0_f32
+                };
+                if current.is_none_or(|prev| (prev - snapped).abs() > 1e-4_f32) {
+                    *value = Some(snapped);
+                    changed = true;
+                }
+            }
+        }
+        if resp.has_focus() {
+            let step = if shift_held { 0.01_f32 } else { 0.05_f32 };
+            let (left_k, right_k, clear_k) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                )
+            });
+            if clear_k && value.is_some() {
+                *value = None;
+                changed = true;
+            } else if left_k || right_k {
+                let base = current.unwrap_or(0.0_f32);
+                let delta = if right_k { step } else { -step };
+                let next = (((base + delta).clamp(-1.0_f32, 1.0_f32)) * 100.0_f32).round() / 100.0_f32;
+                if current.is_none_or(|prev| (prev - next).abs() > 1e-4_f32) {
+                    *value = Some(next);
+                    changed = true;
+                }
+            }
+        }
+
+        let live_val = value.map(|v| {
+            if v.is_finite() {
+                v.clamp(-1.0_f32, 1.0_f32)
+            } else {
+                0.0_f32
+            }
+        });
+        let hovered = resp.hovered() || resp.dragged() || resp.has_focus();
+        let painter = ui.painter();
+
+        if let Some(v) = live_val {
+            let slot_fill = if p.dark { p.plinth } else { p.field };
+            let slot_stroke = if resp.has_focus() {
+                Stroke::new(1.2_f32, ink)
+            } else if hovered {
+                Stroke::new(1.0_f32, p.border.lerp_to_gamma(ink, 0.45_f32))
+            } else {
+                Stroke::new(1.0_f32, p.border)
+            };
+            painter.rect(
+                slot,
+                4.0_f32,
+                slot_fill,
+                slot_stroke,
+                egui::StrokeKind::Inside,
+            );
+
+            // Calibration ticks at -1.0, 0.0, +1.0
+            let notch_col = p.muted.gamma_multiply(if p.dark { 0.65_f32 } else { 0.72_f32 });
+            painter.line_segment(
+                [
+                    egui::pos2(x_mid, slot.top() - 3.0_f32),
+                    egui::pos2(x_mid, slot.bottom() + 3.0_f32),
+                ],
+                Stroke::new(1.0_f32, notch_col),
+            );
+            for end_x in [x_min + 1.0_f32, x_max - 1.0_f32] {
+                painter.line_segment(
+                    [
+                        egui::pos2(end_x, slot.top() - 1.5_f32),
+                        egui::pos2(end_x, slot.top()),
+                    ],
+                    Stroke::new(0.8_f32, p.hairline),
+                );
+            }
+
+            let x_val = x_min + (v + 1.0_f32) * 0.5_f32 * (x_max - x_min);
+            if (x_val - x_mid).abs() >= 1.0_f32 {
+                let fill_rect = Rect::from_min_max(
+                    egui::pos2(x_mid.min(x_val), slot.top() + 1.0_f32),
+                    egui::pos2(x_mid.max(x_val), slot.bottom() - 1.0_f32),
+                );
+                painter.rect_filled(
+                    fill_rect,
+                    2.5_f32,
+                    ink.gamma_multiply(if p.dark { 0.48_f32 } else { 0.34_f32 }),
+                );
+            }
+
+            let thumb_r = if resp.dragged() { 7.0_f32 } else { 6.2_f32 };
+            let thumb_c = egui::pos2(x_val, cy);
+            painter.circle_filled(
+                thumb_c,
+                thumb_r + 1.0_f32,
+                if p.dark {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 95)
+                } else {
+                    Color32::from_rgba_unmultiplied(28, 25, 22, 24)
+                },
+            );
+            let thumb_fill = if resp.dragged() { ink } else { p.panel };
+            painter.circle_filled(thumb_c, thumb_r, thumb_fill);
+            painter.circle_stroke(thumb_c, thumb_r, Stroke::new(1.5_f32, ink));
+            let pip_col = if resp.dragged() {
+                if p.dark {
+                    Color32::from_rgb(35, 29, 26)
+                } else {
+                    Color32::from_rgb(255, 253, 248)
+                }
+            } else {
+                ink
+            };
+            painter.circle_filled(thumb_c, 2.0_f32, pip_col);
+        } else {
+            // Hollow dashed track representing unset (`None`) pass-through state.
+            let dash_col = if hovered {
+                p.muted.gamma_multiply(0.85_f32)
+            } else {
+                p.muted.gamma_multiply(0.52_f32)
+            };
+            let dash_stroke = Stroke::new(1.0_f32, dash_col);
+            let dash_len = 5.0_f32;
+            let dash_gap = 4.0_f32;
+            let mut x = x_min;
+            while x < x_max {
+                let x1 = (x + dash_len).min(x_max);
+                painter.line_segment([egui::pos2(x, slot.top()), egui::pos2(x1, slot.top())], dash_stroke);
+                painter.line_segment(
+                    [egui::pos2(x, slot.bottom()), egui::pos2(x1, slot.bottom())],
+                    dash_stroke,
+                );
+                x += dash_len + dash_gap;
+            }
+            painter.line_segment(
+                [
+                    egui::pos2(x_mid, slot.top() - 2.5_f32),
+                    egui::pos2(x_mid, slot.bottom() + 2.5_f32),
+                ],
+                Stroke::new(1.0_f32, dash_col),
+            );
+            painter.circle_filled(egui::pos2(x_mid, cy), 4.5_f32, p.panel);
+            painter.circle_stroke(
+                egui::pos2(x_mid, cy),
+                4.5_f32,
+                Stroke::new(1.2_f32, if hovered { ink } else { dash_col }),
+            );
+        }
+
+        let tip = match live_val {
+            Some(v) => format!("{label}: {v:+.2} · Drag to adjust, double-click to clear"),
+            None => format!("{label}: unset · Click or drag to set"),
+        };
+        resp.on_hover_text(tip);
+    });
+
+    changed
+}
+
+/// Compact frameless Studio sheet header with display title, optional subtitle,
+/// optional `ESC` keycap hint, and close button. Returns `true` when close is clicked.
+#[allow(dead_code)]
+pub fn sheet_header_bar(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    show_esc_hint: bool,
+) -> bool {
+    let p = theme::palette(ui);
+    let mut closed = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if theme::icon_button(ui, Icon::Close, "Close").clicked() {
+                closed = true;
+            }
+            if show_esc_hint {
+                let galley =
+                    egui::WidgetText::from(RichText::new("ESC").monospace().size(10.0_f32))
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                let sz = egui::vec2(
+                    (galley.size().x + 10.0_f32).ceil(),
+                    (galley.size().y + 5.0_f32).ceil(),
+                );
+                let (rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+                ui.painter().rect(
+                    rect,
+                    4.0_f32,
+                    p.field,
+                    Stroke::new(0.85_f32, p.hairline),
+                    egui::StrokeKind::Inside,
+                );
+                let g_sz = galley.size();
+                ui.painter().galley(
+                    egui::pos2(
+                        rect.center().x - g_sz.x * 0.5_f32,
+                        rect.center().y - g_sz.y * 0.5_f32,
+                    ),
+                    galley,
+                    p.muted,
+                );
+            }
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(display(title, 22.0_f32).color(p.text)).truncate());
+            });
+        });
+    });
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        ui.add_space(1.0_f32);
+        ui.add(egui::Label::new(RichText::new(sub).size(12.0_f32).color(p.muted)).truncate());
+    }
+    ui.add_space(5.0_f32);
+    divider_h(ui);
+    ui.add_space(6.0_f32);
+    closed
 }

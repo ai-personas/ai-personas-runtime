@@ -18,8 +18,11 @@ impl Default for Budget {
 }
 
 pub(super) fn caption(height: usize, width: usize, start: (u32, u32)) -> String {
+    if height == 0 || width == 0 {
+        return "Empty sheet".into();
+    }
     format!(
-        "{height} rows × {width} columns  ·  Starts at {}",
+        "{height} × {width} · {}",
         super::cell_name(start)
     )
 }

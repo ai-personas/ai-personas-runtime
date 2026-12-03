@@ -491,9 +491,13 @@ impl Draft {
                                 {
                                     retry = Some(index);
                                 }
-                                if ui.small_button("Dismiss").clicked() {
-                                    dismiss = Some(index);
-                                }
+                            }
+                            if ui
+                                .small_button("Dismiss")
+                                .on_hover_text("Clear this unconfirmed send notice")
+                                .clicked()
+                            {
+                                dismiss = Some(index);
                             }
                         });
                     }
@@ -693,8 +697,11 @@ impl App {
                     } else if bound {
                         ui.weak("Issuer unavailable");
                     } else {
+                        let combo_w = (width * 0.30_f32)
+                            .clamp(130.0_f32, 220.0_f32)
+                            .min(width.max(96.0_f32));
                         egui::ComboBox::from_id_salt(("message-to", work))
-                            .width(92.0_f32)
+                            .width(combo_w)
                             .truncate()
                             .selected_text(
                                 selected
@@ -753,9 +760,6 @@ impl App {
                     if !bound {
                         activity.feedback_drafts(ui);
                     }
-                    if let Some(state) = selected.and_then(|person| person.state.as_ref()) {
-                        review_choice = state.show(ui, can_review);
-                    }
                     if let Some(draft) = activity.drafts.get(&activity.selected) {
                         if draft.pending.is_some() {
                             ui.add(egui::Spinner::new().size(13.0_f32));
@@ -771,15 +775,34 @@ impl App {
                         }
                     }
                     if !members.is_empty() && ui.available_width() >= 210.0_f32 {
+                        let send_shortcut = egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Enter,
+                        );
+                        let shortcut_hint = format!(
+                            "{} to send · Enter for newline",
+                            ui.ctx().format_shortcut(&send_shortcut)
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new("Ctrl+Enter to send · Enter for newline")
+                                RichText::new(shortcut_hint)
                                     .size(10.5_f32)
                                     .color(p.muted),
                             );
                         });
                     }
                 });
+                if let Some(state) = members
+                    .iter()
+                    .find(|person| person.id == activity.selected.person)
+                    .and_then(|person| person.state.as_ref())
+                {
+                    ui.add_space(2.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        review_choice = state.show(ui, can_review);
+                    });
+                }
                 if members.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.weak("This activity has no participants.");
@@ -798,7 +821,12 @@ impl App {
                     .iter()
                     .find(|person| person.id == activity.selected.person)?;
                 if operator.is_empty() {
-                    ui.weak("Open a named window from the command palette (⌘K → Operator desk…) to send.");
+                    let palette_shortcut =
+                        egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
+                    ui.weak(format!(
+                        "Open a named window from the command palette ({} → Operator desk…) to send.",
+                        ui.ctx().format_shortcut(&palette_shortcut)
+                    ));
                 }
                 let draft = activity.drafts.entry(activity.selected.clone()).or_default();
                 draft.editor(ui, work, &activity.selected, person, operator)

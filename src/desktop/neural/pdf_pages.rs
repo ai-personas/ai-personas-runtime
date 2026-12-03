@@ -166,12 +166,14 @@ impl Pages {
 }
 
 fn viewport(ui: &Ui, height_limit: Option<f32>) -> egui::Vec2 {
-    let width = ui.available_width();
-    let height = height_limit.unwrap_or_else(|| {
-        (width * 0.8)
-            .clamp(170., 455.)
-            .min(ui.ctx().content_rect().height() * 0.54)
-    });
+    let width = ui.available_width().max(1.0_f32);
+    let height = height_limit
+        .map(|h| h.max(170.0_f32))
+        .unwrap_or_else(|| {
+            (width * 0.85_f32)
+                .clamp(220.0_f32, 680.0_f32)
+                .min((ui.ctx().content_rect().height() * 0.68_f32).max(220.0_f32))
+        });
     egui::vec2(width, height)
 }
 

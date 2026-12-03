@@ -209,72 +209,153 @@ impl App {
                             if f.digest.is_none() {
                                 hover.push_str("\nByte reference unavailable in this workspace.");
                             }
-                            let row_resp = egui::Frame::new()
-                                .fill(colors.field)
-                                .stroke(Stroke::new(0.75_f32, colors.border))
-                                .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                                if f.digest.is_none() {
-                                                    file_tag_pill(ui, "MISS", theme::ACCENT, "");
-                                                }
-                                                if let Some(rev) = revision(&f.reference) {
-                                                    ui.label(
-                                                        RichText::new(format!("v{rev}"))
-                                                            .size(11.0_f32)
-                                                            .color(colors.muted),
-                                                    );
-                                                }
-                                                if let Some(n) = f.bytes {
-                                                    ui.label(
-                                                        RichText::new(size(n))
-                                                            .size(11.0_f32)
-                                                            .color(colors.muted),
-                                                    );
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::left_to_right(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                                        file_tag_pill(ui, tag.label, tag.color, "");
+                            let is_selected = self.delivery_desk.selected == i;
+                            ui.push_id(("dispatch-file-row", i), |ui| {
+                                let bg_slot = ui.painter().add(egui::Shape::Noop);
+                                let inner_resp = egui::Frame::NONE
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        right: 8,
+                                        top: 5,
+                                        bottom: 5,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                    if f.digest.is_none() {
+                                                        file_tag_pill(ui, "MISS", theme::ACCENT, "");
+                                                    }
+                                                    if let Some(rev) = revision(&f.reference) {
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(basename)
-                                                                    .size(13.0_f32)
-                                                                    .strong()
-                                                                    .color(colors.accent),
+                                                                RichText::new(format!("v{rev}"))
+                                                                    .size(11.0_f32)
+                                                                    .color(colors.muted),
                                                             )
-                                                            .truncate(),
+                                                            .selectable(false),
                                                         );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if !dir.is_empty() {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!("{dir}/"))
-                                                    .size(10.5_f32)
-                                                    .color(colors.muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                })
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(hover);
-                            if row_resp.clicked() {
-                                preview = Some(i);
-                            }
+                                                    }
+                                                    if let Some(n) = f.bytes {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(size(n))
+                                                                    .size(11.0_f32)
+                                                                    .color(colors.muted),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x =
+                                                                6.0_f32;
+                                                            file_tag_pill(
+                                                                ui, tag.label, tag.color, "",
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(basename)
+                                                                        .size(13.0_f32)
+                                                                        .strong()
+                                                                        .color(if is_selected {
+                                                                            colors.text
+                                                                        } else {
+                                                                            colors.accent
+                                                                        }),
+                                                                )
+                                                                .truncate()
+                                                                .selectable(false),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if !dir.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{dir}/"))
+                                                        .size(10.5_f32)
+                                                        .color(colors.muted),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        }
+                                    })
+                                    .response;
+                                let row_rect = inner_resp.rect;
+                                let row_resp = ui
+                                    .interact(row_rect, ui.id().with("hit"), egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(hover);
+                                let hovered = row_resp.hovered() || row_resp.has_focus();
+                                let fill = if is_selected {
+                                    colors.selection
+                                } else if hovered {
+                                    colors.hover
+                                } else {
+                                    colors.field
+                                };
+                                let stroke = if is_selected {
+                                    Stroke::new(1.2_f32, colors.accent)
+                                } else if row_resp.has_focus() {
+                                    Stroke::new(1.2_f32, colors.accent)
+                                } else if hovered {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        colors
+                                            .border
+                                            .lerp_to_gamma(colors.ink(tag.color), 0.50_f32),
+                                    )
+                                } else {
+                                    Stroke::new(0.75_f32, colors.border)
+                                };
+                                let corners = egui::CornerRadius::same(5);
+                                ui.painter().set(
+                                    bg_slot,
+                                    egui::Shape::Vec(vec![
+                                        egui::epaint::RectShape::filled(row_rect, corners, fill)
+                                            .into(),
+                                        egui::epaint::RectShape::stroke(
+                                            row_rect,
+                                            corners,
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        )
+                                        .into(),
+                                    ]),
+                                );
+                                if is_selected {
+                                    paint_left_stripe(
+                                        ui,
+                                        row_rect,
+                                        2.5_f32,
+                                        3.0_f32,
+                                        4.0_f32,
+                                        colors.accent,
+                                    );
+                                } else if hovered {
+                                    paint_left_stripe(
+                                        ui,
+                                        row_rect,
+                                        2.5_f32,
+                                        2.5_f32,
+                                        4.0_f32,
+                                        colors.ink(tag.color).gamma_multiply(0.80_f32),
+                                    );
+                                }
+                                if row_resp.clicked() {
+                                    preview = Some(i);
+                                }
+                            });
                             ui.add_space(3.0_f32);
                         }
                         None => {
@@ -361,21 +442,6 @@ impl App {
                 direction(ui);
                 ui.add_space(8.0_f32);
                 contents(ui);
-            }
-            let outstanding: Vec<_> = strings(&p.body["remaining"]).collect();
-            if !outstanding.is_empty() {
-                ui.add_space(6.0_f32);
-                egui::CollapsingHeader::new(format!(
-                    "Open at issue · {}",
-                    counted(outstanding.len() as u64, "item", "items")
-                ))
-                .id_salt(("dispatch-conditions", &p.reference))
-                .show(ui, |ui| {
-                    ui.weak("The issuer recorded these open items for this edition:");
-                    for condition in outstanding {
-                        ui.add(egui::Label::new(format!("•  {condition}")).wrap());
-                    }
-                });
             }
         });
         self.delivery_desk.slip = index;

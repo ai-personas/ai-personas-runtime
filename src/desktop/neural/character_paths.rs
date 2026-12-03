@@ -162,14 +162,17 @@ impl Window {
             ))
             .corner_radius(egui::CornerRadius::same(9))
             .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
-            });
+            .shadow(pal.elevated_shadow());
+        let scrim_id = egui::Id::new("decision-paths-scrim");
+        let win_id = egui::Id::new("decision-paths");
+        let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
+        let win_layer = egui::LayerId::new(egui::Order::Middle, win_id);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
+        ctx.set_sublayer(scrim_layer, win_layer);
         egui::Window::new("Decision paths")
-            .id(egui::Id::new("decision-paths"))
+            .id(win_id)
+            .order(egui::Order::Middle)
+            .movable(true)
             .title_bar(false)
             .frame(modal_frame)
             .default_pos(viewport.center() - default_size * 0.5_f32)
@@ -187,8 +190,170 @@ impl Window {
                 let width = ui.available_width();
                 let owner_color = persona_color(&self.owner);
                 let owner_ink = p.ink(owner_color);
+                let name = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|r| r["owner_label"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| persona_label(status, &self.owner));
+                let epoch = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|r| r["epoch"].as_u64());
+                let basis_raw = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|r| s(r, "basis"))
+                    .filter(|b| !b.is_empty());
 
-                // Precision Studio modal header bar (matches CAM OVERLAY chrome)
+                let draw_identity = |ui: &mut Ui| {
+                    // Subtle 2×3 grip-dot drag affordance on the leading edge of the header
+                    let (grip_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0_f32, 16.0_f32), egui::Sense::hover());
+                    let grip_col = p.muted.gamma_multiply(0.55_f32);
+                    for col_i in 0..2 {
+                        for row_i in 0..3 {
+                            let gx = grip_rect.left() + 2.0_f32 + (col_i as f32) * 3.5_f32;
+                            let gy = grip_rect.top() + 3.0_f32 + (row_i as f32) * 4.5_f32;
+                            ui.painter().circle_filled(egui::pos2(gx, gy), 1.05_f32, grip_col);
+                        }
+                    }
+                    let (sig_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0_f32, 24.0_f32), egui::Sense::hover());
+                    let mut spec = design::PersonaSigilSpec::seeded(&self.owner);
+                    spec.epoch = epoch.unwrap_or(0);
+                    design::persona_sigil(ui, sig_rect, name, owner_color, &spec);
+                    theme::badge(ui, "Decision paths", TEAL);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(name)
+                                .size(15.0_f32)
+                                .strong()
+                                .color(owner_ink),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
+                    )
+                    .on_hover_text(&self.owner);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.accepted)
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .selectable(false),
+                    );
+                    if let Some(basis) = basis_raw {
+                        let basis_tone = if basis == "contextual" {
+                            TEAL
+                        } else if basis == "baseline" {
+                            p.accent
+                        } else {
+                            p.muted
+                        };
+                        theme::badge(ui, &title(basis), basis_tone);
+                    }
+                    if let Some(ep) = epoch {
+                        theme::badge(ui, &format!("Epoch {ep}"), owner_color);
+                    }
+                };
+
+                let draw_close_btn = |ui: &mut Ui, visible: &mut bool| -> egui::Response {
+                    let close_btn = egui::Button::new(
+                        RichText::new("×").size(15.0_f32).strong().color(p.text),
+                    )
+                    .small()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.85_f32, p.border));
+                    let resp = ui
+                        .add(close_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Close Decision paths (Esc)");
+                    if resp.clicked() {
+                        *visible = false;
+                    }
+                    resp
+                };
+
+                let draw_compare_combo =
+                    |ui: &mut Ui, combo_w: f32, query: &mut Query, refresh: &mut bool| -> egui::Response {
+                        let choices = candidates
+                            .iter()
+                            .filter(|c| c["body"]["owner"] == self.owner);
+                        let caption = |c: &Value| {
+                            let intent = s(&c["body"], "intent");
+                            format!(
+                                "{} · {}",
+                                excerpt(intent, 26),
+                                s(&c["body"], "model")
+                                    .chars()
+                                    .take(8)
+                                    .collect::<String>()
+                            )
+                        };
+                        let comparison = query.compare.as_deref();
+                        let selected = choices.clone().find(|c| {
+                            comparison == Some(s(c, "reference"))
+                                || comparison
+                                    .and_then(|v| v.strip_prefix("object:"))
+                                    .is_some_and(|v| c["body"]["model"] == v)
+                        });
+                        egui::ComboBox::from_id_salt("paths-package")
+                            .width(combo_w)
+                            .truncate()
+                            .selected_text(if comparison == Some("previous-epoch") {
+                                "Previous active epoch".into()
+                            } else {
+                                selected
+                                    .map(&caption)
+                                    .or_else(|| {
+                                        query.compare.as_deref().map(|p| excerpt(p, 24))
+                                    })
+                                    .unwrap_or_else(|| "Compare another package…".into())
+                            })
+                            .show_ui(ui, |ui| {
+                                *refresh |= ui
+                                    .selectable_value(
+                                        &mut query.compare,
+                                        None,
+                                        "Supplied package only",
+                                    )
+                                    .changed();
+                                if epoch.is_some_and(|n| n > 1)
+                                    || query.compare.as_deref() == Some("previous-epoch")
+                                {
+                                    *refresh |= ui
+                                        .selectable_value(
+                                            &mut query.compare,
+                                            Some("previous-epoch".into()),
+                                            "Previous active epoch",
+                                        )
+                                        .on_hover_text(
+                                            "Use the package in effect immediately before this recorded epoch.",
+                                        )
+                                        .changed();
+                                }
+                                for c in choices {
+                                    *refresh |= ui
+                                        .selectable_value(
+                                            &mut query.compare,
+                                            Some(s(c, "reference").into()),
+                                            caption(c),
+                                        )
+                                        .on_hover_text(s(&c["body"], "intent"))
+                                        .changed();
+                                }
+                            })
+                            .response
+                    };
+
+                // Draggable, responsive Studio modal header bar
+                let mut header_ctrl_hovered = false;
                 let hdr_resp = egui::Frame::new()
                     .fill(p.header)
                     .stroke(Stroke::new(0.85_f32, p.border))
@@ -196,150 +361,81 @@ impl Window {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0_f32;
-                            let name = self
-                                .result
-                                .as_ref()
-                                .and_then(|r| r.as_ref().ok())
-                                .and_then(|r| r["owner_label"].as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| persona_label(status, &self.owner));
-                            let epoch = self
-                                .result
-                                .as_ref()
-                                .and_then(|r| r.as_ref().ok())
-                                .and_then(|r| r["epoch"].as_u64());
-                            let (sig_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(24.0_f32, 24.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            let mut spec = design::PersonaSigilSpec::seeded(&self.owner);
-                            spec.epoch = epoch.unwrap_or(0);
-                            design::persona_sigil(ui, sig_rect, name, owner_color, &spec);
-                            theme::badge(ui, "Decision paths", TEAL);
-                            ui.label(
-                                RichText::new(name)
-                                    .size(15.0_f32)
-                                    .strong()
-                                    .color(owner_ink),
-                            )
-                            .on_hover_text(&self.owner);
-                            ui.label(
-                                RichText::new(&self.accepted)
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(p.muted),
-                            );
-                            if let Some(Ok(report)) = &self.result {
-                                theme::badge(ui, &title(s(report, "basis")), TEAL);
-                                if let Some(ep) = epoch {
-                                    theme::badge(ui, &format!("Epoch {ep}"), owner_ink);
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let close_btn = egui::Button::new(
-                                        RichText::new("×").size(15.0_f32).strong().color(p.text),
-                                    )
-                                    .small()
-                                    .fill(p.field)
-                                    .stroke(Stroke::new(0.85_f32, p.border));
-                                    if ui
-                                        .add(close_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Close Decision paths (Esc)")
-                                        .clicked()
-                                    {
-                                        visible = false;
-                                    }
-                                    let choices = candidates
-                                        .iter()
-                                        .filter(|c| c["body"]["owner"] == self.owner);
-                                    let caption = |c: &Value| {
-                                        let intent = s(&c["body"], "intent");
-                                        format!(
-                                            "{} · {}",
-                                            excerpt(intent, 26),
-                                            s(&c["body"], "model")
-                                                .chars()
-                                                .take(8)
-                                                .collect::<String>()
+                        if width >= 880.0_f32 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                draw_identity(ui);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        header_ctrl_hovered |=
+                                            draw_close_btn(ui, &mut visible).hovered();
+                                        header_ctrl_hovered |= draw_compare_combo(
+                                            ui,
+                                            width.min(220.0_f32),
+                                            query,
+                                            &mut refresh,
                                         )
-                                    };
-                                    let comparison = query.compare.as_deref();
-                                    let selected = choices.clone().find(|c| {
-                                        comparison == Some(s(c, "reference"))
-                                            || comparison
-                                                .and_then(|v| v.strip_prefix("object:"))
-                                                .is_some_and(|v| c["body"]["model"] == v)
-                                    });
-                                    egui::ComboBox::from_id_salt("paths-package")
-                                        .width(width.min(220.0_f32))
-                                        .truncate()
-                                        .selected_text(if comparison == Some("previous-epoch") {
-                                            "Previous active epoch".into()
-                                        } else {
-                                            selected
-                                                .map(&caption)
-                                                .or_else(|| {
-                                                    query
-                                                        .compare
-                                                        .as_deref()
-                                                        .map(|p| excerpt(p, 24))
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    "Compare another package…".into()
-                                                })
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            refresh |= ui
-                                                .selectable_value(
-                                                    &mut query.compare,
-                                                    None,
-                                                    "Supplied package only",
-                                                )
-                                                .changed();
-                                            if epoch.is_some_and(|n| n > 1)
-                                                || query.compare.as_deref()
-                                                    == Some("previous-epoch")
-                                            {
-                                                refresh |= ui
-                                                    .selectable_value(
-                                                        &mut query.compare,
-                                                        Some("previous-epoch".into()),
-                                                        "Previous active epoch",
-                                                    )
-                                                    .on_hover_text(
-                                                        "Use the package in effect immediately before this recorded epoch.",
-                                                    )
-                                                    .changed();
-                                            }
-                                            for c in choices {
-                                                refresh |= ui
-                                                    .selectable_value(
-                                                        &mut query.compare,
-                                                        Some(s(c, "reference").into()),
-                                                        caption(c),
-                                                    )
-                                                    .on_hover_text(s(&c["body"], "intent"))
-                                                    .changed();
-                                            }
-                                        });
-                                },
-                            );
-                        });
+                                        .hovered();
+                                    },
+                                );
+                            });
+                        } else {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                                egui::Sides::new()
+                                    .height(28.0_f32)
+                                    .shrink_left()
+                                    .spacing(8.0_f32)
+                                    .show(
+                                        ui,
+                                        |ui| {
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center)
+                                                    .with_main_wrap(true),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(7.0_f32, 4.0_f32);
+                                                    draw_identity(ui);
+                                                },
+                                            );
+                                        },
+                                        |ui| {
+                                            header_ctrl_hovered |=
+                                                draw_close_btn(ui, &mut visible).hovered();
+                                        },
+                                    );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Compare:")
+                                                .size(11.5_f32)
+                                                .color(p.muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    let combo_w =
+                                        (ui.available_width() - 8.0_f32).clamp(140.0_f32, 260.0_f32);
+                                    header_ctrl_hovered |=
+                                        draw_compare_combo(ui, combo_w, query, &mut refresh)
+                                            .hovered();
+                                });
+                            });
+                        }
                     })
                     .response;
                 let hr = hdr_resp.rect;
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(hr.left() + 6.0_f32, hr.top() + 1.0_f32),
-                        egui::pos2(hr.right() - 6.0_f32, hr.top() + 1.0_f32),
-                    ],
-                    Stroke::new(1.5_f32, p.ink(TEAL).gamma_multiply(0.65_f32)),
-                );
+                design::specimen_card_chrome(ui.painter(), hr, 6.0_f32, Some(TEAL), p, dark);
+                let move_id = win_id.with("move");
+                if ctx.is_being_dragged(move_id) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if !header_ctrl_hovered
+                    && ui.rect_contains_pointer(hr)
+                    && !ctx.is_using_pointer()
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
                 ui.add_space(6.0_f32);
                 match &self.result {
                     None => {
@@ -489,7 +585,8 @@ impl Window {
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && (scrim_resp.clicked()
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
         {
             visible = false;
         }
@@ -607,7 +704,8 @@ fn render_path_detail(
     open: &mut Option<String>,
 ) {
     let p = theme::palette(ui);
-    if let Some(axis_id) = query.axis.as_deref() {
+    if let Some(axis_owned) = query.axis.clone() {
+        let axis_id = axis_owned.as_str();
         if supplied["selected"].is_object() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -625,19 +723,53 @@ fn render_path_detail(
                 .unwrap_or(0)
                 .max(alternate["hidden_units"].as_u64().unwrap_or(0));
             if units > 0 {
+                ui.add_space(4.0_f32);
                 ui.horizontal_wrapped(|ui| {
-                    let mut focus = query.hidden_unit.is_some();
-                    if ui
-                        .checkbox(&mut focus, "Inspect one hidden unit")
-                        .changed()
-                    {
-                        query.hidden_unit = focus.then_some(0);
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    ui.label(
+                        RichText::new("Hidden unit:")
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    let total_units = units as usize;
+                    let pill_count = total_units.min(12);
+                    let unit_labels: Vec<String> =
+                        (0..pill_count).map(|i| format!("h{}", i + 1)).collect();
+                    let mut tab_items: Vec<(Option<usize>, &str, Option<usize>)> =
+                        Vec::with_capacity(pill_count + 1);
+                    tab_items.push((None, "All", None));
+                    for (i, lbl) in unit_labels.iter().enumerate() {
+                        tab_items.push((Some(i), lbl.as_str(), None));
+                    }
+                    if design::segmented_tabs(
+                        ui,
+                        ("paths-hidden-units", axis_id),
+                        &mut query.hidden_unit,
+                        &tab_items,
+                        Some(PURPLE),
+                    ) {
                         *refresh = true;
                     }
-                    if let Some(unit) = query.hidden_unit.as_mut() {
-                        *refresh |= ui
-                            .add(egui::DragValue::new(unit).range(0..=units as usize - 1))
-                            .changed();
+                    if total_units > pill_count {
+                        let overflow_text = query
+                            .hidden_unit
+                            .filter(|&u| u >= pill_count)
+                            .map(|u| format!("h{}", u + 1))
+                            .unwrap_or_else(|| format!("h{}…h{total_units}", pill_count + 1));
+                        egui::ComboBox::from_id_salt(("paths-hidden-overflow", axis_id))
+                            .width(86.0_f32)
+                            .selected_text(overflow_text)
+                            .show_ui(ui, |ui| {
+                                for idx in pill_count..total_units {
+                                    *refresh |= ui
+                                        .selectable_value(
+                                            &mut query.hidden_unit,
+                                            Some(idx),
+                                            format!("h{}", idx + 1),
+                                        )
+                                        .changed();
+                                }
+                            });
                     }
                 });
             }
@@ -869,6 +1001,8 @@ pub(super) fn inline_axis_decomposition(
             });
             ui.add_space(4.0_f32);
             decomposition_waterfall(ui, bias, direct, hidden, pre, out, at_limit);
+            ui.add_space(3.0_f32);
+            paint_waterfall_lane_legend(ui, bias, direct, hidden, p);
             // Highlight top active direct & hidden contributors inline
             let mut drivers: Vec<(String, f64)> = Vec::new();
             for term in axis["direct_terms"].as_array().into_iter().flatten() {
@@ -908,66 +1042,134 @@ pub(super) fn inline_axis_decomposition(
         });
 }
 
+/// Compact inline lane legend identifying the 3 waterfall rows (Bias / Direct / Hidden).
+fn paint_waterfall_lane_legend(
+    ui: &mut Ui,
+    bias: f64,
+    direct: f64,
+    hidden: f64,
+    p: theme::Palette,
+) {
+    let pos_ink = p.ink(TEAL);
+    let neg_ink = p.ink(theme::ACCENT);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(10.0_f32, 2.0_f32);
+        ui.label(
+            RichText::new("Lanes (top → bottom):")
+                .size(10.5_f32)
+                .color(p.muted),
+        );
+        for (label, val, alpha) in [
+            ("Bias", bias, 0.78_f32),
+            ("Direct", direct, 0.92_f32),
+            ("Hidden", hidden, 0.88_f32),
+        ] {
+            let swatch_col = if val > 1e-9_f64 {
+                pos_ink.gamma_multiply(alpha)
+            } else if val < -1e-9_f64 {
+                neg_ink.gamma_multiply(alpha)
+            } else {
+                p.muted.gamma_multiply(0.55_f32)
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                let (swatch_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0_f32, 10.0_f32), egui::Sense::hover());
+                let bar = egui::Rect::from_center_size(
+                    swatch_rect.center(),
+                    egui::vec2(10.0_f32, 4.0_f32),
+                );
+                ui.painter().rect_filled(bar, 2.0_f32, swatch_col);
+                ui.label(
+                    RichText::new(format!("{label} {val:+.2}"))
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                );
+            });
+        }
+    });
+}
+
 /// Keep the decision-maker's words distinct from what the forward pass did.
 /// In particular, don't mark one of the alternatives as the numerical winner.
 fn pause_card(ui: &mut Ui, frame: &Value, received: bool, status: &Value, refresh: &mut bool) -> Option<String> {
     let mut open = None;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
-        ui.add(egui::Label::new(s(frame, "reason")).wrap());
-        ui.collapsing("What the persona weighed", |ui| {
-            if frame["alternatives"].as_array().is_some_and(Vec::is_empty) { ui.small("No options named at the pause."); }
-            for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
-                if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
-                    ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());
-                }
-            }
-            if frame["shared_input"] == "all_unknown" { ui.small("No feature was scored for all options. The shared result is the unknown-input baseline."); }
-            for report in frame["peer_reports_then"].as_array().into_iter().flatten() {
-                let source = &report["publication"];
-                ui.collapsing(format!("Desk report · {} · #{}", s(source,"author"), source["event"]), |ui| {
-                    ui.label(s(&report["record"], "text"));
-                    ui.small("What the peer reported, not an independent read of any linked source.");
-                });
-            }
-            for route in frame["route_responses"].as_array().into_iter().flatten() {
-                ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
-                    ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");
-                    for (axis, feature) in route["appraisal"]["features"].as_object().into_iter().flatten() {
-                        ui.label(format!("{}: {} · {}", title(axis), feature["value"], s(feature, "interpretation")));
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    ui.add_space(4.0_f32);
+    let card_resp = egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            eyebrow(ui, if received { "Appraisal received before acting" } else { "Decision to pause" });
+            ui.add(egui::Label::new(s(frame, "reason")).wrap());
+            ui.collapsing("What the persona weighed", |ui| {
+                if frame["alternatives"].as_array().is_some_and(Vec::is_empty) { ui.small("No options named at the pause."); }
+                for (index, alternative) in frame["alternatives"].as_array().into_iter().flatten().enumerate() {
+                    if let Some(label) = alternative.as_str().or(alternative["action"].as_str()) {
+                        ui.add(egui::Label::new(format!("{}. {label}", index + 1)).wrap());
                     }
-                    for (axis, v) in route["inclinations"].as_object().into_iter().flatten() {
-                        if let Some(n) = v.as_f64() { ui.small(format!("{} {n:+.3}", title(axis))); }
-                    }
-                });
-            }
-            for (axis, feature) in frame["appraisal"]["features"].as_object().into_iter().flatten() {
-                if let Some(value) = feature["value"].as_f64() {
-                    ui.strong(format!("{}  {value:+.2}", title(axis)));
-                    ui.add(egui::Label::new(s(feature, "interpretation")).wrap());
                 }
-            }
-        });
-        returns::show(ui, frame, status, &mut open, refresh);
-        if received {
-            let differences = frame["different_from_baseline"].as_array().map(Vec::as_slice).unwrap_or_default();
-            if differences.is_empty() {
-                ui.small("Same outputs as the supplied baseline.");
+                if frame["shared_input"] == "all_unknown" { ui.small("No feature was scored for all options. The shared result is the unknown-input baseline."); }
+                for report in frame["peer_reports_then"].as_array().into_iter().flatten() {
+                    let source = &report["publication"];
+                    ui.collapsing(format!("Desk report · {} · #{}", s(source,"author"), source["event"]), |ui| {
+                        ui.label(s(&report["record"], "text"));
+                        ui.small("What the peer reported, not an independent read of any linked source.");
+                    });
+                }
+                for route in frame["route_responses"].as_array().into_iter().flatten() {
+                    ui.collapsing(format!("Conditional inclinations · option {}", route["option"]), |ui| {
+                        ui.small("On the persona’s appraisal of this route, not a probability of success or a selected action.");
+                        for (axis, feature) in route["appraisal"]["features"].as_object().into_iter().flatten() {
+                            ui.label(format!("{}: {} · {}", title(axis), feature["value"], s(feature, "interpretation")));
+                        }
+                        for (axis, v) in route["inclinations"].as_object().into_iter().flatten() {
+                            if let Some(n) = v.as_f64() { ui.small(format!("{} {n:+.3}", title(axis))); }
+                        }
+                    });
+                }
+                for (axis, feature) in frame["appraisal"]["features"].as_object().into_iter().flatten() {
+                    if let Some(value) = feature["value"].as_f64() {
+                        ui.strong(format!("{}  {value:+.2}", title(axis)));
+                        ui.add(egui::Label::new(s(feature, "interpretation")).wrap());
+                    }
+                }
+            });
+            returns::show(ui, frame, status, &mut open, refresh);
+            if received {
+                let differences = frame["different_from_baseline"].as_array().map(Vec::as_slice).unwrap_or_default();
+                if differences.is_empty() {
+                    ui.small("Same outputs as the supplied baseline.");
+                } else {
+                    ui.small("Same model · supplied baseline → appraised output");
+                    for difference in differences {
+                        if let (Some(a), Some(b)) = (difference["baseline"].as_f64(), difference["contextual"].as_f64()) {
+                            ui.strong(format!("{}   {a:+.4} → {b:+.4}", title(s(difference, "axis"))));
+                        }
+                    }
+                }
+                if ui.link("Read earlier pause ↗").clicked() {
+                    open = frame["decision"].as_str().map(str::to_owned);
+                }
             } else {
-                ui.small("Same model · supplied baseline → appraised output");
-                for difference in differences {
-                    if let (Some(a), Some(b)) = (difference["baseline"].as_f64(), difference["contextual"].as_f64()) {
-                        ui.strong(format!("{}   {a:+.4} → {b:+.4}", title(s(difference, "axis"))));
-                    }
-                }
+                ui.small("Chosen for a fresh decision, not used to compute the values on this one.");
             }
-            if ui.link("Read earlier pause ↗").clicked() {
-                open = frame["decision"].as_str().map(str::to_owned);
-            }
-        } else {
-            ui.small("Chosen for a fresh decision, not used to compute the values on this one.");
-        }
-    });
+        })
+        .response;
+    design::specimen_card_chrome(
+        ui.painter(),
+        card_resp.rect,
+        8.0_f32,
+        Some(if received { TEAL } else { p.amber }),
+        p,
+        dark,
+    );
+    ui.add_space(4.0_f32);
     open
 }
 
@@ -1156,11 +1358,12 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            if focus.is_some_and(|i| i as u64 >= paths["hidden_units"].as_u64().unwrap_or(0)) {
-                ui.weak("This package has no unit at the selected index.");
+            if let Some(i) = focus.filter(|&i| i as u64 >= paths["hidden_units"].as_u64().unwrap_or(0)) {
+                ui.weak(format!("This package has no hidden unit h{}.", i + 1));
             } else if units.is_empty() {
                 ui.weak("No hidden unit connects to this output.");
             }
+            let p = theme::palette(ui);
             for unit in units {
                 let status = if unit["output_weight"].as_f64() == Some(0.0_f64) {
                     "disconnected"
@@ -1169,21 +1372,60 @@ fn path_card(ui: &mut Ui, caption: &str, paths: &Value, color: Color32, focus: O
                 } else {
                     "active"
                 };
+                let unit_num = unit["unit"].as_u64().map(|u| u + 1).unwrap_or(1);
                 ui.collapsing(
                     format!(
-                        "Unit {} · {status} · contribution {}",
-                        unit["unit"],
+                        "Hidden h{unit_num} · {status} · contribution {}",
                         number(&unit["contribution"])
                     ),
                     |ui| {
-                        ui.monospace(format!(
-                            "Bias {}     Sum {}     ReLU {}     Output weight {}",
-                            number(&unit["bias"]),
-                            number(&unit["preactivation"]),
-                            number(&unit["activation"]),
-                            number(&unit["output_weight"])
-                        ));
-                        if let Some(terms) = unit["inputs"].as_array() {
+                        let bias_v = unit["bias"].as_f64().unwrap_or_default();
+                        let pre_v = unit["preactivation"].as_f64().unwrap_or_default();
+                        let act_v = unit["activation"].as_f64().unwrap_or_default();
+                        let out_w = unit["output_weight"].as_f64().unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                            design::pill_tag(ui, &format!("Bias {bias_v:+.4}"), p.muted, true, false)
+                                .on_hover_text(format!("Unit bias = {}", unit["bias"]));
+                            design::pill_tag(
+                                ui,
+                                &format!("Sum {pre_v:+.4}"),
+                                if pre_v > 0.0_f64 {
+                                    TEAL
+                                } else if pre_v < 0.0_f64 {
+                                    theme::ACCENT
+                                } else {
+                                    p.muted
+                                },
+                                true,
+                                false,
+                            )
+                            .on_hover_text(format!("Preactivation = {}", unit["preactivation"]));
+                            design::pill_tag(
+                                ui,
+                                &format!("ReLU {act_v:.4}"),
+                                if act_v > 0.0_f64 { PURPLE } else { p.muted },
+                                true,
+                                act_v > 0.0_f64,
+                            )
+                            .on_hover_text(format!("ReLU activation = {}", unit["activation"]));
+                            design::pill_tag(
+                                ui,
+                                &format!("Out wt {out_w:+.4}"),
+                                if out_w > 0.0_f64 {
+                                    TEAL
+                                } else if out_w < 0.0_f64 {
+                                    theme::ACCENT
+                                } else {
+                                    p.muted
+                                },
+                                true,
+                                false,
+                            )
+                            .on_hover_text(format!("Output weight = {}", unit["output_weight"]));
+                        });
+                        if let Some(terms) = unit["inputs"].as_array().filter(|v| !v.is_empty()) {
+                            ui.add_space(4.0_f32);
                             input_terms(ui, terms);
                         }
                     },
@@ -1272,8 +1514,10 @@ impl FlowInput {
         }
         for &(unit, w, prod) in &self.hidden_links {
             lines.push(format!(
-                "→ Unit {unit}: {w:+.4} × {:+.4} = {:+.5}",
-                self.input_val, prod
+                "→ Hidden h{}: {w:+.4} × {:+.4} = {:+.5}",
+                unit + 1,
+                self.input_val,
+                prod
             ));
         }
         lines.join("\n")
@@ -1363,27 +1607,6 @@ fn paint_bezier_fiber(
         Color32::TRANSPARENT,
         Stroke::new(width, base.gamma_multiply(alpha)),
     ));
-}
-
-fn paint_dashed_circle(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    radius: f32,
-    dashes: usize,
-    stroke: Stroke,
-) {
-    let step = std::f32::consts::TAU / dashes as f32;
-    let arc_span = step * 0.56_f32;
-    for i in 0..dashes {
-        let a0 = i as f32 * step;
-        let a1 = a0 + arc_span * 0.5_f32;
-        let a2 = a0 + arc_span;
-        let pts = [a0, a1, a2]
-            .into_iter()
-            .map(|a| center + egui::vec2(a.cos() * radius, a.sin() * radius))
-            .collect();
-        painter.add(egui::Shape::line(pts, stroke));
-    }
 }
 
 fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
@@ -1481,18 +1704,18 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
 
     let left_slots = shown_inputs.len() + usize::from(!overflow_inputs.is_empty());
     let center_h_needed = if shown_units.is_empty() && overflow_units.is_empty() {
-        24.0_f32
+        28.0_f32
     } else {
-        24.0_f32
-            + (shown_units.len() as f32) * 32.0_f32
+        26.0_f32
+            + (shown_units.len() as f32) * 38.0_f32
             + if overflow_units.is_empty() {
                 0.0_f32
             } else {
-                22.0_f32
+                24.0_f32
             }
     };
-    let left_h_needed = (left_slots as f32) * 24.0_f32;
-    let height = (34.0_f32 + left_h_needed.max(center_h_needed)).clamp(108.0_f32, 216.0_f32);
+    let left_h_needed = (left_slots as f32) * 26.0_f32;
+    let height = (38.0_f32 + left_h_needed.max(center_h_needed)).clamp(116.0_f32, 268.0_f32);
     let width = ui.available_width().max(260.0_f32);
 
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -1514,15 +1737,15 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
 
     let compact = width < 440.0_f32;
     let pad_x = if compact { 8.0_f32 } else { 12.0_f32 };
-    let header_y = rect.top() + 11.0_f32;
-    let body_top = rect.top() + 24.0_f32;
+    let header_y = rect.top() + 12.0_f32;
+    let body_top = rect.top() + 26.0_f32;
     let body_bottom = rect.bottom() - 10.0_f32;
     let body_h = (body_bottom - body_top).max(40.0_f32);
     let cy = body_top + body_h * 0.5_f32;
 
-    let orb_r = if compact { 16.5_f32 } else { 21.0_f32 };
+    let orb_r = if compact { 18.5_f32 } else { 21.5_f32 };
     let orb_center = egui::pos2(rect.right() - pad_x - orb_r - 2.0_f32, cy);
-    let cap_w = if compact { 44.0_f32 } else { 62.0_f32 };
+    let cap_w = if compact { 50.0_f32 } else { 64.0_f32 };
     let cap_h = 26.0_f32;
     let stem_gap = if compact { 8.0_f32 } else { 14.0_f32 };
     let cap_right = orb_center.x - orb_r - stem_gap;
@@ -1538,7 +1761,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     let left_end_x = left_x + left_col_w;
     let center_x = (left_end_x + cap_rect.left()) * 0.5_f32;
 
-    let header_font = FontId::monospace(9.5_f32);
+    let header_font = FontId::monospace(10.0_f32);
     painter.text(
         egui::pos2(left_x, header_y),
         egui::Align2::LEFT_CENTER,
@@ -1591,8 +1814,8 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
 
     const MEDALLION_R: f32 = 13.0_f32;
     let center_room = (cap_rect.left() - left_end_x - 14.0_f32).max(28.0_f32);
-    let bias_w = (if compact { 54.0_f32 } else { 76.0_f32 }).min(center_room);
-    let bias_text = if bias_w < 64.0_f32 {
+    let bias_w = (if compact { 58.0_f32 } else { 78.0_f32 }).min(center_room);
+    let bias_text = if bias_w < 68.0_f32 {
         format!("b {}", format_signed_short(bias))
     } else {
         format!("Bias {}", format_signed_short(bias))
@@ -1612,11 +1835,11 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     let overflow_u_h = if overflow_units.is_empty() {
         0.0_f32
     } else {
-        18.0_f32
+        20.0_f32
     };
     if !shown_units.is_empty() {
-        let units_top = bias_rect.bottom() + 4.0_f32 + MEDALLION_R;
-        let units_bottom = (body_bottom - overflow_u_h - MEDALLION_R).max(units_top);
+        let units_top = bias_rect.bottom() + 6.0_f32 + MEDALLION_R;
+        let units_bottom = (body_bottom - overflow_u_h - MEDALLION_R - 2.0_f32).max(units_top);
         for i in 0..shown_units.len() {
             let y = if shown_units.len() == 1 {
                 (units_top + units_bottom) * 0.5_f32
@@ -1869,11 +2092,18 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             p.muted,
         );
     } else {
-        let pill_w = if compact { 36.0_f32 } else { 44.0_f32 };
-        let pill_h = 16.0_f32;
+        let pill_w = if compact { 42.0_f32 } else { 48.0_f32 };
+        let pill_h = 17.0_f32;
         for (inp, &anchor) in shown_inputs.iter().zip(input_positions.iter()) {
             let y = anchor.y;
             let prod = inp.display_product();
+            let row_hue = if prod > 1e-9_f64 {
+                TEAL
+            } else if prod < -1e-9_f64 {
+                theme::ACCENT
+            } else {
+                p.muted
+            };
             let row_ink = if prod > 1e-9_f64 {
                 pos_ink
             } else if prod < -1e-9_f64 {
@@ -1893,13 +2123,13 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 egui::pos2(left_end_x, y + pill_h * 0.5_f32),
             );
             let pill_fill = if prod.abs() >= 1e-9_f64 {
-                p.panel
-                    .lerp_to_gamma(row_ink, if dark { 0.14_f32 } else { 0.08_f32 })
+                p.wash(row_hue)
             } else {
                 p.panel
             };
+            let pill_text_ink = p.ink_on(row_hue, pill_fill);
             let pill_stroke = if prod.abs() >= 1e-9_f64 {
-                row_ink.gamma_multiply(0.45_f32)
+                pill_text_ink.gamma_multiply(0.45_f32)
             } else {
                 p.border.gamma_multiply(0.75_f32)
             };
@@ -1914,8 +2144,8 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
                 pill_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 format_signed_short(prod),
-                FontId::monospace(if compact { 9.0_f32 } else { 9.5_f32 }),
-                row_ink,
+                FontId::monospace(10.0_f32),
+                pill_text_ink,
             );
 
             let label_left = left_x + 12.0_f32;
@@ -1987,19 +2217,19 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
     }
 
     // Center column: Bias pill
-    let bias_ink = if bias > 1e-9_f64 {
-        pos_ink
+    let bias_hue = if bias > 1e-9_f64 {
+        TEAL
     } else if bias < -1e-9_f64 {
-        neg_ink
+        theme::ACCENT
     } else {
         p.muted
     };
     let bias_fill = if bias.abs() >= 1e-9_f64 {
-        p.panel
-            .lerp_to_gamma(bias_ink, if dark { 0.14_f32 } else { 0.08_f32 })
+        p.wash(bias_hue)
     } else {
         p.panel
     };
+    let bias_ink = p.ink_on(bias_hue, bias_fill);
     painter.rect(
         bias_rect,
         egui::CornerRadius::same(9),
@@ -2018,7 +2248,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         bias_rect.center(),
         egui::Align2::CENTER_CENTER,
         bias_text,
-        FontId::monospace(if compact { 9.0_f32 } else { 9.5_f32 }),
+        FontId::monospace(10.0_f32),
         bias_ink,
     );
     ui.interact(bias_rect, ui.id().with("flow-bias"), egui::Sense::hover())
@@ -2026,6 +2256,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
 
     // Center column: Hidden unit ReLU medallions (r = 13.0_f32)
     for (u, &ucenter) in shown_units.iter().zip(unit_centers.iter()) {
+        let unit_num = u.unit + 1;
         if u.is_firing() {
             painter.circle_filled(
                 ucenter,
@@ -2039,42 +2270,38 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             );
             let fill = p
                 .panel
-                .lerp_to_gamma(purple_ink, if dark { 0.20_f32 } else { 0.11_f32 });
+                .lerp_to_gamma(PURPLE, if dark { 0.20_f32 } else { 0.11_f32 });
             painter.circle_filled(ucenter, MEDALLION_R, fill);
             painter.circle_stroke(ucenter, MEDALLION_R, Stroke::new(1.6_f32, purple_ink));
             painter.text(
                 ucenter,
                 egui::Align2::CENTER_CENTER,
-                format!("u{}", u.unit),
-                FontId::monospace(if u.unit >= 100 { 8.5_f32 } else { 10.5_f32 }),
-                p.text,
+                format!("h{unit_num}"),
+                FontId::monospace(if unit_num >= 100 { 10.0_f32 } else { 10.5_f32 }),
+                p.ink_on(p.text, fill),
             );
         } else {
-            painter.circle_filled(
-                ucenter,
-                MEDALLION_R,
-                p.field.lerp_to_gamma(p.panel, 0.55_f32),
-            );
-            paint_dashed_circle(
+            let dormant_fill = p.field.lerp_to_gamma(p.panel, 0.55_f32);
+            painter.circle_filled(ucenter, MEDALLION_R, dormant_fill);
+            widgets::paint_dashed_circle(
                 &painter,
                 ucenter,
                 MEDALLION_R,
-                12,
                 Stroke::new(1.1_f32, p.muted.gamma_multiply(0.70_f32)),
+                12,
             );
             painter.text(
                 ucenter,
                 egui::Align2::CENTER_CENTER,
-                format!("u{}", u.unit),
-                FontId::monospace(if u.unit >= 100 { 8.5_f32 } else { 10.0_f32 }),
-                p.muted,
+                format!("h{unit_num}"),
+                FontId::monospace(10.0_f32),
+                p.ink_on(p.muted, dormant_fill),
             );
         }
         let hit = egui::Rect::from_center_size(ucenter, egui::Vec2::splat(MEDALLION_R * 2.2_f32));
         ui.interact(hit, ui.id().with(("flow-unit", u.unit)), egui::Sense::hover())
             .on_hover_text(format!(
-                "Unit {} · {}\nBias {:+.4} · Sum {:+.4} · ReLU {:.4}\nOutput weight {:+.4} → Contribution {:+.5}",
-                u.unit,
+                "Hidden h{unit_num} · {}\nBias {:+.4} · Sum {:+.4} · ReLU {:.4}\nOutput weight {:+.4} → Contribution {:+.5}",
                 u.status_label(),
                 u.bias,
                 u.preactivation,
@@ -2100,15 +2327,15 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
             ov_u_rect.center(),
             egui::Align2::CENTER_CENTER,
             more_units,
-            FontId::monospace(9.5_f32),
+            FontId::monospace(10.0_f32),
             p.muted,
         );
         let tip = overflow_units
             .iter()
             .map(|u| {
                 format!(
-                    "Unit {} · {} · contribution {:+.4}",
-                    u.unit,
+                    "Hidden h{} · {} · contribution {:+.4}",
+                    u.unit + 1,
                     u.status_label(),
                     u.contribution
                 )
@@ -2137,7 +2364,7 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         cap_rect.center(),
         egui::Align2::CENTER_CENTER,
         if compact { "Σ→tanh" } else { "Σ → tanh" },
-        FontId::monospace(if compact { 9.0_f32 } else { 10.5_f32 }),
+        FontId::monospace(if compact { 10.0_f32 } else { 10.5_f32 }),
         p.text,
     );
     ui.interact(cap_rect, ui.id().with("flow-sum"), egui::Sense::hover())
@@ -2177,8 +2404,8 @@ fn synaptic_flow_diagram(ui: &mut Ui, axis: &Value) {
         orb_center,
         egui::Align2::CENTER_CENTER,
         orb_label,
-        FontId::monospace(if compact { 9.0_f32 } else { 10.0_f32 }),
-        p.text,
+        FontId::monospace(10.0_f32),
+        p.ink_on(p.text, orb_fill),
     );
     let orb_hit = egui::Rect::from_center_size(orb_center, egui::Vec2::splat((orb_r + 4.0_f32) * 2.0_f32));
     ui.interact(orb_hit, ui.id().with("flow-out"), egui::Sense::hover())
@@ -2417,42 +2644,81 @@ fn input_terms(ui: &mut Ui, terms: &[Value]) {
     let pos_ink = p.ink(TEAL);
     let neg_ink = p.ink(theme::ACCENT);
 
-    for t in terms {
-        let known = t["known"] == true;
-        let state = if known { "known" } else { "unknown" };
-        let product = t["product"].as_f64().unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(if known { "●" } else { "○" })
-                    .size(11.0_f32)
-                    .color(if known { pos_ink } else { p.muted }),
-            )
-            .on_hover_text(if known {
-                "Appraisal feature known"
-            } else {
-                "Appraisal feature unknown (input = 0)"
-            });
-            term_micro_bar(ui, product, max_abs);
-            ui.small(format!(
-                "Column {} · {} · {} ({state})",
-                t["column"],
-                title(s(t, "axis")),
-                s(t, "channel")
-            ));
-            let eq_color = if product > 1e-9_f64 {
-                pos_ink
-            } else if product < -1e-9_f64 {
-                neg_ink
-            } else {
-                p.muted
-            };
-            ui.label(
-                RichText::new(format!("{} × {} = {}", t["weight"], t["input"], t["product"]))
-                    .monospace()
-                    .color(eq_color),
-            );
+    egui::Grid::new(ui.id().with("path-input-terms"))
+        .min_col_width(0.0_f32)
+        .spacing([10.0_f32, 4.0_f32])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label(design::caption("Feature", p.muted));
+            ui.label(design::caption("Channel", p.muted));
+            ui.label(design::caption("Flow", p.muted));
+            ui.label(design::caption("Weight", p.muted));
+            ui.label(design::caption("Input", p.muted));
+            ui.label(design::caption("Product", p.muted));
+            ui.end_row();
+            for t in terms {
+                let known = t["known"] == true;
+                let state = if known { "known" } else { "unknown" };
+                let weight = t["weight"].as_f64().unwrap_or_default();
+                let input = t["input"].as_f64().unwrap_or_default();
+                let product = t["product"].as_f64().unwrap_or_default();
+                let eq_color = if product > 1e-9_f64 {
+                    pos_ink
+                } else if product < -1e-9_f64 {
+                    neg_ink
+                } else {
+                    p.muted
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.label(
+                        RichText::new(if known { "●" } else { "○" })
+                            .size(11.0_f32)
+                            .color(if known { pos_ink } else { p.muted }),
+                    )
+                    .on_hover_text(if known {
+                        "Appraisal feature known"
+                    } else {
+                        "Appraisal feature unknown (input = 0)"
+                    });
+                    ui.label(
+                        RichText::new(title(s(t, "axis")))
+                            .size(12.0_f32)
+                            .color(if known { p.text } else { p.muted }),
+                    )
+                    .on_hover_text(format!("Column {} · {state}", t["column"]));
+                });
+                ui.label(
+                    RichText::new(format!("{} · {state}", s(t, "channel")))
+                        .size(11.0_f32)
+                        .color(p.muted),
+                );
+                term_micro_bar(ui, product, max_abs);
+                ui.label(
+                    RichText::new(format!("{weight:+.4}"))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.text),
+                )
+                .on_hover_text(t["weight"].to_string());
+                ui.label(
+                    RichText::new(format!("{input:+.4}"))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(if known { p.text } else { p.muted }),
+                )
+                .on_hover_text(t["input"].to_string());
+                ui.label(
+                    RichText::new(format!("{product:+.4}"))
+                        .monospace()
+                        .size(11.5_f32)
+                        .strong()
+                        .color(eq_color),
+                )
+                .on_hover_text(format!("{} × {} = {}", t["weight"], t["input"], t["product"]));
+                ui.end_row();
+            }
         });
-    }
 }
 
 fn term_micro_bar(ui: &mut Ui, product: f64, max_abs: f64) {

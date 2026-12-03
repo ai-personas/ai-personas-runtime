@@ -5,7 +5,7 @@ use crate::desktop::{
 };
 use ai_personas::neural::runner::AuthRoute;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Codex,
     Platform,
@@ -126,12 +126,7 @@ impl Form {
                 let settings = &p["provider"];
                 let model = s(settings, "model");
                 let effort = s(settings, "effort");
-                let route = match s(settings, "mode") {
-                    "chatgpt_oauth" => "ChatGPT OAuth",
-                    "siwc_oauth" => "OpenAI OAuth",
-                    "platform_api_key" => "OpenAI API key",
-                    _ => "Configured provider",
-                };
+                let route = provider_route_label(settings).unwrap_or("Configured provider");
                 let hue = persona_color(id);
                 let ink = palette.ink(hue);
                 ui.horizontal_wrapped(|ui| {
@@ -183,12 +178,18 @@ impl Form {
             ui.label(design::caption("Connection for future calls", palette.muted));
             ui.add_space(4.0_f32);
             ui.add_enabled_ui(editable, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.choice, Choice::Codex, "Codex login");
-                    ui.selectable_value(&mut self.choice, Choice::Platform, "OpenAI API key");
-                });
+                design::segmented_tabs(
+                    ui,
+                    "connection-auth-choice",
+                    &mut self.choice,
+                    &[
+                        (Choice::Codex, "Codex login", None),
+                        (Choice::Platform, "OpenAI API key", None),
+                    ],
+                    None,
+                );
             });
-            ui.add_space(3.0_f32);
+            ui.add_space(4.0_f32);
             command = match self.choice {
                 Choice::Platform => {
                     ui.label(
@@ -202,47 +203,54 @@ impl Form {
                     } else {
                         "Path to key file"
                     };
-                    if ui
-                        .add_enabled(
-                            editable,
-                            egui::TextEdit::singleline(&mut self.key_file)
-                                .hint_text(hint)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .labelled_by(label.id)
-                        .changed()
-                    {
-                        self.key_file_edited = true;
-                    }
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(editable, egui::Button::new("Choose file…"))
-                            .clicked()
-                        {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Choose OpenAI key file")
-                                .pick_file()
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(editable, egui::Button::new("Choose file…"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
                             {
-                                self.key_file = path.display().to_string();
-                                self.key_file_edited = true;
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Choose OpenAI key file")
+                                    .pick_file()
+                                {
+                                    self.key_file = path.display().to_string();
+                                    self.key_file_edited = true;
+                                }
                             }
-                        }
-                        ui.add_enabled(
-                            ready && !self.key_file.trim().is_empty(),
-                            theme::primary("Use key file"),
-                        )
-                        .on_hover_text(
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            editable,
+                                            egui::TextEdit::singleline(&mut self.key_file)
+                                                .hint_text(hint)
+                                                .desired_width(ui.available_width().max(80.0_f32)),
+                                        )
+                                        .labelled_by(label.id)
+                                        .changed()
+                                    {
+                                        self.key_file_edited = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(6.0_f32);
+                    ui.add_enabled_ui(ready && !self.key_file.trim().is_empty(), |ui| {
+                        theme::primary_btn(ui, "Use key file").on_hover_text(
                             "Save this connection for the ensemble. Each persona keeps its model and effort.",
                         )
-                        .clicked()
-                        .then(|| Command::ConnectPlatform {
-                            platform_key_file: journal::expand(std::path::Path::new(
-                                self.key_file.trim(),
-                            )),
-                        })
                     })
                     .inner
+                    .clicked()
+                    .then(|| Command::ConnectPlatform {
+                        platform_key_file: journal::expand(std::path::Path::new(
+                            self.key_file.trim(),
+                        )),
+                    })
                 }
                 Choice::Codex => {
                     ui.label(
@@ -268,19 +276,21 @@ impl Form {
                     let complete = [&c.executable, &c.host_home, &c.codex_home]
                         .iter()
                         .all(|s| !s.trim().is_empty());
-                    ui.add_space(4.0_f32);
-                    ui.add_enabled(ready && complete, theme::primary("Use Codex login"))
-                        .on_hover_text(
+                    ui.add_space(6.0_f32);
+                    ui.add_enabled_ui(ready && complete, |ui| {
+                        theme::primary_btn(ui, "Use Codex login").on_hover_text(
                             "Save this connection for the ensemble. Each persona keeps its model and effort.",
                         )
-                        .clicked()
-                        .then(|| {
-                            Command::ConnectCodex(AuthRoute {
-                                codex_executable: c.executable.trim().into(),
-                                host_home: c.host_home.trim().into(),
-                                codex_home: c.codex_home.trim().into(),
-                            })
+                    })
+                    .inner
+                    .clicked()
+                    .then(|| {
+                        Command::ConnectCodex(AuthRoute {
+                            codex_executable: c.executable.trim().into(),
+                            host_home: c.host_home.trim().into(),
+                            codex_home: c.codex_home.trim().into(),
                         })
+                    })
                 }
             };
         });

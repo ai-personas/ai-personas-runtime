@@ -6,29 +6,59 @@
 use super::{
     chip, clock,
     model::{
-        clip, DeliveryNode, Entry, EntryKind, NeedKind, Node, NowState, PersonaNow, StageModel,
-        WorkNode,
+        clip, DeliveryArtifact, DeliveryNode, Entry, EntryKind, NeedKind, Node, NowState,
+        PersonaNow, StageModel, WorkNode,
     },
-    state_color, Action, Actions, Focus, Tool, View,
+    state_color,
+    stream::{self, StreamMonitorState},
+    Action, Actions, Focus, Tool, View,
 };
+use super::super::data;
 use super::super::widgets::{
     dual_border, dual_wash, paint_dashed_circle, palette_is_dark, radar_zero_dashes,
     RADAR_ZERO_RATIO,
 };
 use crate::desktop::theme;
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, RichText, Sense, Stroke, Ui};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::mpsc,
+};
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const WORK_LIST_PAGE_SIZE: usize = 12;
 const WORK_DELIVERY_SEARCH_CAP: usize = 40;
+const QUICK_PEEK_CACHE_CAP: usize = 16;
+const QUICK_PEEK_MAX_BYTES: usize = 12_288;
+const QUICK_PEEK_MAX_LINES: usize = 18;
+const QUICK_PEEK_MAX_CHARS: usize = 1100;
 
 struct TimelineCache {
     generation: u64,
     focus: Focus,
     limit: usize,
     indices: Vec<usize>,
+}
+
+enum QuickPeekBody {
+    Markdown(String),
+    Json(String),
+    Text(String),
+    Binary { summary: String },
+    Error(String),
+}
+
+struct QuickPeekLoaded {
+    body: QuickPeekBody,
+    truncated: bool,
+    total_bytes: Option<u64>,
+}
+
+struct QuickPeekEntry {
+    loaded: Option<QuickPeekLoaded>,
+    rx: Option<mpsc::Receiver<QuickPeekLoaded>>,
 }
 
 #[derive(Default)]
@@ -45,6 +75,10 @@ pub(crate) struct State {
     delivery_search_work: String,
     show_all_outcomes_work: String,
     show_all_deliveries_work: String,
+    show_all_outcomes_persona: String,
+    show_all_deliveries_persona: String,
+    peek_ref: Option<String>,
+    peek_cache: BTreeMap<String, QuickPeekEntry>,
     timeline_cache: Option<TimelineCache>,
 }
 
@@ -78,6 +112,7 @@ pub(super) fn show(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    stream: &StreamMonitorState,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
@@ -95,8 +130,8 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(0.0_f32));
                     match focus.clone() {
-                        Focus::None => overview(ui, view, state, focus, actions),
-                        Focus::Persona(id) => persona(ui, view, state, &id, focus, actions),
+                        Focus::None => overview(ui, view, state, stream, focus, actions),
+                        Focus::Persona(id) => persona(ui, view, state, stream, &id, focus, actions),
                         Focus::Work(id) => work(ui, view, state, &id, focus, actions),
                         Focus::Outcome(r) => outcome(ui, view, state, &r, focus),
                         Focus::Delivery(r) => delivery(ui, view, state, &r, focus, actions),
@@ -217,6 +252,30 @@ fn editorial_card(ui: &mut Ui, tone: Option<Color32>, body: impl FnOnce(&mut Ui)
         });
 }
 
+fn drawer_markdown(ui: &mut Ui, text: &str) {
+    ui.scope(|ui| {
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(13.0_f32));
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(11.5_f32));
+        theme::message_body(ui, text);
+    });
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 {
+        format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+    } else if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn clickable_card(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
@@ -226,22 +285,11 @@ fn clickable_card(
 ) -> egui::Response {
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
-    let base_fill = if selected {
-        p.selection
-    } else {
-        match tone {
-            Some(c) => p.canvas.lerp_to_gamma(c, if dark { 0.04_f32 } else { 0.025_f32 }),
-            None => p.canvas,
-        }
-    };
-    let base_stroke = if selected {
-        Stroke::new(1.25_f32, tone.map_or(p.accent, |c| p.ink(c)))
-    } else {
-        Stroke::new(1.0_f32, p.border)
-    };
+    // Reserve background slot BEFORE painting card contents so hover tint never washes out text.
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
     let inner = egui::Frame::new()
-        .fill(base_fill)
-        .stroke(base_stroke)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -253,23 +301,37 @@ fn clickable_card(
     let resp = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if !selected && (resp.hovered() || resp.has_focus()) {
+    let hovered = resp.hovered() || resp.has_focus();
+    let fill = if selected {
+        p.selection
+    } else if hovered {
         let hover_tint = tone.unwrap_or(p.accent);
-        ui.painter().rect_filled(
-            rect,
-            8,
-            hover_tint.gamma_multiply(if dark { 0.08_f32 } else { 0.05_f32 }),
-        );
+        p.canvas
+            .lerp_to_gamma(hover_tint, if dark { 0.10_f32 } else { 0.065_f32 })
+    } else {
+        match tone {
+            Some(c) => p.canvas.lerp_to_gamma(c, if dark { 0.04_f32 } else { 0.025_f32 }),
+            None => p.canvas,
+        }
+    };
+    let stroke = if selected {
+        Stroke::new(1.25_f32, tone.map_or(p.accent, |c| p.ink(c)))
+    } else if hovered {
         let hover_border = tone
             .map(|c| dual_border(p, dark, c))
             .unwrap_or_else(|| p.border.lerp_to_gamma(p.muted, 0.55_f32));
-        ui.painter().rect_stroke(
-            rect,
-            8,
-            Stroke::new(1.0_f32, hover_border),
-            egui::StrokeKind::Inside,
-        );
-    }
+        Stroke::new(1.0_f32, hover_border)
+    } else {
+        Stroke::new(1.0_f32, p.border)
+    };
+    let corner = egui::CornerRadius::same(8);
+    ui.painter().set(
+        bg_slot,
+        egui::Shape::Vec(vec![
+            egui::epaint::RectShape::filled(rect, corner, fill).into(),
+            egui::epaint::RectShape::stroke(rect, corner, stroke, egui::StrokeKind::Inside).into(),
+        ]),
+    );
     resp
 }
 
@@ -815,11 +877,19 @@ fn overview(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    stream: &StreamMonitorState,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
     let model = view.model;
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
+    let ui_now = ui.ctx().input(|i| i.time);
+    let time = if stream.is_animating(model, ui_now) {
+        ui_now
+    } else {
+        0.0_f64
+    };
     let scoped_works: Vec<&WorkNode> = match view.scope_work {
         Some(wid) => model.works.iter().filter(|w| w.id == wid).collect(),
         None => model.works.iter().collect(),
@@ -941,6 +1011,8 @@ fn overview(
     if !active_people.is_empty() {
         for person in &active_people {
             let tone = state_color(person.state, p);
+            let hue = view.color(&person.id);
+            let trace = stream.trace(&person.id);
             let resp = clickable_card(
                 ui,
                 ("overview-active", &person.id),
@@ -949,16 +1021,17 @@ fn overview(
                 |ui| {
                     ui.horizontal(|ui| {
                         let (sigil_rect, _) =
-                            ui.allocate_exact_size(vec2(24.0_f32, 24.0_f32), Sense::hover());
+                            ui.allocate_exact_size(vec2(26.0_f32, 26.0_f32), Sense::hover());
                         view.paint_sigil(ui, sigil_rect, &person.id);
                         ui.vertical(|ui| {
+                            ui.set_width(ui.available_width().max(80.0_f32));
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(5.0_f32, 2.0_f32);
                                 ui.label(
                                     RichText::new(&person.label)
                                         .size(13.0_f32)
                                         .strong()
-                                        .color(p.ink(view.color(&person.id))),
+                                        .color(p.ink(hue)),
                                 );
                                 status_pill(
                                     ui,
@@ -966,28 +1039,118 @@ fn overview(
                                     tone,
                                     person.state.is_live(),
                                 );
+                                if let Some(elapsed) = person
+                                    .state
+                                    .is_live()
+                                    .then(|| stream::format_elapsed(person.call_started_at))
+                                    .flatten()
+                                {
+                                    ui.label(
+                                        RichText::new(elapsed)
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.ink(hue)),
+                                    );
+                                }
+                                if let Some(tp) = stream::throughput_summary(person, trace) {
+                                    mono_badge(ui, &tp, TEAL);
+                                }
                                 if let Some(tool) = person.tool.as_deref().and_then(non_empty) {
                                     mono_badge(ui, tool, TEAL);
                                 }
                             });
-                            if !person.doing.trim().is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&person.doing)
-                                            .size(12.0_f32)
-                                            .color(p.text),
-                                    )
-                                    .wrap(),
-                                );
-                            }
                         });
                     });
+
+                    if person.state.is_live() {
+                        ui.add_space(5.0_f32);
+                        stream::paint_phase_stepper(ui, person, hue, time, p, dark);
+                        ui.add_space(4.0_f32);
+                        let wave_w = ui.available_width().max(96.0_f32);
+                        stream::paint_cadence_wave(
+                            ui,
+                            trace,
+                            person,
+                            hue,
+                            time,
+                            wave_w,
+                            18.0_f32,
+                            p,
+                            dark,
+                        );
+                    }
+
+                    if let Some(live_text) = person
+                        .live_draft
+                        .as_deref()
+                        .filter(|t| person.state.is_live() && !t.trim().is_empty())
+                    {
+                        ui.add_space(5.0_f32);
+                        let well_fill = if dark { p.plinth } else { p.field };
+                        let caret_col = stream::phosphor_caret_color(hue, time, p);
+                        egui::Frame::new()
+                            .fill(well_fill)
+                            .stroke(Stroke::new(0.75_f32, p.border_for(hue).gamma_multiply(0.65_f32)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let tail_chars: String = {
+                                    let chars: Vec<char> = live_text.trim().chars().collect();
+                                    if chars.len() > 220 {
+                                        let tail_s: String =
+                                            chars[chars.len() - 210..].iter().collect();
+                                        format!("…{}", tail_s.trim_start())
+                                    } else {
+                                        live_text.trim().to_owned()
+                                    }
+                                };
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &tail_chars,
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(11.8_f32),
+                                        color: p.text,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    " ▍",
+                                    0.0_f32,
+                                    egui::TextFormat {
+                                        font_id: FontId::monospace(11.8_f32),
+                                        color: caret_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.add(egui::Label::new(job).wrap().selectable(false));
+                            });
+                    } else if !person.doing.trim().is_empty() {
+                        ui.add_space(4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&person.doing)
+                                    .size(12.0_f32)
+                                    .color(p.text),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                    }
                 },
             );
             if resp.clicked() {
                 *focus = Focus::Persona(person.id.clone());
             }
             ui.add_space(4.0_f32);
+        }
+        ui.add_space(2.0_f32);
+        if compact_action_button(ui, "Open Mind Theater", TEAL, true)
+            .on_hover_text("Open the docked Living Mind Stream Theater")
+            .clicked()
+        {
+            actions.push(Action::OpenMindStream);
         }
     } else if scoped_personas.is_empty() {
         editorial_card(ui, None, |ui| {
@@ -1060,8 +1223,19 @@ fn overview(
             }
             if scoped_waiting_or_stopped > 0 {
                 ui.add_space(6.0_f32);
-                if compact_action_button(ui, "Wake waiting team", TEAL, !view.busy).clicked() {
-                    actions.push(Action::ResumeAll);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+                    if compact_action_button(ui, "Wake waiting team", TEAL, !view.busy).clicked() {
+                        actions.push(Action::ResumeAll);
+                    }
+                    if secondary_link(ui, "Open Mind Theater").clicked() {
+                        actions.push(Action::OpenMindStream);
+                    }
+                });
+            } else {
+                ui.add_space(4.0_f32);
+                if secondary_link(ui, "Open Mind Theater").clicked() {
+                    actions.push(Action::OpenMindStream);
                 }
             }
         });
@@ -1353,6 +1527,7 @@ fn persona(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    stream: &StreamMonitorState,
     id: &str,
     focus: &mut Focus,
     actions: &mut Actions,
@@ -1364,8 +1539,16 @@ fn persona(
         return;
     };
     let p = theme::palette(ui);
+    let dark = palette_is_dark(p);
     let hue = view.color(id);
     let tone = state_color(person.state, p);
+    let trace = stream.trace(id);
+    let ui_now = ui.ctx().input(|i| i.time);
+    let time = if stream.is_animating(model, ui_now) {
+        ui_now
+    } else {
+        0.0_f64
+    };
 
     // Top eyebrow + breadcrumb + clear button
     let work_crumb = person.work.as_deref().map(|wid| model.work_title(wid));
@@ -1427,11 +1610,20 @@ fn persona(
     });
 
     // Doing Right Now card
-    let last_time = person
-        .last_created
-        .filter(|&ts| ts > 0)
-        .map(|ts| format!("{} UTC", clock(ts)));
-    section_with_meta(ui, "Doing right now", last_time.as_deref());
+    let doing_meta = if person.state.is_live() {
+        stream::format_elapsed(person.call_started_at).or_else(|| {
+            person
+                .last_created
+                .filter(|&ts| ts > 0)
+                .map(|ts| format!("{} UTC", clock(ts)))
+        })
+    } else {
+        person
+            .last_created
+            .filter(|&ts| ts > 0)
+            .map(|ts| format!("{} UTC", clock(ts)))
+    };
+    section_with_meta(ui, "Doing right now", doing_meta.as_deref());
     editorial_card(ui, Some(tone), |ui| {
         let doing_text = if !person.doing.trim().is_empty() {
             person.doing.as_str()
@@ -1440,36 +1632,78 @@ fn persona(
         } else {
             "Idle"
         };
-        ui.add(egui::Label::new(RichText::new(doing_text).size(13.0_f32).color(p.text)).wrap());
 
         let active_tool = person.tool.as_deref().and_then(non_empty);
-        if active_tool.is_some() || person.draft.is_some() {
+        let live_draft = person
+            .state
+            .is_live()
+            .then(|| person.live_draft.as_deref())
+            .flatten()
+            .filter(|t| !t.trim().is_empty());
+
+        if person.state.is_live() {
+            // 4-Stage Mind Phase Stepper
+            stream::paint_phase_stepper(ui, person, hue, time, p, dark);
             ui.add_space(5.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
-                if let Some(tool) = active_tool {
-                    mono_badge(ui, &format!("tool · {tool}"), TEAL);
-                }
-                if person.draft.is_some() {
-                    status_pill(ui, "Live draft", p.accent, true);
-                }
-            });
+
+            // Live elapsed timer + stream_bytes / throughput readout
+            let elapsed = stream::format_elapsed(person.call_started_at);
+            let tp = stream::throughput_summary(person, trace);
+            if elapsed.is_some() || tp.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0_f32, 3.0_f32);
+                    if let Some(el) = elapsed {
+                        mono_badge(ui, &format!("elapsed {el}"), hue);
+                    }
+                    if let Some(summary) = tp {
+                        mono_badge(ui, &summary, TEAL);
+                    }
+                });
+                ui.add_space(4.0_f32);
+            }
+
+            // 28-bar Real-Time Neural Cadence Waveform
+            let wave_w = ui.available_width().max(110.0_f32);
+            stream::paint_cadence_wave(ui, trace, person, hue, time, wave_w, 22.0_f32, p, dark);
+            ui.add_space(6.0_f32);
         }
-        if let Some(draft) = person
-            .draft
-            .as_deref()
-            .filter(|d| !d.trim().is_empty() && d.trim() != doing_text.trim())
-        {
-            ui.add_space(4.0_f32);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("“{}”", draft.trim()))
-                        .size(11.5_f32)
-                        .italics()
-                        .color(p.muted),
-                )
-                .wrap(),
+
+        if let Some(full_draft) = live_draft {
+            stream::paint_streaming_draft_well(
+                ui,
+                ("drawer-persona-live-draft", id),
+                full_draft,
+                person.draft_truncated,
+                hue,
+                time,
+                0.0_f32,
+                172.0_f32,
+                p,
+                dark,
             );
+        } else {
+            ui.add(egui::Label::new(RichText::new(doing_text).size(13.0_f32).color(p.text)).wrap());
+            if let Some(draft) = person
+                .draft
+                .as_deref()
+                .filter(|d| !d.trim().is_empty() && d.trim() != doing_text.trim())
+            {
+                ui.add_space(4.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("“{}”", draft.trim()))
+                            .size(11.5_f32)
+                            .italics()
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+
+        if active_tool.is_some() || !person.recent_tools.is_empty() {
+            ui.add_space(5.0_f32);
+            stream::paint_tool_trail(ui, active_tool, &person.recent_tools, TEAL, p, dark);
         }
         if let Some(wait) = person
             .waiting_on
@@ -1486,13 +1720,20 @@ fn persona(
                 .wrap(),
             );
         }
-        if let Some(work_id) = person.work.as_deref() {
-            ui.add_space(5.0_f32);
-            ui.horizontal_wrapped(|ui| {
+        ui.add_space(5.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0_f32, 4.0_f32);
+            if let Some(work_id) = person.work.as_deref() {
                 ui.label(RichText::new("on").size(11.5_f32).color(p.muted));
                 work_chip(ui, model, work_id, focus);
-            });
-        }
+            }
+            if compact_action_button(ui, "Open Mind Theater", hue, true)
+                .on_hover_text("Inspect live thoughts and neural cadence in the Mind Theater")
+                .clicked()
+            {
+                actions.push(Action::OpenMindStream);
+            }
+        });
         if !person.remaining.is_empty() {
             ui.add_space(6.0_f32);
             let title = format!("Next steps ({})", person.remaining.len());
@@ -1701,19 +1942,21 @@ fn persona(
     if person.outcomes.is_empty() {
         ui.label(RichText::new("No owned outcomes yet.").size(12.0_f32).color(p.muted));
     } else {
-        for r in person.outcomes.iter().take(8) {
+        let truncate_outcomes =
+            person.outcomes.len() > 8 && state.show_all_outcomes_persona != id;
+        let visible_outcomes = if truncate_outcomes {
+            &person.outcomes[..8]
+        } else {
+            person.outcomes.as_slice()
+        };
+        for r in visible_outcomes {
             outcome_row(ui, view, r, focus, false, false);
         }
-        if person.outcomes.len() > 8 {
-            let rem = person.outcomes.len() - 8;
-            ui.label(
-                RichText::new(format!(
-                    "+{rem} more {}",
-                    if rem == 1 { "outcome" } else { "outcomes" }
-                ))
-                .size(11.0_f32)
-                .color(p.muted),
-            );
+        if truncate_outcomes {
+            let label = format!("Show all {} outcomes", person.outcomes.len());
+            if subtle_expand_button(ui, &label).clicked() {
+                state.show_all_outcomes_persona = id.to_owned();
+            }
         }
     }
 
@@ -1728,19 +1971,21 @@ fn persona(
     if person.deliveries.is_empty() {
         ui.label(RichText::new("No deliveries yet.").size(12.0_f32).color(p.muted));
     } else {
-        for r in person.deliveries.iter().take(8) {
+        let truncate_deliveries =
+            person.deliveries.len() > 8 && state.show_all_deliveries_persona != id;
+        let visible_deliveries = if truncate_deliveries {
+            &person.deliveries[..8]
+        } else {
+            person.deliveries.as_slice()
+        };
+        for r in visible_deliveries {
             delivery_card(ui, view, r, focus);
         }
-        if person.deliveries.len() > 8 {
-            let rem = person.deliveries.len() - 8;
-            ui.label(
-                RichText::new(format!(
-                    "+{rem} more {}",
-                    if rem == 1 { "delivery" } else { "deliveries" }
-                ))
-                .size(11.0_f32)
-                .color(p.muted),
-            );
+        if truncate_deliveries {
+            let label = format!("Show all {} deliveries", person.deliveries.len());
+            if subtle_expand_button(ui, &label).clicked() {
+                state.show_all_deliveries_persona = id.to_owned();
+            }
         }
     }
 
@@ -2398,11 +2643,7 @@ fn work(
                 .id_salt(("work-full-brief", id))
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&w.need).size(12.5_f32).color(p.text))
-                            .wrap()
-                            .selectable(true),
-                    );
+                    drawer_markdown(ui, &w.need);
                 });
             }
         });
@@ -2724,11 +2965,12 @@ fn delivery(
     };
     let p = theme::palette(ui);
 
-    // Reset transient inline return state when switching deliveries
+    // Reset transient inline return & quick-peek state when switching deliveries
     if state.return_delivery != reference {
         state.return_delivery = reference.to_owned();
         state.return_open = false;
         state.return_note.clear();
+        state.peek_ref = None;
     }
 
     let (verdict_label, verdict_tone) = delivery_verdict(d, p);
@@ -2964,12 +3206,24 @@ fn delivery(
                 !view.busy && inline_review_allowed && !state.return_note.trim().is_empty();
             let mut do_return = shortcut_send && can_return;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
                 if compact_action_button(ui, "Send return", CORAL, can_return).clicked() {
                     do_return = true;
                 }
                 if secondary_link(ui, "Cancel").clicked() {
                     state.return_open = false;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} to send",
+                            ui.ctx().format_shortcut(&shortcut)
+                        ))
+                        .monospace()
+                        .size(10.0_f32)
+                        .color(p.muted),
+                    );
+                });
             });
             if do_return {
                 actions.push(Action::ReviewDelivery {
@@ -2989,7 +3243,7 @@ fn delivery(
         }
     });
 
-    // Files & Artifacts ({count})
+    // Files & Artifacts ({count}) with inline quick-peek preview
     section_with_meta(ui, &format!("Files & artifacts ({})", d.artifacts.len()), None);
     if d.artifacts.is_empty() {
         ui.label(RichText::new("No artifacts attached.").size(12.0_f32).color(p.muted));
@@ -3006,9 +3260,36 @@ fn delivery(
                     .or_else(|| non_empty(&artifact.path))
                     .unwrap_or(&artifact.reference);
                 let hover_path = non_empty(&artifact.path).unwrap_or(&artifact.reference);
+                let meta = artifact_meta_label(artifact);
+                let expanded = state.peek_ref.as_deref() == Some(artifact.reference.as_str());
 
-                if artifact_row(ui, badge, badge_col, name, hover_path).clicked() {
-                    actions.push(Action::OpenResource(artifact.reference.clone()));
+                match artifact_row(
+                    ui,
+                    &artifact.reference,
+                    badge,
+                    badge_col,
+                    name,
+                    meta.as_deref(),
+                    hover_path,
+                    expanded,
+                ) {
+                    ArtifactRowAction::OpenFull => {
+                        actions.push(Action::OpenResource(artifact.reference.clone()));
+                    }
+                    ArtifactRowAction::TogglePeek => {
+                        if expanded {
+                            state.peek_ref = None;
+                        } else {
+                            state.peek_ref = Some(artifact.reference.clone());
+                        }
+                    }
+                    ArtifactRowAction::None => {}
+                }
+
+                if state.peek_ref.as_deref() == Some(artifact.reference.as_str()) {
+                    ui.add_space(4.0_f32);
+                    paint_quick_peek_card(ui, view, state, artifact, actions);
+                    ui.add_space(2.0_f32);
                 }
             }
         });
@@ -3048,37 +3329,109 @@ fn delivery(
     timeline_for_node(ui, view, state, &Node::Delivery(reference.to_owned()), focus, 25);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtifactRowAction {
+    None,
+    TogglePeek,
+    OpenFull,
+}
+
+fn artifact_meta_label(artifact: &DeliveryArtifact) -> Option<String> {
+    match (artifact.revision, artifact.size) {
+        (Some(v), Some(sz)) => Some(format!("v{v} · {}", format_bytes(sz))),
+        (Some(v), None) => Some(format!("v{v}")),
+        (None, Some(sz)) => Some(format_bytes(sz)),
+        (None, None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn artifact_row(
     ui: &mut Ui,
+    reference: &str,
     badge: &str,
     badge_color: Color32,
     name: &str,
+    meta: Option<&str>,
     hover_path: &str,
-) -> egui::Response {
+    expanded: bool,
+) -> ArtifactRowAction {
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
     let row_w = ui.available_width().max(80.0_f32);
-    let row_h = 26.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
-    let resp = resp
+    let row_h = 28.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+
+    let open_size = 22.0_f32;
+    let open_rect = egui::Rect::from_min_size(
+        pos2(rect.right() - open_size - 2.0_f32, rect.center().y - open_size * 0.5_f32),
+        vec2(open_size, open_size),
+    );
+    let toggle_rect = egui::Rect::from_min_max(
+        rect.min,
+        pos2((open_rect.left() - 3.0_f32).max(rect.left() + 12.0_f32), rect.bottom()),
+    );
+
+    let toggle_tip = if expanded {
+        format!("{hover_path}\nClick to hide quick preview")
+    } else {
+        format!("{hover_path}\nClick to quick-peek preview")
+    };
+    let toggle_resp = ui
+        .interact(
+            toggle_rect,
+            ui.make_persistent_id(("drawer-artifact-peek", reference)),
+            Sense::click(),
+        )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hover_path);
-    let hovered = resp.hovered() || resp.has_focus();
+        .on_hover_text(toggle_tip);
+    let open_resp = ui
+        .interact(
+            open_rect,
+            ui.make_persistent_id(("drawer-artifact-open", reference)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Open in full file viewer");
+
+    let row_hovered = toggle_resp.hovered() || toggle_resp.has_focus();
+    let open_hovered = open_resp.hovered() || open_resp.has_focus();
     let painter = ui.painter();
 
-    if hovered {
+    if expanded {
+        let tint = p.canvas.lerp_to_gamma(badge_color, if dark { 0.10_f32 } else { 0.06_f32 });
+        painter.rect_filled(rect, 5, tint);
+    } else if row_hovered {
         painter.rect_filled(rect, 5, p.hover);
     }
 
-    // Fixed-width colored format badge pill (WCAG AA ink_on)
-    let badge_w = 42.0_f32;
-    let badge_h = 18.0_f32;
-    let badge_rect = egui::Rect::from_min_size(
-        pos2(rect.left() + 3.0_f32, rect.center().y - badge_h * 0.5_f32),
-        vec2(badge_w, badge_h),
+    // Subtle expand chevron
+    painter.text(
+        pos2(rect.left() + 7.0_f32, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        if expanded { "▾" } else { "▸" },
+        FontId::monospace(9.5_f32),
+        if expanded || row_hovered { p.text } else { p.muted },
     );
+
+    // Auto-sized colored format badge pill (WCAG AA ink_on; handles GERBER/IPYNB cleanly)
     let fill = dual_wash(p, dark, badge_color);
     let ink = p.ink_on(badge_color, fill);
+    let badge_galley = egui::WidgetText::from(
+        RichText::new(badge).monospace().size(9.5_f32).strong().color(ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let badge_w = (badge_galley.size().x + 10.0_f32).max(40.0_f32);
+    let badge_h = 18.0_f32;
+    let badge_rect = egui::Rect::from_min_size(
+        pos2(rect.left() + 14.0_f32, rect.center().y - badge_h * 0.5_f32),
+        vec2(badge_w, badge_h),
+    );
     painter.rect(
         badge_rect,
         4,
@@ -3086,22 +3439,39 @@ fn artifact_row(
         Stroke::new(0.75_f32, dual_border(p, dark, badge_color)),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        badge_rect.center(),
-        egui::Align2::CENTER_CENTER,
-        badge,
-        FontId::monospace(9.5_f32),
+    painter.galley(
+        pos2(
+            badge_rect.center().x - badge_galley.size().x * 0.5_f32,
+            badge_rect.center().y - badge_galley.size().y * 0.5_f32,
+        ),
+        badge_galley,
         ink,
     );
 
+    // Optional right-aligned muted vN · size metadata
+    let name_x = badge_rect.right() + 7.0_f32;
+    let avail_mid = (open_rect.left() - name_x - 6.0_f32).max(24.0_f32);
+    let meta_galley = meta.and_then(|m| {
+        let g = egui::WidgetText::from(
+            RichText::new(m).monospace().size(10.0_f32).color(p.muted),
+        )
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::FontSelection::Default,
+        );
+        (avail_mid - g.size().x - 8.0_f32 >= 64.0_f32).then_some(g)
+    });
+    let meta_w = meta_galley.as_ref().map_or(0.0_f32, |g| g.size().x + 8.0_f32);
+    let max_name_w = (avail_mid - meta_w).max(24.0_f32);
+
     // Truncated file name
-    let name_x = badge_rect.right() + 8.0_f32;
-    let right_pad = 20.0_f32;
-    let max_name_w = (rect.right() - name_x - right_pad).max(24.0_f32);
-    let galley = egui::WidgetText::from(
-        RichText::new(name).size(12.5_f32).color(p.text),
-    )
-    .into_galley(
+    let mut name_rt = RichText::new(name).size(12.5_f32).color(p.text);
+    if expanded {
+        name_rt = name_rt.strong();
+    }
+    let galley = egui::WidgetText::from(name_rt).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
         max_name_w,
@@ -3113,16 +3483,455 @@ fn artifact_row(
         p.text,
     );
 
-    // Subtle open glyph
+    if let Some(mg) = meta_galley {
+        painter.galley(
+            pos2(open_rect.left() - 6.0_f32 - mg.size().x, rect.center().y - mg.size().y * 0.5_f32),
+            mg,
+            p.muted,
+        );
+    }
+
+    // Dedicated direct-open `↗` icon button on right
+    if open_hovered {
+        painter.rect(
+            open_rect,
+            4,
+            p.panel,
+            Stroke::new(0.8_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
     painter.text(
-        pos2(rect.right() - 8.0_f32, rect.center().y),
+        open_rect.center(),
         egui::Align2::CENTER_CENTER,
         "↗",
         FontId::proportional(11.5_f32),
-        if hovered { p.text } else { p.muted },
+        if open_hovered { p.ink(TEAL) } else { p.muted },
     );
 
-    resp
+    if open_resp.clicked() {
+        ArtifactRowAction::OpenFull
+    } else if toggle_resp.clicked() {
+        ArtifactRowAction::TogglePeek
+    } else {
+        ArtifactRowAction::None
+    }
+}
+
+fn truncate_snippet(text: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut lines = 0usize;
+    let mut truncated = false;
+    for raw_line in text.lines() {
+        if lines >= QUICK_PEEK_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if lines > 0 {
+            out.push('\n');
+            chars += 1;
+        }
+        let line_chars = raw_line.chars().count();
+        if chars + line_chars > QUICK_PEEK_MAX_CHARS {
+            let room = QUICK_PEEK_MAX_CHARS.saturating_sub(chars);
+            let cut: String = raw_line.chars().take(room).collect();
+            out.push_str(cut.trim_end());
+            truncated = true;
+            break;
+        }
+        out.push_str(raw_line);
+        chars += line_chars;
+        lines += 1;
+    }
+    (out, truncated)
+}
+
+fn decode_peek_text(bytes: &[u8]) -> Option<String> {
+    if let Some((rest, le)) = bytes
+        .strip_prefix(&[0xff, 0xfe])
+        .map(|s| (s, true))
+        .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]).map(|s| (s, false)))
+    {
+        let even = rest.len() - (rest.len() % 2);
+        let units: Vec<u16> = rest[..even]
+            .chunks_exact(2)
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    if body
+        .iter()
+        .take(4096)
+        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127))
+    {
+        return None;
+    }
+    match std::str::from_utf8(body) {
+        Ok(s) => Some(s.to_owned()),
+        Err(_) => Some(String::from_utf8_lossy(body).into_owned()),
+    }
+}
+
+fn is_non_text_peek_ext(ext: &str, media: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "whl"
+            | "jar"
+            | "epub"
+            | "stl"
+            | "3mf"
+            | "glb"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "wav"
+            | "mp3"
+            | "ogg"
+            | "flac"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "bin"
+            | "wasm"
+    ) || media.starts_with("image/")
+        || media.starts_with("audio/")
+        || media.starts_with("video/")
+        || media == "application/pdf"
+        || media == "application/zip"
+}
+
+fn load_quick_peek(
+    root: &Path,
+    reference: &str,
+    path: &str,
+    media: &str,
+    revision: Option<u64>,
+    known_size: Option<u64>,
+) -> QuickPeekLoaded {
+    let load_raw = || -> Result<(Vec<u8>, String), String> {
+        let db = data::open(root).map_err(|e| e.to_string())?;
+        if let Some(digest) = reference.strip_prefix("object:") {
+            let (bytes, _) = data::preview_bytes(&db, digest).map_err(|e| e.to_string())?;
+            return Ok((bytes, media.to_owned()));
+        }
+        let record =
+            ai_personas::neural::store::exact(&db, reference).map_err(|e| e.to_string())?;
+        if record.reference.kind == "asset" {
+            let digest = record.body["blob"]
+                .as_str()
+                .ok_or_else(|| "Artifact has no retained bytes.".to_owned())?;
+            let (bytes, _) = data::preview_bytes(&db, digest).map_err(|e| e.to_string())?;
+            return Ok((bytes, media.to_owned()));
+        }
+        let bytes = ai_personas::neural::store::bytes(&db, &record.reference.digest)
+            .map_err(|e| e.to_string())?;
+        Ok((bytes, "application/json".to_owned()))
+    };
+
+    let (bytes, resolved_media) = match load_raw() {
+        Ok(pair) => pair,
+        Err(err) => {
+            return QuickPeekLoaded {
+                body: QuickPeekBody::Error(err),
+                truncated: false,
+                total_bytes: known_size,
+            };
+        }
+    };
+    let total_bytes = Some(bytes.len() as u64).or(known_size);
+    let capped_len = bytes.len().min(QUICK_PEEK_MAX_BYTES);
+    let byte_capped = bytes.len() > capped_len;
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    let is_json = ext == "json" || resolved_media.contains("json");
+    let is_markdown = matches!(ext.as_str(), "md" | "markdown") || resolved_media.contains("markdown");
+    let skip_text = is_non_text_peek_ext(&ext, &resolved_media);
+
+    if !skip_text {
+        if let Some(decoded) = decode_peek_text(&bytes[..capped_len]) {
+            if is_json {
+                let formatted = if !byte_capped {
+                    serde_json::from_str::<serde_json::Value>(&decoded)
+                        .ok()
+                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                        .unwrap_or(decoded)
+                } else {
+                    decoded
+                };
+                let (snippet, line_cut) = truncate_snippet(&formatted);
+                return QuickPeekLoaded {
+                    body: QuickPeekBody::Json(snippet),
+                    truncated: byte_capped || line_cut,
+                    total_bytes,
+                };
+            }
+            if is_markdown {
+                let (snippet, line_cut) = truncate_snippet(&decoded);
+                return QuickPeekLoaded {
+                    body: QuickPeekBody::Markdown(snippet),
+                    truncated: byte_capped || line_cut,
+                    total_bytes,
+                };
+            }
+            let (snippet, line_cut) = truncate_snippet(&decoded);
+            return QuickPeekLoaded {
+                body: QuickPeekBody::Text(snippet),
+                truncated: byte_capped || line_cut,
+                total_bytes,
+            };
+        }
+    }
+
+    let fmt = crate::desktop::renderers::probe_path(
+        path,
+        (!resolved_media.is_empty()).then_some(resolved_media.as_str()),
+    );
+    let mut parts = vec![format!("Format: {} ({})", fmt.display_name, fmt.tag)];
+    if !resolved_media.is_empty() {
+        parts.push(format!("Media: {resolved_media}"));
+    }
+    if let Some(sz) = total_bytes {
+        parts.push(format!("Size: {}", format_bytes(sz)));
+    }
+    if let Some(rev) = revision {
+        parts.push(format!("Revision: v{rev}"));
+    }
+    QuickPeekLoaded {
+        body: QuickPeekBody::Binary {
+            summary: parts.join("  ·  "),
+        },
+        truncated: false,
+        total_bytes,
+    }
+}
+
+fn ensure_quick_peek<'a>(
+    ctx: &egui::Context,
+    cache: &'a mut BTreeMap<String, QuickPeekEntry>,
+    root: &Path,
+    artifact: &DeliveryArtifact,
+) -> &'a QuickPeekEntry {
+    if !cache.contains_key(&artifact.reference) {
+        if cache.len() >= QUICK_PEEK_CACHE_CAP {
+            if let Some(evict_key) = cache
+                .keys()
+                .find(|k| k.as_str() != artifact.reference.as_str())
+                .cloned()
+            {
+                cache.remove(&evict_key);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let root = root.to_path_buf();
+        let reference = artifact.reference.clone();
+        let path = artifact.path.clone();
+        let media = artifact.media.clone();
+        let revision = artifact.revision;
+        let size = artifact.size;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let loaded = load_quick_peek(&root, &reference, &path, &media, revision, size);
+            let _ = tx.send(loaded);
+            ctx.request_repaint();
+        });
+        cache.insert(
+            artifact.reference.clone(),
+            QuickPeekEntry {
+                loaded: None,
+                rx: Some(rx),
+            },
+        );
+    }
+    let entry = cache
+        .get_mut(&artifact.reference)
+        .expect("quick-peek cache entry just inserted");
+    if let Some(rx) = &entry.rx {
+        match rx.try_recv() {
+            Ok(loaded) => {
+                entry.loaded = Some(loaded);
+                entry.rx = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                entry.loaded = Some(QuickPeekLoaded {
+                    body: QuickPeekBody::Error("Preview loader stopped.".to_owned()),
+                    truncated: false,
+                    total_bytes: artifact.size,
+                });
+                entry.rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    entry
+}
+
+fn paint_quick_peek_card(
+    ui: &mut Ui,
+    view: &View,
+    state: &mut State,
+    artifact: &DeliveryArtifact,
+    actions: &mut Actions,
+) {
+    let p = theme::palette(ui);
+    let mut collapse = false;
+    let entry = ensure_quick_peek(ui.ctx(), &mut state.peek_cache, view.root, artifact);
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(0.85_f32, p.border))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Micro path + media line
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let path_str = non_empty(&artifact.path).unwrap_or(&artifact.reference);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path_str)
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!("{path_str}\n{}", artifact.reference));
+            });
+            ui.add_space(4.0_f32);
+
+            match &entry.loaded {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0_f32).color(p.accent));
+                        ui.label(
+                            RichText::new("Loading quick preview…")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    });
+                }
+                Some(loaded) => {
+                    match &loaded.body {
+                        QuickPeekBody::Markdown(text) => {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("drawer-peek-md", &artifact.reference))
+                                .max_height(175.0_f32)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    drawer_markdown(ui, text);
+                                });
+                        }
+                        QuickPeekBody::Json(text) | QuickPeekBody::Text(text) => {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("drawer-peek-txt", &artifact.reference))
+                                .max_height(175.0_f32)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        }
+                        QuickPeekBody::Binary { summary } => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(summary)
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0_f32);
+                            ui.label(
+                                RichText::new("Visual / binary asset — open full viewer to inspect.")
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                        }
+                        QuickPeekBody::Error(err) => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err).size(11.5_f32).color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                    if loaded.truncated {
+                        ui.add_space(3.0_f32);
+                        let sz_note = loaded
+                            .total_bytes
+                            .map(|sz| format!(" · {} total", format_bytes(sz)))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("Snippet truncated{sz_note}"))
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            }
+
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                if secondary_link(ui, "Hide preview").clicked() {
+                    collapse = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if compact_action_button(ui, "Open full viewer ↗", TEAL, true).clicked() {
+                        actions.push(Action::OpenResource(artifact.reference.clone()));
+                    }
+                });
+            });
+        });
+    if collapse {
+        state.peek_ref = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3189,14 +3998,31 @@ fn event(
 
     // Full untruncated message / event body
     section(ui, "Full text");
-    editorial_card(ui, None, |ui| {
-        let body = non_empty(&e.full_text).unwrap_or(&e.summary);
-        ui.add(
-            egui::Label::new(RichText::new(body).size(13.0_f32).color(p.text))
-                .wrap()
-                .selectable(true),
-        );
-    });
+    let body = non_empty(&e.full_text).unwrap_or(&e.summary);
+    if e.kind_group == EntryKind::Tool {
+        egui::Frame::new()
+            .fill(p.plinth)
+            .stroke(Stroke::new(0.85_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(11, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(body)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.text),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            });
+    } else {
+        editorial_card(ui, None, |ui| {
+            drawer_markdown(ui, body);
+        });
+    }
 
     // Linked delivery / outcome cards
     let has_links = e
@@ -3282,11 +4108,7 @@ fn request(
     if !n.detail.trim().is_empty() {
         section(ui, "Details");
         editorial_card(ui, Some(p.amber), |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(&n.detail).size(13.0_f32).color(p.text))
-                    .wrap()
-                    .selectable(true),
-            );
+            drawer_markdown(ui, &n.detail);
         });
     }
 
@@ -3315,6 +4137,12 @@ fn request(
             if ui.add_enabled(can_send, theme::primary("Send reply")).clicked() {
                 do_send = true;
             }
+            ui.label(
+                RichText::new(format!("{} to send", ui.ctx().format_shortcut(&shortcut)))
+                    .monospace()
+                    .size(10.0_f32)
+                    .color(p.muted),
+            );
             if secondary_link(ui, "Full request options ↗").clicked() {
                 actions.push(Action::OpenTool(Tool::Inbox));
             }

@@ -32,6 +32,7 @@ pub(super) struct Bench {
     local: String,
     retained: String,
     from_library: bool,
+    file_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     pending: Option<Pending>,
     error: Option<String>,
     notice: String,
@@ -139,62 +140,137 @@ impl Bench {
         );
     }
     pub fn window(&mut self, ctx: &egui::Context, app: &mut App) {
+        if let Some(rx) = &self.file_picker {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.local = path.to_string_lossy().into_owned();
+                    self.file_picker = None;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.file_picker = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if !self.open {
             return;
         }
         let mut open = true;
-        egui::Window::new("Command bench")
-            .id(egui::Id::new("command-bench"))
-            .default_width(650.0_f32)
-            .default_height(480.0_f32)
-            .max_size(
-                (ctx.content_rect().size() - egui::vec2(28.0_f32, 60.0_f32))
-                    .max(egui::vec2(260.0_f32, 160.0_f32)),
-            )
+        let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let bounds = viewport.size().max(egui::vec2(280.0_f32, 200.0_f32));
+        let default_size = egui::vec2(860.0_f32, 580.0_f32).min(bounds);
+        let min_size = egui::vec2(320.0_f32, 220.0_f32).min(bounds);
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("command-bench-scrim");
+        let win_id = egui::Id::new("command-bench");
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let window_frame = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(p.elevated_shadow());
+        let subtitle = format!("Operator · {}", app.operator);
+        let history_count = self.history["total"].as_u64().map(|n| n as usize);
+        let win = egui::Window::new("Command bench")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(window_frame)
+            .constrain_to(viewport)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .default_size(default_size)
+            .min_size(min_size)
+            .max_size(bounds)
             .resizable(true)
-            .open(&mut open)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Run, "Run");
-                    ui.selectable_value(&mut self.tab, Tab::Install, "Install");
-                    if ui
-                        .selectable_value(&mut self.tab, Tab::History, "Receipts")
-                        .changed()
-                        && self.history.is_null()
-                        && !app.busy
-                    {
-                        self.lookup(ui, app, None, 0, false);
+                if design::sheet_header_bar(ui, "Command bench", Some(&subtitle), true) {
+                    open = false;
+                }
+                let tabs = [
+                    (Tab::Run, "Run", None),
+                    (Tab::Install, "Install", None),
+                    (Tab::History, "Receipts", history_count),
+                ];
+                let tab_changed =
+                    design::segmented_tabs(ui, "command-bench-tabs", &mut self.tab, &tabs, None);
+                if self.tab == Tab::History
+                    && self.history.is_null()
+                    && self.pending.is_none()
+                    && !app.busy
+                    && (tab_changed || (self.detail.is_null() && self.error.is_none()))
+                    && self.detail.is_null()
+                {
+                    let anchor = (!self.filter.trim().is_empty()).then(|| self.filter.trim().into());
+                    self.lookup(ui, app, anchor, 0, false);
+                }
+                ui.add_space(6.0_f32);
+                if self.pending.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Waiting for the workspace…");
+                    });
+                    ui.add_space(4.0_f32);
+                }
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add_space(4.0_f32);
+                }
+                if !self.notice.is_empty() {
+                    ui.colored_label(theme::palette(ui).ink(TEAL), &self.notice);
+                    ui.add_space(4.0_f32);
+                }
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                let enabled = !app.busy && self.pending.is_none();
+                match self.tab {
+                    Tab::History => {
+                        ui.add_enabled_ui(enabled, |ui| self.receipts(ui, app));
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.weak(format!("Operator · {}", app.operator));
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("command-form")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(!app.busy && self.pending.is_none(), |ui| {
-                            match self.tab {
-                                Tab::Install => self.install_form(ui, app),
-                                Tab::Run => self.run_form(ui, app),
-                                Tab::History => self.receipts(ui, app),
-                            }
-                        });
-                        if self.pending.is_some() {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Waiting for the workspace…");
+                    Tab::Run | Tab::Install => {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("command-form", matches!(self.tab, Tab::Install)))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(enabled, |ui| match self.tab {
+                                    Tab::Install => self.install_form(ui, app),
+                                    Tab::Run => self.run_form(ui, app),
+                                    Tab::History => {}
+                                });
                             });
-                        }
-                        if let Some(error) = &self.error {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                        }
-                        if !self.notice.is_empty() {
-                            ui.colored_label(theme::palette(ui).ink(TEAL), &self.notice);
-                        }
-                    });
+                    }
+                }
             });
+        if let Some(resp) = win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(TEAL),
+                p,
+                dark,
+            );
+        }
+        if open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !app.workspace_find.open
+            && self.file_picker.is_none()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+        {
+            open = false;
+        }
         self.open &= open;
     }
     fn install_form(&mut self, ui: &mut Ui, app: &mut App) {
@@ -225,6 +301,7 @@ impl Bench {
                     .desired_width(f32::INFINITY),
             );
         } else {
+            let picking = self.file_picker.is_some();
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.local)
@@ -233,17 +310,28 @@ impl Bench {
                         } else {
                             "Leave empty to download the published release"
                         })
-                        .desired_width(
-                            (ui.available_width() - 110.0_f32).clamp(80.0_f32, 435.0_f32),
-                        ),
+                        .desired_width((ui.available_width() - 108.0_f32).max(96.0_f32)),
                 );
-                if ui.button("Browse…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Select a command package")
-                        .pick_file()
-                    {
-                        self.local = path.to_string_lossy().into_owned();
-                    }
+                if ui
+                    .add_enabled(
+                        !picking,
+                        egui::Button::new(if picking { "Choosing…" } else { "Browse…" })
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    )
+                    .on_hover_text("Choose a local command package file")
+                    .on_disabled_hover_text("File chooser is open…")
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::channel();
+                    self.file_picker = Some(rx);
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title("Select a command package")
+                            .pick_file();
+                        let _ = tx.send(picked);
+                        ctx.request_repaint();
+                    });
                 }
             });
         }
@@ -345,23 +433,51 @@ impl Bench {
         let mut remove = None;
         for (i, (name, reference)) in self.files.iter_mut().enumerate() {
             ui.push_id(("command-file", i), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(name)
-                            .desired_width(145.0_f32)
-                            .hint_text("Relative filename"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(reference)
-                            .desired_width(
-                                (ui.available_width() - 85.0_f32).clamp(65.0_f32, 310.0_f32),
-                            )
-                            .hint_text("Exact asset or object"),
-                    );
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(i);
-                    }
-                })
+                let avail = ui.available_width();
+                if avail >= 360.0_f32 {
+                    let remove_w = 72.0_f32;
+                    let spacing = ui.spacing().item_spacing.x * 2.0_f32;
+                    let usable = (avail - remove_w - spacing).max(160.0_f32);
+                    let name_w = (usable * 0.34_f32).clamp(96.0_f32, 240.0_f32);
+                    let ref_w = (usable - name_w).max(96.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .desired_width(name_w)
+                                .hint_text("Relative filename"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(reference)
+                                .desired_width(ref_w)
+                                .hint_text("Exact asset or object"),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                } else {
+                    let p = theme::palette(ui);
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.8_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Relative filename"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(reference)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Exact asset or object"),
+                            );
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                }
             });
         }
         if let Some(i) = remove {
@@ -443,15 +559,14 @@ impl Bench {
         }
     }
     fn receipts(&mut self, ui: &mut Ui, app: &mut App) {
-        ui.heading("Execution receipts");
         ui.horizontal_wrapped(|ui| {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .desired_width((ui.available_width() - 135.0_f32).clamp(80.0_f32, 435.0_f32))
+                    .desired_width((ui.available_width() - 120.0_f32).max(120.0_f32))
                     .hint_text("All activity, or filter by exact reference"),
             );
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Find receipts").clicked() || enter {
+            if theme::tinted_btn(ui, "Find receipts", TEAL).clicked() || enter {
                 self.lookup(
                     ui,
                     app,
@@ -461,46 +576,174 @@ impl Bench {
                 );
             }
         });
+        ui.add_space(6.0_f32);
+        let wide = ui.available_width() >= 640.0_f32;
+        if wide {
+            let gap = 12.0_f32;
+            let total_w = (ui.available_width() - gap * 2.0_f32 - 1.0_f32).max(240.0_f32);
+            let list_w = (total_w * 0.43_f32).floor().max(200.0_f32);
+            let detail_w = (total_w - list_w).max(240.0_f32);
+            let pane_h = ui.available_height().max(180.0_f32);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(list_w, pane_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(list_w);
+                        ui.set_max_width(list_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("command-receipts-list")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                self.receipt_list(ui, app);
+                            });
+                    },
+                );
+                design::divider_v(ui, pane_h);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(detail_w, pane_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(detail_w);
+                        ui.set_max_width(detail_w);
+                        let detail_id = s(&self.detail, "receipt").to_owned();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("command-receipt-detail", detail_id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if self.detail.is_null() {
+                                    design::state_card(
+                                        ui,
+                                        design::StateKind::Empty,
+                                        "No receipt selected",
+                                        "Select a run from the list to inspect its arguments, inputs, captured outputs, and streams.",
+                                        |_| {},
+                                    );
+                                } else {
+                                    self.receipt_detail(ui, app);
+                                }
+                            });
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("command-receipts-narrow")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.receipt_list(ui, app);
+                    if !self.detail.is_null() {
+                        ui.add_space(8.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(8.0_f32);
+                        self.receipt_detail(ui, app);
+                    }
+                });
+        }
+    }
+
+    fn receipt_list(&mut self, ui: &mut Ui, app: &mut App) {
+        let p = theme::palette(ui);
+        let mut selected = None;
+        let mut page_nav: Option<(Option<String>, usize)> = None;
         if !self.history.is_null() {
             let total = self.history["total"].as_u64().unwrap_or(0) as usize;
             let offset = self.history["offset"].as_u64().unwrap_or(0) as usize;
             let count = self.history["runs"].as_array().map_or(0, Vec::len);
-            let mut selected = None;
             if count > 0 && self.history["reference"].is_string() {
                 ui.small("A matching byte address need not name this edition. An input file is not proof the program read it.");
+                ui.add_space(4.0_f32);
             }
             for row in self.history["runs"].as_array().into_iter().flatten() {
-                let label = format!(
-                    "{}  ·  {}  ·  {}  ·  {}",
-                    row["argv0"].as_str().unwrap_or_else(|| s(row, "engine")),
-                    if row["origin"] == "persona" { app.label(s(row,"actor")) } else { s(row,"actor") },
-                    exit_label(row),
-                    row["captured_file_count"].as_u64().map_or_else(
-                        || "File count unavailable".to_owned(),
-                        |n| counted(n, "captured file", "captured files"),
-                    )
+                let row_receipt = s(row, "receipt");
+                let is_selected = !row_receipt.is_empty() && row["receipt"] == self.detail["receipt"];
+                let program = row["argv0"].as_str().unwrap_or_else(|| s(row, "engine"));
+                let actor = if row["origin"] == "persona" {
+                    app.label(s(row, "actor"))
+                } else {
+                    s(row, "actor")
+                };
+                let status_text = exit_label(row);
+                let status_tone = exit_status_tone(row);
+                let captured = row["captured_file_count"].as_u64().map_or_else(
+                    || "File count unavailable".to_owned(),
+                    |n| counted(n, "captured file", "captured files"),
                 );
-                if ui
-                    .selectable_label(row["receipt"] == self.detail["receipt"], label)
-                    .on_hover_text(s(row, "receipt"))
-                    .clicked()
-                {
-                    selected = Some(s(row, "receipt").to_owned());
-                }
-                if let Some(hits) = row["matches"].as_array() {
-                    if let [hit] = hits.as_slice() {
-                        ui.small(match_label(hit));
-                    } else if !hits.is_empty() {
-                        egui::CollapsingHeader::new(format!("Why this run matched · {}", hits.len()))
-                            .id_salt(("command-history-matches", s(row, "receipt")))
-                            .show(ui, |ui| {
-                                for hit in hits { ui.small(match_label(hit)); }
+                let row_fill = if is_selected { p.selection } else { p.field };
+                let row_stroke = if is_selected {
+                    Stroke::new(1.0_f32, p.border_for(p.accent))
+                } else {
+                    Stroke::new(0.85_f32, p.border)
+                };
+                ui.push_id(("command-receipt-row", row_receipt), |ui| {
+                    let frame_resp = egui::Frame::new()
+                        .fill(row_fill)
+                        .stroke(row_stroke)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            let inner_w = ui.available_width().max(100.0_f32);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                ui.label(
+                                    RichText::new(program)
+                                        .strong()
+                                        .size(13.5_f32)
+                                        .color(p.text),
+                                );
+                                design::pill_tag(ui, &status_text, status_tone, true, true);
                             });
+                            ui.add_space(2.0_f32);
+                            ui.label(
+                                RichText::new(format!("{actor}  ·  {captured}"))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                        })
+                        .response;
+                    let click_resp = ui
+                        .interact(
+                            frame_resp.rect,
+                            ui.id().with("select"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(row_receipt);
+                    if click_resp.hovered() && !is_selected {
+                        ui.painter().rect_stroke(
+                            frame_resp.rect,
+                            6,
+                            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.5_f32)),
+                            egui::StrokeKind::Inside,
+                        );
                     }
-                }
-            }
-            if let Some(receipt) = selected {
-                self.lookup(ui, app, Some(receipt), 0, true);
+                    if click_resp.clicked() {
+                        selected = Some(row_receipt.to_owned());
+                    }
+                    if let Some(hits) = row["matches"].as_array() {
+                        if let [hit] = hits.as_slice() {
+                            ui.small(match_label(hit));
+                        } else if !hits.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Why this run matched · {}",
+                                hits.len()
+                            ))
+                            .id_salt(("command-history-matches", row_receipt))
+                            .show(ui, |ui| {
+                                for hit in hits {
+                                    ui.small(match_label(hit));
+                                }
+                            });
+                        }
+                    }
+                });
+                ui.add_space(5.0_f32);
             }
             if total == 0 {
                 ui.weak(if self.history["reference"].is_string() {
@@ -509,54 +752,76 @@ impl Bench {
                     "No command runs recorded."
                 });
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    let anchor = self.page_reference.clone();
-                    if ui.add_enabled(offset > 0, egui::Button::new("Previous")).clicked() {
-                        self.lookup(ui, app, anchor.clone(), offset.saturating_sub(12), false);
-                    }
-                    ui.weak(if count == 0 {
-                        format!("0 shown of {total}")
-                    } else {
-                        format!("{}–{} of {total}", offset + 1, offset + count)
-                    });
-                    if ui.add_enabled(offset + count < total, egui::Button::new("Next")).clicked() {
-                        self.lookup(ui, app, anchor, offset + count, false);
-                    }
-                });
+                let range = if count == 0 {
+                    format!("0 shown of {total}")
+                } else {
+                    format!("{}–{} of {total}", offset + 1, offset + count)
+                };
+                let (prev, next) = design::editorial_pager(
+                    ui,
+                    &range,
+                    offset > 0,
+                    offset + count < total,
+                );
+                if prev {
+                    page_nav = Some((self.page_reference.clone(), offset.saturating_sub(12)));
+                } else if next {
+                    page_nav = Some((self.page_reference.clone(), offset + count));
+                }
             }
         } else if self.detail.is_null() {
             ui.weak("Find receipts to inspect runs from personas and operators.");
+        } else {
+            ui.weak("Showing the latest receipt. Click Find receipts to browse history.");
         }
-        if self.detail.is_null() {
-            return;
+        if let Some(receipt) = selected {
+            self.lookup(ui, app, Some(receipt), 0, true);
+        } else if let Some((anchor, next_offset)) = page_nav {
+            self.lookup(ui, app, anchor, next_offset, false);
         }
-        ui.separator();
+    }
+
+    fn receipt_detail(&mut self, ui: &mut Ui, app: &mut App) {
         let r = &self.detail["result"];
         let receipt = s(&self.detail, "receipt");
+        let status_text = exit_label(r);
+        let status_tone = exit_status_tone(r);
         ui.horizontal_wrapped(|ui| {
-            ui.heading(s(r, "argv0"));
-            ui.colored_label(
-                if r["success"] == true {
-                    theme::palette(ui).ink(TEAL)
-                } else {
-                    ui.visuals().error_fg_color
-                },
-                exit_label(r),
+            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
+            ui.label(
+                RichText::new(s(r, "argv0"))
+                    .size(18.0_f32)
+                    .strong()
+                    .color(theme::palette(ui).text),
             );
+            design::pill_tag(ui, &status_text, status_tone, true, true);
             let actor = s(r, "actor");
-            let name = if r["origin"] == "persona" { app.label(actor) } else { actor };
-            ui.weak(format!("{} · {name}", s(r, "origin"))).on_hover_text(actor);
+            let name = if r["origin"] == "persona" {
+                app.label(actor)
+            } else {
+                actor
+            };
+            ui.weak(format!("{} · {name}", s(r, "origin")))
+                .on_hover_text(actor);
         });
+        ui.add_space(4.0_f32);
         ui.horizontal_wrapped(|ui| {
             ui.collapsing("Arguments", |ui| {
                 for (i, arg) in r["arguments"].as_array().into_iter().flatten().enumerate() {
-                    ui.add(egui::Label::new(RichText::new(format!("{}  {}",i + 1,arg.as_str().unwrap_or(""))).monospace()).wrap());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {}", i + 1, arg.as_str().unwrap_or("")))
+                                .monospace(),
+                        )
+                        .wrap(),
+                    );
                 }
             });
-            if r["engine"] != "local" && ui
-                .small_button("Load as new run")
-                .on_hover_text("Edit these exact inputs and arguments before running again")
-                .clicked()
+            if r["engine"] != "local"
+                && ui
+                    .small_button("Load as new run")
+                    .on_hover_text("Edit these exact inputs and arguments before running again")
+                    .clicked()
             {
                 match serde_json::from_value::<Run>(r["intent"].clone()) {
                     Ok(input) => {
@@ -584,12 +849,20 @@ impl Bench {
         ui.collapsing("Program and input files", |ui| {
             if r["engine"] == "local" {
                 if let Some(path) = r["host"]["executable"].as_str() {
-                    ui.label(if r["host"]["receiving_environment"] == "receiving_launcher" {
-                        "Receiving launcher · resolves the requested program"
-                    } else { "Local executable" });
+                    ui.label(
+                        if r["host"]["receiving_environment"] == "receiving_launcher" {
+                            "Receiving launcher · resolves the requested program"
+                        } else {
+                            "Local executable"
+                        },
+                    );
                     ui.monospace(path);
                     if let Some(digest) = r["host"]["executable_sha256_before_launch"].as_str() {
-                        ui.small(format!("SHA-256 before launch · {}", digest.get(..12).unwrap_or(digest))).on_hover_text(digest);
+                        ui.small(format!(
+                            "SHA-256 before launch · {}",
+                            digest.get(..12).unwrap_or(digest)
+                        ))
+                        .on_hover_text(digest);
                     }
                 } else {
                     ui.weak("No executable resolved");
@@ -603,20 +876,25 @@ impl Bench {
             }
             for (name, file) in r["files_supplied"].as_object().into_iter().flatten() {
                 let reference = s(file, "reference");
-                if ui
-                    .link(format!("{name}  ·  {} bytes", file["bytes"]))
-                    .on_hover_text(reference)
-                    .clicked()
-                {
-                    let binding = reference
-                        .starts_with("object:")
-                        .then(|| (receipt.to_owned(), name.clone()));
-                    show = Some((reference.to_owned(), binding));
-                }
+                let pres = crate::desktop::renderers::probe_path(name, None);
+                ui.horizontal_wrapped(|ui| {
+                    design::pill_tag(ui, pres.tag, pres.color, true, false)
+                        .on_hover_text(format!("{} · {}", pres.display_name, pres.discipline));
+                    if ui
+                        .link(format!("{name}  ·  {}", format_bytes(&file["bytes"])))
+                        .on_hover_text(reference)
+                        .clicked()
+                    {
+                        let binding = reference
+                            .starts_with("object:")
+                            .then(|| (receipt.to_owned(), name.clone()));
+                        show = Some((reference.to_owned(), binding));
+                    }
+                });
             }
             if let Some(reference) = r["stdin"]["reference"].as_str() {
                 if ui
-                    .link(format!("Standard input  ·  {} bytes", r["stdin"]["bytes"]))
+                    .link(format!("Standard input  ·  {}", format_bytes(&r["stdin"]["bytes"])))
                     .on_hover_text(reference)
                     .clicked()
                 {
@@ -624,21 +902,31 @@ impl Bench {
                 }
             }
         });
-        for (name, value) in r["outputs"].as_object().into_iter().flatten() {
-            if ui
-                .link(format!("{name}  ·  {} bytes", value["bytes"]))
-                .clicked()
-            {
-                show = Some((
-                    s(value, "object").into(),
-                    Some((receipt.to_owned(), name.clone())),
-                ));
+        if let Some(outputs) = r["outputs"].as_object().filter(|m| !m.is_empty()) {
+            ui.add_space(4.0_f32);
+            design::section_header(ui, "Captured outputs", Some(&counted(outputs.len() as u64, "file", "files")));
+            for (name, value) in outputs {
+                let pres = crate::desktop::renderers::probe_path(name, None);
+                ui.horizontal_wrapped(|ui| {
+                    design::pill_tag(ui, pres.tag, pres.color, true, false)
+                        .on_hover_text(format!("{} · {}", pres.display_name, pres.discipline));
+                    if ui
+                        .link(format!("{name}  ·  {}", format_bytes(&value["bytes"])))
+                        .clicked()
+                    {
+                        show = Some((
+                            s(value, "object").into(),
+                            Some((receipt.to_owned(), name.clone())),
+                        ));
+                    }
+                });
             }
         }
+        ui.add_space(6.0_f32);
         ui.horizontal_wrapped(|ui| {
             for (key, label) in [("stdout", "Standard output"), ("stderr", "Standard error")] {
                 if ui
-                    .link(format!("{label} · {} bytes", r[key]["bytes"]))
+                    .link(format!("{label} · {}", format_bytes(&r[key]["bytes"])))
                     .clicked()
                 {
                     show = Some((s(&r[key], "object").into(), None));
@@ -655,6 +943,23 @@ impl Bench {
             self.open = false;
             app.open_named_resource(ui.ctx(), reference, source);
         }
+    }
+}
+fn format_bytes(value: &Value) -> String {
+    value
+        .as_u64()
+        .map(size)
+        .unwrap_or_else(|| "size unavailable".into())
+}
+fn exit_status_tone(value: &Value) -> Color32 {
+    if value["process_started"] == false {
+        theme::CORAL
+    } else if value["success"] == true && value["outputs_complete"] != false {
+        TEAL
+    } else if value["exit_code"].as_i64() == Some(0) {
+        theme::ACCENT
+    } else {
+        theme::CORAL
     }
 }
 fn match_label(hit: &Value) -> String {
@@ -691,9 +996,7 @@ fn rows(ui: &mut Ui, label: &str, items: &mut Vec<String>, add: &str, hint: &str
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(value)
-                            .desired_width(
-                                (ui.available_width() - 85.0_f32).clamp(70.0_f32, 460.0_f32),
-                            )
+                            .desired_width((ui.available_width() - 80.0_f32).max(96.0_f32))
                             .hint_text(hint),
                     );
                     if ui.small_button("Remove").clicked() {

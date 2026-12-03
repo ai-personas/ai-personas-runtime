@@ -10,14 +10,26 @@ Choose **Restore archive…** in the workspace library to open a copy of an arch
 
 Persona Studio opens directly into a single connected **Stage** — with no left navigation rail and no multi-page switching:
 
-- **Top bar (42px)**: Workspace switcher (`▾`), optional work scope filter (`All works (N) ▾`, shown when more than one work exists), unified **Ensemble Pulse** status pill and a single smart transport control (**Run** / **Pause** / **Wake / Resume**, or **Resume** when scheduling is paused), **⌘K** / **Ctrl+K** **Command & Jump Palette**, **+ Brief**, and the **Graphite** / **Paper** appearance toggle.
-- **Central Stage canvas**: Three connected spatial flow lanes linked by live cubic Bézier flow strands and left-gutter peer collaboration arcs: **01 Personas · Doing Now** (living sigils, live state, streaming draft, active tool, stated purpose, or wait reason) ──▶ **02 Shared Work & Outcomes** (work briefs, owned outcomes, verification readiness) ──▶ **03 Deliverables** (filterable delivery stream with owner tint, check badges, and artifact format pills). Hovering or clicking any node illuminates its connected subgraph across all three lanes without leaving the Stage (**Esc** clears focus).
-- **Right Focus drawer**: Always contextual to the focused Persona, Work, Outcome, Delivery, Event, or Request — or the **Ensemble Pulse** overview when nothing is focused. Everyday collaboration happens right in place: send messages directly to a persona or work room, inspect a persona’s inline **Living mind** character radar, top drives, and VAD strip (explicitly distinguishing `Baseline` vs. `Contextual` evaluations), open delivery artifacts straight into the native file viewer, **Accept** or **Return…** deliveries inline, and reply directly to human requests.
-- **Floating deep-tool sheets**: Specialist tools (**Activity board**, **Delivery desk**, **Persona profile**, **Character Lab**, **Character Atlas**, **Responsibilities**, **Agreement book**, **Files**, **Usage**, and **Request**) open in a floating sheet over the Stage from the Focus drawer or **⌘K** / **Ctrl+K**, and return to the exact same Stage and Focus when closed. Inside **Delivery desk**, the split-pane layout pairs an interactive package file explorer beside a live file preview stage (including standalone Gerber/Excellon rendering via Gerbonara/gerbv and multi-layer CAM overlay for ZIP archives) with tabbed **Use & limits**, **Checks & reviews**, and **Provenance & manifest** details. **Character Lab** and **Character Atlas** keep full 12-axis character compasses (including a superimposed ensemble compass and divergence spread in **Character Atlas**), appraisal provenance, revisions, comparisons, and life history.
+- **Top bar (42px)**: Workspace switcher (`▾`), optional work scope filter (`All works (N) ▾`, shown when more than one work exists), unified **Ensemble Pulse** status pill and a single smart transport control (**Run** / **Pause** / **Wake / Resume**, or **Resume** when scheduling is paused), the **Minds** live stream toggle pill (opening the docked **Living Mind Stream Theater**), **⌘K** / **Ctrl+K** **Command & Jump Palette**, **+ Brief**, and the **Graphite** / **Paper** appearance toggle.
+- **Central Stage canvas**: Three connected spatial flow lanes linked by live cubic Bézier flow strands (carrying multi-packet kinetic pulses while personas are live) and left-gutter peer collaboration arcs: **01 Personas · Doing Now** (living sigils, live state, streaming draft with phosphor caret, active tool, stated purpose, or wait reason) ──▶ **02 Shared Work & Outcomes** (work briefs, owned outcomes, verification readiness) ──▶ **03 Deliverables** (filterable delivery stream with owner tint, check badges, and artifact format pills). Hovering or clicking any node illuminates its connected subgraph across all three lanes without leaving the Stage (**Esc** clears focus).
+- **Right Focus drawer**: Always contextual to the focused Persona, Work, Outcome, Delivery, Event, or Request — or the **Ensemble Pulse** overview when nothing is focused. Everyday collaboration happens right in place: send messages directly to a persona or work room, inspect a persona’s inline **Living mind** character radar, top drives, and VAD strip (explicitly distinguishing `Baseline` vs. `Contextual` evaluations), jump into **Open Mind Theater**, open delivery artifacts straight into the native file viewer, **Accept** or **Return…** deliveries inline, and reply directly to human requests.
+- **Floating deep-tool sheets**: Specialist tools (**Activity board**, **Delivery desk**, **Persona profile**, **Character Lab**, **Character Atlas**, **Responsibilities**, **Agreement book**, **Files**, **Usage**, and **Request**) open in a floating sheet over the Stage from the Focus drawer or **⌘K** / **Ctrl+K**, and return to the exact same Stage and Focus when closed. Inside **Delivery desk**, the split-pane layout pairs an interactive package file explorer beside a live file preview stage (powered by the unified [multi-renderer file architecture](#extensible-multi-renderer-file-architecture), including standalone Gerber/Excellon rendering via Gerbonara/gerbv and multi-layer CAM overlay for ZIP archives) with tabbed **Use & limits**, **Checks & reviews**, and **Provenance & manifest** details. **Character Lab** and **Character Atlas** keep full 12-axis character compasses (including a superimposed ensemble compass and divergence spread in **Character Atlas**), appraisal provenance, revisions, comparisons, and life history.
+- **Living Mind Stream Theater** *(collapsible, docked above the timeline)*: Toggled from the top-bar **Minds** pill or **Open Mind Theater** in the Focus drawer; streams real-time `reply_draft` tokens, neural cadence waveforms, execution phases, contextual appraisal stances, and VAD weather side by side across the active ensemble. See [Living Mind Stream](#living-mind-stream).
 - **Inline Needs-you strip**: Appears directly above the timeline only when human-blocking items exist (open requests, paused controls, or complete deliveries awaiting sign-off), staying completely silent (0px) while the ensemble runs cleanly (when the workspace is idle with unreviewed partial deliveries, a compact quiet bar offers a one-click jump to review them).
 - **Bottom Activity timeline & scrubber**: Collapsible unified event stream with a persona-colored density scrubber and **All** / **Dialogue** / **Deliveries** / **Tools** / **Outcomes** / **Only focus** (focus-only) filters, plus a **Bookkeeping** toggle.
 
 Click any persona in **01 Personas · Doing Now** (or jump via **⌘K** / **Ctrl+K**) to focus them in the right Focus drawer and open **Profile ↗** or **Character Lab ↗** when needed. A live indicator on the sigil marks a currently observed worker. **Run** in the top bar (or **⌘K** → **Run workspace**) listens across existing activities and picks up new invitations. You can also open Studio while a terminal or another window owns the run; the Ensemble Pulse and Stage show which personas are actually working. **Pause** holds global scheduling while calls already in flight settle, and **⌘K** → **Finish run** lets already admitted work settle and releases that run. A workspace can keep listening while its personas wait for their chosen events or times.
+
+### Living Mind Stream
+
+Every live telemetry instrument on the Stage and inside the docked **Living Mind Stream Theater** is driven strictly from live runtime state (`StageModel` and `neural::live::Progress`), never synthetic animations. Click the top-bar **Minds** pill (which displays live worker counts and aggregate throughput such as `2 live · 1.4 KB/s` while active, or a static 3-bar cadence mark when quiet) or choose **Open Mind Theater** in the right Focus drawer to open the collapsible Theater band docked above the Activity timeline. Switch between the `Compact ▾` (`196px`) and `Theater ▴` (`340px`) presets (resizable `164px–420px`), and filter between `All (N)` and `Live (N)` when only a subset of personas are active. [Living Mind Stream implementation](../src/desktop/neural/stage/stream.rs)
+
+- **Live streaming `reply_draft` tokens with phosphor caret**: As public reply text arrives from a provider, tokens stream live into persona cards in **01 Personas · Doing Now**, the focused persona’s Focus drawer, and auto-scrolling Theater draft wells, tailed by a breathing phosphor caret (`▍`). Previews respect the runtime’s 2,048-byte UTF-8 draft cap (**Beginning only** when truncated) and clear cleanly once the decision settles into the timeline.
+- **Real-time neural cadence waveform (`stream_bytes`)**: Each persona maintains a 28-sample rolling velocity ring buffer (`0.5 s` cadence intervals) computed directly from `stream_bytes` deltas on the active call, rendering a live bar waveform and smoothed bytes/sec throughput readout (`B/s` or `KB/s`).
+- **4-stage mind phase stepper**: Each card maps the persona’s live runtime stage directly onto a 4-stage stepper — **Appraise** (`appraisal`) → **Reason** (`ordinary` reasoning before public draft) → **Tool** (foreground tool execution, paired with the active tool and recent tool trail) → **Compose** (active public `reply_draft` streaming).
+- **Live contextual appraisal thought & VAD weather**: When a persona is between public drafts or settled, their Theater card presents their current intention alongside their recorded appraisal stance explicitly badged by provenance (**Contextual appraisal**, **Baseline only**, or **Pending**), anchored by a **Live Mind Weather** footer showing Valence / Arousal / Dominance (VAD) micro-gauges and top shifting drives.
+- **Multi-packet flow strands**: Cubic Bézier strands linking **01 Personas · Doing Now** ──▶ **02 Shared Work & Outcomes** ──▶ **03 Deliverables** carry staggered luminous pulse packets (a crisp leading orb with two trailing glow halos) along live connections, settling back to calm static lines as soon as work pauses or completes.
+- **Strict `0.0 Hz` idle discipline**: Live animation (`~30 fps` / `33 ms` repaint cadence) runs *only* while at least one persona is actively working or within the `1.6 s` post-stream settling decay (`StreamMonitorState::is_animating`). On quiet workspaces, `record_sample` performs zero per-frame work and the Stage requests **0.0 Hz** idle repaints.
 
 To change the reasoning connection of a saved workspace, open **Workspace settings → Model connection** (**⌘K** / **Ctrl+K** → **Settings…**). **Current ensemble** shows each persona’s connection, model and effort. Finish any active run, then choose the connection for future calls:
 
@@ -890,21 +902,84 @@ provides the same communication and responsibility snapshot without inference.
 
 Open **File viewer** in the library or workspace, drop files onto Studio, or press **Ctrl+O** on Linux or **⌘O** on macOS. **Open by path…** accepts a local filename. You can also launch a group directly with `./personas --gui file.pdf notes.md` or repeat `--open-file FILE`. The separate viewer window keeps your workspace and selection available while you switch between files on its shelf. [File viewer screenshots](assets/studio-ui/file-views.jpg) · [Full-size format examples](assets/studio-ui/files)
 
-The viewer checks recognizable signatures and Office container contents along with filenames. It can recognize a PDF without its suffix, read UTF-8 and byte-order-marked UTF-16, and inspect archive members in place. **Actions → Inspect bytes** shows exact offsets, hex and ASCII. Unrecognized binaries open here automatically. You can move directly between pages, even for a large file.
+The viewer checks recognizable magic signatures, ZIP container entries, content structure, exact filenames, and declared media types through a unified probing and multi-renderer pipeline. It recognizes formats even without file suffixes (such as unmarked PDFs, scripts with shebangs, KiCad S-expressions, or OOXML/3MF/ODF containers), reads UTF-8, UTF-8 BOM, and UTF-16 LE/BE text, and inspects archive members recursively in place. **Hex** (or **Actions → Inspect bytes**) shows exact offsets, hex, ASCII, decoded text, and a live byte **Data Inspector**; unrecognized binaries open here automatically with direct paging even for large files.
 
 | File | What opens in Studio |
 | --- | --- |
-| XLS, XLSX, XLSM, XLSB, ODS | Workbook sheets, unformatted stored values, filtering and numeric plots. XLSX/XLSM also have a [formula inspector](#inspect-a-workbook-formula). |
-| SQLite | Read-only ordinary tables with named columns and paged rows. |
-| HTML | Print layout using the bundled document printer and Poppler, or a text and source view when page rendering is unavailable. |
-| DOCX, ODT, PPTX, ODP | LibreOffice page layout when available, otherwise a reading view with paragraphs or slide selection. |
-| VCD | [Timing register](#compare-two-logic-records) for digital values, signal names and exact intervals. No HDL execution. |
-| MIDI | Piano roll with pitches, tracks and event timing. |
-| WAV and other audio | A waveform. PCM WAV uses the built-in reader. Other supported audio codecs use FFmpeg. |
-| Video | Selectable decoded frames. **Play in media player** opens actual playback with FFplay or the desktop file association. |
-| GIF, animated WebP, APNG | Timed playback, pause and frame selection. Large animations can use a first-frame preview. |
+| Code & diffs (100+ languages) | Syntect syntax-highlighted source with virtualized scrolling, search, and wrap; unified/Git `.diff`/`.patch` hunk cards with dual line gutters. |
+| Markdown & HTML | GFM Markdown with callouts, math plates, footnotes, YAML frontmatter cards, content-weighted tables, and H1–H3 outline; passive HTML editorial view plus bundled WeasyPrint + Poppler print layout. |
+| JSON, JSONL, XML, YAML/TOML/INI/ENV | Searchable JSON tree (JSON Pointer copy), tabular/plot view, JSONL union-of-keys records, `roxmltree` XML/SVG DOM (XPath copy), config outlines, and KiCad DRC/ERC `.rpt` violation cards. |
+| Jupyter `.ipynb` | Interactive read-only notebook with Markdown, highlighted code cells, inline PNG/JPEG/SVG outputs, stream folding, and tracebacks. |
+| Graphviz DOT & Mermaid | Pure-Rust interactive diagram canvas (`.dot`/`.gv`, `.mmd`/`.mermaid`) supporting digraphs/graphs and Mermaid flowcharts, sequence, state, class, and ER diagrams. |
+| XLS, XLSX, XLSM, XLSB, ODS | Workbook sheets, unformatted stored values, filtering, and numeric plots. XLSX/XLSM also have a split-pane [Formula Explorer](#inspect-a-workbook-formula). |
+| DOCX, ODT, PPTX, ODP | Passive native reading view (headings, tables, lists, or slide selection) plus optional LibreOffice page layout when available. |
+| SQLite | Read-only explorer for both **Tables** and **Views**, paged rows, **Schema** DDL inspection, and inline **BLOB** hex preview & copy. |
+| VCD | Interactive Digital Waveform canvas (zoom/pan, scope tree, `Hex`/`Bin`/`Dec` radix, `X`/`Z` classification) alongside the [Timing register](#compare-two-logic-records). No HDL execution. |
+| KiCad `.kicad_pcb`, `.kicad_sch`, `.kicad_mod`, `.kicad_sym` | Pure-Rust **EDA Structure** S-expression inspector (metadata, layers, counts, schedules) plus auto-discovered `kicad-cli` 9+ SVG board and schematic previews. |
+| 3D meshes & OpenSCAD | Solid 3D viewport (orbit, pan, zoom, grid, wireframe, Dark/Paper mat, `Measure mesh…`) for STL, OBJ, GLB/glTF, and native `.3mf`; OpenSCAD `.scad` render inspection and operator `Render model…`. |
+| SVG, raster & animations | Unified `ImageCanvas` with HiDPI SVG rasterization, zoom/pan/rotate, pixel grid (`≥ 400%`), **Checker** / **Paper** / **Dark** backdrop mats, cutting-SVG centerlines, and timed GIF/WebP/APNG playback. |
+| MIDI, WAV & audio/video | Time-aligned interactive PCM WAV waveforms and Standard MIDI piano-roll score views; FFmpeg waveforms and selectable video frames for other codecs. |
+| Tajima `.dst` | Embroidery stitch-plan canvas with travel moves, hoop origin, and needle/thread measurements. |
 | TTF, OTF, TTC, WOFF, WOFF2 | A type specimen from the selected font with Python and Pillow. Web fonts also use fontTools. |
-| ZIP, TAR and other archive families | Browse entries and open an individual member. Compressed TAR uses Python. Additional containers, including 7z and RAR, depend on system libarchive and its codec support. |
+| ZIP, TAR, ZSTD & archives | Recursive in-place browsing and member inspection for ZIP, TAR (including compressed `.tar.gz`/`.tar.bz2`/`.tar.xz`), and native Rust `zstd` (`.zst`/`.tar.zst`). Additional containers (7z, RAR) use system libarchive when installed. |
+
+### Extensible multi-renderer file architecture
+
+File classification, rendering, and view switching share a single modular architecture under [`src/desktop/renderers/`](../src/desktop/renderers/mod.rs), reused across **File Desk**, **Workspace Artifacts** (`Files`), **Delivery Desk**, **Focus Drawer**, and **File History**.
+
+#### Probing, registry, and multi-view switching
+
+- **Unified `FileProbe`** ([`probe.rs`](../src/desktop/renderers/probe.rs)): Inspects each file once (`probe_file`, `probe_bytes`, `probe_handle`, or zero-I/O `probe_path`) using a ranked cascade — magic bytes (`MagicBytes`), non-destructive ZIP container classification (`ContainerInspect` for OOXML, ODF, `3mf`, `epub`, `fcstd`, `whl`, `jar` without mutating seek offsets), BOM-aware content sniffing across the first 4 KiB (`ContentSniff` for shebangs, SVG, HTML, XML, `.ipynb`, diffs, KiCad S-expressions, Gerber, Excellon, SPICE, DOT, and Mermaid), exact filenames (`ExactFilename` such as `Makefile`, `Dockerfile`, `Cargo.lock`, `SHA256SUMS`), single and compound extensions (`Extension`, including `.tar.zst` and numbered Gerbers `g1`/`gp1`/`gl2`), declared MIME fallback (`DeclaredMime`), and UTF-8 / UTF-8 BOM / UTF-16 LE/BE encoding plus LF/CRLF/CR/Mixed line-ending detection.
+- **`RendererRegistry` & `ViewerShell`** ([`mod.rs`](../src/desktop/renderers/mod.rs), [`shell.rs`](../src/desktop/renderers/shell.rs)): `RendererRegistry::standard()` evaluates every registered `FileRenderer` against the `FileProbe` and active `RenderProfile` (`FullDesk` or `InlineBounded { max_bytes }`), ranks matching offers by priority score, and renders via `render_with_fallback` so errors fall through cleanly with an inspectable diagnostics banner.
+- **Multi-view switcher pills**: Whenever multiple representations apply to a file, the viewer header presents contextual switcher pills — for example `[Rendered | Tree | Table | Diagram | Diff | Notebook | EDA Structure | Source | Hex]` (showing the applicable subset such as `Document`, `Tree`, `Table`, `Records`, `XML Tree`, `Outline`, `Diagram`, `Diff`, `Notebook`, `Office`, `Image`, `Vector`, `EDA Structure`, `Source`, and `Hex`, plus any matching custom plugins). Switching views reuses the cached `RenderInput` without re-reading disk or losing the primary view, and universal `builtin.hex` always scores `10` so every file of any size remains inspectable.
+
+#### Built-in and native format renderers
+
+- **Code & Diffs (`builtin.code`, `builtin.diff`)**: Syntect syntax highlighting across 100+ languages with Graphite/Paper themes, virtualized line scrolling, in-view search (`Ctrl+F` / `⌘F`), and specialized fallback lexers for Verilog/VHDL, SPICE, Gerber, KiCad S-expressions, TOML/INI, and logs; Unified/Git diffs add dual line gutters and per-file hunk cards.
+- **GFM Markdown (`builtin.markdown`)**: GitHub-style callouts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`), inline and display TeX math plates (with one-click copy), footnotes, YAML frontmatter cards, content-weighted tables, task lists, local relative images, and a collapsible H1–H3 Heading Outline (TOC).
+- **Structured data & EDA (`builtin.json_tree`, `builtin.json_table`, `builtin.jsonl`, `builtin.csv_table`, `builtin.xml_tree`, `builtin.config_outline`, `builtin.kicad_structure`)**: Virtualized searchable JSON tree (JSON Pointer copy) and array/dataset table + plots; JSONL/NDJSON union-of-keys record table; CSV/TSV interactive table, record view, and pan/zoom plots; `roxmltree`-backed XML/SVG DOM tree with tag/attribute pills and XPath copy; YAML/TOML/INI/ENV section outlines and KiCad DRC/ERC `.rpt` violation cards; and a pure-Rust KiCad S-expression **EDA Structure** inspector extracting board/sheet metadata, layers, component counts, and schedules even when `kicad-cli` is not installed. When `kicad-cli` 9+ is available (auto-discovered on `PATH`, `~/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli`, `~/.local/bin/kicad-cli`, or `/usr/bin/kicad-cli`), KiCad boards and schematics also render SVG visual sheets.
+- **Notebooks, Diagrams & Office (`builtin.notebook`, `builtin.html`, `builtin.office`, `builtin.diagram`)**: Jupyter `.ipynb` viewer with Markdown, highlighted code cells, inline PNG/JPEG/SVG outputs, stream output folding, and tracebacks; pure-Rust interactive Graphviz DOT and Mermaid (`flowchart`, `sequence`, `state`, `class`, `er`) diagram canvas with zoom and pan; passive HTML editorial view (alongside WeasyPrint print preview); and passive Office readers for XLSX/XLSM/XLS/XLSB/ODS (including the split-pane **Formula Explorer** for XLSX/XLSM), DOCX/ODT, and PPTX/ODP.
+- **Visual, 3D, Digital, Database, Audio, Archives & Hex**: Unified `ImageCanvas` (`builtin.svg`, `builtin.image`) with HiDPI vector rasterization, zoom (`10%–1600%`), pan, 90° rotation, pixel grid (`≥ 400%`), and 3-way **Checker** / **Paper** / **Dark** backdrop mats; PDF via Poppler (`pdfinfo` / `pdftoppm`); interactive VCD Digital Waveform canvas; solid 3D viewport for STL, OBJ, GLB/glTF, and native `roxmltree`-parsed `.3mf` meshes plus OpenSCAD `.scad` inspection; read-only SQLite browser for **Tables** and **Views** with **Schema** DDL and inline **BLOB** hex preview; interactive zoomable PCM WAV waveforms and Standard MIDI piano-roll views; Tajima `.dst` embroidery stitch viewer; recursive in-place ZIP, TAR, and native Rust `zstd` archive inspection; and paged **Hex** with search highlighting and a live **Data Inspector** footer (`u8`/`i8`, binary, `u16` LE/BE, `u32` LE/BE, `f32` LE).
+
+#### Extending with custom renderers and JSON plugins
+
+Studio supports two first-class extension paths:
+
+1. **In Rust (`FileRenderer` trait + `RendererRegistry::register`)**: Implement [`FileRenderer`](../src/desktop/renderers/mod.rs) (`descriptor`, `score`, `render`) returning a `Box<dyn RenderedView>`, and register it via `RendererRegistry::register(Arc::new(MyRenderer::new()))`. Registering an implementation with an existing descriptor `id` replaces the earlier entry cleanly.
+2. **Declarative JSON plugin manifests (`plugins.rs`)**: Drop one or more `*.json` manifest files (up to `256 KiB` each) into:
+   - `$PERSONAS_RENDERERS_DIR/*.json` (searched first when set and non-empty),
+   - `~/.config/personas-studio/renderers/*.json`, or
+   - `$XDG_CONFIG_HOME/personas-studio/renderers/*.json` (when distinct from `~/.config`).
+
+   Directories are canonicalized and deduplicated; duplicate manifest `id` values keep the first discovered entry in alphabetical filename order. Each manifest requires a non-empty `id` (the `builtin.` prefix is reserved), `label`, non-empty `command` array (`[executable, arg1, ...]`), `output_kind`, and at least one matcher (`extensions`, `format_ids`, or `mime_prefixes`):
+
+```json
+{
+  "id": "custom.spice-summary",
+  "label": "Circuit Summary",
+  "description": "Summarize SPICE netlist topology as Markdown",
+  "extensions": ["cir", "sp", "spice"],
+  "format_ids": ["spice"],
+  "mime_prefixes": [],
+  "priority": 95,
+  "command": ["spice-to-md", "{input}", "-o", "{output}"],
+  "output_kind": "markdown",
+  "timeout_secs": 15,
+  "max_bytes": 16777216,
+  "supports_inline": true
+}
+```
+
+- **Field reference & defaults** ([`ExternalPluginManifest`](../src/desktop/renderers/plugins.rs)):
+  - `extensions`: Case-insensitive single or compound extensions (leading `.` stripped, e.g. `"cir"` or `"tar.zst"`).
+  - `format_ids` / `mime_prefixes`: Case-insensitive matches against `FileProbe::format_id` or prefixes of `FileProbe::declared_mime`.
+  - `priority`: Optional `i16` score (default `60`; built-in primary views score `78`–`94`, universal `builtin.hex` scores `10`).
+  - `command`: Executable must be an absolute path or a bare command name resolved on `PATH` (relative paths containing `/` or `\` and NUL bytes are rejected). Arguments expand `{input}` (the staged file inside the sandbox directory) and `{output}` (the expected output file path). If `{output}` is omitted from `command` and no output file is written, captured `stdout` is used as the rendered payload.
+  - `output_kind`: `"text"`, `"markdown"` (alias `"md"`), `"json"`, `"svg"`, or `"png"`. Studio delegates the plugin’s output to the highest-priority built-in renderer in `RendererRegistry::standard()` (with recursion depth guarded so plugins cannot trigger nested plugins) or falls back to a native built-in text/Markdown/JSON/SVG/PNG view.
+  - `timeout_secs`: Optional `u64` (default `15`, clamped to `1..=120` seconds).
+  - `max_bytes`: Optional `u64` input cap (default `32 MiB`). Plugin outputs are also capped at `32 MiB` (`64M` pixels for PNG), and captured `stderr` diagnostics are tail-capped at `16 KiB`.
+  - `supports_inline`: Optional `bool` (default `false`; set `true` to also appear inside bounded inline surfaces such as Delivery Desk previews).
+- **Security guarantees**: Every declarative plugin executes directly without a shell inside a fresh, per-invocation isolated `TempDir` (`personas-plugin-*`, removed on completion) with a cleared environment (`env_clear()`) containing only a minimal absolute-directory `PATH`, `HOME`/`TMPDIR`/`XDG_CACHE_HOME` pointed at the temp directory, `LANG=C.UTF-8`, `LC_ALL=C.UTF-8`, and `stdin` bound to `/dev/null`. On Linux, a `seccomp-BPF` filter (`PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_FILTER`) denies `socket` and `connect` syscalls with `EPERM` to block network access. On Unix, the plugin runs in its own process group (`process_group(0)`) and receives `SIGKILL` across the entire process group if `timeout_secs` elapses.
 
 ### Follow a document through an issued edition
 
@@ -973,13 +1048,13 @@ includes dotfiles, `__pycache__`, and `node_modules`. The browser reports unread
 entries. Decoding happens on a worker; a late result cannot replace
 the preview of a newer selection or another workspace.
 
-- PNG, JPEG, WebP, BMP, TIFF, ICO, GIF, SVG and common scientific raster images render with fit,
-  zoom, pan, and a light or dark background.
-- Markdown renders headings, emphasis, lists, quotes, tables, task lists, links,
-  and highlighted code blocks. Workspace Markdown can display local image
+- PNG, JPEG, WebP, BMP, TIFF, ICO, GIF, SVG and common scientific raster images render in the unified `ImageCanvas` with fit,
+  zoom (`10%–1600%`), pan, 90° rotation, pixel grid (`≥ 400%`), and **Checker** / **Paper** / **Dark** backdrop mats.
+- Markdown renders GFM callouts, inline and display math plates, footnotes, YAML frontmatter cards, headings, emphasis, lists, quotes, content-weighted tables, task lists, links,
+  a collapsible H1–H3 outline, and highlighted code blocks. Workspace Markdown can display local image
   references relative to its folder; remote images remain explicit links.
   Inline HTML in Markdown remains visible text. Source view remains
-  available. Source files use language-aware syntax highlighting and selectable text.
+  available. Source files use Syntect 100+ language syntax highlighting and selectable text.
 - JSON opens as an expandable parameter tree with original values and units;
   the exact source remains available. Arrays of records, arrays of rows, and
   objects of scalar column arrays also offer a table and numeric plots. Nested
@@ -994,8 +1069,8 @@ the preview of a newer selection or another workspace.
   series, alongside the original source and a copy action. Hover for exact values. Missing or nonnumeric values leave gaps;
   points follow file order. Header detection can be overridden. All rows remain
   available through page navigation, and plots use the complete loaded dataset.
-- STL, OBJ, and GLB/glTF render in a solid 3D viewport with orbit, pan, zoom,
-  fit, a grid, and wireframe. This is a geometry preview, without textures,
+- STL, OBJ, GLB/glTF, and native `.3mf` render in a solid 3D viewport with orbit, pan, zoom,
+  fit, a grid, wireframe, and Dark/Paper stage mats. This is a geometry preview, without textures,
   animation, CAD constraints, or engineering validation. GLB is convenient for
   self-contained models inside packages. Local glTF can load adjacent buffers;
   remote buffers are not fetched.
@@ -1036,8 +1111,8 @@ control remains available. Native drawing pages use a longest raster edge of
 | --- | --- | --- |
 | PDF | `pdfinfo` and `pdftoppm` (Poppler) | Selectable pages, rasterized on demand. No interactive forms or embedded program execution. |
 | DOC/DOCX/ODT/RTF, PPT/PPTX/ODP | `soffice` or `libreoffice`, plus Poppler | Document and slide pages. Layout depends on installed fonts. Workbook previews use the built-in sheet reader, not Office page conversion. |
-| KiCad `.kicad_pcb` | `kicad-cli` 9+ | Front or mirrored back copper/silkscreen/outline, or outline alone, rendered as SVG. Inner copper, 3D component models, DRC, and fabrication validation are not included. |
-| KiCad `.kicad_sch` | `kicad-cli` 9+ | Available exported SVG sheets. Only the selected source is staged, so separate hierarchical sheets, libraries, and linked assets may be unavailable. |
+| KiCad `.kicad_pcb` | `kicad-cli` 9+ (auto-discovered) + pure-Rust **EDA Structure** | Front or mirrored back copper/silkscreen/outline, or outline alone, rendered as SVG when `kicad-cli` 9+ is found (`PATH`, `~/.local/opt/iris-kicad9-ppa/usr/bin/kicad-cli`, `~/.local/bin/kicad-cli`, or `/usr/bin/kicad-cli`), alongside pure-Rust S-expression board metadata, layers, and schedules. Inner copper, 3D component models, DRC, and fabrication validation are not included. |
+| KiCad `.kicad_sch` | `kicad-cli` 9+ (auto-discovered) + pure-Rust **EDA Structure** | Available exported SVG sheets when `kicad-cli` 9+ is found, alongside pure-Rust S-expression sheet metadata and component schedules. Only the selected source is staged, so separate hierarchical sheets, libraries, and linked assets may be unavailable. |
 | MP4/MOV/WebM/AVI/MKV/M4V | `ffprobe` and `ffmpeg` | Eight timestamp samples across the duration, decoded on demand. The playback control opens the original media in a player. |
 | WAV/MP3/OGG/FLAC/M4A/AAC | `ffmpeg` | Whole-file waveform. The playback control opens the original audio in a player. |
 
@@ -1058,8 +1133,8 @@ profile with macro execution and active content disabled and untrusted document
 links blocked. Media decoding permits local-file and pipe protocols only. These
 settings are not an operating-system sandbox. Renderer failures and diagnostics
 remain inspectable; a program on PATH alone does not establish version or format
-compatibility. No tools are automatically installed. Extend the registry and its
-preparation/page renderer in `native_preview.rs` together when adding a format.
+compatibility. No tools are automatically installed. For custom multi-view
+renderers or sandboxed external JSON plugins, see [Extending with custom renderers and JSON plugins](#extending-with-custom-renderers-and-json-plugins); for external page-conversion converters, extend `native_preview.rs`.
 
 File rendering depends on the format, its contents and the installed decoders. Very large plain text and unknown binaries support paged inspection. Images that exceed the display resolution are scaled. **Actions → Open in external application** and **Open with…** pass local files to the desktop. Recorded deliveries and archive entries are materialized from their exact bytes in a temporary directory for that purpose.
 

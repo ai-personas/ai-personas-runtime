@@ -152,16 +152,22 @@ fn axis_meaning(raw: &str) -> Option<&'static str> {
 }
 
 fn stance_pill(ui: &mut Ui, text: &str, color: Color32, emphasized: bool, hover: &str) {
-    let fill_alpha = if emphasized { 0.13_f32 } else { 0.09_f32 };
-    let stroke_alpha = if emphasized { 0.36_f32 } else { 0.28_f32 };
-    let stroke_width = if emphasized { 0.85_f32 } else { 0.75_f32 };
-    let mut rich = RichText::new(text).size(theme::SMALL_TEXT).color(color);
+    let p = theme::palette(ui);
+    let fill = if emphasized {
+        p.panel
+            .lerp_to_gamma(color, if p.dark { 0.20_f32 } else { 0.12_f32 })
+    } else {
+        p.wash(color)
+    };
+    let ink = p.ink_on(color, fill);
+    let stroke_width = if emphasized { 0.9_f32 } else { 0.75_f32 };
+    let mut rich = RichText::new(text).size(theme::SMALL_TEXT).color(ink);
     if emphasized {
         rich = rich.strong();
     }
     let frame = egui::Frame::new()
-        .fill(color.gamma_multiply(fill_alpha))
-        .stroke(Stroke::new(stroke_width, color.gamma_multiply(stroke_alpha)))
+        .fill(fill)
+        .stroke(Stroke::new(stroke_width, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(7, 2))
         .corner_radius(10);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -192,10 +198,13 @@ fn stance_pill(ui: &mut Ui, text: &str, color: Color32, emphasized: bool, hover:
 }
 
 fn mini_stance_pill(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
-    let rich = RichText::new(text).size(10.5_f32).strong().color(color);
+    let p = theme::palette(ui);
+    let fill = p.wash(color);
+    let ink = p.ink_on(color, fill);
+    let rich = RichText::new(text).size(10.5_f32).strong().color(ink);
     let frame = egui::Frame::new()
-        .fill(color.gamma_multiply(0.11_f32))
-        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.34_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(5, 1))
         .corner_radius(8);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -237,8 +246,8 @@ const STOP_CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 
 fn continuation_badge(ui: &mut Ui, label: &str, color: Color32) {
     let p = theme::palette(ui);
-    let ink = p.ink(color);
-    let dark = ui.visuals().dark_mode;
+    let fill = p.wash(color);
+    let ink = p.ink_on(color, fill);
     let rich = RichText::new(label)
         .monospace()
         .strong()
@@ -246,8 +255,8 @@ fn continuation_badge(ui: &mut Ui, label: &str, color: Color32) {
         .extra_letter_spacing(1.0_f32)
         .color(ink);
     let frame = egui::Frame::new()
-        .fill(ink.gamma_multiply(if dark { 0.10_f32 } else { 0.11_f32 }))
-        .stroke(Stroke::new(0.85_f32, ink.gamma_multiply(0.42_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.85_f32, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .corner_radius(6);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -281,8 +290,7 @@ fn render_character_stance(
     stance: &CharacterStance,
 ) {
     let dark = ui.visuals().dark_mode;
-    let leading_color = p.ink(TEAL);
-    let restrained_color = p.ink(theme::ACCENT.lerp_to_gamma(STOP_CORAL, 0.35_f32));
+    let restrained_base = theme::ACCENT.lerp_to_gamma(STOP_CORAL, 0.35_f32);
     egui::Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -310,7 +318,7 @@ fn render_character_stance(
                         Some(meaning) => format!("Leading drive · {meaning}"),
                         None => "Leading drive on this turn".to_owned(),
                     };
-                    stance_pill(ui, &format!("↑ {clean}"), leading_color, true, &hover);
+                    stance_pill(ui, &format!("↑ {clean}"), TEAL, true, &hover);
                 }
                 for axis in &stance.restrained_axes {
                     let clean = clean_axis_label(axis);
@@ -321,7 +329,7 @@ fn render_character_stance(
                         Some(meaning) => format!("Restrained axis · {meaning}"),
                         None => "Restrained axis on this turn".to_owned(),
                     };
-                    stance_pill(ui, &format!("↓ {clean}"), restrained_color, false, &hover);
+                    stance_pill(ui, &format!("↓ {clean}"), restrained_base, false, &hover);
                 }
             });
             let effect = clean_effect(&stance.discretionary_effect);
@@ -496,11 +504,103 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    ui.selectable_value(
-                        &mut person,
-                        None,
-                        format!("Everyone · {total_work_choices}"),
-                    );
+                    let everyone_active = person.is_none();
+                    let ev_fill = if everyone_active {
+                        p.wash(theme::ACCENT)
+                    } else {
+                        p.panel
+                    };
+                    let ev_ink = p.ink_on(theme::ACCENT, ev_fill);
+                    let ev_stroke = if everyone_active {
+                        Stroke::new(1.0_f32, p.border_for(theme::ACCENT))
+                    } else {
+                        Stroke::new(0.75_f32, p.border)
+                    };
+                    let mut ev_painter = None;
+                    let mut ev_slot = None;
+                    let ev_frame = egui::Frame::new()
+                        .fill(ev_fill)
+                        .stroke(ev_stroke)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            let painter = ui.painter().clone();
+                            ev_slot = Some(painter.add(egui::Shape::Noop));
+                            ev_painter = Some(painter);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                theme::glyph(
+                                    ui,
+                                    Icon::People,
+                                    if everyone_active { ev_ink } else { p.muted },
+                                );
+                                let lbl = RichText::new("Everyone")
+                                    .size(12.0_f32)
+                                    .color(if everyone_active { ev_ink } else { p.text });
+                                ui.add(
+                                    egui::Label::new(if everyone_active {
+                                        lbl.strong()
+                                    } else {
+                                        lbl
+                                    })
+                                    .selectable(false),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(total_work_choices.to_string())
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(p.muted),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                        });
+                    let ev_resp = ev_frame
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "Show recorded decisions from everyone ({} total)",
+                            counted(total_work_choices as u64, "decision", "decisions"),
+                        ));
+                    ev_resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            everyone_active,
+                            "Everyone",
+                        )
+                    });
+                    if !everyone_active && ev_resp.hovered() {
+                        if let (Some(painter), Some(slot)) = (ev_painter, ev_slot) {
+                            painter.set(
+                                slot,
+                                egui::Shape::Rect(egui::epaint::RectShape::filled(
+                                    ev_resp.rect.shrink(1.0_f32),
+                                    egui::CornerRadius::same(5),
+                                    p.hover,
+                                )),
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            ev_resp.rect,
+                            egui::CornerRadius::same(6),
+                            Stroke::new(0.9_f32, p.border_for(theme::ACCENT)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if ev_resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            ev_resp.rect,
+                            egui::CornerRadius::same(6),
+                            Stroke::new(1.5_f32, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if ev_resp.clicked() {
+                        person = None;
+                    }
                     for member in self
                         .records("participation")
                         .iter()
@@ -510,23 +610,25 @@ impl App {
                         let id = s(member, "persona");
                         let n = counts_by_person.get(id).copied().unwrap_or(0);
                         let active = person.as_deref() == Some(id);
-                        let ink = p.ink(self.color(id));
-                        let chip_fill = if active {
-                            ink.gamma_multiply(0.14_f32)
-                        } else {
-                            p.panel
-                        };
+                        let hue = self.color(id);
+                        let chip_fill = if active { p.wash(hue) } else { p.panel };
+                        let ink = p.ink_on(hue, chip_fill);
                         let chip_stroke = if active {
-                            Stroke::new(1.0_f32, ink.gamma_multiply(0.65_f32))
+                            Stroke::new(1.0_f32, p.border_for(hue))
                         } else {
                             Stroke::new(0.75_f32, p.border)
                         };
-                        let chip = egui::Frame::new()
+                        let mut chip_painter = None;
+                        let mut chip_slot = None;
+                        let chip_frame = egui::Frame::new()
                             .fill(chip_fill)
                             .stroke(chip_stroke)
                             .corner_radius(6)
                             .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
+                                let painter = ui.painter().clone();
+                                chip_slot = Some(painter.add(egui::Shape::Noop));
+                                chip_painter = Some(painter);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0_f32;
                                     let (sig_r, _) = ui.allocate_exact_size(
@@ -556,7 +658,8 @@ impl App {
                                         .selectable(false),
                                     );
                                 });
-                            })
+                            });
+                        let chip = chip_frame
                             .response
                             .interact(egui::Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -565,6 +668,41 @@ impl App {
                                 self.label(id),
                                 counted(n as u64, "decision", "decisions"),
                             ));
+                        let name = self.label(id);
+                        chip.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                ui.is_enabled(),
+                                active,
+                                name,
+                            )
+                        });
+                        if !active && chip.hovered() {
+                            if let (Some(painter), Some(slot)) = (chip_painter, chip_slot) {
+                                painter.set(
+                                    slot,
+                                    egui::Shape::Rect(egui::epaint::RectShape::filled(
+                                        chip.rect.shrink(1.0_f32),
+                                        egui::CornerRadius::same(5),
+                                        p.hover,
+                                    )),
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                chip.rect,
+                                egui::CornerRadius::same(6),
+                                Stroke::new(0.9_f32, p.border_for(hue)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if chip.has_focus() {
+                            ui.painter().rect_stroke(
+                                chip.rect,
+                                egui::CornerRadius::same(6),
+                                Stroke::new(1.5_f32, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if chip.clicked() {
                             person = if active { None } else { Some(id.to_owned()) };
                         }
@@ -845,16 +983,38 @@ impl App {
                 ui.add_space(10.0_f32);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Character at this decision…").clicked() { action = Some(Action::Character); }
-                    if selected["has_image_inputs"] == true && ui.button("Images at this decision…").clicked() {
+                    if ui.button("Character at this decision…").clicked() {
+                        action = Some(Action::Character);
+                    }
+                    if selected["has_image_inputs"] == true
+                        && ui.button("Images at this decision…").clicked()
+                    {
                         action = Some(Action::Images);
                     }
-                    if ui.button("Preview comparison input…").on_hover_text("Inspect the frozen encounter. Does not sample a response or resume anyone.").clicked() {
+                    if ui
+                        .button("Preview comparison input…")
+                        .on_hover_text(
+                            "Inspect the frozen encounter. Does not sample a response or resume anyone.",
+                        )
+                        .clicked()
+                    {
                         action = Some(Action::Preview);
                     }
-                    if ui.button("Open decision record").clicked() {
-                        action = Some(Action::Inspect(format!("experience:{}@1",s(selected,"invocation"))));
-                    }
+                    ui.menu_button("Inspect ▾", |ui| {
+                        let record_ref = format!("experience:{}@1", s(selected, "invocation"));
+                        if ui
+                            .button("Open decision record (JSON)")
+                            .on_hover_text(&record_ref)
+                            .clicked()
+                        {
+                            action = Some(Action::Inspect(record_ref.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Copy decision address").clicked() {
+                            ui.ctx().copy_text(record_ref);
+                            ui.close();
+                        }
+                    });
                 });
                 let evidence = assessment["evidence"].as_array().map(Vec::as_slice).unwrap_or_default();
                 if !evidence.is_empty() {
@@ -901,14 +1061,15 @@ impl App {
                         );
                     });
                     ui.add_space(4.0_f32);
-                    let leading_ink = p.ink(TEAL);
                     let sel_inv = s(selected, "invocation");
                     for row in &all_choices[win_start..win_end] {
                         let row_inv = s(row, "invocation");
                         let is_selected = row_inv == sel_inv;
                         let row_actor = s(row, "actor");
                         let row_name = self.label(row_actor);
-                        let row_ink = p.ink(self.color(row_actor));
+                        let row_hue = self.color(row_actor);
+                        let row_bg = if is_selected { p.selection } else { p.panel };
+                        let row_ink = p.ink_on(row_hue, row_bg);
                         let row_stance = parse_character_stance(&row["character_stance"]);
                         let (step_tag, step_col) = match s(&row["continuation"], "kind") {
                             "ready" => ("CONT", TEAL),
@@ -916,6 +1077,7 @@ impl App {
                             "stop" => ("STOP", STOP_CORAL),
                             _ => ("TURN", p.muted),
                         };
+                        let step_ink = p.ink_on(step_col, row_bg);
                         let row_reason = s(&row["judgment"], "reason").trim();
                         let row_utc = s(row, "accepted_utc");
                         let mut tip = format!("{row_name} · {step_tag}");
@@ -931,8 +1093,10 @@ impl App {
                             tip.push_str(&format!("\n{}", excerpt(row_reason, 180)));
                         }
                         ui.push_id(("journal-row", row_inv), |ui| {
+                            let mut row_painter = None;
+                            let mut hover_slot = None;
                             let row_frame = egui::Frame::new()
-                                .fill(if is_selected { p.selection } else { p.panel })
+                                .fill(row_bg)
                                 .stroke(Stroke::new(
                                     if is_selected { 1.0_f32 } else { 0.8_f32 },
                                     if is_selected { p.accent } else { p.border },
@@ -945,6 +1109,9 @@ impl App {
                                     bottom: 6,
                                 })
                                 .show(ui, |ui| {
+                                    let painter = ui.painter().clone();
+                                    hover_slot = Some(painter.add(egui::Shape::Noop));
+                                    row_painter = Some(painter);
                                     ui.set_width(ui.available_width().max(80.0_f32));
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
@@ -973,7 +1140,7 @@ impl App {
                                                     .monospace()
                                                     .size(10.0_f32)
                                                     .strong()
-                                                    .color(p.ink(step_col)),
+                                                    .color(step_ink),
                                             )
                                             .selectable(false),
                                         );
@@ -991,7 +1158,7 @@ impl App {
                                                 mini_stance_pill(
                                                     ui,
                                                     &format!("↑ {clean}"),
-                                                    leading_ink,
+                                                    TEAL,
                                                     &axis_tip,
                                                 );
                                             }
@@ -1022,6 +1189,46 @@ impl App {
                                     }
                                 });
                             let rr = row_frame.response.rect;
+                            let resp = row_frame
+                                .response
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    ui.is_enabled(),
+                                    is_selected,
+                                    row_name,
+                                )
+                            });
+                            let hovered = resp.hovered();
+                            if !is_selected && hovered {
+                                if let (Some(painter), Some(slot)) = (row_painter, hover_slot) {
+                                    painter.set(
+                                        slot,
+                                        egui::Shape::Rect(egui::epaint::RectShape::filled(
+                                            rr.shrink(1.0_f32),
+                                            egui::CornerRadius::same(5),
+                                            p.hover,
+                                        )),
+                                    );
+                                }
+                                ui.painter().rect_stroke(
+                                    rr,
+                                    egui::CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, p.border.lerp_to_gamma(row_ink, 0.45_f32)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    rr,
+                                    egui::CornerRadius::same(6),
+                                    Stroke::new(1.5_f32, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
                             if rr.height() > 10.0_f32 {
                                 ui.painter().rect_filled(
                                     egui::Rect::from_min_max(
@@ -1029,18 +1236,13 @@ impl App {
                                         egui::pos2(rr.left() + 3.8_f32, rr.bottom() - 4.0_f32),
                                     ),
                                     1.2_f32,
-                                    if is_selected {
+                                    if is_selected || hovered {
                                         row_ink
                                     } else {
                                         row_ink.gamma_multiply(0.45_f32)
                                     },
                                 );
                             }
-                            let resp = row_frame
-                                .response
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(tip);
                             if resp.clicked() {
                                 action = Some(Action::Select(row_inv.to_owned()));
                             }

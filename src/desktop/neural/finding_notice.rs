@@ -169,10 +169,10 @@ fn report(
     let author_id = s(r, "author");
     let label = notice.author_label.as_deref().unwrap_or(author_id);
     let is_persona = r["author_kind"] == "persona";
-    let verdict_tone = if r["verdict"] == "supported" {
-        TEAL
-    } else {
-        theme::ACCENT
+    let verdict_tone = match s(r, "verdict") {
+        "supported" => TEAL,
+        "concern" => widgets::PEER_CONCERN_COLOR,
+        _ => theme::ACCENT,
     };
     let work_filter = (!work.is_empty()).then_some(work);
 
@@ -250,13 +250,11 @@ fn report(
                 p.muted,
             ));
             ui.add(
-                egui::Label::new(
-                    design::display(
-                        subject["title"].as_str().unwrap_or("File set at review"),
-                        21.0_f32,
-                    )
-                    .color(p.text),
-                )
+                egui::Label::new(inbox::safe_display(
+                    subject["title"].as_str().unwrap_or("File set at review"),
+                    21.0_f32,
+                    p.text,
+                ))
                 .wrap(),
             );
             ui.add_space(3.0_f32);
@@ -303,10 +301,22 @@ fn report(
     );
 
     ui.add_space(8.0_f32);
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(basis, false, "Finding");
-        ui.selectable_value(basis, true, "Review basis");
-    });
+    let basis_count = subject["members"]
+        .as_object()
+        .map_or(0, serde_json::Map::len)
+        + subject["inputs"].as_array().map_or(0, Vec::len)
+        + r["evidence"].as_array().map_or(0, Vec::len)
+        + r["attachments"].as_array().map_or(0, Vec::len);
+    design::segmented_tabs(
+        ui,
+        ("finding-notice-tabs", notice.event),
+        basis,
+        &[
+            (false, "Finding", None),
+            (true, "Review basis", (basis_count > 0).then_some(basis_count)),
+        ],
+        Some(verdict_tone),
+    );
     ui.add_space(6.0_f32);
 
     if *basis {
@@ -345,23 +355,29 @@ fn report(
                 ui.label(design::caption("File revisions at review", p.muted));
                 for (path, file) in subject["members"].as_object().into_iter().flatten() {
                     let reference = s(file, "reference");
-                    if ui
-                        .link(format!(
-                            "{path} · v{}",
-                            reference.rsplit('@').next().unwrap_or(reference)
-                        ))
-                        .on_hover_text(reference)
-                        .clicked()
-                    {
-                        open = Some(match delivery {
-                            Some(edition) => Open::IssuedFile {
-                                file: reference.into(),
-                                edition: edition.into(),
-                                path: path.clone(),
-                            },
-                            None => Open::Record(reference.into()),
-                        });
-                    }
+                    let pres = crate::desktop::renderers::probe_path(path, None);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        design::pill_tag(ui, pres.tag, pres.color, true, false)
+                            .on_hover_text(format!("{} · {}", pres.display_name, pres.discipline));
+                        if ui
+                            .link(format!(
+                                "{path} · v{}",
+                                reference.rsplit('@').next().unwrap_or(reference)
+                            ))
+                            .on_hover_text(reference)
+                            .clicked()
+                        {
+                            open = Some(match delivery {
+                                Some(edition) => Open::IssuedFile {
+                                    file: reference.into(),
+                                    edition: edition.into(),
+                                    path: path.clone(),
+                                },
+                                None => Open::Record(reference.into()),
+                            });
+                        }
+                    });
                 }
                 for (label, list) in [
                     ("Governing inputs", &subject["inputs"]),
@@ -371,7 +387,28 @@ fn report(
                         ui.add_space(4.0_f32);
                         ui.label(design::caption(label, p.muted));
                         for item in items.iter().filter_map(Value::as_str) {
-                            link(ui, item, &evidence_label(item), &mut open);
+                            if let Some(asset_path) = app
+                                .snapshot
+                                .assets
+                                .iter()
+                                .find(|a| a["reference"] == item)
+                                .and_then(|a| a["body"]["path"].as_str())
+                                .filter(|p| !p.is_empty())
+                            {
+                                let pres = crate::desktop::renderers::probe_path(asset_path, None);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                    design::pill_tag(ui, pres.tag, pres.color, true, false)
+                                        .on_hover_text(format!(
+                                            "{} · {}",
+                                            pres.display_name, pres.discipline
+                                        ));
+                                    let ver = item.rsplit('@').next().unwrap_or(item);
+                                    link(ui, item, &format!("{asset_path} · v{ver}"), &mut open);
+                                });
+                            } else {
+                                link(ui, item, &evidence_label(item), &mut open);
+                            }
                         }
                     }
                 }
@@ -572,21 +609,13 @@ impl App {
             .report
             .as_ref()
             .and_then(|r| r.as_ref().ok())
-            .map(|n| {
-                if n.record.body["verdict"] == "supported" {
-                    TEAL
-                } else {
-                    theme::ACCENT
-                }
+            .map(|n| match s(&n.record.body, "verdict") {
+                "supported" => TEAL,
+                "concern" => widgets::PEER_CONCERN_COLOR,
+                _ => theme::ACCENT,
             })
             .unwrap_or(TEAL);
-        if !self.workspace_find.open
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            visible = false;
-        }
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let win = egui::Window::new("Published finding")
             .id(egui::Id::new(("finding-notice", &self.root, reader.event)))
             .title_bar(false)
@@ -611,7 +640,7 @@ impl App {
             .resizable(true)
             .show(ctx, |ui| {
                 // Precision Studio modal header strip.
-                egui::Frame::new()
+                let header = egui::Frame::new()
                     .fill(p.header)
                     .inner_margin(egui::Margin::symmetric(14, 9))
                     .corner_radius(egui::CornerRadius {
@@ -621,43 +650,51 @@ impl App {
                         se: 0,
                     })
                     .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let close_btn = egui::Button::new(
-                                RichText::new("×").size(14.0_f32).strong().color(p.text),
-                            )
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.8_f32, p.border))
-                            .corner_radius(5)
-                            .min_size(egui::vec2(24.0_f32, 22.0_f32));
-                            if ui
-                                .add(close_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Close (Esc)")
-                                .clicked()
-                            {
-                                visible = false;
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                theme::glyph(ui, Icon::Files, p.ink(accent));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Published finding")
-                                            .size(14.5_f32)
-                                            .strong()
-                                            .color(p.text),
+                        ui.set_min_height(28.0_f32);
+                        egui::Sides::new()
+                            .height(28.0_f32)
+                            .shrink_left()
+                            .spacing(8.0_f32)
+                            .show(
+                                ui,
+                                |ui| {
+                                    theme::glyph(ui, Icon::Files, p.ink(accent));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Published finding")
+                                                .size(14.5_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("FINDING  ·  #{}", reader.event))
+                                            .monospace()
+                                            .size(10.0_f32)
+                                            .color(p.muted),
+                                    );
+                                },
+                                |ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("×").size(14.0_f32).strong().color(p.text),
                                     )
-                                    .truncate(),
-                                );
-                                ui.label(
-                                    RichText::new(format!("FINDING  ·  #{}", reader.event))
-                                        .monospace()
-                                        .size(10.0_f32)
-                                        .color(p.muted),
-                                );
-                            });
-                        });
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.8_f32, p.border))
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(24.0_f32, 22.0_f32));
+                                    if ui
+                                        .add(close_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Close (Esc)")
+                                        .clicked()
+                                    {
+                                        visible = false;
+                                    }
+                                },
+                            );
                     });
-                let sep_y = ui.cursor().min.y;
+                let sep_y = header.response.rect.bottom();
                 ui.painter().line_segment(
                     [
                         egui::pos2(ui.max_rect().left(), sep_y),
@@ -709,7 +746,7 @@ impl App {
                             });
                     });
             });
-        if let Some(resp) = win {
+        if let Some(resp) = &win {
             let layer_painter = ctx.layer_painter(resp.response.layer_id);
             design::specimen_card_chrome(
                 &layer_painter,
@@ -719,6 +756,16 @@ impl App {
                 p,
                 dark,
             );
+        }
+        if visible
+            && !self.workspace_find.open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            visible = false;
         }
         if !visible {
             return;

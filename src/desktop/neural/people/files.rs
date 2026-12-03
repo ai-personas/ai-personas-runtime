@@ -2,158 +2,71 @@ use super::*;
 use ai_personas::neural::asset_history::{author_catalog, AuthoredCatalog};
 use std::path::Path;
 
-const PAGE_SIZE: usize = 8;
-const CAM_COLOR: Color32 = Color32::from_rgb(82, 206, 152);
-const GERBER_COLOR: Color32 = Color32::from_rgb(94, 214, 178);
-const EDA_COLOR: Color32 = Color32::from_rgb(238, 178, 88);
+const PAGE_SIZE: usize = 10;
 
-fn is_numbered_gerber_ext(ext: &str) -> bool {
-    let rest = ext
-        .strip_prefix("gp")
-        .or_else(|| ext.strip_prefix("gl"))
-        .or_else(|| ext.strip_prefix('g'));
-    rest.is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn authored_format_pill(path: &str) -> (&'static str, Color32, &'static str) {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match ext.as_str() {
-        "gtl" => ("GERBER", GERBER_COLOR, "Top copper Gerber layer (CAM)"),
-        "gbl" => ("GERBER", GERBER_COLOR, "Bottom copper Gerber layer (CAM)"),
-        "gts" => ("GERBER", GERBER_COLOR, "Top solder mask Gerber layer (CAM)"),
-        "gbs" => ("GERBER", GERBER_COLOR, "Bottom solder mask Gerber layer (CAM)"),
-        "gto" => ("GERBER", GERBER_COLOR, "Top silkscreen Gerber layer (CAM)"),
-        "gbo" => ("GERBER", GERBER_COLOR, "Bottom silkscreen Gerber layer (CAM)"),
-        "gtp" => ("GERBER", GERBER_COLOR, "Top solder paste Gerber layer (CAM)"),
-        "gbp" => ("GERBER", GERBER_COLOR, "Bottom solder paste Gerber layer (CAM)"),
-        "gko" | "gml" | "gm1" => (
-            "GERBER",
-            GERBER_COLOR,
-            "Board outline / mechanical Gerber layer (CAM)",
-        ),
-        "gbrjob" => ("GERBER", GERBER_COLOR, "Gerber fabrication job file (CAM)"),
-        "gbr" | "ger" | "gerber" => ("GERBER", GERBER_COLOR, "Gerber PCB artwork layer (CAM)"),
-        _ if is_numbered_gerber_ext(&ext) => (
-            "GERBER",
-            GERBER_COLOR,
-            "Inner copper / plane Gerber layer (CAM)",
-        ),
-        "drl" | "xln" | "exc" => ("CAM", CAM_COLOR, "Excellon NC drill file (CAM)"),
-        "pos" | "cpl" => (
-            "CAM",
-            CAM_COLOR,
-            "Component placement / pick-and-place file (CAM)",
-        ),
-        "ipc" => ("CAM", CAM_COLOR, "IPC-D-356 fabrication netlist (CAM)"),
-        "gcode" | "nc" | "tap" => ("CAM", CAM_COLOR, "CNC / toolpath fabrication file (CAM)"),
-        "kicad_pcb" => ("EDA", EDA_COLOR, "KiCad PCB board layout (EDA)"),
-        "kicad_sch" => ("EDA", EDA_COLOR, "KiCad schematic sheet (EDA)"),
-        "kicad_pro" | "kicad_prl" => ("EDA", EDA_COLOR, "KiCad project configuration (EDA)"),
-        "kicad_mod" => ("EDA", EDA_COLOR, "KiCad PCB footprint (EDA)"),
-        "kicad_sym" => ("EDA", EDA_COLOR, "KiCad schematic symbol library (EDA)"),
-        "kicad_wks" => ("EDA", EDA_COLOR, "KiCad drawing sheet template (EDA)"),
-        "cir" | "spice" | "sp" => ("EDA", EDA_COLOR, "SPICE circuit simulation netlist (EDA)"),
-        "net" => ("EDA", EDA_COLOR, "EDA circuit netlist"),
-        "sch" => ("EDA", EDA_COLOR, "Schematic capture file (EDA)"),
-        "pcb" | "brd" => ("EDA", EDA_COLOR, "PCB board layout file (EDA)"),
-        "dsn" | "ses" => ("EDA", EDA_COLOR, "Specctra PCB autorouter file (EDA)"),
-        "iges" | "igs" | "3mf" => ("CAD", theme::GREEN, "3D CAD geometry file"),
-        _ => {
-            let (tag, color) = widgets::format_pill(path);
-            let desc = match tag {
-                "MD" => "Markdown / plain text document",
-                "CODE" => "Source code / script",
-                "DATA" => "Structured data file",
-                "DOC" => "Rendered document",
-                "CAD" => "CAD / 3D geometry file",
-                "CAM" => "CAM manufacturing file",
-                "EDA" => "EDA electronics design file",
-                "IMG" => "Image / vector graphic",
-                "ZIP" => "Compressed archive",
-                _ => "Workspace file",
-            };
-            (tag, color, desc)
-        }
-    }
-}
-
-fn format_pill_badge(ui: &mut Ui, tag: &str, color: Color32, hover: &str) {
-    let ink = theme::palette(ui).ink(color);
-    let galley = egui::WidgetText::from(
-        RichText::new(tag)
-            .monospace()
-            .strong()
-            .size(10.5_f32),
-    )
-    .into_galley(
+fn footer_action_chip(ui: &mut Ui, label: &str, tone: Option<Color32>, hover: &str) -> bool {
+    let p = theme::palette(ui);
+    let rich = if tone.is_some() {
+        RichText::new(label).size(11.5_f32).strong()
+    } else {
+        RichText::new(label).size(11.5_f32)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
-        egui::TextStyle::Small,
+        egui::FontSelection::Default,
     );
-    let pad = egui::vec2(6.0_f32, 2.5_f32);
-    let size = egui::vec2(
-        galley.size().x + pad.x * 2.0_f32,
-        galley.size().y + pad.y * 2.0_f32,
+    let pad = egui::vec2(8.0_f32, 3.0_f32);
+    let desired = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).ceil(),
+        (galley.size().y + pad.y * 2.0_f32).max(22.0_f32).ceil(),
     );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, border, fg) = if let Some(col) = tone {
+        let f = if hovered {
+            p.panel
+                .lerp_to_gamma(col, if p.dark { 0.24_f32 } else { 0.15_f32 })
+        } else {
+            p.wash(col)
+        };
+        let ink = p.ink_on(col, f);
+        (
+            f,
+            if hovered {
+                ink.gamma_multiply(0.8_f32)
+            } else {
+                p.border_for(col)
+            },
+            ink,
+        )
+    } else if hovered {
+        (p.hover, p.border, p.text)
+    } else {
+        (p.field, p.hairline, p.muted)
+    };
     ui.painter().rect(
         rect,
-        5,
-        ink.gamma_multiply(0.13_f32),
-        Stroke::new(0.8_f32, ink.gamma_multiply(0.38_f32)),
+        5.0_f32,
+        fill,
+        Stroke::new(0.9_f32, border),
         egui::StrokeKind::Inside,
     );
+    let gh = galley.size().y;
     ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
+        egui::pos2(rect.left() + pad.x, rect.center().y - gh * 0.5_f32),
         galley,
-        ink,
+        fg,
     );
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !hover.is_empty() {
-        resp.on_hover_text(hover);
+        resp = resp.on_hover_text(hover);
     }
-}
-
-fn status_pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
-    let ink = theme::palette(ui).ink(color);
-    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
-    let galley = egui::WidgetText::from(RichText::new(text).size(12.0_f32)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(7.0_f32, 2.5_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        6,
-        ink.gamma_multiply(0.10_f32),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
-    if !hover.is_empty() {
-        resp.on_hover_text(hover);
-    }
+    resp.clicked()
 }
 
 #[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
@@ -167,28 +80,12 @@ enum Filter {
 }
 
 impl Filter {
-    const OPTIONS: [(Self, &'static str, &'static str); 5] = [
-        (Self::All, "All", "All verified file contributions"),
-        (
-            Self::Current,
-            "Current",
-            "The current file still uses this person's content",
-        ),
-        (
-            Self::Superseded,
-            "Superseded",
-            "A later write supplies the current file",
-        ),
-        (
-            Self::Retired,
-            "Retired",
-            "The current library record is retired",
-        ),
-        (
-            Self::Unknown,
-            "Status unknown",
-            "The current file or its content origin could not be verified",
-        ),
+    const OPTIONS: [(Self, &'static str); 5] = [
+        (Self::All, "All"),
+        (Self::Current, "Current"),
+        (Self::Superseded, "Superseded"),
+        (Self::Retired, "Retired"),
+        (Self::Unknown, "Unknown"),
     ];
 
     fn key(self) -> &'static str {
@@ -319,34 +216,14 @@ impl AuthoredFiles {
             return;
         }
         ui.add_space(4.0_f32);
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 80.0_f32).clamp(48.0_f32, 580.0_f32);
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .id_salt(("profile-file-search", &self.person))
-                    .desired_width(width)
-                    .hint_text("Search file names or paths…"),
-            );
-            edit.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::TextEdit,
-                    ui.is_enabled(),
-                    "Search authored file names or paths",
-                )
-            });
-            changed |= edit.changed();
-            if !self.query.is_empty()
-                && ui
-                    .button("Clear")
-                    .on_hover_text("Clear file search")
-                    .clicked()
-            {
-                self.query.clear();
-                changed = true;
-                edit.request_focus();
-            }
-        });
+        let search_w = ui.available_width().clamp(160.0_f32, 560.0_f32);
+        let (changed, _) = search_field_sized(
+            ui,
+            &mut self.query,
+            "Search file names or paths…",
+            ("profile-file-search", self.person.as_str()),
+            search_w,
+        );
         if changed {
             self.offset = 0;
             self.repage();
@@ -354,29 +231,60 @@ impl AuthoredFiles {
         let Some(page) = self.page.clone() else {
             return;
         };
-        let before = self.filter;
-        ui.horizontal_wrapped(|ui| {
-            for (filter, title, detail) in Filter::OPTIONS {
-                let count = page["counts"][filter.key()].as_u64().unwrap_or_default();
-                if filter != Filter::Unknown || count > 0 || self.filter == filter {
-                    ui.selectable_value(&mut self.filter, filter, format!("{title}  {count}"))
-                        .on_hover_text(detail);
-                }
+        ui.add_space(5.0_f32);
+        let mut items: Vec<(Filter, &'static str, Option<usize>)> =
+            Vec::with_capacity(Filter::OPTIONS.len());
+        for (filter, title) in Filter::OPTIONS {
+            let count = page["counts"][filter.key()].as_u64().unwrap_or_default() as usize;
+            if filter != Filter::Unknown || count > 0 || self.filter == filter {
+                items.push((filter, title, Some(count)));
             }
-        });
-        if self.filter != before {
+        }
+        let mut filter_changed = false;
+        egui::ScrollArea::horizontal()
+            .id_salt(("profile-files-filter-scroll", &self.person))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                filter_changed = design::segmented_tabs(
+                    ui,
+                    ("profile-files-filter", &self.person),
+                    &mut self.filter,
+                    &items,
+                    Some(TEAL),
+                );
+            });
+        if filter_changed {
             self.offset = 0;
             self.repage();
         }
-        let Some(page) = &self.page else { return };
+        let Some(page) = self.page.clone() else { return };
         let total = page["total"].as_u64().unwrap_or_default() as usize;
-        let mut position = self.offset / PAGE_SIZE;
-        widgets::pager(ui, &mut position, total, PAGE_SIZE, "authored files");
-        if position != self.offset / PAGE_SIZE {
-            self.offset = position * PAGE_SIZE;
-            self.repage();
+        if total > PAGE_SIZE {
+            ui.add_space(4.0_f32);
+            let first = self.offset + 1;
+            let last = (self.offset + PAGE_SIZE).min(total);
+            let range_text = if first == last {
+                format!("{first} of {total} files")
+            } else {
+                format!("{first}–{last} of {total} files")
+            };
+            let (prev, next) = design::editorial_pager(
+                ui,
+                &range_text,
+                self.offset > 0,
+                self.offset + PAGE_SIZE < total,
+            );
+            if prev {
+                self.offset = self.offset.saturating_sub(PAGE_SIZE);
+                self.repage();
+            } else if next {
+                let last_offset = total.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE;
+                self.offset = (self.offset + PAGE_SIZE).min(last_offset);
+                self.repage();
+            }
         }
-        ui.separator();
+        ui.add_space(5.0_f32);
+        design::divider_h(ui);
     }
 }
 
@@ -389,23 +297,43 @@ enum Action {
 impl App {
     pub(super) fn profile_authored_files(&mut self, ui: &mut Ui, person: &str, page_scrolls: bool) {
         self.profile_files.controls(ui);
-        if let Some(error) = &self.profile_files.error {
-            ui.strong("Couldn’t load the file catalogue");
-            ui.label(error);
-            if ui.button("Retry").clicked() {
+        if let Some(error) = self.profile_files.error.clone() {
+            let mut retry = false;
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                "Couldn’t load the file catalogue",
+                &error,
+                |ui| {
+                    if ui
+                        .small_button("Retry")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        retry = true;
+                    }
+                },
+            );
+            if retry {
                 self.profile_files.requested = None;
             }
             return;
         }
         if self.profile_files.reader.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak(if self.profile_files.catalog.is_some() {
-                    "Checking newer file changes…"
-                } else {
-                    "Checking file contributions…"
+            if self.profile_files.catalog.is_none() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Checking file contributions",
+                    "Scanning verified revisions authored by this persona…",
+                    |_| {},
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Checking newer file changes…");
                 });
-            });
+            }
         }
         let Some(page) = self.profile_files.page.clone() else {
             return;
@@ -418,63 +346,120 @@ impl App {
             self.profile_files.offset,
         );
         let mut action = None;
+        let mut clear_filters = false;
         scroll_section(ui, key, page_scrolls, |ui| {
-            ui.add_space(4.0_f32);
+            ui.add_space(6.0_f32);
             if let Some(unverified) = page["unverified_editions"].as_u64().filter(|n| *n > 0) {
-                ui.weak(format!(
-                    "{} in {}’s catalogue could not be verified.",
-                    counted(unverified, "edition", "editions"),
-                    self.label(person)
-                ));
+                ui.label(
+                    RichText::new(format!(
+                        "{} in {}’s catalogue could not be verified.",
+                        counted(unverified, "edition", "editions"),
+                        self.label(person)
+                    ))
+                    .size(11.5_f32)
+                    .color(theme::palette(ui).muted),
+                );
+                ui.add_space(4.0_f32);
             }
             let rows = page["rows"]
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if rows.is_empty() {
-                ui.weak(if self.profile_files.total() == Some(0) {
-                    format!("No verified file contributions by {}.", self.label(person))
+                let (title, detail, can_reset) = if self.profile_files.total() == Some(0) {
+                    (
+                        "No authored files yet",
+                        format!("No verified file contributions by {}.", self.label(person)),
+                        false,
+                    )
                 } else if !self.profile_files.query.trim().is_empty() {
-                    "No files match this search and filter.".into()
+                    (
+                        "No matching files",
+                        "No files match this search and filter.".to_owned(),
+                        true,
+                    )
                 } else {
-                    "No files match this filter.".into()
-                });
-            }
-            let p = theme::palette(ui);
-            for row in rows {
-                ui.push_id(s(row, "id"), |ui| {
-                    let path = s(&row["authored"], "path");
-                    let (_, fmt_color, _) = authored_format_pill(path);
-                    let stripe_ink = p.ink(fmt_color);
-                    let resp = egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin {
-                            left: 16,
-                            right: 12,
-                            top: 11,
-                            bottom: 11,
-                        })
-                        .show(ui, |ui| {
-                            let w = ui.available_width();
-                            ui.set_width(w);
-                            ui.set_max_width(w);
-                            self.profile_file_row(ui, person, row, &mut action);
-                        })
-                        .response;
-                    let r = resp.rect;
-                    if r.height() > 16.0_f32 {
-                        let bar = egui::Rect::from_min_max(
-                            egui::pos2(r.left() + 3.0_f32, r.top() + 7.0_f32),
-                            egui::pos2(r.left() + 6.5_f32, r.bottom() - 7.0_f32),
-                        );
-                        ui.painter().rect_filled(bar, 2, stripe_ink);
+                    (
+                        "No files in this view",
+                        "No files match this filter.".to_owned(),
+                        true,
+                    )
+                };
+                design::state_card(ui, design::StateKind::Empty, title, &detail, |ui| {
+                    if can_reset
+                        && ui
+                            .small_button("Reset filters")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        clear_filters = true;
                     }
-                    ui.add_space(6.0_f32);
                 });
+                return;
+            }
+
+            let p = theme::palette(ui);
+            let avail = ui.available_width().floor().max(220.0_f32);
+            let cols = if avail >= 820.0_f32 { 2 } else { 1 };
+            let gap = 10.0_f32;
+            let usable = (avail - gap * (cols - 1) as f32).max(180.0_f32);
+            let base_card_w = (usable / cols as f32).floor().max(180.0_f32);
+            let remainder = if base_card_w * cols as f32 <= usable {
+                (usable - base_card_w * cols as f32).floor() as usize
+            } else {
+                0
+            };
+            let pad_x = 12_i8;
+            let pad_y = 10_i8;
+            let base_spacing_x = ui.spacing().item_spacing.x;
+
+            for chunk in rows.chunks(cols) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (col_idx, row) in chunk.iter().enumerate() {
+                        let card_w =
+                            base_card_w + if col_idx < remainder { 1.0_f32 } else { 0.0_f32 };
+                        let inner_w = (card_w - 2.0_f32 * f32::from(pad_x)).max(140.0_f32);
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w);
+                            ui.set_max_width(card_w);
+                            ui.spacing_mut().item_spacing.x = base_spacing_x;
+                            ui.push_id(s(row, "id"), |ui| {
+                                let path = s(&row["authored"], "path");
+                                let fmt = crate::desktop::renderers::probe_path(path, None);
+                                let resp = egui::Frame::new()
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .shadow(p.shadow())
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        self.profile_file_row(ui, person, row, &mut action);
+                                    })
+                                    .response;
+                                design::specimen_card_chrome(
+                                    ui.painter(),
+                                    resp.rect,
+                                    8.0_f32,
+                                    Some(fmt.color),
+                                    p,
+                                    p.dark,
+                                );
+                            });
+                        });
+                    }
+                });
+                ui.add_space(10.0_f32);
             }
         });
+        if clear_filters {
+            self.profile_files.query.clear();
+            self.profile_files.filter = Filter::All;
+            self.profile_files.offset = 0;
+            self.profile_files.repage();
+        }
         match action {
             Some(Action::Open(reference)) => self.open_resource(ui.ctx(), reference),
             Some(Action::History(reference)) => self.open_file_history(ui.ctx(), &reference),
@@ -500,11 +485,11 @@ impl App {
         let head = current["reference"].as_str();
         let revision = authored["revision"].as_u64().unwrap_or_default();
         let p = theme::palette(ui);
-        let (fmt_tag, fmt_color, fmt_desc) = authored_format_pill(path);
-        let fmt_ink = p.ink(fmt_color);
+        let fmt = crate::desktop::renderers::probe_path(path, None);
+        let fmt_ink = p.ink_on(fmt.color, p.panel);
         let (state, tint, state_hover) = match s(row, "state") {
             "current" => (
-                "Current content",
+                "Current",
                 TEAL,
                 "The current library file still uses this persona’s authored content",
             ),
@@ -515,7 +500,7 @@ impl App {
             ),
             "retired" => ("Retired", p.muted, "The current library record is retired"),
             _ => (
-                "Current status unknown",
+                "Unknown",
                 p.muted,
                 "The current file or its content origin could not be verified",
             ),
@@ -525,68 +510,65 @@ impl App {
             .and_then(|e| e.to_str())
             .unwrap_or("");
         let pill_hover = if ext.is_empty() {
-            fmt_desc.to_owned()
+            format!("{} ({})", fmt.display_name, fmt.discipline)
         } else {
-            format!(".{ext} · {fmt_desc}")
+            format!(".{ext} · {} ({})", fmt.display_name, fmt.discipline)
         };
-        let row_h = ui.spacing().interact_size.y.max(24.0_f32);
-        if ui.available_width() >= 380.0_f32 {
-            ui.horizontal(|ui| {
-                ui.set_min_height(row_h);
-                theme::glyph(ui, Icon::Files, fmt_ink);
-                format_pill_badge(ui, fmt_tag, fmt_color, &pill_hover);
-                let remaining = ui.available_width().max(1.0_f32);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(remaining, row_h),
-                    egui::Layout::right_to_left(egui::Align::Center),
+
+        // Header row: format glyph + unified probe_path format pill + path + status pill
+        if ui.available_width() >= 300.0_f32 {
+            egui::Sides::new()
+                .height(22.0_f32)
+                .shrink_left()
+                .spacing(6.0_f32)
+                .show(
+                    ui,
                     |ui| {
-                        status_pill_badge(ui, state, tint, state_hover);
-                        let path_w = ui.available_width().max(1.0_f32);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(path_w, row_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_max_width(path_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(path).size(15.5_f32).strong().color(p.text),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(path);
-                            },
-                        );
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        theme::glyph(ui, Icon::Files, fmt_ink);
+                        design::pill_tag(ui, fmt.tag, fmt.color, true, false)
+                            .on_hover_text(&pill_hover);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(path).size(14.5_f32).strong().color(p.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path);
+                    },
+                    |ui| {
+                        design::pill_tag(ui, state, tint, false, false).on_hover_text(state_hover);
                     },
                 );
-            });
         } else {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
                 theme::glyph(ui, Icon::Files, fmt_ink);
-                format_pill_badge(ui, fmt_tag, fmt_color, &pill_hover);
-                status_pill_badge(ui, state, tint, state_hover);
+                design::pill_tag(ui, fmt.tag, fmt.color, true, false).on_hover_text(&pill_hover);
+                design::pill_tag(ui, state, tint, false, false).on_hover_text(state_hover);
             });
             ui.add_space(2.0_f32);
             ui.add(
-                egui::Label::new(RichText::new(path).size(15.5_f32).strong().color(p.text))
+                egui::Label::new(RichText::new(path).size(14.5_f32).strong().color(p.text))
                     .truncate(),
             )
             .on_hover_text(path);
         }
-        ui.add_space(2.0_f32);
+
+        ui.add_space(3.0_f32);
         let writes = row["contribution_count"].as_u64().unwrap_or(1);
         let bytes = authored["bytes"].as_u64();
-        let mut details = format!(
-            "Latest verified write by {} · revision {revision}",
-            self.label(person)
-        );
+        let mut details = format!("Latest verified write by {} · v{revision}", self.label(person));
         if let Some(bytes) = bytes {
             details.push_str(&format!(" · {}", size(bytes)));
         }
         if writes > 1 {
-            details.push_str(&format!(" · {writes} authored revisions"));
+            details.push_str(&format!(" · {writes} revisions"));
         }
-        ui.label(RichText::new(details).small().color(p.muted))
-            .on_hover_text(reference);
+        ui.add(
+            egui::Label::new(RichText::new(details).size(11.5_f32).color(p.muted)).truncate(),
+        )
+        .on_hover_text(reference);
 
         if let Some(head) = head.filter(|h| *h != reference) {
             let head_revision = current["revision"].as_u64().unwrap_or_default();
@@ -607,80 +589,118 @@ impl App {
                     .filter(|_| current["tool"] == "asset.organize")
                 {
                     Some(organizer) => format!(
-                        "{} organized revision {head_revision} · content from revision {revision}",
+                        "{} organized v{head_revision} · content from v{revision}",
                         self.label(organizer)
                     ),
-                    None => format!(
-                        "Revision {head_revision} retains the content from revision {revision}."
-                    ),
+                    None => format!("Revision {head_revision} retains content from v{revision}."),
                 }
             } else if let Some(writer) = origin["person"].as_str() {
                 format!(
-                    "Current content by {} · library revision {head_revision}",
+                    "Current content by {} · library v{head_revision}",
                     self.label(writer)
                 )
             } else {
-                format!("Library revision {head_revision} · current content author unverified")
+                format!("Library v{head_revision} · current content author unverified")
             };
-            ui.label(detail).on_hover_text(head);
+            ui.add(egui::Label::new(RichText::new(detail).size(11.5_f32).color(p.muted)).wrap())
+                .on_hover_text(head);
             if let Some(now) = current["path"].as_str().filter(|now| *now != path) {
                 let label = if row["state"] == "unknown" {
                     "Recorded path"
                 } else {
                     "Latest path"
                 };
-                ui.add(egui::Label::new(format!("{label}  {now}")).wrap())
-                    .on_hover_text(now);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{label}  {now}"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(now);
             }
         }
         let matched = &row["match"];
         if let Some(earlier) = matched["reference"].as_str().filter(|r| *r != reference) {
             let version = earlier.rsplit('@').next().unwrap_or(earlier);
-            let label = format!("Matching revision {version} · {}", s(matched, "path"));
-            if ui.link(label).on_hover_text(earlier).clicked() {
+            let label = format!("Matching v{version} · {}", s(matched, "path"));
+            if ui
+                .link(RichText::new(label).size(11.5_f32))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(earlier)
+                .clicked()
+            {
                 *action = Some(Action::Open(earlier.into()));
             }
         }
-        ui.add_space(4.0_f32);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(format!("Open revision {revision}"))
-                .on_hover_text(reference)
-                .clicked()
-            {
+
+        ui.add_space(5.0_f32);
+        design::divider_h(ui);
+        ui.add_space(5.0_f32);
+
+        let activity_link = authored["editor"]["work"]
+            .as_str()
+            .and_then(|work| self.home_index.activity(work).map(|a| (work, a.title.as_str())));
+
+        // One clean footer: Open v{rev}, quiet Current/History chips, right-aligned truncated activity link
+        let mut activity_overflow = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            if footer_action_chip(ui, &format!("Open v{revision}"), Some(fmt.color), reference) {
                 *action = Some(Action::Open(reference.into()));
             }
             if let Some(head) = head.filter(|h| *h != reference) {
                 let label = match row["state"].as_str() {
-                    Some("retired") => "Retired file",
-                    Some("current" | "superseded") => "Current file",
-                    _ => "Library record",
+                    Some("retired") => "Retired",
+                    Some("current" | "superseded") => "Current",
+                    _ => "Library",
                 };
-                if ui.button(label).on_hover_text(head).clicked() {
+                if footer_action_chip(ui, label, None, head) {
                     *action = Some(Action::Open(head.into()));
                 }
             }
-            if ui
-                .button("History")
-                .on_hover_text("View the retained revisions of this file")
-                .clicked()
-            {
+            if footer_action_chip(
+                ui,
+                "History",
+                None,
+                "View the retained revisions of this file",
+            ) {
                 *action = Some(Action::History(reference.into()));
             }
+            if let Some((work, title)) = activity_link {
+                let rem = ui.available_width();
+                if rem >= 56.0_f32 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_max_width(rem);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        if ui
+                            .link(RichText::new(title).size(11.5_f32))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Author’s activity\n{title}\n{work}"))
+                            .clicked()
+                        {
+                            *action = Some(Action::Activity(work.into()));
+                        }
+                    });
+                } else {
+                    activity_overflow = true;
+                }
+            }
         });
-        if let Some(work) = authored["editor"]["work"].as_str() {
-            if let Some(activity) = self.home_index.activity(work) {
-                ui.horizontal(|ui| {
-                    ui.weak("Activity");
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    let link = ui.link(&activity.title);
-                    if link
-                        .on_hover_text(format!("Author’s activity\n{}\n{work}", activity.title))
-                        .clicked()
-                    {
-                        *action = Some(Action::Activity(work.into()));
-                    }
-                });
+        if activity_overflow {
+            if let Some((work, title)) = activity_link {
+                ui.add_space(2.0_f32);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                if ui
+                    .link(RichText::new(title).size(11.5_f32))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Author’s activity\n{title}\n{work}"))
+                    .clicked()
+                {
+                    *action = Some(Action::Activity(work.into()));
+                }
             }
         }
     }

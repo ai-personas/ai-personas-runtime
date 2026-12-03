@@ -195,9 +195,43 @@ pub(super) fn show(
             Reading::Available { profile, epochs } => (profile, epochs.as_slice()),
             Reading::Pending { profile } => (profile, &[][..]),
             Reading::Unavailable { reason } => {
-                eyebrow(ui, "Evidence unavailable");
-                ui.strong(&entry.owner);
-                ui.label(reason);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    let (mark_rect, mark_resp) =
+                        ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::click());
+                    let spec = design::PersonaSigilSpec::seeded(&entry.owner);
+                    design::persona_sigil(ui, mark_rect, &entry.owner, hue, &spec);
+                    if mark_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Open {} profile", entry.owner))
+                        .clicked()
+                    {
+                        action = Some(Action::Profile(entry.owner.clone()));
+                    }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                design::display(entry.owner.as_str(), 25.0_f32).color(ink),
+                            )
+                                .wrap(),
+                        );
+                        ui.label(
+                            RichText::new(&entry.owner)
+                                .monospace()
+                                .size(10.0_f32)
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add_space(6.0_f32);
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "Evidence unavailable",
+                    reason,
+                    |_| {},
+                );
                 return;
             }
         };
@@ -251,11 +285,11 @@ pub(super) fn show(
         };
 
         if let (Some((first, active)), Some(chosen)) = (first_and_active, chosen_opt) {
-            if ui.available_width() >= 300.0_f32 {
+            if ui.available_width() >= 320.0_f32 {
                 egui::Sides::new()
+                    .height(44.0_f32)
                     .shrink_left()
                     .spacing(8.0_f32)
-                    .height(38.0_f32)
                     .show(
                         ui,
                         |ui| render_identity(ui, &mut action),
@@ -266,7 +300,7 @@ pub(super) fn show(
                                 first,
                                 active,
                                 chosen,
-                                ink,
+                                hue,
                                 &mut pinned,
                             );
                         },
@@ -274,16 +308,22 @@ pub(super) fn show(
             } else {
                 render_identity(ui, &mut action);
                 ui.add_space(4.0_f32);
-                epoch_ring_badge(ui, epochs, first, active, chosen, ink, &mut pinned);
+                epoch_ring_badge(ui, epochs, first, active, chosen, hue, &mut pinned);
             }
         } else {
             render_identity(ui, &mut action);
         }
 
         let Some((first, active)) = first_and_active else {
-            ui.add_space(8.0_f32);
-            ui.strong("Awaiting first adoption");
-            ui.label("A starting profile is not a numerical model.");
+            ui.add_space(6.0_f32);
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "Awaiting first adoption",
+                "A starting profile is not a numerical model.",
+                |_| {},
+            );
+            ui.add_space(6.0_f32);
             origin(ui, profile, &mut action);
             return;
         };
@@ -298,7 +338,7 @@ pub(super) fn show(
                 && source.epoch == chosen.epoch
                 && source.package == chosen.package;
             if supplied {
-                theme::badge(ui, "Supplied to the recorded decision", ink);
+                theme::badge(ui, "Supplied to the recorded decision", hue);
             } else {
                 ui.small(RichText::new("Local comparison · not supplied").color(p.muted));
             }
@@ -308,7 +348,7 @@ pub(super) fn show(
         *focus = (*focus).min(focus_max);
         let arch = cached_arch(ui, root, &chosen.package, &entry.owner, contract);
 
-        // 2. Horizontal Dual-Stage Specimen Centerpiece (>= 380px fits 2-up at 1440×900)
+        // 2. Horizontal Dual-Stage Specimen Centerpiece (>= 380px fits 2-up inside tool_sheet)
         ui.add_space(4.0_f32);
         let avail = ui.available_width();
         let draw_medallion_col = |ui: &mut Ui, focus: &mut usize| {
@@ -324,21 +364,21 @@ pub(super) fn show(
                     focus,
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(114.0_f32, 12.0_f32),
+                    egui::vec2(130.0_f32, 15.0_f32),
                     egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                     |ui| {
                         if show_e1_baseline {
                             ui.label(
                                 RichText::new(format!("E{} ○  E{} ●", first.epoch, chosen.epoch))
                                     .monospace()
-                                    .size(8.5_f32)
+                                    .size(10.0_f32)
                                     .color(p.muted),
                             );
                         } else {
                             ui.label(
                                 RichText::new(format!("E{} ● · −1…+1", chosen.epoch))
                                     .monospace()
-                                    .size(8.5_f32)
+                                    .size(10.0_f32)
                                     .color(p.muted),
                             );
                         }
@@ -356,7 +396,7 @@ pub(super) fn show(
 
         if avail >= 380.0_f32 {
             let gap = 11.0_f32;
-            let left_w = 114.0_f32;
+            let left_w = 130.0_f32;
             let right_w = (avail - left_w - gap).max(180.0_f32);
             let prev_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
@@ -374,7 +414,7 @@ pub(super) fn show(
             });
         } else {
             ui.horizontal(|ui| {
-                let pad = ((avail - 114.0_f32) * 0.5_f32).max(0.0_f32);
+                let pad = ((avail - 130.0_f32) * 0.5_f32).max(0.0_f32);
                 if pad > 0.0_f32 {
                     ui.add_space(pad);
                 }
@@ -387,7 +427,7 @@ pub(super) fn show(
         // 3. Unified Recessed Neural Anatomy Strip
         if let Some(arch) = arch.as_ref() {
             ui.add_space(4.0_f32);
-            neural_anatomy_strip(ui, chosen.epoch, arch, ink);
+            neural_anatomy_strip(ui, chosen.epoch, arch, hue);
         }
 
         // 4. Compact 42px 12-Axis Inclination Waveform Ribbon + Inline Footer
@@ -494,11 +534,11 @@ pub(super) fn show(
                 }
             };
 
-            if ui.available_width() >= 340.0_f32 {
+            if ui.available_width() >= 420.0_f32 {
                 egui::Sides::new()
+                    .height(22.0_f32)
                     .shrink_left()
                     .spacing(8.0_f32)
-                    .height(26.0_f32)
                     .show(
                         ui,
                         render_focus_readout,
@@ -538,6 +578,7 @@ pub(super) fn show(
                 .striped(true)
                 .show(ui, |ui| {
                     ui.small("Inclination");
+                    ui.small("−1 … +1");
                     if show_e1_baseline {
                         ui.small(format!("E{}", first.epoch));
                     }
@@ -545,39 +586,64 @@ pub(super) fn show(
                     ui.end_row();
                     for axis in &contract.outputs {
                         ui.small(title(&axis.id)).on_hover_text(&axis.meaning);
-                        let v_first = first
+                        let v_first_opt = first
                             .inclinations
                             .get(&axis.id)
                             .copied()
-                            .unwrap_or(0.0_f64);
-                        let v_chosen = chosen
+                            .filter(|v| v.is_finite());
+                        let v_chosen_opt = chosen
                             .inclinations
                             .get(&axis.id)
                             .copied()
-                            .unwrap_or(0.0_f64);
+                            .filter(|v| v.is_finite());
+                        paint_inclination_micro_bar(
+                            ui,
+                            v_chosen_opt,
+                            if show_e1_baseline { v_first_opt } else { None },
+                            p,
+                            dark,
+                        );
                         if show_e1_baseline {
-                            ui.label(RichText::new(format!("{v_first:+.3}")).monospace().small())
-                                .on_hover_text(v_first.to_string());
+                            match v_first_opt {
+                                Some(v_first) => {
+                                    ui.label(
+                                        RichText::new(format!("{v_first:+.3}")).monospace().small(),
+                                    )
+                                    .on_hover_text(v_first.to_string());
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("—").monospace().small().color(p.muted),
+                                    );
+                                }
+                            }
                         }
-                        if show_e1_baseline
-                            && v_first.is_finite()
-                            && v_chosen.is_finite()
-                            && v_first * v_chosen < 0.0_f64
-                            && (v_chosen - v_first).abs() >= 1e-4_f64
-                        {
-                            ui.label(
-                                RichText::new(format!("{v_chosen:+.3} ↔"))
-                                    .monospace()
-                                    .small()
-                                    .strong()
-                                    .color(p.ink(REVERSAL_GOLD)),
-                            )
-                            .on_hover_text(format!(
-                                "Polarity reversal: {v_first:+.6} → {v_chosen:+.6}"
-                            ));
-                        } else {
-                            ui.label(RichText::new(format!("{v_chosen:+.3}")).monospace().small())
+                        match (v_first_opt, v_chosen_opt) {
+                            (Some(v_first), Some(v_chosen))
+                                if show_e1_baseline
+                                    && v_first * v_chosen < 0.0_f64
+                                    && (v_chosen - v_first).abs() >= 1e-4_f64 =>
+                            {
+                                ui.label(
+                                    RichText::new(format!("{v_chosen:+.3} ↔"))
+                                        .monospace()
+                                        .small()
+                                        .strong()
+                                        .color(p.ink(REVERSAL_GOLD)),
+                                )
+                                .on_hover_text(format!(
+                                    "Polarity reversal: {v_first:+.6} → {v_chosen:+.6}"
+                                ));
+                            }
+                            (_, Some(v_chosen)) => {
+                                ui.label(
+                                    RichText::new(format!("{v_chosen:+.3}")).monospace().small(),
+                                )
                                 .on_hover_text(v_chosen.to_string());
+                            }
+                            (_, None) => {
+                                ui.label(RichText::new("—").monospace().small().color(p.muted));
+                            }
                         }
                         ui.end_row();
                     }
@@ -591,12 +657,14 @@ pub(super) fn show(
     } else {
         ink
     };
+    let chrome_accent = (pair_spotlight != Some(false)).then_some(hue);
     paint_archival_crest(
         ui.painter(),
         &body_painter,
         wash_slot,
         card_rect,
         crest_ink,
+        chrome_accent,
         p,
         dark,
     );
@@ -617,14 +685,96 @@ fn model_status_note(first: &Epoch, chosen: &Epoch) -> &'static str {
     }
 }
 
+/// Centered-zero bipolar micro-bar for the `"All inclinations"` breakdown grid.
+fn paint_inclination_micro_bar(
+    ui: &mut Ui,
+    value: Option<f64>,
+    baseline: Option<f64>,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(72.0_f32, 14.0_f32), egui::Sense::hover());
+    let track = egui::Rect::from_center_size(rect.center(), egui::vec2(72.0_f32, 8.0_f32));
+    let painter = ui.painter();
+    let cx = track.center().x;
+    let cy = track.center().y;
+    let half = (track.width() * 0.5_f32 - 3.0_f32).max(1.0_f32);
+    let x_for = |v: f64| cx + (v as f32).clamp(-1.0_f32, 1.0_f32) * half;
+
+    painter.rect_filled(track, 4.0_f32, if dark { p.plinth } else { p.field });
+    painter.rect_stroke(
+        track,
+        4.0_f32,
+        Stroke::new(0.75_f32, p.border.gamma_multiply(0.85_f32)),
+        egui::StrokeKind::Inside,
+    );
+    painter.vline(
+        cx,
+        (track.top() - 1.0_f32)..=(track.bottom() + 1.0_f32),
+        Stroke::new(1.0_f32, p.muted.gamma_multiply(0.70_f32)),
+    );
+
+    if let Some(v) = value {
+        let reversed = baseline.is_some_and(|b| b * v < 0.0_f64 && (v - b).abs() >= 1e-4_f64);
+        let tone = if reversed {
+            REVERSAL_GOLD
+        } else if v >= 0.0_f64 {
+            TEAL
+        } else {
+            theme::ACCENT
+        };
+        let bar_ink = p.ink(tone);
+        let tip_x = x_for(v);
+        if (tip_x - cx).abs() >= 1.0_f32 {
+            let fill_rect = egui::Rect::from_min_max(
+                egui::pos2(cx.min(tip_x), track.top() + 1.5_f32),
+                egui::pos2(cx.max(tip_x), track.bottom() - 1.5_f32),
+            );
+            painter.rect_filled(fill_rect, 2.0_f32, bar_ink.gamma_multiply(0.82_f32));
+        }
+        if let Some(b) = baseline {
+            let bx = x_for(b);
+            if (tip_x - bx).abs() >= 1.5_f32 {
+                painter.line_segment(
+                    [egui::pos2(bx, cy), egui::pos2(tip_x, cy)],
+                    Stroke::new(
+                        1.0_f32,
+                        if reversed {
+                            p.ink(REVERSAL_GOLD)
+                        } else {
+                            p.muted.gamma_multiply(0.70_f32)
+                        },
+                    ),
+                );
+            }
+            painter.circle_filled(egui::pos2(bx, cy), 2.1_f32, p.panel);
+            painter.circle_stroke(
+                egui::pos2(bx, cy),
+                2.1_f32,
+                Stroke::new(0.95_f32, p.muted),
+            );
+        }
+        painter.circle_filled(egui::pos2(tip_x, cy), 2.3_f32, bar_ink);
+    }
+
+    let tip = match (baseline, value) {
+        (Some(b), Some(v)) => format!("E1 {b:+.4} → {v:+.4} (Δ {:+.4})", v - b),
+        (None, Some(v)) => format!("{v:+.4}"),
+        _ => "No finite reading".to_owned(),
+    };
+    resp.on_hover_text(tip);
+}
+
 /// Paint the archival collector-plate top ambient wash behind card content,
-/// plus the crisp 2px signature rule and 4px corner registration ticks.
+/// paired with calm Studio specimen chrome.
+#[allow(clippy::too_many_arguments)]
 fn paint_archival_crest(
     top_painter: &egui::Painter,
     body_painter: &egui::Painter,
     wash_slot: egui::layers::ShapeIdx,
     card_rect: egui::Rect,
     ink: Color32,
+    chrome_accent: Option<Color32>,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -683,71 +833,7 @@ fn paint_archival_crest(
         body_painter.set(wash_slot, egui::Shape::mesh(mesh));
     }
 
-    // Crisp 2.0px top signature crest rule + delicate 1px inner specular bevel
-    if inner.width() > 24.0_f32 {
-        let x0 = inner.left() + 10.0_f32;
-        let x1 = inner.right() - 10.0_f32;
-        top_painter.line_segment(
-            [egui::pos2(x0, inner.top()), egui::pos2(x1, inner.top())],
-            Stroke::new(2.0_f32, ink),
-        );
-        top_painter.line_segment(
-            [
-                egui::pos2(x0, inner.top() + 1.5_f32),
-                egui::pos2(x1, inner.top() + 1.5_f32),
-            ],
-            Stroke::new(1.0_f32, p.specular.gamma_multiply(0.55_f32)),
-        );
-    }
-
-    // Collector-grade double-hairline registration corners inside the archival plate
-    if inner.width() >= 40.0_f32 && inner.height() >= 40.0_f32 {
-        let outer_len = 6.0_f32;
-        let outer_inset = 4.5_f32;
-        let outer_stroke = Stroke::new(
-            0.95_f32,
-            ink.gamma_multiply(if dark { 0.44_f32 } else { 0.36_f32 }),
-        );
-        let inner_len = 3.5_f32;
-        let inner_inset = 7.5_f32;
-        let inner_stroke = Stroke::new(
-            0.7_f32,
-            p.muted.gamma_multiply(if dark { 0.34_f32 } else { 0.38_f32 }),
-        );
-        for &(inset, len, stroke) in &[
-            (outer_inset, outer_len, outer_stroke),
-            (inner_inset, inner_len, inner_stroke),
-        ] {
-            let corners = [
-                (inner.left_top() + egui::vec2(inset, inset), 1.0_f32, 1.0_f32),
-                (
-                    inner.right_top() + egui::vec2(-inset, inset),
-                    -1.0_f32,
-                    1.0_f32,
-                ),
-                (
-                    inner.left_bottom() + egui::vec2(inset, -inset),
-                    1.0_f32,
-                    -1.0_f32,
-                ),
-                (
-                    inner.right_bottom() + egui::vec2(-inset, -inset),
-                    -1.0_f32,
-                    -1.0_f32,
-                ),
-            ];
-            for (origin, dx, dy) in corners {
-                top_painter.line_segment(
-                    [origin, origin + egui::vec2(dx * len, 0.0_f32)],
-                    stroke,
-                );
-                top_painter.line_segment(
-                    [origin, origin + egui::vec2(0.0_f32, dy * len)],
-                    stroke,
-                );
-            }
-        }
-    }
+    design::specimen_card_chrome(top_painter, card_rect, 10.0_f32, chrome_accent, p, dark);
 }
 
 /// Painted Epoch Evolution Ring Badge with integrated 1-click epoch switcher popup
@@ -758,14 +844,14 @@ fn epoch_ring_badge(
     first: &Epoch,
     active: &Epoch,
     chosen: &Epoch,
-    ink: Color32,
+    hue: Color32,
     pinned: &mut Option<u64>,
 ) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let evolved = chosen.epoch > first.epoch;
     let switchable = epochs.len() > 1;
-    let badge_ink = if evolved { p.ink(TEAL) } else { ink };
+    let badge_hue = if evolved { TEAL } else { hue };
 
     let label_text = if evolved {
         format!("E{} → E{}", first.epoch, chosen.epoch)
@@ -774,8 +860,7 @@ fn epoch_ring_badge(
     };
     let mut rt = RichText::new(&label_text)
         .monospace()
-        .size(if evolved { 11.0_f32 } else { 10.5_f32 })
-        .color(badge_ink);
+        .size(if evolved { 11.0_f32 } else { 10.5_f32 });
     if evolved {
         rt = rt.strong();
     }
@@ -807,17 +892,19 @@ fn epoch_ring_badge(
     let active_hi = switchable && (resp.hovered() || resp.has_focus());
 
     let fill = p.panel.lerp_to_gamma(
-        badge_ink,
+        badge_hue,
         if active_hi {
-            if dark { 0.15_f32 } else { 0.10_f32 }
+            if dark { 0.16_f32 } else { 0.11_f32 }
         } else if evolved {
-            if dark { 0.12_f32 } else { 0.07_f32 }
+            if dark { 0.12_f32 } else { 0.075_f32 }
         } else if dark {
-            0.08_f32
+            0.09_f32
         } else {
-            0.05_f32
+            0.055_f32
         },
     );
+    let badge_ink = p.ink_on(badge_hue, fill);
+    let origin_ink = p.ink_on(hue, fill);
     let stroke = if active_hi {
         Stroke::new(1.3_f32, badge_ink)
     } else {
@@ -846,7 +933,7 @@ fn epoch_ring_badge(
         evolved,
         chosen.epoch,
         active.epoch,
-        ink,
+        origin_ink,
         badge_ink,
         p,
     );
@@ -954,7 +1041,7 @@ fn paint_epoch_ring_emblem(
         painter.circle_filled(center, 2.4_f32, origin_ink);
     } else {
         // E2+ evolved: dashed inner E1 ring + bold outer evolution arc + orbital milestone pearl
-        paint_dashed_circle(
+        widgets::paint_dashed_circle(
             painter,
             center,
             4.1_f32,
@@ -992,7 +1079,7 @@ fn paint_epoch_ring_emblem(
     }
 }
 
-/// Miniature 122×122 Dual-Layer E1-Ghost vs Current Astrolabe Radar Medallion.
+/// Miniature 130×130 Dual-Layer E1-Ghost vs Current Astrolabe Radar Medallion.
 #[allow(clippy::too_many_arguments)]
 fn paint_specimen_radar_emblem(
     ui: &mut Ui,
@@ -1006,10 +1093,10 @@ fn paint_specimen_radar_emblem(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(114.0_f32, 114.0_f32), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(130.0_f32, 130.0_f32), egui::Sense::click());
     let painter = ui.painter();
     let center = rect.center();
-    let radius = 33.0_f32;
+    let radius = 32.0_f32;
     let n = contract.outputs.len();
     if n == 0 {
         return;
@@ -1076,7 +1163,7 @@ fn paint_specimen_radar_emblem(
         0.9_f32,
         p.muted.gamma_multiply(if dark { 0.52_f32 } else { 0.68_f32 }),
     );
-    paint_dashed_circle(painter, center, radius * RADAR_ZERO_RATIO, zero_stroke, 24);
+    widgets::paint_dashed_circle(painter, center, radius * RADAR_ZERO_RATIO, zero_stroke, 24);
 
     let e1_vals: Vec<f64> = contract
         .outputs
@@ -1202,7 +1289,7 @@ fn paint_specimen_radar_emblem(
     painter.circle_stroke(focus_tip, 2.5_f32, Stroke::new(1.2_f32, accent_ink));
     painter.circle_stroke(cur_pts[focus_idx], 4.2_f32, Stroke::new(1.4_f32, accent_ink));
 
-    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with clean clearance inside 114×114
+    // 4 cardinal micro-ticks: Expl / Coll / Intg / Warm with clean clearance inside 130×130
     if n >= 4 {
         let cardinals = [
             (0usize, egui::Align2::CENTER_BOTTOM, 4.0_f32),
@@ -1227,8 +1314,8 @@ fn paint_specimen_radar_emblem(
                 painter.text(
                     label_pos,
                     align,
-                    radar_axis_short(&axis.id),
-                    FontId::monospace(7.5_f32),
+                    widgets::short_axis_label(&axis.id),
+                    FontId::monospace(10.0_f32),
                     if is_focused { accent_ink } else { p.muted },
                 );
             }
@@ -1276,51 +1363,22 @@ fn paint_specimen_radar_emblem(
     }
 }
 
-fn radar_axis_short(id: &str) -> &str {
-    match id {
-        "exploration" => "Expl",
-        "verification" => "Verf",
-        "clarification" => "Clar",
-        "collaboration" => "Coll",
-        "challenge" => "Chal",
-        "revision" => "Rev",
-        "integration" => "Intg",
-        "persistence" => "Pers",
-        "initiative" => "Init",
-        "warmth" => "Warm",
-        "assertiveness" => "Asst",
-        "detail" => "Det",
-        other => other,
-    }
-}
-
-fn paint_dashed_circle(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    radius: f32,
-    stroke: Stroke,
-    dashes: usize,
-) {
-    let dashes = dashes.max(8);
-    let step = std::f32::consts::TAU / dashes as f32;
-    let dash_span = step * 0.55_f32;
-    for i in 0..dashes {
-        let mid = std::f32::consts::TAU * (i as f32) / (dashes as f32)
-            - std::f32::consts::FRAC_PI_2;
-        let a0 = mid - dash_span * 0.5_f32;
-        let a1 = mid + dash_span * 0.5_f32;
-        let p0 = center + egui::vec2(a0.cos() * radius, a0.sin() * radius);
-        let pm = center + egui::vec2(mid.cos() * radius, mid.sin() * radius);
-        let p1 = center + egui::vec2(a1.cos() * radius, a1.sin() * radius);
-        painter.add(egui::Shape::line(vec![p0, pm, p1], stroke));
-    }
-}
-
 fn arch_pill(ui: &mut Ui, text: &str, color: Color32, strong: bool, hover: String) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
-    let mut rt = RichText::new(text).monospace().size(10.5_f32).color(ink);
+    let base_surface = if dark { p.field } else { p.panel };
+    let fill = base_surface.lerp_to_gamma(
+        color,
+        if strong {
+            if dark { 0.16_f32 } else { 0.10_f32 }
+        } else if dark {
+            0.10_f32
+        } else {
+            0.06_f32
+        },
+    );
+    let ink = p.ink_on(color, fill);
+    let mut rt = RichText::new(text).monospace().size(10.5_f32);
     if strong {
         rt = rt.strong();
     }
@@ -1334,17 +1392,6 @@ fn arch_pill(ui: &mut Ui, text: &str, color: Color32, strong: bool, hover: Strin
     let pad_y = 2.0_f32;
     let size = egui::vec2(galley.size().x + pad_x * 2.0_f32, galley.size().y + pad_y * 2.0_f32);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let base_surface = if dark { p.field } else { p.panel };
-    let fill = base_surface.lerp_to_gamma(
-        ink,
-        if strong {
-            if dark { 0.14_f32 } else { 0.09_f32 }
-        } else if dark {
-            0.09_f32
-        } else {
-            0.05_f32
-        },
-    );
     let stroke = Stroke::new(
         if strong { 0.95_f32 } else { 0.75_f32 },
         ink.gamma_multiply(if strong { 0.52_f32 } else { 0.32_f32 }),
@@ -1360,9 +1407,10 @@ fn arch_pill(ui: &mut Ui, text: &str, color: Color32, strong: bool, hover: Strin
 }
 
 /// Unified 26px Recessed Neural Anatomy Strip with painted 22×12 Micro Neural Topology Glyph.
-fn neural_anatomy_strip(ui: &mut Ui, epoch: u64, arch: &ArchSummary, ink: Color32) {
+fn neural_anatomy_strip(ui: &mut Ui, epoch: u64, arch: &ArchSummary, hue: Color32) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
+    let ink = p.ink_on(hue, p.field);
     egui::Frame::new()
         .fill(p.field)
         .stroke(Stroke::new(
@@ -1555,7 +1603,6 @@ fn evolution_delta_strip(
 ) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let teal_ink = p.ink(TEAL);
     let mut all_shifts: Vec<AxisShift<'_>> = contract
         .outputs
         .iter()
@@ -1587,7 +1634,9 @@ fn evolution_delta_strip(
 
     let strip_fill = p
         .panel
-        .lerp_to_gamma(teal_ink, if dark { 0.07_f32 } else { 0.045_f32 });
+        .lerp_to_gamma(TEAL, if dark { 0.08_f32 } else { 0.05_f32 });
+    let strip_teal_ink = p.ink_on(TEAL, strip_fill);
+    let strip_muted = p.ink_on(p.muted, strip_fill);
     egui::Frame::new()
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -1608,7 +1657,7 @@ fn evolution_delta_strip(
                             .monospace()
                             .size(10.5_f32)
                             .strong()
-                            .color(teal_ink),
+                            .color(strip_teal_ink),
                     )
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
@@ -1617,8 +1666,8 @@ fn evolution_delta_strip(
                     egui::Label::new(
                         RichText::new("EVOLUTION DELTA")
                             .monospace()
-                            .size(9.5_f32)
-                            .color(p.muted)
+                            .size(10.0_f32)
+                            .color(strip_muted)
                             .extra_letter_spacing(0.8_f32),
                     )
                     .wrap_mode(egui::TextWrapMode::Extend)
@@ -1658,7 +1707,7 @@ fn evolution_delta_strip(
                     } else {
                         "No output shift on this situation · Δ 0.00"
                     })
-                    .color(p.muted),
+                    .color(strip_muted),
                 );
                 return;
             }
@@ -1668,15 +1717,12 @@ fn evolution_delta_strip(
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
                 for shift in &shifts {
                     let selected = *focus == shift.idx;
-                    let badge_ink = if shift.reversed {
-                        p.ink(REVERSAL_GOLD)
+                    let badge_hue = if shift.reversed {
+                        REVERSAL_GOLD
+                    } else if shift.delta >= 0.0_f64 {
+                        TEAL
                     } else {
-                        let tone = if shift.delta >= 0.0_f64 {
-                            TEAL
-                        } else {
-                            theme::ACCENT
-                        };
-                        p.ink(tone)
+                        theme::ACCENT
                     };
 
                     let val_text = if shift.reversed {
@@ -1689,8 +1735,7 @@ fn evolution_delta_strip(
                         RichText::new(&val_text)
                             .monospace()
                             .size(10.5_f32)
-                            .strong()
-                            .color(badge_ink),
+                            .strong(),
                     )
                     .into_galley(
                         ui,
@@ -1711,12 +1756,8 @@ fn evolution_delta_strip(
                         - val_galley.size().x)
                         .max(36.0_f32);
                     let name_text = title(shift.id);
-                    let name_color = if selected { badge_ink } else { p.text };
                     let mut name_galley = egui::WidgetText::from(
-                        RichText::new(&name_text)
-                            .size(12.0_f32)
-                            .strong()
-                            .color(name_color),
+                        RichText::new(&name_text).size(12.0_f32).strong(),
                     )
                     .into_galley(
                         ui,
@@ -1726,10 +1767,7 @@ fn evolution_delta_strip(
                     );
                     if name_galley.size().x > max_name_w {
                         name_galley = egui::WidgetText::from(
-                            RichText::new(&name_text)
-                                .size(12.0_f32)
-                                .strong()
-                                .color(name_color),
+                            RichText::new(&name_text).size(12.0_f32).strong(),
                         )
                         .into_galley(
                             ui,
@@ -1759,25 +1797,31 @@ fn evolution_delta_strip(
                     let hovered = resp.hovered() || resp.has_focus();
                     let chip_fill = if selected {
                         p.panel.lerp_to_gamma(
-                            badge_ink,
-                            if dark { 0.15_f32 } else { 0.10_f32 },
+                            badge_hue,
+                            if dark { 0.16_f32 } else { 0.11_f32 },
                         )
                     } else if hovered {
                         p.panel.lerp_to_gamma(
-                            badge_ink,
-                            if dark { 0.12_f32 } else { 0.08_f32 },
+                            badge_hue,
+                            if dark { 0.13_f32 } else { 0.085_f32 },
                         )
                     } else {
                         p.panel.lerp_to_gamma(
-                            badge_ink,
+                            badge_hue,
                             if shift.reversed {
-                                if dark { 0.10_f32 } else { 0.065_f32 }
+                                if dark { 0.11_f32 } else { 0.07_f32 }
                             } else if dark {
-                                0.075_f32
+                                0.085_f32
                             } else {
-                                0.045_f32
+                                0.05_f32
                             },
                         )
+                    };
+                    let badge_ink = p.ink_on(badge_hue, chip_fill);
+                    let name_color = if selected {
+                        badge_ink
+                    } else {
+                        p.ink_on(p.text, chip_fill)
                     };
                     let chip_stroke = if selected {
                         Stroke::new(1.4_f32, badge_ink)
@@ -1926,8 +1970,6 @@ fn origin_poles_strip(
 ) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let teal_ink = p.ink(TEAL);
-    let accent_ink = p.ink(theme::ACCENT);
 
     let mut dominant: Vec<OriginPole<'_>> = contract
         .outputs
@@ -1972,6 +2014,7 @@ fn origin_poles_strip(
     let strip_fill = p
         .panel
         .lerp_to_gamma(p.muted, if dark { 0.06_f32 } else { 0.04_f32 });
+    let strip_muted = p.ink_on(p.muted, strip_fill);
     egui::Frame::new()
         .fill(strip_fill)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -1987,14 +2030,15 @@ fn origin_poles_strip(
             ui.label(
                 RichText::new("ORIGIN TEMPERAMENT · SIGNATURE POLES")
                     .monospace()
-                    .size(9.5_f32)
-                    .color(p.muted)
+                    .size(10.0_f32)
+                    .color(strip_muted)
                     .extra_letter_spacing(0.8_f32),
             );
             if poles.is_empty() {
                 ui.add_space(6.0_f32);
                 ui.small(
-                    RichText::new("Neutral origin inclinations · 0.00 across axes").color(p.muted),
+                    RichText::new("Neutral origin inclinations · 0.00 across axes")
+                        .color(strip_muted),
                 );
                 return;
             }
@@ -2004,7 +2048,7 @@ fn origin_poles_strip(
                 ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
                 for pole in &poles {
                     let selected = *focus == pole.idx;
-                    let badge_ink = if pole.dominant { teal_ink } else { accent_ink };
+                    let badge_hue = if pole.dominant { TEAL } else { theme::ACCENT };
 
                     let arrow = if pole.dominant { "↑" } else { "↓" };
                     let val_text = format!("{arrow}{:+.2}", pole.value);
@@ -2012,8 +2056,7 @@ fn origin_poles_strip(
                         RichText::new(&val_text)
                             .monospace()
                             .size(10.5_f32)
-                            .strong()
-                            .color(badge_ink),
+                            .strong(),
                     )
                     .into_galley(
                         ui,
@@ -2033,12 +2076,8 @@ fn origin_poles_strip(
                         - val_galley.size().x)
                         .max(36.0_f32);
                     let name_text = title(pole.id);
-                    let name_color = if selected { badge_ink } else { p.text };
                     let mut name_galley = egui::WidgetText::from(
-                        RichText::new(&name_text)
-                            .size(12.0_f32)
-                            .strong()
-                            .color(name_color),
+                        RichText::new(&name_text).size(12.0_f32).strong(),
                     )
                     .into_galley(
                         ui,
@@ -2048,10 +2087,7 @@ fn origin_poles_strip(
                     );
                     if name_galley.size().x > max_name_w {
                         name_galley = egui::WidgetText::from(
-                            RichText::new(&name_text)
-                                .size(12.0_f32)
-                                .strong()
-                                .color(name_color),
+                            RichText::new(&name_text).size(12.0_f32).strong(),
                         )
                         .into_galley(
                             ui,
@@ -2082,13 +2118,19 @@ fn origin_poles_strip(
                     let hovered = resp.hovered() || resp.has_focus();
                     let chip_fill = if selected {
                         p.panel
-                            .lerp_to_gamma(badge_ink, if dark { 0.15_f32 } else { 0.10_f32 })
+                            .lerp_to_gamma(badge_hue, if dark { 0.16_f32 } else { 0.11_f32 })
                     } else if hovered {
                         p.panel
-                            .lerp_to_gamma(badge_ink, if dark { 0.12_f32 } else { 0.08_f32 })
+                            .lerp_to_gamma(badge_hue, if dark { 0.13_f32 } else { 0.085_f32 })
                     } else {
                         p.panel
-                            .lerp_to_gamma(badge_ink, if dark { 0.075_f32 } else { 0.045_f32 })
+                            .lerp_to_gamma(badge_hue, if dark { 0.085_f32 } else { 0.05_f32 })
+                    };
+                    let badge_ink = p.ink_on(badge_hue, chip_fill);
+                    let name_color = if selected {
+                        badge_ink
+                    } else {
+                        p.ink_on(p.text, chip_fill)
                     };
                     let chip_stroke = if selected {
                         Stroke::new(1.4_f32, badge_ink)
@@ -2211,7 +2253,7 @@ fn chart(
     focus: &mut usize,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 42.0_f32),
+        egui::vec2(ui.available_width(), 48.0_f32),
         egui::Sense::click(),
     );
     let p = theme::palette(ui);
@@ -2230,10 +2272,10 @@ fn chart(
         return;
     }
 
-    let left = rect.left() + 24.0_f32;
+    let left = rect.left() + 26.0_f32;
     let right = (rect.right() - 10.0_f32).max(left + 1.0_f32);
-    let top = rect.top() + 5.0_f32;
-    let bottom = rect.bottom() - 5.0_f32;
+    let top = rect.top() + 7.0_f32;
+    let bottom = rect.bottom() - 7.0_f32;
     let denom = count.saturating_sub(1).max(1) as f32;
     let x = |i: usize| egui::lerp(left..=right, i as f32 / denom);
     let y = |v: f64| {
@@ -2260,7 +2302,7 @@ fn chart(
             egui::pos2(left - 5.0_f32, gy),
             egui::Align2::RIGHT_CENTER,
             sign,
-            FontId::monospace(8.5_f32),
+            FontId::monospace(10.0_f32),
             p.muted,
         );
         if value == 0.0_f64 {

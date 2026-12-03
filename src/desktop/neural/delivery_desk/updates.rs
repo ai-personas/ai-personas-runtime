@@ -175,7 +175,15 @@ impl Updates {
 fn lifecycle_pill(ui: &mut Ui, label: &str, color: Color32, active: bool, hover: &str) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = if active { p.ink(color) } else { p.muted };
+    let (fill, stroke) = if active {
+        (
+            widgets::dual_wash(p, dark, color),
+            Stroke::new(0.8_f32, widgets::dual_border(p, dark, color)),
+        )
+    } else {
+        (p.field, Stroke::new(0.75_f32, p.border))
+    };
+    let ink = if active { p.ink_on(color, fill) } else { p.muted };
     let galley = egui::WidgetText::from(
         RichText::new(label)
             .monospace()
@@ -195,14 +203,6 @@ fn lifecycle_pill(ui: &mut Ui, label: &str, color: Color32, active: bool, hover:
         (galley.size().y + pad.y * 2.0_f32).max(16.0_f32),
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let (fill, stroke) = if active {
-        (
-            widgets::dual_wash(p, dark, color),
-            Stroke::new(0.8_f32, widgets::dual_border(p, dark, color)),
-        )
-    } else {
-        (p.field, Stroke::new(0.75_f32, p.border))
-    };
     ui.painter()
         .rect(rect, 4, fill, stroke, egui::StrokeKind::Inside);
     ui.painter().galley(
@@ -529,168 +529,244 @@ impl App {
                             .count();
                         let stripe_col = colors.ink(verdict_tint);
                         let mut toggle = false;
-                        let card_resp = egui::Frame::new()
-                            .fill(colors.field)
-                            .stroke(Stroke::new(0.8_f32, colors.border))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin {
-                                left: 11,
-                                right: 8,
-                                top: 6,
-                                bottom: 6,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
-                                    lifecycle_pill(
-                                        ui,
-                                        "REVIEWED",
-                                        verdict_tint,
-                                        true,
-                                        "Independent post-issue verification review",
-                                    );
-                                    status_pill(
-                                        ui,
-                                        verdict_label,
-                                        verdict_tint,
-                                        "Reviewer verdict for this verification criterion",
-                                    );
-                                    if author_kind == "operator" {
-                                        let (av, _) = ui.allocate_exact_size(
-                                            egui::vec2(18.0_f32, 18.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        theme::paint_icon(
-                                            ui.painter(),
-                                            av.shrink(2.0_f32),
-                                            Icon::People,
-                                            colors.muted,
-                                        );
-                                        ui.strong(author);
-                                    } else {
-                                        let display_name =
-                                            author_label.as_deref().unwrap_or(author);
-                                        let (av, _) = ui.allocate_exact_size(
-                                            egui::vec2(18.0_f32, 18.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        let work_id = s(&p.body, "work");
-                                        self.paint_persona_sigil(
-                                            ui,
-                                            av,
-                                            author,
-                                            (!work_id.is_empty()).then_some(work_id),
-                                        );
-                                        ui.strong(display_name).on_hover_text(author);
-                                    }
-                                    if receipt_count > 0 {
-                                        lifecycle_pill(
-                                            ui,
-                                            &format!(
-                                                "CHECKED · {}",
-                                                counted(receipt_count as u64, "receipt", "receipts")
-                                            ),
-                                            TEAL,
-                                            true,
-                                            "Cites recorded local command check receipt(s) as evidence",
-                                        );
-                                    }
-                                    if !sources.is_empty() && sources.len() > receipt_count {
-                                        ui.small(format!(
-                                            "{} cited",
-                                            counted(sources.len() as u64, "source", "sources")
-                                        ));
-                                    }
-                                    if !attachments.is_empty() {
-                                        ui.small(format!(
-                                            "· {}",
-                                            counted(
-                                                attachments.len() as u64,
-                                                "attachment",
-                                                "attachments"
-                                            )
-                                        ));
-                                    }
-                                    toggle = ui
-                                        .small_button(if expanded {
-                                            "Hide finding"
-                                        } else {
-                                            "Read finding"
-                                        })
-                                        .on_hover_text(reference)
-                                        .clicked();
-                                });
-                                ui.add_space(2.0_f32);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(criterion).strong().color(colors.text),
-                                    )
-                                    .wrap(),
-                                );
-                                if expanded {
-                                    ui.add_space(4.0_f32);
-                                    ui.separator();
-                                    ui.add_space(4.0_f32);
-                                    ui.add(egui::Label::new(finding).wrap().selectable(true));
-                                    if !sources.is_empty() {
-                                        ui.add_space(4.0_f32);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.small("Cited evidence:");
-                                            for (i, r) in sources.iter().enumerate() {
-                                                if ui
-                                                    .link(format!(
-                                                        "{} {} ↗",
-                                                        match r.split_once(':').map(|(k, _)| k) {
-                                                            Some("command_run") => "Command receipt",
-                                                            Some("asset") => "File",
-                                                            Some("object") => "Object",
-                                                            Some("delivery") => "Edition",
-                                                            _ => "Record",
-                                                        },
-                                                        i + 1
-                                                    ))
-                                                    .on_hover_text(r)
-                                                    .clicked()
-                                                {
-                                                    evidence = Some(r.clone());
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if !attachments.is_empty() {
-                                        ui.add_space(5.0_f32);
-                                        egui::Frame::new()
-                                            .fill(colors.panel)
-                                            .stroke(Stroke::new(0.75_f32, colors.border))
-                                            .corner_radius(5)
-                                            .inner_margin(egui::Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.strong(
-                                                    "Reviewer’s files · not part of the issued package",
-                                                );
-                                                for f in attachments {
-                                                    if let Some(file) =
-                                                        super::super::package_reviews::file_button(
-                                                            ui,
-                                                            reference,
-                                                            &f.name,
-                                                            &f.reference,
-                                                            f.bytes,
+                        ui.push_id(("finding-card", reference), |ui| {
+                            let bg_slot = ui.painter().add(egui::Shape::Noop);
+                            let mut hit_rect = egui::Rect::NOTHING;
+                            let card_resp = egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 11,
+                                    right: 8,
+                                    top: 7,
+                                    bottom: 7,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let head_resp = ui
+                                        .vertical(|ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    egui::vec2(6.0_f32, 3.0_f32);
+                                                status_pill(ui, verdict_label, verdict_tint, "");
+                                                if author_kind == "operator" {
+                                                    let (av, _) = ui.allocate_exact_size(
+                                                        egui::vec2(18.0_f32, 18.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    theme::paint_icon(
+                                                        ui.painter(),
+                                                        av.shrink(2.0_f32),
+                                                        Icon::People,
+                                                        colors.muted,
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(author).strong(),
                                                         )
+                                                        .selectable(false),
+                                                    );
+                                                } else {
+                                                    let display_name =
+                                                        author_label.as_deref().unwrap_or(author);
+                                                    let (av, _) = ui.allocate_exact_size(
+                                                        egui::vec2(18.0_f32, 18.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let work_id = s(&p.body, "work");
+                                                    self.paint_persona_sigil(
+                                                        ui,
+                                                        av,
+                                                        author,
+                                                        (!work_id.is_empty()).then_some(work_id),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(display_name).strong(),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                }
+                                                if receipt_count > 0 {
+                                                    lifecycle_pill(
+                                                        ui,
+                                                        &format!(
+                                                            "✓ {}",
+                                                            counted(
+                                                                receipt_count as u64,
+                                                                "receipt",
+                                                                "receipts"
+                                                            )
+                                                        ),
+                                                        TEAL,
+                                                        true,
+                                                        "",
+                                                    );
+                                                }
+                                                if !attachments.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "· {}",
+                                                                counted(
+                                                                    attachments.len() as u64,
+                                                                    "file",
+                                                                    "files"
+                                                                )
+                                                            ))
+                                                            .small()
+                                                            .color(colors.muted),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(if expanded {
+                                                                    "▾ Hide"
+                                                                } else {
+                                                                    "▸ Read"
+                                                                })
+                                                                .small()
+                                                                .color(colors.muted),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(2.0_f32);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(criterion)
+                                                        .strong()
+                                                        .color(colors.text),
+                                                )
+                                                .wrap()
+                                                .selectable(false),
+                                            );
+                                        })
+                                        .response;
+                                    hit_rect = head_resp.rect;
+                                    if expanded {
+                                        ui.add_space(4.0_f32);
+                                        ui.separator();
+                                        ui.add_space(4.0_f32);
+                                        ui.add(egui::Label::new(finding).wrap().selectable(true));
+                                        if !sources.is_empty() {
+                                            ui.add_space(4.0_f32);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.small("Cited evidence:");
+                                                for (i, r) in sources.iter().enumerate() {
+                                                    if ui
+                                                        .link(format!(
+                                                            "{} {} ↗",
+                                                            match r
+                                                                .split_once(':')
+                                                                .map(|(k, _)| k)
+                                                            {
+                                                                Some("command_run") =>
+                                                                    "Command receipt",
+                                                                Some("asset") => "File",
+                                                                Some("object") => "Object",
+                                                                Some("delivery") => "Edition",
+                                                                _ => "Record",
+                                                            },
+                                                            i + 1
+                                                        ))
+                                                        .on_hover_text(r)
+                                                        .clicked()
                                                     {
-                                                        evidence_file = Some(file);
+                                                        evidence = Some(r.clone());
                                                     }
                                                 }
                                             });
+                                        }
+                                        if !attachments.is_empty() {
+                                            ui.add_space(5.0_f32);
+                                            egui::Frame::new()
+                                                .fill(colors.panel)
+                                                .stroke(Stroke::new(0.75_f32, colors.border))
+                                                .corner_radius(5)
+                                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.strong(
+                                                        "Reviewer’s files · not part of the issued package",
+                                                    );
+                                                    for f in attachments {
+                                                        if let Some(file) =
+                                                            super::super::package_reviews::file_button(
+                                                                ui,
+                                                                reference,
+                                                                &f.name,
+                                                                &f.reference,
+                                                                f.bytes,
+                                                            )
+                                                        {
+                                                            evidence_file = Some(file);
+                                                        }
+                                                    }
+                                                });
+                                        }
+                                        ui.add_space(4.0_f32);
+                                        exact_ref(ui, reference);
                                     }
-                                    ui.add_space(4.0_f32);
-                                    exact_ref(ui, reference);
-                                }
-                            })
-                            .response;
-                        paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+                                })
+                                .response;
+                            let card_rect = card_resp.rect;
+                            let click_rect = if expanded {
+                                egui::Rect::from_min_max(
+                                    card_rect.min,
+                                    egui::pos2(card_rect.right(), hit_rect.bottom() + 4.0_f32),
+                                )
+                            } else {
+                                card_rect
+                            };
+                            let click_resp = ui
+                                .interact(click_rect, ui.id().with("toggle"), egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if expanded {
+                                    format!("Click to collapse finding\n{reference}")
+                                } else {
+                                    format!("Click to read full finding\n{reference}")
+                                });
+                            if click_resp.clicked() {
+                                toggle = true;
+                            }
+                            let hovered = click_resp.hovered() || click_resp.has_focus();
+                            let fill = if hovered { colors.hover } else { colors.field };
+                            let stroke = if click_resp.has_focus() {
+                                Stroke::new(1.2_f32, colors.accent)
+                            } else if hovered {
+                                Stroke::new(
+                                    1.0_f32,
+                                    colors.border.lerp_to_gamma(stripe_col, 0.50_f32),
+                                )
+                            } else {
+                                Stroke::new(0.8_f32, colors.border)
+                            };
+                            let corners = egui::CornerRadius::same(6);
+                            ui.painter().set(
+                                bg_slot,
+                                egui::Shape::Vec(vec![
+                                    egui::epaint::RectShape::filled(card_rect, corners, fill)
+                                        .into(),
+                                    egui::epaint::RectShape::stroke(
+                                        card_rect,
+                                        corners,
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    )
+                                    .into(),
+                                ]),
+                            );
+                            paint_left_stripe(ui, card_rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+                        });
                         if toggle {
                             self.delivery_desk.updates.expanded =
                                 (!expanded).then(|| reference.clone());

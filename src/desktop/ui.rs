@@ -1,5 +1,6 @@
 use super::{
     backend::{self, Action, Appearance, Event, Input, PersonaDraft, Preferences, Setup, View},
+    design,
     journal::{self, CodexPaths},
     providers::{ApiProvider, Selection},
     theme::{self, Icon},
@@ -614,8 +615,11 @@ impl App {
             self.model = self.provider_model.clone(); self.effort = self.provider_effort.clone();
             self.send(Action::SelectProvider(selected));
         }
-        if self.view.api_provider.is_some() || selected.is_some() {
-            self.provider_settings(ui);
+        if let Some(active_provider) = selected.or(self.view.api_provider) {
+            if self.provider_editor != active_provider {
+                self.edit_provider(active_provider);
+            }
+            self.provider_settings(ui, false);
             return;
         }
         ui.heading("Connect your account");
@@ -996,23 +1000,29 @@ impl App {
             }
         }
         ui.label("Starting a task shares its context with the selected providers and participating personas. Creating the workspace makes no model call.");
-        if self
-            .view
-            .progress
-            .as_ref()
-            .is_some_and(|p| !p.setup_authorized)
-            && ui
-                .add_enabled(!self.busy, egui::Button::new("Edit setup"))
+        ui.add_space(6.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0_f32;
+            if self
+                .view
+                .progress
+                .as_ref()
+                .is_some_and(|p| !p.setup_authorized)
+                && ui
+                    .add_enabled(!self.busy, egui::Button::new("Edit setup"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                self.send(Action::EditSetup);
+            }
+            if ui
+                .add_enabled_ui(!self.busy, |ui| theme::primary_btn(ui, "Create workspace"))
+                .inner
                 .clicked()
-        {
-            self.send(Action::EditSetup);
-        }
-        if ui
-            .add_enabled(!self.busy, egui::Button::new("Create workspace"))
-            .clicked()
-        {
-            self.send(Action::Create);
-        }
+            {
+                self.send(Action::Create);
+            }
+        });
         ui.collapsing("Configuration details", |ui| {
             json_view(ui, &preview);
         });
@@ -1437,6 +1447,7 @@ impl App {
         };
         let mut open = true;
         let mut done = false;
+        let popup_open_before = egui::Popup::is_any_open(ctx);
         let title = match &dialog {
             Dialog::Task => "Start a task",
             Dialog::Feedback { .. } => "Give feedback",
@@ -1445,54 +1456,304 @@ impl App {
             Dialog::Account => "Account",
             Dialog::OpenWorkspace => "Open workspace",
         };
-        egui::Window::new(title).open(&mut open).collapsible(false).default_width(660.0_f32).max_height(660.0_f32).vscroll(true).show(ctx,|ui|{
-            self.banner(ui);
-            match &dialog{
-                Dialog::Task=>{field(ui,"What would you like your personas to work on?",&mut self.text,true);ui.label("Starting runs the selected models using your account.");
-                    if ui.add_enabled(!self.busy&&!self.text.trim().is_empty(),egui::Button::new("Start task")).clicked(){self.send(Action::NewTask{text:self.text.clone(),optional:false});done=true;}
-                },
-                Dialog::Feedback { work, participants, items }=>{
-                    ui.label(format!("Task: {work}"));
-                    let previous_persona = self.feedback_persona.clone();
-                    egui::ComboBox::from_label("Persona").selected_text(self.persona_label(&self.feedback_persona)).show_ui(ui,|ui|{for p in participants{ui.selectable_value(&mut self.feedback_persona,s(p,"persona").into(),s(p,"label"));}});
-                    if previous_persona != self.feedback_persona { self.replaced.clear(); }
-                    field(ui,"Your feedback",&mut self.text,true);
-                    ui.collapsing("Replace earlier feedback",|ui|{ui.label("Select only directions this feedback explicitly replaces.");for item in items.iter().filter(|i|i["persona"]==self.feedback_persona){let key=s(item,"observation").to_owned();if key.is_empty(){continue}let mut selected=self.replaced.contains(&key);if ui.checkbox(&mut selected,format!("{}: {}",key,s(item,"feedback_text"))).changed(){self.replaced.retain(|k|k!=&key);if selected{self.replaced.push(key);}}}});
-                    if ui.add_enabled(!self.busy&&!self.text.trim().is_empty()&&!self.feedback_persona.is_empty(),egui::Button::new("Save feedback")).clicked(){self.send(Action::Feedback{work:work.clone(),persona:self.feedback_persona.clone(),text:self.text.clone(),supersedes:self.replaced.clone()});done=true;}
-                },
-                Dialog::Answer { work, question:q }=>{ui.label(format!("Task: {work}"));ui.label(s(&q["question"],"text"));field(ui,"Your answer",&mut self.text,true);field(ui,"Basis (for example, your preference or observation)",&mut self.basis,true);
-                    if ui.add_enabled(!self.busy&&!self.text.trim().is_empty()&&!self.basis.trim().is_empty(),egui::Button::new("Save answer")).clicked(){self.send(Action::Answer{work:work.clone(),question:q.clone(),text:self.text.clone(),basis:self.basis.clone()});done=true;}
-                },
-                Dialog::Amend(work)=>{
-                    ui.label(format!("Task: {work}"));
-                    if self.view.amendment["work"].as_str() != Some(work.as_str()) {
-                        if self.busy { ui.label("Loading task details…"); } else if ui.button("Retry amendment snapshot").clicked() { self.send(Action::AmendSnapshot(work.clone())); }
-                    }else{
-                        field(ui,"Revised complete task",&mut self.text,true);
-                        ui.label("The original task and earlier results are retained. Participants receive an invitation to consider the amended task.");
-                        ui.collapsing("Full scope (advanced)",|ui|{ui.label("Custom outcomes, review terms, and other scope fields remain editable here.");ui.add(egui::TextEdit::multiline(&mut self.amend_scope).code_editor().desired_rows(14).desired_width(f32::INFINITY));});
-                        if ui.add_enabled(!self.busy&&!self.text.trim().is_empty(),egui::Button::new("Save amendment")).clicked(){
-                            match journal::decode(self.amend_scope.as_bytes()){
-                                Ok(mut scope)=>{let old=s(&scope,"request").to_owned();if scope["outcomes"]==json!({"result":{"description":old,"criterion":old,"required_reviews":[]}}){scope["outcomes"]["result"]["description"]=self.text.clone().into();scope["outcomes"]["result"]["criterion"]=self.text.clone().into();}
-                                    scope["request"]=self.text.clone().into();self.send(Action::Amend{snapshot:self.view.amendment.clone(),scope});done=true;},
-                                Err(e)=>self.error=Some(e)
+        let scrim_id = egui::Id::new("legacy-dialog-scrim");
+        let win_id = egui::Id::new(("legacy-dialog", title));
+        let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let max_w = (viewport.width() - 24.0_f32).clamp(280.0_f32, 660.0_f32);
+        let max_h = (viewport.height() - 24.0_f32).clamp(220.0_f32, 660.0_f32);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .shadow(pal.elevated_shadow());
+
+        let win_resp = egui::Window::new(title)
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(modal_frame)
+            .constrain_to(viewport)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(max_w)
+            .max_width(max_w)
+            .max_height(max_h)
+            .show(ctx, |ui| {
+                ui.set_width(max_w);
+                if design::sheet_header_bar(ui, title, None, true) {
+                    open = false;
+                }
+                let p = theme::palette(ui);
+                let mut primary_label: Option<&'static str> = None;
+                let mut primary_enabled = false;
+                let mut cancel_label = "Cancel";
+                egui::ScrollArea::vertical()
+                    .id_salt(("legacy-dialog-scroll", title))
+                    .max_height((max_h - 110.0_f32).max(120.0_f32))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.banner(ui);
+                        match &dialog {
+                            Dialog::Task => {
+                                field(
+                                    ui,
+                                    "What would you like your personas to work on?",
+                                    &mut self.text,
+                                    true,
+                                );
+                                ui.add_space(4.0_f32);
+                                ui.label(
+                                    RichText::new(
+                                        "Starting runs the selected models using your account.",
+                                    )
+                                    .size(12.0_f32)
+                                    .color(p.muted),
+                                );
+                                primary_label = Some("Start task");
+                                primary_enabled = !self.busy && !self.text.trim().is_empty();
+                            }
+                            Dialog::Feedback {
+                                work,
+                                participants,
+                                items,
+                            } => {
+                                ui.label(RichText::new(format!("Task: {work}")).color(p.muted));
+                                let previous_persona = self.feedback_persona.clone();
+                                egui::ComboBox::from_label("Persona")
+                                    .selected_text(self.persona_label(&self.feedback_persona))
+                                    .show_ui(ui, |ui| {
+                                        for person in participants {
+                                            ui.selectable_value(
+                                                &mut self.feedback_persona,
+                                                s(person, "persona").into(),
+                                                s(person, "label"),
+                                            );
+                                        }
+                                    });
+                                if previous_persona != self.feedback_persona {
+                                    self.replaced.clear();
+                                }
+                                field(ui, "Your feedback", &mut self.text, true);
+                                ui.collapsing("Replace earlier feedback", |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Select only directions this feedback explicitly replaces.",
+                                        )
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                    );
+                                    for item in items
+                                        .iter()
+                                        .filter(|i| i["persona"] == self.feedback_persona)
+                                    {
+                                        let key = s(item, "observation").to_owned();
+                                        if key.is_empty() {
+                                            continue;
+                                        }
+                                        let mut selected = self.replaced.contains(&key);
+                                        if ui
+                                            .checkbox(
+                                                &mut selected,
+                                                format!("{}: {}", key, s(item, "feedback_text")),
+                                            )
+                                            .changed()
+                                        {
+                                            self.replaced.retain(|k| k != &key);
+                                            if selected {
+                                                self.replaced.push(key);
+                                            }
+                                        }
+                                    }
+                                });
+                                primary_label = Some("Save feedback");
+                                primary_enabled = !self.busy
+                                    && !self.text.trim().is_empty()
+                                    && !self.feedback_persona.is_empty();
+                            }
+                            Dialog::Answer { work, question: q } => {
+                                ui.label(RichText::new(format!("Task: {work}")).color(p.muted));
+                                ui.add(egui::Label::new(s(&q["question"], "text")).wrap());
+                                field(ui, "Your answer", &mut self.text, true);
+                                field(
+                                    ui,
+                                    "Basis (for example, your preference or observation)",
+                                    &mut self.basis,
+                                    true,
+                                );
+                                primary_label = Some("Save answer");
+                                primary_enabled = !self.busy
+                                    && !self.text.trim().is_empty()
+                                    && !self.basis.trim().is_empty();
+                            }
+                            Dialog::Amend(work) => {
+                                ui.label(RichText::new(format!("Task: {work}")).color(p.muted));
+                                if self.view.amendment["work"].as_str() != Some(work.as_str()) {
+                                    if self.busy {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Loading task details…")
+                                                    .color(p.muted),
+                                            );
+                                        });
+                                    } else if ui.button("Retry amendment snapshot").clicked() {
+                                        self.send(Action::AmendSnapshot(work.clone()));
+                                    }
+                                } else {
+                                    field(ui, "Revised complete task", &mut self.text, true);
+                                    ui.add_space(4.0_f32);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "The original task and earlier results are retained. Participants receive an invitation to consider the amended task.",
+                                            )
+                                            .size(12.0_f32)
+                                            .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.collapsing("Full scope (advanced)", |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Custom outcomes, review terms, and other scope fields remain editable here.",
+                                            )
+                                            .size(12.0_f32)
+                                            .color(p.muted),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.amend_scope)
+                                                .code_editor()
+                                                .desired_rows(12)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                                    primary_label = Some("Save amendment");
+                                    primary_enabled = !self.busy && !self.text.trim().is_empty();
+                                }
+                            }
+                            Dialog::Account => {
+                                self.account(ui);
+                                cancel_label = "Close";
+                            }
+                            Dialog::OpenWorkspace => {
+                                ui.label(
+                                    RichText::new(
+                                        "Choose the progress folder containing your saved workspace.",
+                                    )
+                                    .size(12.5_f32)
+                                    .color(p.muted),
+                                );
+                                self.locations(ui);
+                                primary_label = Some("Open workspace");
+                                primary_enabled = !self.busy && !self.progress.is_empty();
                             }
                         }
+                    });
+
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                let mut primary_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        if let Some(label) = primary_label {
+                            if ui
+                                .add_enabled_ui(primary_enabled, |ui| theme::primary_btn(ui, label))
+                                .inner
+                                .clicked()
+                            {
+                                primary_clicked = true;
+                            }
+                        }
+                        if theme::ghost_btn(ui, cancel_label).clicked() {
+                            done = true;
+                        }
+                    });
+                });
+                if primary_clicked {
+                    match &dialog {
+                        Dialog::Task => {
+                            self.send(Action::NewTask {
+                                text: self.text.clone(),
+                                optional: false,
+                            });
+                            done = true;
+                        }
+                        Dialog::Feedback { work, .. } => {
+                            self.send(Action::Feedback {
+                                work: work.clone(),
+                                persona: self.feedback_persona.clone(),
+                                text: self.text.clone(),
+                                supersedes: self.replaced.clone(),
+                            });
+                            done = true;
+                        }
+                        Dialog::Answer { work, question: q } => {
+                            self.send(Action::Answer {
+                                work: work.clone(),
+                                question: q.clone(),
+                                text: self.text.clone(),
+                                basis: self.basis.clone(),
+                            });
+                            done = true;
+                        }
+                        Dialog::Amend(_) => match journal::decode(self.amend_scope.as_bytes()) {
+                            Ok(mut scope) => {
+                                let old = s(&scope, "request").to_owned();
+                                if scope["outcomes"]
+                                    == json!({"result":{"description":old,"criterion":old,"required_reviews":[]}})
+                                {
+                                    scope["outcomes"]["result"]["description"] =
+                                        self.text.clone().into();
+                                    scope["outcomes"]["result"]["criterion"] =
+                                        self.text.clone().into();
+                                }
+                                scope["request"] = self.text.clone().into();
+                                self.send(Action::Amend {
+                                    snapshot: self.view.amendment.clone(),
+                                    scope,
+                                });
+                                done = true;
+                            }
+                            Err(e) => self.error = Some(e),
+                        },
+                        Dialog::OpenWorkspace => {
+                            self.open();
+                            done = true;
+                        }
+                        Dialog::Account => {}
                     }
-                },
-                Dialog::Account=>self.account(ui),
-                Dialog::OpenWorkspace=>{
-                    ui.label("Choose the progress folder containing your saved workspace.");
-                    self.locations(ui);
-                    if ui.add_enabled(!self.busy && !self.progress.is_empty(),theme::primary("Open workspace")).clicked(){self.open();done=true;}
-                },
-            }
-            if matches!(&dialog, Dialog::Task | Dialog::Feedback { .. } | Dialog::Answer { .. } | Dialog::Amend(_))
-                && ui.button("Cancel").clicked()
-            {
-                done = true;
-            }
-        });
+                }
+            });
+        if let Some(resp) = win_resp {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(pal.accent),
+                pal,
+                dark,
+            );
+        }
+        if !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if open && !done {
             self.dialog = Some(dialog);
         }
@@ -1502,24 +1763,144 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Settings").open(&mut open).default_width(680.0_f32).max_height(720.0_f32).vscroll(true).show(ctx,|ui|{
-            self.banner(ui);
-            theme::header(ui, Icon::Settings, "Interface", "");
-            let mut dark=matches!(self.preferences.appearance,Appearance::Dark);
-            let mut changed=ui.checkbox(&mut dark,"Dark appearance").changed();
-            ui.horizontal_wrapped(|ui| {
-                changed |= ui.add(egui::Slider::new(&mut self.preferences.zoom,theme::MIN_ZOOM..=theme::MAX_ZOOM).text("Text & interface scale").fixed_decimals(2)).changed();
-                if ui.button("Reset scale").clicked() { self.preferences.zoom=1.0_f32; changed=true; }
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("legacy-settings-scrim");
+        let win_id = egui::Id::new("legacy-settings");
+        let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let max_w = (viewport.width() - 24.0_f32).clamp(300.0_f32, 680.0_f32);
+        let max_h = (viewport.height() - 24.0_f32).clamp(240.0_f32, 720.0_f32);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(egui::Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(14))
+            .shadow(pal.elevated_shadow());
+
+        let win_resp = egui::Window::new("Settings")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(modal_frame)
+            .constrain_to(viewport)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(max_w)
+            .max_width(max_w)
+            .max_height(max_h)
+            .show(ctx, |ui| {
+                ui.set_width(max_w);
+                if design::sheet_header_bar(ui, "Settings", None, true) {
+                    open = false;
+                }
+                let p = theme::palette(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt("legacy-settings-scroll")
+                    .max_height((max_h - 110.0_f32).max(140.0_f32))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.banner(ui);
+                        theme::header(ui, Icon::Settings, "Interface", "");
+                        let mut is_dark = matches!(self.preferences.appearance, Appearance::Dark);
+                        let mut changed = ui.checkbox(&mut is_dark, "Dark appearance").changed();
+                        ui.horizontal_wrapped(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.preferences.zoom,
+                                        theme::MIN_ZOOM..=theme::MAX_ZOOM,
+                                    )
+                                    .text("Text & interface scale")
+                                    .fixed_decimals(2),
+                                )
+                                .changed();
+                            if ui.button("Reset scale").clicked() {
+                                self.preferences.zoom = 1.0_f32;
+                                changed = true;
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Enlarges text, controls, and panels together. This setting is saved for this workspace.",
+                                )
+                                .size(12.0_f32)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        if changed {
+                            self.preferences.appearance = if is_dark {
+                                Appearance::Dark
+                            } else {
+                                Appearance::Light
+                            };
+                            self.apply_style(ctx);
+                            let _ = self
+                                .tx
+                                .send(Input::Action(Action::Preferences(self.preferences.clone())));
+                        }
+                        ui.checkbox(&mut self.show_session_strip, "Show session history panel");
+                        ui.separator();
+                        self.provider_settings(ui, true);
+                        ui.separator();
+                        self.locations(ui);
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.view.running.is_none() && !self.view.login,
+                                egui::Button::new("Open selected progress folder"),
+                            )
+                            .clicked()
+                        {
+                            self.open();
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "The terminal interface uses the same saved progress. Close this window before opening it there.",
+                                )
+                                .size(12.0_f32)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::ghost_btn(ui, "Close").clicked() {
+                            open = false;
+                        }
+                    });
+                });
             });
-            ui.label("Enlarges text, controls, and panels together. This setting is saved for this workspace.");
-            if changed{self.preferences.appearance=if dark{Appearance::Dark}else{Appearance::Light};self.apply_style(ctx);let _=self.tx.send(Input::Action(Action::Preferences(self.preferences.clone())));}
-            ui.checkbox(&mut self.show_session_strip,"Show session history panel");
-            ui.separator();
-            self.provider_settings(ui);
-            ui.separator();self.locations(ui);
-            if ui.add_enabled(!self.busy&&self.view.running.is_none()&&!self.view.login,egui::Button::new("Open selected progress folder")).clicked(){self.open();}
-            ui.label("The terminal interface uses the same saved progress. Close this window before opening it there.");
-        });
+        if let Some(resp) = win_resp {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(pal.accent),
+                pal,
+                dark,
+            );
+        }
+        if !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         self.show_preferences = open;
     }
 
@@ -1532,77 +1913,261 @@ impl App {
         self.provider_max = selection.max_output_tokens.map(|n| n.to_string()).unwrap_or_default();
         self.provider_manual = true;
     }
-    fn provider_settings(&mut self, ui: &mut Ui) {
-        theme::header(ui, Icon::Settings, "Providers", "");
-        ui.label("Configure API keys and model defaults for this workspace. Assign providers in persona setup.");
+    fn provider_settings(&mut self, ui: &mut Ui, show_selector: bool) {
+        let p = theme::palette(ui);
         let mut editor = self.provider_editor;
-        egui::ComboBox::from_id_salt("provider-settings").selected_text(editor.label()).show_ui(ui, |ui| {
-            for provider in ApiProvider::ALL {
-                let saved = self.view.configured_providers.contains(&provider);
-                ui.selectable_value(&mut editor, provider, format!("{}{}", provider.label(), if saved { " · key saved" } else { "" }));
-            }
-        });
-        if editor != self.provider_editor { self.edit_provider(editor); }
-        ui.label(format!("Endpoint: {}", editor.mode().endpoint()));
-        let configured = self.view.configured_providers.contains(&editor);
-        ui.label(if configured { "API key saved. Enter a key below to replace it." } else { "API key" });
-        ui.add(egui::TextEdit::singleline(&mut self.provider_key).password(true).hint_text(if configured { "Leave empty to keep saved key" } else { "Paste provider API key" }).desired_width(f32::INFINITY));
-        ui.small("Stored in a private file in this progress folder (not encrypted). Keys are excluded from persona profiles and run records.");
-        let empty = Value::Null;
-        let catalog = self.view.provider_catalogs.get(&editor).unwrap_or(&empty);
-        model_picker(ui, "provider-default", catalog, &mut self.provider_model, &mut self.provider_effort, &mut self.provider_manual);
-        ui.small("Use ‘default’ to let the provider choose reasoning effort. A listed model may still reject unsupported options.");
-        if editor == ApiProvider::Anthropic {
-            field(ui, "Max output tokens (required by Anthropic)", &mut self.provider_max, false);
-            if let Some(max) = models(catalog).iter().find(|m| m["slug"] == self.provider_model).and_then(|m| m["max_output_tokens"].as_u64()) {
-                if ui.button(format!("Use provider-advertised maximum: {max}")).clicked() { self.provider_max = max.to_string(); }
+        if show_selector {
+            theme::header(ui, Icon::Settings, "Providers", "");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Configure API keys and model defaults for this workspace. Assign providers in persona setup.",
+                    )
+                    .size(12.0_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
+            egui::ComboBox::from_id_salt("provider-settings")
+                .selected_text(editor.label())
+                .show_ui(ui, |ui| {
+                    for provider in ApiProvider::ALL {
+                        let saved = self.view.configured_providers.contains(&provider);
+                        ui.selectable_value(
+                            &mut editor,
+                            provider,
+                            format!("{}{}", provider.label(), if saved { " · key saved" } else { "" }),
+                        );
+                    }
+                });
+            if editor != self.provider_editor {
+                self.edit_provider(editor);
             }
         }
-        let editable = !self.busy && self.view.running.is_none() && !self.view.read_only && !self.view.login;
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(editable && (configured || !self.provider_key.is_empty()), theme::primary("Save provider settings")).clicked() {
-                let max = if editor == ApiProvider::Anthropic { self.provider_max.parse::<u64>().ok().filter(|n| *n > 0) } else { None };
-                if editor == ApiProvider::Anthropic && max.is_none() { self.error = Some("Enter a positive max output token value required by Anthropic.".into()); }
-                else {
-                    let selection = Selection { model:self.provider_model.clone(), effort:self.provider_effort.clone(), max_output_tokens:max };
-                    if self.view.api_provider == Some(editor) { self.model = selection.model.clone(); self.effort = selection.effort.clone(); }
-                    let key = std::mem::take(&mut self.provider_key);
-                    self.send(Action::SaveProvider { provider:editor, key, selection });
+        ui.label(
+            RichText::new(format!("Endpoint: {}", editor.mode().endpoint()))
+                .monospace()
+                .size(11.5_f32)
+                .color(p.muted),
+        );
+        let configured = self.view.configured_providers.contains(&editor);
+        ui.label(if configured {
+            "API key saved. Enter a key below to replace it."
+        } else {
+            "API key"
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.provider_key)
+                .password(true)
+                .hint_text(if configured {
+                    "Leave empty to keep saved key"
+                } else {
+                    "Paste provider API key"
+                })
+                .desired_width(f32::INFINITY),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Stored in a private file in this progress folder (not encrypted). Keys are excluded from persona profiles and run records.",
+                )
+                .size(12.0_f32)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        let empty = Value::Null;
+        let catalog = self.view.provider_catalogs.get(&editor).unwrap_or(&empty);
+        model_picker(
+            ui,
+            "provider-default",
+            catalog,
+            &mut self.provider_model,
+            &mut self.provider_effort,
+            &mut self.provider_manual,
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Use ‘default’ to let the provider choose reasoning effort. A listed model may still reject unsupported options.",
+                )
+                .size(12.0_f32)
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        if editor == ApiProvider::Anthropic {
+            field(ui, "Max output tokens (required by Anthropic)", &mut self.provider_max, false);
+            if let Some(max) = models(catalog)
+                .iter()
+                .find(|m| m["slug"] == self.provider_model)
+                .and_then(|m| m["max_output_tokens"].as_u64())
+            {
+                if ui.button(format!("Use provider-advertised maximum: {max}")).clicked() {
+                    self.provider_max = max.to_string();
                 }
             }
-            if ui.add_enabled(editable && configured && !self.view.loading_models, egui::Button::new("Check connection / load models")).clicked() { self.send(Action::CheckProvider(editor)); }
-            if ui.add_enabled(editable && configured, egui::Button::new("Remove saved key")).clicked() { self.send(Action::RemoveProvider(editor)); }
+        }
+        let editable =
+            !self.busy && self.view.running.is_none() && !self.view.read_only && !self.view.login;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled_ui(editable && (configured || !self.provider_key.is_empty()), |ui| {
+                    theme::primary_btn(ui, "Save provider settings")
+                })
+                .inner
+                .clicked()
+            {
+                let max = if editor == ApiProvider::Anthropic {
+                    self.provider_max.parse::<u64>().ok().filter(|n| *n > 0)
+                } else {
+                    None
+                };
+                if editor == ApiProvider::Anthropic && max.is_none() {
+                    self.error =
+                        Some("Enter a positive max output token value required by Anthropic.".into());
+                } else {
+                    let selection = Selection {
+                        model: self.provider_model.clone(),
+                        effort: self.provider_effort.clone(),
+                        max_output_tokens: max,
+                    };
+                    if self.view.api_provider == Some(editor) {
+                        self.model = selection.model.clone();
+                        self.effort = selection.effort.clone();
+                    }
+                    let key = std::mem::take(&mut self.provider_key);
+                    self.send(Action::SaveProvider {
+                        provider: editor,
+                        key,
+                        selection,
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    editable && configured && !self.view.loading_models,
+                    egui::Button::new("Check connection / load models"),
+                )
+                .clicked()
+            {
+                self.send(Action::CheckProvider(editor));
+            }
+            if ui
+                .add_enabled(editable && configured, egui::Button::new("Remove saved key"))
+                .clicked()
+            {
+                self.send(Action::RemoveProvider(editor));
+            }
         });
-        if self.view.loading_models { ui.label("Loading models…"); }
-        if let Some(status) = self.view.provider_status.get(&editor) { ui.label(status); }
+        if self.view.loading_models {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.spinner();
+                ui.label(RichText::new("Loading models…").size(12.0_f32).color(p.muted));
+            });
+        }
+        if let Some(status) = self.view.provider_status.get(&editor) {
+            ui.label(RichText::new(status).size(12.5_f32).color(p.muted));
+        }
         if self.view.ready {
             ui.separator();
-            ui.label("Apply a connection to existing personas");
-            ui.small("Saved keys and defaults take effect on existing personas only when applied here. Work and persona history are retained. No inference starts.");
+            ui.strong("Apply a connection to existing personas");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Saved keys and defaults take effect on existing personas only when applied here. Work and persona history are retained. No inference starts.",
+                    )
+                    .size(12.0_f32)
+                    .color(p.muted),
+                )
+                .wrap(),
+            );
             if self.view.pending_provider_change {
-                if ui.add_enabled(editable, egui::Button::new("Finish saved provider change")).clicked() {
+                if ui
+                    .add_enabled(editable, egui::Button::new("Finish saved provider change"))
+                    .clicked()
+                {
                     self.send(Action::FinishProviderChange);
                 }
             } else {
-                ui.checkbox(&mut self.preserve_provider_models, "Keep each persona's current model");
-                ui.small("When keeping models, the selected provider must support their exact model IDs. Otherwise every persona uses the model and effort shown above.");
-                ui.label("Reasoning effort for retained models");
-                ui.add(egui::TextEdit::singleline(&mut self.preserved_provider_effort)
-                    .hint_text("Leave empty to keep each persona's current effort"));
-                ui.small("An entered effort applies to all existing personas when keeping their models, including Codex sign-in. The provider must support it for each model. For example: high.");
+                ui.checkbox(
+                    &mut self.preserve_provider_models,
+                    "Keep each persona's current model",
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "When keeping models, the selected provider must support their exact model IDs. Otherwise every persona uses the model and effort shown above.",
+                        )
+                        .size(12.0_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_enabled_ui(self.preserve_provider_models, |ui| {
+                    ui.label("Reasoning effort for retained models");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.preserved_provider_effort)
+                            .hint_text("Leave empty to keep each persona's current effort")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "An entered effort applies to all existing personas when keeping their models, including Codex sign-in. The provider must support it for each model (e.g. high).",
+                            )
+                            .size(12.0_f32)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                });
                 let effort_override = (!self.preserved_provider_effort.trim().is_empty())
                     .then(|| self.preserved_provider_effort.trim().to_owned());
-                if ui.add_enabled(editable && configured && self.provider_key.is_empty(),
-                    egui::Button::new(format!("Apply {} connection", editor.label()))).clicked() {
-                    let max = if editor == ApiProvider::Anthropic { self.provider_max.parse::<u64>().ok().filter(|n| *n > 0) } else { None };
-                    self.send(Action::ApplyProvider { provider:Some(editor),
-                        selection:Selection { model:self.provider_model.clone(), effort:self.provider_effort.clone(), max_output_tokens:max },
-                        preserve_models:self.preserve_provider_models,
-                        effort_override: self.preserve_provider_models.then(|| effort_override.clone()).flatten() });
-                }
-                if ui.add_enabled(editable && self.view.codex.is_some(), egui::Button::new("Use Codex sign-in · keep persona models")).clicked() {
-                    self.send(Action::ApplyProvider { provider:None, selection:Selection::default(), preserve_models:true, effort_override });
-                }
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            editable && configured && self.provider_key.is_empty(),
+                            egui::Button::new(format!("Apply {} connection", editor.label())),
+                        )
+                        .clicked()
+                    {
+                        let max = if editor == ApiProvider::Anthropic {
+                            self.provider_max.parse::<u64>().ok().filter(|n| *n > 0)
+                        } else {
+                            None
+                        };
+                        self.send(Action::ApplyProvider {
+                            provider: Some(editor),
+                            selection: Selection {
+                                model: self.provider_model.clone(),
+                                effort: self.provider_effort.clone(),
+                                max_output_tokens: max,
+                            },
+                            preserve_models: self.preserve_provider_models,
+                            effort_override: self
+                                .preserve_provider_models
+                                .then(|| effort_override.clone())
+                                .flatten(),
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            editable && self.view.codex.is_some(),
+                            egui::Button::new("Use Codex sign-in · keep persona models"),
+                        )
+                        .clicked()
+                    {
+                        self.send(Action::ApplyProvider {
+                            provider: None,
+                            selection: Selection::default(),
+                            preserve_models: true,
+                            effort_override,
+                        });
+                    }
+                });
             }
         }
     }
@@ -1683,24 +2248,53 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.settings(ctx);
         if self.closing && !self.allow_close {
+            let scrim_id = egui::Id::new("closing-operation-scrim");
+            let win_id = egui::Id::new("closing-operation");
+            let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+            ctx.set_sublayer(
+                egui::LayerId::new(egui::Order::Foreground, scrim_id),
+                egui::LayerId::new(egui::Order::Foreground, win_id),
+            );
+            let dark = ctx.style().visuals.dark_mode;
+            let pal = theme::Palette::new(dark);
+            let modal_frame = egui::Frame::new()
+                .fill(pal.panel)
+                .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .shadow(pal.elevated_shadow());
             egui::Window::new("Finishing current operation")
+                .id(win_id)
+                .order(egui::Order::Foreground)
+                .frame(modal_frame)
                 .collapsible(false)
                 .resizable(false)
+                .constrain_to(ctx.content_rect().shrink(14.0_f32))
                 .anchor(egui::Align2::CENTER_CENTER, [0.0_f32, 0.0_f32])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        ui.spinner();
                         ui.label(
                             "Pausing work and waiting for its recorded outcome before closing.",
                         );
                     });
                     self.banner(ui);
-                    if ui.button("Cancel closing").clicked() {
-                        self.closing = false;
-                        self.send(Action::CancelClose);
-                    }
-                    if !self.busy && ui.button("Retry closing").clicked() {
-                        self.send(Action::Close);
-                    }
+                    ui.add_space(8.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(6.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            if !self.busy && theme::primary_btn(ui, "Retry closing").clicked() {
+                                self.send(Action::Close);
+                            }
+                            if theme::ghost_btn(ui, "Cancel closing").clicked() {
+                                self.closing = false;
+                                self.send(Action::CancelClose);
+                            }
+                        });
+                    });
                 });
         }
         // Backend, picker and preview completions request their own frames.
@@ -1783,7 +2377,17 @@ fn model_picker(
         ui.checkbox(manual,"Enter model manually");
         if *manual{field(ui,"Model name",model,false);field(ui,"Reasoning effort",effort,false);return}
         let before=model.clone();
-        egui::ComboBox::from_label("Model").selected_text(choices.iter().find(|m|m["slug"]==*model).map(|m|s(m,"display_name")).unwrap_or(model)).width(320.0_f32).show_ui(ui,|ui|{
+        let combo_w = (ui.available_width() - 80.0_f32).clamp(120.0_f32, 360.0_f32);
+        egui::ComboBox::from_label("Model")
+            .selected_text(
+                choices
+                    .iter()
+                    .find(|m| m["slug"] == *model)
+                    .map(|m| s(m, "display_name"))
+                    .unwrap_or(model),
+            )
+            .width(combo_w)
+            .show_ui(ui, |ui| {
             for m in choices{ui.selectable_value(model,s(m,"slug").into(),s(m,"display_name")).on_hover_text(s(m,"description"));}
         });
         if let Some(m)=choices.iter().find(|m|m["slug"]==*model){

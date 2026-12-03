@@ -34,18 +34,43 @@ impl App {
         let mut visible = true;
         let mut open = None;
         let root = self.root.clone();
+        let rect = ctx.content_rect().shrink(12.0_f32);
+        let bounds =
+            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(
+                1.0_f32,
+                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
+            ))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
+                    140
+                } else {
+                    48
+                }),
+            });
         let popup_open_before = egui::Popup::is_any_open(ctx);
-        egui::Window::new("File origins")
+        let win_resp = egui::Window::new("File origins")
             .id(egui::Id::new(("delivery-file-origins", &package.reference)))
             .open(&mut visible)
+            .collapsible(false)
+            .frame(modal_frame)
             .resizable(true)
-            .default_width(650.)
-            .min_width(230.)
-            .max_width((ctx.content_rect().width() - 30.).max(230.))
+            .default_size(egui::vec2(660.0_f32, 560.0_f32).min(bounds))
+            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
+            .max_size(bounds)
+            .constrain_to(rect)
             .show(ctx, |ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add(
-                    egui::Label::new(RichText::new(s(&package.body, "title")).strong().size(18.))
+                    egui::Label::new(RichText::new(s(&package.body, "title")).strong().size(18.0_f32))
                         .wrap(),
                 );
                 let result = window
@@ -75,9 +100,11 @@ impl App {
                         }
                     }
                     Some(Ok(report)) => {
+                        let scroll_h = ui.available_height().max(140.0_f32);
                         egui::ScrollArea::vertical()
                             .id_salt(("file-origin-rows", &package.reference))
-                            .max_height((ctx.content_rect().height() - 160.).clamp(120., 630.))
+                            .max_height(scroll_h)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 open = window.draw(ui, self, report);
                             });
@@ -86,6 +113,10 @@ impl App {
             });
         if !popup_open_before
             && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && win_resp
+                .as_ref()
+                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
             && self.dialog.is_none()
             && !self.workspace_find.open
             && ctx.memory(|m| m.top_modal_layer().is_none())
@@ -210,47 +241,76 @@ impl Window {
             })
             .collect();
         self.page = self.page.min(matching.len().saturating_sub(1) / PAGE);
+        let p = theme::palette(ui);
         for file in matching.iter().skip(self.page * PAGE).take(PAGE) {
-            ui.separator();
+            ui.add_space(4.0_f32);
             ui.push_id(s(file, "reference"), |ui| {
-                if ui
-                    .link(RichText::new(s(file, "path")).strong())
-                    .on_hover_text(s(file, "reference"))
-                    .clicked()
-                {
-                    open = Some(Open::Record(s(file, "reference").into()));
-                }
-                let source = &file["origin"];
-                if source.is_null() {
-                    ui.weak("Content origin unavailable");
-                    return;
-                }
-                let verb = match source["tool"].as_str() {
-                    Some("asset.save") => "Saved by",
-                    Some("asset.register") => "Registered by",
-                    Some("asset.import") => "Imported by",
-                    _ => "Recorded under",
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.small(format!("{verb} {}", app.label(s(source, "person"))));
-                    let work = s(source, "work");
-                    let name = app.work_name(work);
-                    let label = if source["work"] == report["work"] {
-                        "This activity".to_owned()
-                    } else {
-                        excerpt(&name, 65)
-                    };
-                    if ui.link(label).on_hover_text(&name).clicked() {
-                        open = Some(Open::Activity(work.into()));
-                    }
-                    if ui
-                        .small_button("Source decision")
-                        .on_hover_text(s(source, "decision"))
-                        .clicked()
-                    {
-                        open = Some(Open::Choice(s(source, "decision").into()));
-                    }
-                });
+                let path = s(file, "path");
+                let tag = classify_artifact(path);
+                let card_resp = egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.8_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 11,
+                        right: 9,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            file_tag_pill(ui, tag.label, tag.color, "");
+                            if ui
+                                .link(RichText::new(path).strong())
+                                .on_hover_text(s(file, "reference"))
+                                .clicked()
+                            {
+                                open = Some(Open::Record(s(file, "reference").into()));
+                            }
+                        });
+                        let source = &file["origin"];
+                        if source.is_null() {
+                            ui.weak("Content origin unavailable");
+                            return;
+                        }
+                        let verb = match source["tool"].as_str() {
+                            Some("asset.save") => "Saved by",
+                            Some("asset.register") => "Registered by",
+                            Some("asset.import") => "Imported by",
+                            _ => "Recorded under",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(format!("{verb} {}", app.label(s(source, "person"))));
+                            let work = s(source, "work");
+                            let name = app.work_name(work);
+                            let label = if source["work"] == report["work"] {
+                                "This activity".to_owned()
+                            } else {
+                                excerpt(&name, 65)
+                            };
+                            if ui.link(label).on_hover_text(&name).clicked() {
+                                open = Some(Open::Activity(work.into()));
+                            }
+                            if ui
+                                .small_button("Source decision")
+                                .on_hover_text(s(source, "decision"))
+                                .clicked()
+                            {
+                                open = Some(Open::Choice(s(source, "decision").into()));
+                            }
+                        });
+                    })
+                    .response;
+                paint_left_stripe(
+                    ui,
+                    card_resp.rect,
+                    2.5_f32,
+                    2.5_f32,
+                    4.0_f32,
+                    p.ink(tag.color),
+                );
             });
         }
         super::super::widgets::pager(ui, &mut self.page, matching.len(), PAGE, "files");

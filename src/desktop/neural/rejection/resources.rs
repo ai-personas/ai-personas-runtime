@@ -4,29 +4,29 @@ use super::*;
 pub(super) fn show(ui: &mut Ui, row: &Value, invocation: &str) {
     let declaration = &row["asset_maintenance"];
     let Some(kind) = declaration["kind"].as_str() else {
-        ui.weak("Resource maintenance declaration unavailable");
+        muted_note(ui, "Resource maintenance declaration unavailable");
         return;
     };
     egui::CollapsingHeader::new(format!("Resource maintenance · {}", title(kind)))
         .id_salt(("declared-resources", invocation))
         .show(ui, |ui| {
-            ui.label(
-                declaration["reason"]
-                    .as_str()
-                    .unwrap_or("No readable reason in this response."),
-            );
+            if let Some(reason) = declaration["reason"].as_str() {
+                ui.add(egui::Label::new(reason).wrap());
+            } else {
+                muted_note(ui, "No readable reason in this response.");
+            }
             let Some(ids) = declaration["operations"].as_array() else {
                 if kind == "change" || declaration.get("operations").is_some() {
-                    ui.weak("Local operation ID list unavailable");
+                    muted_note(ui, "Local operation ID list unavailable");
                 }
                 return;
             };
             if ids.is_empty() {
-                ui.weak("No local operation IDs listed");
+                muted_note(ui, "No local operation IDs listed");
             }
             for id in ids {
                 let Some(id) = id.as_str() else {
-                    ui.weak("Not a text operation ID");
+                    muted_note(ui, "Not a text operation ID");
                     continue;
                 };
                 let mut named = row["operations"]

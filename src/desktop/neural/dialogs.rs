@@ -248,7 +248,7 @@ impl Dialog {
                 window_id: "studio-activity-state",
                 category: "LIFECYCLE",
                 icon: Some(Icon::Activity),
-                accent: if *reopen { theme::GREEN } else { theme::ACCENT },
+                accent: if *reopen { theme::GREEN } else { theme::CORAL },
                 default_w: 510.0_f32,
                 default_h: 450.0_f32,
             },
@@ -345,6 +345,18 @@ fn human_crest(ui: &mut Ui, size: f32) {
     );
 }
 
+/// Resolve the human-readable transport profile label for a persona's provider settings.
+fn provider_route_label(settings: &Value) -> Option<&'static str> {
+    settings["evidence"]["transport_profile"]
+        .as_str()
+        .and_then(crate::desktop::providers::transport_label)
+        .or_else(|| {
+            serde_json::from_value::<ai_personas::provider::AccessMode>(settings["mode"].clone())
+                .ok()
+                .and_then(|mode| crate::desktop::providers::transport_label(mode.profile()))
+        })
+}
+
 /// Crisp tracked monospace micro-badge with WCAG AA ink in both Dark Graphite and Light Paper.
 fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
     let p = theme::palette(ui);
@@ -355,13 +367,13 @@ fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.36_f32)))
-        .inner_margin(egui::Margin::symmetric(5, 1))
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(4)
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
                     .monospace()
-                    .size(10.0_f32)
+                    .size(10.5_f32)
                     .extra_letter_spacing(0.4_f32)
                     .color(ink),
             );
@@ -374,7 +386,7 @@ fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(24.0_f32, 22.0_f32), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
@@ -403,13 +415,7 @@ fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
         ui.painter().rect_filled(rect, 5, fill);
         ui.painter()
             .rect_stroke(rect, 5, border, egui::StrokeKind::Inside);
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "×",
-            egui::FontId::proportional(15.0_f32),
-            p.text,
-        );
+        theme::paint_icon(ui.painter(), rect.shrink(8.0_f32), Icon::Close, p.text);
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -637,12 +643,13 @@ impl App {
         let chrome = draft.chrome(pal);
         let bounds = ctx.content_rect();
         let invitation = matches!(draft, Dialog::Activity { .. });
-        // Invitation owns its normal-height body scrolling; other forms must
-        // remain scrollable even when a draft grows after the window opens.
-        let scroll = !invitation || bounds.height() < 370.0_f32;
         let max_w = (bounds.width() - 48.0_f32).max(1.0_f32);
-        let max_content_h = (bounds.height() - 112.0_f32).max(120.0_f32);
-        let scroll_max_h = (max_content_h - 54.0_f32).max(80.0_f32);
+        let max_content_h = (bounds.height() - 104.0_f32).max(140.0_f32);
+        let footer_reserve = 56.0_f32
+            + if invitation { 58.0_f32 } else { 0.0_f32 }
+            + if self.submitting_dialog { 28.0_f32 } else { 0.0_f32 }
+            + if self.error.is_some() { 52.0_f32 } else { 0.0_f32 };
+        let scroll_max_h = (max_content_h - 58.0_f32 - footer_reserve).max(96.0_f32);
         let initial_w = chrome.default_w.min(max_w);
         let initial_h = chrome.default_h.min(max_content_h);
 
@@ -674,6 +681,14 @@ impl App {
         }
         .to_owned();
 
+        let scrim_id = egui::Id::new("studio-dialog-scrim");
+        let win_id = egui::Id::new(chrome.window_id);
+        let _scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+
         let modal_frame = egui::Frame::new()
             .fill(pal.panel)
             .stroke(Stroke::new(
@@ -682,16 +697,38 @@ impl App {
             ))
             .corner_radius(egui::CornerRadius::same(9))
             .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
-            });
+            .shadow(pal.elevated_shadow());
+
+        struct FooterState {
+            primary_label: Option<String>,
+            primary_enabled: bool,
+            primary_danger: bool,
+            secondary_label: Option<&'static str>,
+            secondary_enabled: bool,
+            shortcut_hint: Option<&'static str>,
+            shortcut_submit: bool,
+            invitation_detail: Option<&'static str>,
+            invitation_can_start: bool,
+            cancel_label: &'static str,
+        }
+        let mut footer = FooterState {
+            primary_label: None,
+            primary_enabled: false,
+            primary_danger: false,
+            secondary_label: None,
+            secondary_enabled: false,
+            shortcut_hint: None,
+            shortcut_submit: false,
+            invitation_detail: None,
+            invitation_can_start: false,
+            cancel_label: "Cancel",
+        };
 
         egui::Window::new(title.as_str())
-            .id(egui::Id::new(chrome.window_id))
+            .id(win_id)
+            .order(egui::Order::Foreground)
             .title_bar(false)
+            .collapsible(false)
             .frame(modal_frame)
             .constrain_to(bounds)
             .min_width(1.0_f32)
@@ -776,9 +813,10 @@ impl App {
                 );
                 ui.add_space(8.0_f32);
 
-                dialog_contents(ui, scroll, scroll_identity, fresh, scroll_max_h, |ui| {
+                dialog_contents(ui, true, scroll_identity, fresh, scroll_max_h, |ui| {
                     if let Dialog::Settings(form) = &mut draft {
                         command = self.workspace_settings(ui, ctx, form);
+                        footer.cancel_label = "Close";
                     } else {
                         ui.add_enabled_ui(!self.busy, |ui| match &mut draft {
                         Dialog::Activity {
@@ -789,7 +827,7 @@ impl App {
                             edition,
                             ..
                         } => {
-                            if let Some(start) = invitation::form(
+                            let inv = invitation::show_body(
                                 self,
                                 ui,
                                 *social,
@@ -797,26 +835,16 @@ impl App {
                                 roster,
                                 sources,
                                 edition.as_ref(),
-                            ) {
-                                start_workspace = start;
-                                let invite = roster.selected.iter().cloned().collect();
-                                command = Some(if *social {
-                                    Command::Social {
-                                        topic: text.clone(),
-                                        invite,
-                                        files: InputFiles::from(sources.files.clone()),
-                                    }
-                                } else {
-                                    Command::Request {
-                                        need: text.clone(),
-                                        from_edition: edition
-                                            .as_ref()
-                                            .map(|source| source.reference.clone()),
-                                        invite,
-                                        files: InputFiles::from(sources.files.clone()),
-                                    }
-                                });
-                            }
+                            );
+                            footer.primary_label = Some(inv.action.to_owned());
+                            footer.primary_enabled = inv.eligible;
+                            footer.secondary_label =
+                                inv.can_start.then_some("Save without starting");
+                            footer.secondary_enabled = inv.eligible;
+                            footer.shortcut_hint = Some("to submit");
+                            footer.shortcut_submit = inv.shortcut_submit;
+                            footer.invitation_detail = Some(inv.detail);
+                            footer.invitation_can_start = inv.can_start;
                         }
                         Dialog::Persona {
                             name,
@@ -833,6 +861,17 @@ impl App {
                             } else {
                                 persona_color(preview_key)
                             };
+                            let has_provider_before = self
+                                .records("personas")
+                                .iter()
+                                .any(|p| p["body"]["id"] == *provider);
+                            let shortcut_submit = consume_submit_shortcut(
+                                ui,
+                                self,
+                                !name.trim().is_empty()
+                                    && !seed.trim().is_empty()
+                                    && has_provider_before,
+                            );
                             modal_plate(ui, Some(preview_hue), |ui| {
                                 let p = theme::palette(ui);
                                 ui.horizontal(|ui| {
@@ -905,12 +944,7 @@ impl App {
                                 let settings = &person["body"]["provider"];
                                 let model = s(settings, "model");
                                 let effort = s(settings, "effort");
-                                let route = match s(settings, "mode") {
-                                    "chatgpt_oauth" => "ChatGPT OAuth",
-                                    "siwc_oauth" => "OpenAI OAuth",
-                                    "platform_api_key" => "OpenAI API key",
-                                    _ => "",
-                                };
+                                let route = provider_route_label(settings).unwrap_or("");
                                 if !model.is_empty() || !effort.is_empty() || !route.is_empty() {
                                     let p = theme::palette(ui);
                                     ui.add_space(2.0_f32);
@@ -931,23 +965,11 @@ impl App {
                                     });
                                 }
                             }
-                            ui.add_space(8.0_f32);
-                            if ui
-                                .add_enabled(
-                                    !name.trim().is_empty()
-                                        && !seed.trim().is_empty()
-                                        && has_provider,
-                                    theme::primary("Create persona"),
-                                )
-                                .clicked()
-                            {
-                                command = Some(Command::AddPersona {
-                                    id: None,
-                                    label: name.clone(),
-                                    seed: seed.clone(),
-                                    provider_from: provider.clone(),
-                                });
-                            }
+                            footer.primary_label = Some("Create persona".to_owned());
+                            footer.primary_enabled =
+                                !name.trim().is_empty() && !seed.trim().is_empty() && has_provider;
+                            footer.shortcut_hint = Some("to submit");
+                            footer.shortcut_submit = shortcut_submit;
                         }
                         Dialog::ActivityState {
                             work,
@@ -959,7 +981,7 @@ impl App {
                             let tone = if *reopen {
                                 theme::GREEN
                             } else {
-                                theme::ACCENT
+                                theme::CORAL
                             };
                             modal_plate(ui, Some(tone), |ui| {
                                 let p = theme::palette(ui);
@@ -1010,33 +1032,21 @@ impl App {
                             }
                             ui.add_space(6.0_f32);
                             ui.strong("Reason");
+                            let shortcut_submit =
+                                consume_submit_shortcut(ui, self, !reason.trim().is_empty());
                             multiline(ui, reason, "Reason for this change…");
-                            ui.add_space(6.0_f32);
-                            if ui
-                                .add_enabled(
-                                    !reason.trim().is_empty(),
-                                    theme::primary(if *reopen {
-                                        "Reopen activity"
-                                    } else {
-                                        "End activity"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                command = Some(if *reopen {
-                                    Command::Reopen {
-                                        work: work.clone(),
-                                        reason: reason.clone(),
-                                        expected: Some(expected.clone()),
-                                    }
+                            footer.primary_label = Some(
+                                if *reopen {
+                                    "Reopen activity"
                                 } else {
-                                    Command::Dissolve {
-                                        work: work.clone(),
-                                        reason: reason.clone(),
-                                        expected: Some(expected.clone()),
-                                    }
-                                });
-                            }
+                                    "End activity"
+                                }
+                                .to_owned(),
+                            );
+                            footer.primary_enabled = !reason.trim().is_empty();
+                            footer.primary_danger = !*reopen;
+                            footer.shortcut_hint = Some("to submit");
+                            footer.shortcut_submit = shortcut_submit;
                         }
                         Dialog::Participation {
                             work,
@@ -1167,74 +1177,241 @@ impl App {
                             if *action == Action::Message {
                                 sources.picker.show(ui, &mut sources.files);
                             }
-                            ui.add_space(6.0_f32);
                             let enabled = !sources.picker.busy()
                                 && (!text.trim().is_empty()
                                     || (*action == Action::Message && !sources.files.is_empty()))
                                 && address_valid
                                 && !person.is_empty();
-                            let clicked = ui
-                                .horizontal_wrapped(|ui| {
-                                    let pressed = ui
-                                        .add_enabled(enabled, theme::primary(label))
-                                        .clicked();
-                                    let p = theme::palette(ui);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} to send",
-                                            ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
-                                        ))
-                                        .size(11.0_f32)
-                                        .color(p.muted),
-                                    );
-                                    pressed
-                                })
-                                .inner;
-                            if shortcut_submit || clicked {
-                                command = Some(match action {
-                                    Action::Message => Command::Message {
-                                        work: work.clone(),
-                                        persona: person.clone(),
-                                        text: text.clone(),
-                                        reply_to: reply_to
-                                            .as_ref()
-                                            .map(|(reference, _)| reference.clone()),
-                                        delivery: None,
-                                        files: InputFiles::from(sources.files.clone()),
-                                    },
-                                    Action::Invite => Command::Invite {
-                                        work: work.clone(),
-                                        persona: person.clone(),
-                                        reason: text.clone(),
-                                    },
-                                });
-                            }
+                            footer.primary_label = Some(label.to_owned());
+                            footer.primary_enabled = enabled;
+                            footer.shortcut_hint = Some("to send");
+                            footer.shortcut_submit = shortcut_submit;
                         }
                         Dialog::Review(form) => command = form.show(ui, self),
-                        Dialog::Amendment(form) => command = form.show(ui, self),
-                        Dialog::Resume(form) => command = form.show(ui, self),
-                        Dialog::ResumeAll(form) => command = form.show(ui, self),
+                        Dialog::Amendment(form) => {
+                            let st = form.show_body(ui, self);
+                            footer.primary_label = Some("Save amendment".to_owned());
+                            footer.primary_enabled = st.ready;
+                            footer.shortcut_hint = Some("to submit");
+                            footer.shortcut_submit = st.shortcut_submit;
+                        }
+                        Dialog::Resume(form) => {
+                            let st = form.show_body(ui, self);
+                            if st.has_target {
+                                footer.primary_label = Some("Request decision".to_owned());
+                                footer.primary_enabled = st.can_submit;
+                                footer.shortcut_hint = Some("to submit");
+                                footer.shortcut_submit = st.shortcut_submit;
+                            } else {
+                                footer.cancel_label = "Close";
+                            }
+                        }
+                        Dialog::ResumeAll(form) => {
+                            let st = form.show_body(ui, self);
+                            if let Some(confirm) = st.confirm_label {
+                                footer.primary_label = Some(confirm);
+                                footer.primary_enabled = st.can_submit;
+                                footer.shortcut_hint = Some("to submit");
+                                footer.shortcut_submit = st.shortcut_submit;
+                            } else {
+                                footer.cancel_label = "Close";
+                            }
+                        }
                         Dialog::Agreement(form) => command = form.show(ui, self),
                         Dialog::Settings(_) => {}
                         Dialog::Render(form) => command = form.show(ui, self),
                         });
                     }
-                    if self.submitting_dialog {
-                        ui.add_space(6.0_f32);
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(13.0_f32));
-                            ui.label(if matches!(draft, Dialog::Render(_)) {
+                });
+
+                // Calm pinned bottom footer so status, errors, and submit actions never scroll off-screen.
+                ui.add_space(4.0_f32);
+                design::divider_h(ui);
+                ui.add_space(6.0_f32);
+                if let Dialog::Activity { roster, .. } = &mut draft {
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        roster.address_line(ui, self);
+                    });
+                    if let Some(detail) = footer.invitation_detail {
+                        ui.label(RichText::new(detail).small().color(p.muted));
+                    }
+                    ui.add_space(5.0_f32);
+                }
+                if self.submitting_dialog {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        ui.add(egui::Spinner::new().size(13.0_f32));
+                        ui.label(
+                            RichText::new(if matches!(draft, Dialog::Render(_)) {
                                 "Running compiler…"
                             } else {
                                 "Saving…"
+                            })
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                        );
+                    });
+                    ui.add_space(5.0_f32);
+                }
+                if let Some(error) = &self.error {
+                    modal_notice(ui, theme::CORAL, error.as_str());
+                    ui.add_space(6.0_f32);
+                }
+                let mut primary_clicked = false;
+                let mut secondary_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        if let Some(label) = footer.primary_label.as_deref() {
+                            let enabled = !self.busy && footer.primary_enabled;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let resp = if footer.primary_danger {
+                                    theme::danger_btn(ui, label)
+                                } else {
+                                    theme::primary_btn(ui, label)
+                                };
+                                if resp.clicked() {
+                                    primary_clicked = true;
+                                }
                             });
-                        });
-                    }
-                    if let Some(error) = &self.error {
-                        ui.add_space(6.0_f32);
-                        modal_notice(ui, ui.visuals().error_fg_color, error.as_str());
-                    }
+                        }
+                        if let Some(sec) = footer.secondary_label {
+                            let enabled = !self.busy && footer.secondary_enabled;
+                            let mut resp = ui.add_enabled(enabled, egui::Button::new(sec));
+                            if enabled {
+                                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                secondary_clicked = true;
+                            }
+                        }
+                        if theme::ghost_btn(ui, footer.cancel_label).clicked() {
+                            close_clicked = true;
+                        }
+                        if let Some(hint) = footer.shortcut_hint {
+                            if ui.available_width() >= 90.0_f32 {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} {hint}",
+                                                    ui.ctx().format_shortcut(&SUBMIT_SHORTCUT)
+                                                ))
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
+                        }
+                    });
                 });
+
+                if !self.busy && (footer.shortcut_submit || primary_clicked || secondary_clicked) {
+                    match &draft {
+                        Dialog::Activity {
+                            social,
+                            text,
+                            roster,
+                            sources,
+                            edition,
+                            ..
+                        } => {
+                            start_workspace = if secondary_clicked {
+                                false
+                            } else {
+                                footer.invitation_can_start
+                            };
+                            let invite = roster.selected.iter().cloned().collect();
+                            command = Some(if *social {
+                                Command::Social {
+                                    topic: text.clone(),
+                                    invite,
+                                    files: InputFiles::from(sources.files.clone()),
+                                }
+                            } else {
+                                Command::Request {
+                                    need: text.clone(),
+                                    from_edition: edition
+                                        .as_ref()
+                                        .map(|source| source.reference.clone()),
+                                    invite,
+                                    files: InputFiles::from(sources.files.clone()),
+                                }
+                            });
+                        }
+                        Dialog::Persona {
+                            name,
+                            seed,
+                            provider,
+                        } => {
+                            command = Some(Command::AddPersona {
+                                id: None,
+                                label: name.clone(),
+                                seed: seed.clone(),
+                                provider_from: provider.clone(),
+                            });
+                        }
+                        Dialog::ActivityState {
+                            work,
+                            expected,
+                            reopen,
+                            reason,
+                        } => {
+                            command = Some(if *reopen {
+                                Command::Reopen {
+                                    work: work.clone(),
+                                    reason: reason.clone(),
+                                    expected: Some(expected.clone()),
+                                }
+                            } else {
+                                Command::Dissolve {
+                                    work: work.clone(),
+                                    reason: reason.clone(),
+                                    expected: Some(expected.clone()),
+                                }
+                            });
+                        }
+                        Dialog::Participation {
+                            work,
+                            action,
+                            person,
+                            text,
+                            reply_to,
+                            sources,
+                            ..
+                        } => {
+                            command = Some(match action {
+                                Action::Message => Command::Message {
+                                    work: work.clone(),
+                                    persona: person.clone(),
+                                    text: text.clone(),
+                                    reply_to: reply_to
+                                        .as_ref()
+                                        .map(|(reference, _)| reference.clone()),
+                                    delivery: None,
+                                    files: InputFiles::from(sources.files.clone()),
+                                },
+                                Action::Invite => Command::Invite {
+                                    work: work.clone(),
+                                    persona: person.clone(),
+                                    reason: text.clone(),
+                                },
+                            });
+                        }
+                        Dialog::Amendment(form) => command = Some(form.build_command()),
+                        Dialog::Resume(form) => command = form.build_command(),
+                        Dialog::ResumeAll(form) => command = form.build_command(),
+                        Dialog::Review(_)
+                        | Dialog::Agreement(_)
+                        | Dialog::Settings(_)
+                        | Dialog::Render(_) => {}
+                    }
+                }
             });
 
         if close_clicked
@@ -1316,9 +1493,7 @@ impl App {
                 );
                 self.paint_persona_sigil(ui, sig_rect, person, work_filter);
             }
-            let combo_width = ui
-                .available_width()
-                .min(ui.spacing().combo_width.max(240.0_f32));
+            let combo_width = ui.available_width().max(120.0_f32);
             egui::ComboBox::from_id_salt("dialog-person")
                 .width(combo_width)
                 .selected_text(if person.is_empty() {
@@ -1425,32 +1600,55 @@ impl App {
         modal_plate(ui, None, |ui| {
             let p = theme::palette(ui);
             ui.label(design::caption("Appearance", p.muted));
-            ui.add_space(4.0_f32);
-            let dark = ui
+            ui.add_space(5.0_f32);
+            let dark = design::segmented_tabs(
+                ui,
+                "settings-appearance-theme",
+                &mut self.layout.dark,
+                &[(true, "Graphite", None), (false, "Paper", None)],
+                None,
+            );
+            ui.add_space(5.0_f32);
+            let mut scale_reset = false;
+            let (zoom_resp, zoom_changed) = ui
                 .horizontal_wrapped(|ui| {
-                    let graphite = ui
-                        .selectable_value(&mut self.layout.dark, true, "Graphite")
-                        .changed();
-                    let paper = ui
-                        .selectable_value(&mut self.layout.dark, false, "Paper")
-                        .changed();
-                    graphite || paper
+                    let resp = ui.add(
+                        egui::Slider::new(
+                            &mut self.layout.scale,
+                            theme::MIN_ZOOM..=theme::MAX_ZOOM,
+                        )
+                        .text(if ui.available_width() < 360.0_f32 {
+                            "Scale"
+                        } else {
+                            "Interface scale"
+                        })
+                        .step_by(0.05_f64),
+                    );
+                    let at_default = (self.layout.scale - 1.0_f32).abs() < 0.005_f32;
+                    let mut reset_btn =
+                        ui.add_enabled(!at_default, egui::Button::new("Reset scale").small());
+                    if !at_default {
+                        reset_btn = reset_btn.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    if reset_btn
+                        .on_hover_text("Restore 100% interface scale")
+                        .clicked()
+                    {
+                        self.layout.scale = 1.0_f32;
+                        scale_reset = true;
+                    }
+                    let ch = resp.changed();
+                    (resp, ch)
                 })
                 .inner;
-            let zoom_resp = ui.add(
-                egui::Slider::new(&mut self.layout.scale, theme::MIN_ZOOM..=theme::MAX_ZOOM)
-                    .text(if ui.available_width() < 360.0_f32 {
-                        "Scale"
-                    } else {
-                        "Interface scale"
-                    })
-                    .step_by(0.05_f64),
-            );
-            let zoom_changed = zoom_resp.changed();
-            if dark || zoom_changed {
+            if dark || zoom_changed || scale_reset {
                 theme::apply(ctx, self.layout.dark, self.layout.scale);
             }
-            if dark || zoom_resp.drag_stopped() || (zoom_changed && !zoom_resp.dragged()) {
+            if dark
+                || scale_reset
+                || zoom_resp.drag_stopped()
+                || (zoom_changed && !zoom_resp.dragged())
+            {
                 self.save_layout();
             }
             ui.add_space(4.0_f32);

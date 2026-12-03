@@ -48,11 +48,11 @@ impl History {
         let (sender, receiver) = mpsc::channel();
         if self.selection.as_ref().is_none_or(|(r, _)| r != &reference) {
             self.filter = Filter::All;
+            self.page = 0;
         }
         self.selection = Some((reference.clone(), title));
         self.pending = Some(receiver);
         self.result = None;
-        self.page = 0;
         let root = root.to_owned();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -93,249 +93,561 @@ impl History {
         let mut inspect = None;
         let mut action = None;
         let mut refresh = false;
-        let bounds = (ctx.content_rect().size() - egui::vec2(46.0_f32, 92.0_f32))
-            .max(egui::vec2(1.0_f32, 1.0_f32));
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let bounds = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
         // In a short or highly zoomed window the labels and navigation must
         // scroll too. Use a single scroll surface in that layout.
-        let compact = bounds.x < 360.0_f32 || bounds.y < 400.0_f32;
-        egui::Window::new("Question history")
-            .id(egui::Id::new("question-history"))
-            .open(&mut visible)
-            .min_size(egui::vec2(1.0_f32, 1.0_f32))
+        let compact = bounds.x < 380.0_f32 || bounds.y < 400.0_f32;
+        let default_size = egui::vec2(720.0_f32, 560.0_f32).min(bounds);
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("question-history-scrim");
+        let win_id = egui::Id::new("question-history");
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Middle);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Middle, scrim_id),
+            egui::LayerId::new(egui::Order::Middle, win_id),
+        );
+        let window_frame = egui::Frame::new()
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(pal.elevated_shadow());
+        let owner_subtitle = self
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|report| persona_label(status, s(report, "owner")).to_owned())
+            .filter(|name| !name.is_empty());
+        let win = egui::Window::new("Question history")
+            .id(win_id)
+            .order(egui::Order::Middle)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(window_frame)
+            .constrain_to(viewport)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .min_size(egui::vec2(260.0_f32, 180.0_f32).min(bounds))
             .max_size(bounds)
-            .default_size(egui::vec2(680.0_f32, 510.0_f32).min(bounds))
+            .default_size(default_size)
             .vscroll(compact)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add(egui::Label::new(RichText::new(title).strong().size(17.0_f32)).wrap());
-                ui.add_space(5.0_f32);
+                if design::sheet_header_bar(
+                    ui,
+                    "Question history",
+                    owner_subtitle.as_deref(),
+                    true,
+                ) {
+                    visible = false;
+                }
+                let p = theme::palette(ui);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .strong()
+                            .size(16.5_f32)
+                            .color(p.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0_f32);
                 match &self.result {
                     None => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading accepted decisions…");
+                            ui.weak("Reading accepted decisions…");
                         });
                     }
                     Some(Err(error)) => {
-                        ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
-                        refresh = ui.small_button("Try again").clicked();
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        ui.add_space(4.0_f32);
+                        refresh = theme::tinted_btn(ui, "Try again", theme::ACCENT).clicked();
                     }
                     Some(Ok(report)) => {
+                        let all_rows = report["decisions"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        let full_q_count = all_rows
+                            .iter()
+                            .filter(|r| r["full_question_supplied"] == true)
+                            .count();
+                        let practice_count = all_rows
+                            .iter()
+                            .filter(|r| {
+                                r["application"].is_string()
+                                    || ["application_reads", "revisions_written"]
+                                        .iter()
+                                        .any(|key| r[*key].as_array().is_some_and(|v| !v.is_empty()))
+                            })
+                            .count();
+                        let switch_count = all_rows
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r["next_model_choice"].as_str(),
+                                    Some("activate" | "rollback")
+                                )
+                            })
+                            .count();
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(persona_label(status, s(report, "owner")));
-                            theme::badge(
+                            design::pill_tag(
                                 ui,
                                 &format!("Record or cue · {}", report["decisions_supplied"]),
                                 PURPLE,
+                                false,
+                                false,
                             );
-                            theme::badge(
+                            design::pill_tag(
                                 ui,
                                 &format!("Full question · {}", report["decisions_with_full_question"]),
                                 PURPLE,
+                                false,
+                                false,
                             );
-                            theme::badge(
+                            design::pill_tag(
                                 ui,
                                 &format!("Explicit uses · {}", report["decisions_applied"]),
                                 TEAL,
+                                false,
+                                false,
                             );
-                            refresh = ui.small_button("Refresh").clicked();
+                            refresh = theme::ghost_btn(ui, "Refresh").clicked();
                         });
-                        ui.horizontal_wrapped(|ui| {
-                            for (filter, label) in [(Filter::All, "All decisions"), (Filter::FullQuestion, "Full question inputs"), (Filter::Practice, "Practice trail"), (Filter::Switch, "Switch choices")] {
-                                if ui.selectable_value(&mut self.filter, filter, label).changed() { self.page = 0; }
-                            }
-                        });
-                        let rows: Vec<_> = report["decisions"].as_array().into_iter().flatten().filter(|r| match self.filter {
-                            Filter::All => true,
-                            Filter::FullQuestion => r["full_question_supplied"] == true,
-                            Filter::Practice => r["application"].is_string() || ["application_reads", "revisions_written"].iter()
-                                .any(|key| r[*key].as_array().is_some_and(|v| !v.is_empty())),
-                            Filter::Switch => matches!(r["next_model_choice"].as_str(), Some("activate" | "rollback")),
-                        }).collect();
+                        ui.add_space(5.0_f32);
+                        let filter_items = [
+                            (Filter::All, "All decisions", Some(all_rows.len())),
+                            (Filter::FullQuestion, "Full question inputs", Some(full_q_count)),
+                            (Filter::Practice, "Practice trail", Some(practice_count)),
+                            (Filter::Switch, "Switch choices", Some(switch_count)),
+                        ];
+                        if design::segmented_tabs(
+                            ui,
+                            ("question-history-filter", reference),
+                            &mut self.filter,
+                            &filter_items,
+                            None,
+                        ) {
+                            self.page = 0;
+                        }
+                        ui.add_space(4.0_f32);
+                        let rows: Vec<_> = all_rows
+                            .iter()
+                            .filter(|r| match self.filter {
+                                Filter::All => true,
+                                Filter::FullQuestion => r["full_question_supplied"] == true,
+                                Filter::Practice => {
+                                    r["application"].is_string()
+                                        || ["application_reads", "revisions_written"]
+                                            .iter()
+                                            .any(|key| {
+                                                r[*key].as_array().is_some_and(|v| !v.is_empty())
+                                            })
+                                }
+                                Filter::Switch => matches!(
+                                    r["next_model_choice"].as_str(),
+                                    Some("activate" | "rollback")
+                                ),
+                            })
+                            .collect();
                         match self.filter {
-                            Filter::FullQuestion if rows.is_empty() => { ui.label("No accepted input contained the full question record."); }
-                            Filter::FullQuestion => { ui.weak("These inputs contained the question itself. Receiving it is not an explicit use."); }
-                            Filter::Practice if rows.is_empty() => { ui.label("No practice entry on this timeline."); }
-                            Filter::Practice => { ui.weak("Newest first · What was tried, what came back, and what the owner concluded."); }
-                            Filter::Switch if rows.is_empty() => { ui.label("No decision on this timeline chose activation or rollback."); }
-                            Filter::All if rows.is_empty() => { ui.label("No related accepted decisions found."); }
-                            Filter::Switch => { ui.weak("Input shows what the persona received. A verified switch starts a new epoch."); }
+                            Filter::FullQuestion if rows.is_empty() => {
+                                ui.weak("No accepted input contained the full question record.");
+                            }
+                            Filter::FullQuestion => {
+                                ui.weak("These inputs contained the question itself. Receiving it is not an explicit use.");
+                            }
+                            Filter::Practice if rows.is_empty() => {
+                                ui.weak("No practice entry on this timeline.");
+                            }
+                            Filter::Practice => {
+                                ui.weak("Newest first · What was tried, what came back, and what the owner concluded.");
+                            }
+                            Filter::Switch if rows.is_empty() => {
+                                ui.weak("No decision on this timeline chose activation or rollback.");
+                            }
+                            Filter::All if rows.is_empty() => {
+                                ui.weak("No related accepted decisions found.");
+                            }
+                            Filter::Switch => {
+                                ui.weak("Input shows what the persona received. A verified switch starts a new epoch.");
+                            }
                             Filter::All => {}
                         }
-                        if rows.is_empty() { return; }
+                        if rows.is_empty() {
+                            return;
+                        }
                         const PAGE: usize = 8;
                         self.page = self.page.min((rows.len() - 1) / PAGE);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(self.page > 0, egui::Button::new("← Newer"))
-                                .clicked()
-                            {
-                                self.page -= 1;
-                            }
-                            let start = self.page * PAGE;
-                            ui.small(format!(
+                        let start = self.page * PAGE;
+                        if rows.len() > PAGE {
+                            let range = format!(
                                 "{}–{} of {}",
                                 number((start + 1) as u64),
                                 number((start + PAGE).min(rows.len()) as u64),
                                 counted(rows.len() as u64, "decision", "decisions")
-                            ));
-                            if ui
-                                .add_enabled(
-                                    start + PAGE < rows.len(),
-                                    egui::Button::new("Older →"),
-                                )
-                                .clicked()
-                            {
+                            );
+                            let (prev, next) = design::editorial_pager(
+                                ui,
+                                &range,
+                                self.page > 0,
+                                start + PAGE < rows.len(),
+                            );
+                            if prev {
+                                self.page = self.page.saturating_sub(1);
+                            }
+                            if next {
                                 self.page += 1;
                             }
-                        });
-                        ui.separator();
+                        }
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(6.0_f32);
                         let mut cards = |ui: &mut Ui| {
-                                for row in rows.iter().skip(self.page * PAGE).take(PAGE) {
-                                    let work = status["work"]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .find(|w| w["body"]["id"] == row["work"]);
-                                    let activity = work
-                                        .map(|w| activity_title(&w["body"]))
-                                        .unwrap_or(s(row, "work"));
-                                    ui.push_id(s(row, "decision"), |ui| card(ui).show(ui, |ui| {
+                            for row in rows.iter().skip(self.page * PAGE).take(PAGE) {
+                                let work = status["work"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|w| w["body"]["id"] == row["work"]);
+                                let activity = work
+                                    .map(|w| activity_title(&w["body"]))
+                                    .unwrap_or(s(row, "work"));
+                                let findings = row["findings_recorded"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                let supplied = row["supplied"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                let revisions: Vec<&str> = row["revisions_written"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Value::as_str)
+                                    .collect();
+                                let app_reads = row["application_reads"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                ui.push_id(s(row, "decision"), |ui| {
+                                    card(ui).show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
+                                        // 1. Card header: activity/phase + timestamp
                                         if self.filter == Filter::Switch {
                                             model::switch_heading(ui, row);
                                             ui.small(excerpt(activity, 92)).on_hover_text(activity);
                                         } else if self.filter == Filter::Practice {
-                                            let phase = if row["findings_recorded"].as_array().is_some_and(|v| !v.is_empty()) { "Judged the outcome" }
-                                                else if row["application_detail"]["action"].is_object() { "Tried a practice" }
-                                                else if row["application"].is_string() { "Applied the question" }
-                                                else if row["application_reads"].as_array().is_some_and(|v| !v.is_empty()) { "Received an earlier application" }
-                                                else if row["revisions_written"].as_array().is_some_and(|v| v.iter().any(|r| r.as_str().is_some_and(|s| s.ends_with("@1")))) { "Opened the question" }
-                                                else { "Revised the question" };
+                                            let phase = if !findings.is_empty() {
+                                                "Judged the outcome"
+                                            } else if row["application_detail"]["action"].is_object() {
+                                                "Tried a practice"
+                                            } else if row["application"].is_string() {
+                                                "Applied the question"
+                                            } else if !app_reads.is_empty() {
+                                                "Received an earlier application"
+                                            } else if revisions.iter().any(|r| r.ends_with("@1")) {
+                                                "Opened the question"
+                                            } else {
+                                                "Revised the question"
+                                            };
                                             ui.strong(phase);
                                             ui.small(excerpt(activity, 92)).on_hover_text(activity);
                                         } else {
-                                            ui.add(egui::Label::new(RichText::new(excerpt(activity, 92)).strong()).wrap()).on_hover_text(activity);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(excerpt(activity, 92)).strong(),
+                                                )
+                                                .wrap(),
+                                            )
+                                            .on_hover_text(activity);
                                         }
-                                        if let Some(utc) = row["accepted_utc"].as_str() { ui.small(utc); }
-                                        ui.horizontal_wrapped(|ui| {
-                                            for item in
-                                                row["supplied"].as_array().into_iter().flatten()
-                                            {
-                                                let label = match item["source"].as_str() {
-                                                    Some("reminder") => "Reminder supplied",
-                                                    Some("revisit_cue") => "Revisit cue supplied",
-                                                    Some("interpreted_prediction") => "Own prediction supplied",
-                                                    Some("search_result") => "Found in search",
-                                                    Some("practice_receipt") => "Full practice plan supplied",
-                                                    Some("selected_record") => {
-                                                        "Selected full record"
-                                                    }
-                                                    Some("activity_feedback") => {
-                                                        "Activity feedback pointer"
-                                                    }
-                                                    Some("tool_record") => "Question in tool result",
-                                                    _ => "Question reference",
-                                                };
-                                                let reference = s(item, "reference");
-                                                let label = reference.rsplit_once('@').map_or_else(|| label.to_owned(),
-                                                    |(_, rev)| format!("{label} · rev {rev}"));
-                                                if ui
-                                                    .small_button(label)
-                                                    .on_hover_text(reference)
-                                                    .clicked()
-                                                {
-                                                    inspect = Some(reference.into());
+                                        if let Some(utc) = row["accepted_utc"].as_str() {
+                                            ui.small(RichText::new(utc).color(p.muted));
+                                        }
+
+                                        // 2. Promoted findings & reasoning above provenance links
+                                        if !findings.is_empty() {
+                                            ui.add_space(5.0_f32);
+                                            for finding in findings {
+                                                let f_resp = egui::Frame::new()
+                                                    .fill(p.field)
+                                                    .stroke(Stroke::new(0.85_f32, p.border))
+                                                    .corner_radius(6)
+                                                    .inner_margin(egui::Margin {
+                                                        left: 12,
+                                                        right: 9,
+                                                        top: 6,
+                                                        bottom: 6,
+                                                    })
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+                                                        ui.strong(format!(
+                                                            "Finding · {}",
+                                                            s(finding, "finding")
+                                                        ));
+                                                        let interp = s(finding, "interpretation");
+                                                        if !interp.trim().is_empty() {
+                                                            ui.add(
+                                                                egui::Label::new(interp)
+                                                                    .wrap()
+                                                                    .selectable(true),
+                                                            );
+                                                        }
+                                                    })
+                                                    .response;
+                                                let fr = f_resp.rect;
+                                                if fr.height() > 12.0_f32 {
+                                                    ui.painter().rect_filled(
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(
+                                                                fr.left() + 1.5_f32,
+                                                                fr.top() + 5.0_f32,
+                                                            ),
+                                                            egui::pos2(
+                                                                fr.left() + 4.0_f32,
+                                                                fr.bottom() - 5.0_f32,
+                                                            ),
+                                                        ),
+                                                        1.5_f32,
+                                                        p.ink(TEAL),
+                                                    );
                                                 }
+                                                ui.add_space(3.0_f32);
                                             }
-                                            for revision in row["revisions_written"]
-                                                .as_array()
-                                                .into_iter()
-                                                .flatten()
-                                                .filter_map(Value::as_str)
-                                            {
-                                                let label = if revision.ends_with("@1") {
-                                                    "Opened question"
-                                                } else {
-                                                    "Revised question"
-                                                };
-                                                if ui
-                                                    .small_button(label)
-                                                    .on_hover_text(revision)
-                                                    .clicked()
-                                                {
-                                                    inspect = Some(revision.into());
-                                                }
-                                            }
-                                            if let Some(application) = row["application"].as_str() {
-                                                if ui
-                                                    .small_button("Application record ↗")
-                                                    .clicked()
-                                                {
-                                                    inspect = Some(application.into());
-                                                }
-                                            }
-                                        });
+                                        }
+
+                                        let why = if self.filter == Filter::Switch {
+                                            "next_model_reason"
+                                        } else {
+                                            "reason"
+                                        };
+                                        if let Some(reason) = row[why]
+                                            .as_str()
+                                            .filter(|txt| !txt.trim().is_empty())
+                                        {
+                                            ui.add_space(4.0_f32);
+                                            ui.add(
+                                                egui::Label::new(reason)
+                                                    .wrap()
+                                                    .selectable(true),
+                                            );
+                                        }
+
                                         let detail = &row["application_detail"];
                                         if let Some(watch) = detail["watch_for"].as_str() {
                                             let tried = &detail["action"];
                                             let role = match tried["kind"].as_str() {
-                                                Some("operation") => format!("Named action · {} ({})", s(tried, "tool"), s(tried, "id")),
+                                                Some("operation") => format!(
+                                                    "Named action · {} ({})",
+                                                    s(tried, "tool"),
+                                                    s(tried, "id")
+                                                ),
                                                 Some("reply") => "Tried in the reply".into(),
                                                 _ => "Examined in this choice".into(),
                                             };
+                                            ui.add_space(4.0_f32);
                                             ui.strong(role);
-                                            ui.add(egui::Label::new(format!("Watching for · {watch}")).wrap());
+                                            ui.add(
+                                                egui::Label::new(format!("Watching for · {watch}"))
+                                                    .wrap(),
+                                            );
                                         }
-                                        for read in row["application_reads"].as_array().into_iter().flatten() {
-                                            ui.strong("Received an earlier application record");
+
+                                        // 3. Epoch / model status row
+                                        ui.add_space(5.0_f32);
+                                        let origin = || Return {
+                                            reference: reference.clone(),
+                                            title: title.clone(),
+                                            filter: self.filter,
+                                            page: self.page,
+                                        };
+                                        model::at_choice(
+                                            ui,
+                                            row,
+                                            s(report, "owner"),
+                                            origin,
+                                            &mut action,
+                                        );
+
+                                        // 4. Collapsible provenance & links footer
+                                        let provenance_count = supplied.len()
+                                            + revisions.len()
+                                            + usize::from(row["application"].is_string())
+                                            + app_reads.len()
+                                            + 2;
+                                        ui.add_space(4.0_f32);
+                                        egui::CollapsingHeader::new(format!(
+                                            "Evidence & links · {provenance_count}"
+                                        ))
+                                        .id_salt(("question-history-evidence", s(row, "decision")))
+                                        .show(ui, |ui| {
+                                            if !supplied.is_empty()
+                                                || !revisions.is_empty()
+                                                || row["application"].is_string()
+                                            {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for item in supplied {
+                                                        let label = match item["source"].as_str() {
+                                                            Some("reminder") => "Reminder supplied",
+                                                            Some("revisit_cue") => {
+                                                                "Revisit cue supplied"
+                                                            }
+                                                            Some("interpreted_prediction") => {
+                                                                "Own prediction supplied"
+                                                            }
+                                                            Some("search_result") => {
+                                                                "Found in search"
+                                                            }
+                                                            Some("practice_receipt") => {
+                                                                "Full practice plan supplied"
+                                                            }
+                                                            Some("selected_record") => {
+                                                                "Selected full record"
+                                                            }
+                                                            Some("activity_feedback") => {
+                                                                "Activity feedback pointer"
+                                                            }
+                                                            Some("tool_record") => {
+                                                                "Question in tool result"
+                                                            }
+                                                            _ => "Question reference",
+                                                        };
+                                                        let item_ref = s(item, "reference");
+                                                        let label = item_ref.rsplit_once('@').map_or_else(
+                                                            || label.to_owned(),
+                                                            |(_, rev)| format!("{label} · rev {rev}"),
+                                                        );
+                                                        if ui
+                                                            .small_button(label)
+                                                            .on_hover_text(item_ref)
+                                                            .clicked()
+                                                        {
+                                                            inspect = Some(item_ref.into());
+                                                        }
+                                                    }
+                                                    for revision in &revisions {
+                                                        let label = if revision.ends_with("@1") {
+                                                            "Opened question"
+                                                        } else {
+                                                            "Revised question"
+                                                        };
+                                                        if ui
+                                                            .small_button(label)
+                                                            .on_hover_text(*revision)
+                                                            .clicked()
+                                                        {
+                                                            inspect = Some((*revision).into());
+                                                        }
+                                                    }
+                                                    if let Some(application) =
+                                                        row["application"].as_str()
+                                                    {
+                                                        if ui
+                                                            .small_button("Application record ↗")
+                                                            .clicked()
+                                                        {
+                                                            inspect = Some(application.into());
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            for read in app_reads {
+                                                ui.strong("Received an earlier application record");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if ui
+                                                        .small_button("Open application ↗")
+                                                        .clicked()
+                                                    {
+                                                        inspect =
+                                                            Some(s(read, "reference").into());
+                                                    }
+                                                    for ret in read["returns_supplied"]
+                                                        .as_array()
+                                                        .into_iter()
+                                                        .flatten()
+                                                    {
+                                                        let addr = s(ret, "experience");
+                                                        let number = addr
+                                                            .strip_prefix("experience:event-")
+                                                            .and_then(|r| r.strip_suffix("@1"))
+                                                            .unwrap_or(addr);
+                                                        let label = match ret["relation"].as_str() {
+                                                            Some("operation_result") => {
+                                                                "Operation receipt"
+                                                            }
+                                                            Some("direct_reply") => "Reply",
+                                                            _ => "Return",
+                                                        };
+                                                        if ui
+                                                            .small_button(format!(
+                                                                "{label} #{number} also supplied ↗"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            inspect = Some(addr.into());
+                                                        }
+                                                    }
+                                                });
+                                                if findings.is_empty() {
+                                                    ui.weak("Receiving the records is not a finding or a character change.");
+                                                }
+                                            }
                                             ui.horizontal_wrapped(|ui| {
-                                                if ui.small_button("Open application ↗").clicked() { inspect = Some(s(read, "reference").into()); }
-                                                for ret in read["returns_supplied"].as_array().into_iter().flatten() {
-                                                    let addr = s(ret, "experience");
-                                                    let number = addr.strip_prefix("experience:event-").and_then(|r| r.strip_suffix("@1")).unwrap_or(addr);
-                                                    let label = match ret["relation"].as_str() {
-                                                        Some("operation_result") => "Operation receipt", Some("direct_reply") => "Reply", _ => "Return",
-                                                    };
-                                                    if ui.small_button(format!("{label} #{number} also supplied ↗")).clicked() { inspect = Some(addr.into()); }
+                                                if ui.small_button("Supplied input ↗").clicked() {
+                                                    inspect = Some(s(row, "input").into());
+                                                }
+                                                if ui.small_button("Accepted decision ↗").clicked() {
+                                                    inspect = Some(s(row, "decision").into());
                                                 }
                                             });
-                                            if row["findings_recorded"].as_array().is_none_or(Vec::is_empty) {
-                                                ui.weak("Receiving the records is not a finding or a character change.");
-                                            }
-                                        }
-                                        for finding in row["findings_recorded"].as_array().into_iter().flatten() {
-                                            ui.strong(format!("Finding on this application · {}", s(finding, "finding")));
-                                            ui.add(egui::Label::new(s(finding, "interpretation")).wrap());
-                                        }
-                                        let origin = || Return {
-                                            reference: reference.clone(), title: title.clone(), filter: self.filter, page: self.page,
-                                        };
-                                        model::at_choice(ui, row, s(report, "owner"), origin, &mut action);
-                                        let why = if self.filter == Filter::Switch { "next_model_reason" } else { "reason" };
-                                        if let Some(reason) = row[why].as_str() {
-                                            ui.add(egui::Label::new(reason).wrap());
-                                        }
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui.small_button("Supplied input ↗").clicked() {
-                                                inspect = Some(s(row, "input").into());
-                                            }
-                                            if ui.small_button("Accepted decision ↗").clicked() {
-                                                inspect = Some(s(row, "decision").into());
-                                            }
                                         });
-                                    }));
-                                    ui.add_space(6.0_f32);
-                                }
+                                    });
+                                });
+                                ui.add_space(6.0_f32);
+                            }
                         };
-                        if compact { cards(ui); } else {
+                        if compact {
+                            cards(ui);
+                        } else {
                             egui::ScrollArea::vertical()
                                 .id_salt(("question-history-rows", reference, self.filter, self.page))
+                                .auto_shrink([false, false])
                                 .show(ui, cards);
                         }
                     }
                 }
             });
+        if let Some(resp) = &win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(PURPLE),
+                pal,
+                dark,
+            );
+        }
+        let top_win = win
+            .as_ref()
+            .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id));
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim_resp.clicked()
+                || (top_win
+                    && !ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+        {
+            visible = false;
+        }
         if refresh {
             self.open(ctx, root, reference.clone(), title.clone());
         }

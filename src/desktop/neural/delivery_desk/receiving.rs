@@ -4,6 +4,7 @@ use super::*;
 use std::sync::OnceLock;
 
 type Linked = Arc<OnceLock<Result<Value, String>>>;
+const CHECKS_PER_PAGE: usize = 4;
 
 #[derive(Clone)]
 struct ReceiptMeta {
@@ -337,7 +338,12 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
                 let slot = Arc::new(OnceLock::new());
                 let reader = Arc::clone(&slot);
                 let root = app.root.clone();
-                let query = PriorChecks { delivery: package.reference.clone(), file: (!file.is_empty()).then(|| file.clone()), offset: page, page_size: 1 };
+                let query = PriorChecks {
+                    delivery: package.reference.clone(),
+                    file: (!file.is_empty()).then(|| file.clone()),
+                    offset: page * CHECKS_PER_PAGE,
+                    page_size: CHECKS_PER_PAGE,
+                };
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
                     let r = data::open(&root).and_then(|db| prior_checks(&db, None, &query));
@@ -365,46 +371,92 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
             }
             ui.weak(if file.is_empty() { "These exact files were staged together. The earlier edition had its own instructions." }
                 else { "This file revision was staged. Other files and instructions may differ; staging does not prove the file was opened or tested." });
-            let previous = page;
-            widgets::pager(ui, &mut page, count, 1, "earlier runs");
-            ui.data_mut(|d| d.insert_temp(page_id, page));
-            if page != previous { return; }
-            let row = &report["items"][0];
-            if let Some(path) = row["staged_file"]["path"].as_str() {
-                let slip = row["dispatch"].as_u64().map_or_else(|| "Full earlier edition".to_owned(), |n| format!("Earlier dispatch #{n}"));
-                ui.small(format!("{slip} · {} staged", counted(row["files_staged"].as_u64().unwrap_or_default(), "file", "files")));
-                ui.add(egui::Label::new(format!("Earlier staging path: {path}")).wrap().selectable(true));
+            let p = theme::palette(ui);
+            let rows = report["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+            for (idx, row) in rows.iter().enumerate() {
+                ui.add_space(4.0_f32);
+                ui.push_id(("prior-check-row", page, idx), |ui| {
+                    let (label, tint) = observed(row);
+                    let card_resp = egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.border))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin {
+                            left: 11,
+                            right: 8,
+                            top: 6,
+                            bottom: 6,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if let Some(path) = row["staged_file"]["path"].as_str() {
+                                let slip = row["dispatch"].as_u64().map_or_else(
+                                    || "Full earlier edition".to_owned(),
+                                    |n| format!("Earlier dispatch #{n}"),
+                                );
+                                ui.small(format!(
+                                    "{slip} · {} staged",
+                                    counted(
+                                        row["files_staged"].as_u64().unwrap_or_default(),
+                                        "file",
+                                        "files"
+                                    )
+                                ));
+                                ui.add(
+                                    egui::Label::new(format!("Earlier staging path: {path}"))
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            }
+                            let who = s(row, "checker");
+                            ui.horizontal_wrapped(|ui| {
+                                let (av, _) = ui.allocate_exact_size(
+                                    egui::vec2(20.0_f32, 20.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                if who.starts_with("operator:") {
+                                    theme::paint_icon(
+                                        ui.painter(),
+                                        av.shrink(2.0_f32),
+                                        Icon::People,
+                                        p.muted,
+                                    );
+                                } else {
+                                    let work_id = s(&package.body, "work");
+                                    app.paint_persona_sigil(
+                                        ui,
+                                        av,
+                                        who,
+                                        (!work_id.is_empty()).then_some(work_id),
+                                    );
+                                }
+                                ui.strong(app.label(who));
+                                status_pill(ui, &label, tint, "Observed status of this earlier run");
+                                if ui.link("Checking choice ↗").clicked() {
+                                    open = Some(s(row, "checking_choice").to_owned());
+                                }
+                                if ui.link("Observation ↗").clicked() {
+                                    open = Some(s(row, "observation").to_owned());
+                                }
+                            });
+                            ui.add(egui::Label::new(s(row, "purpose")).wrap());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak(format!("Original issue · {}", app.label(s(row, "issuer"))));
+                                if ui
+                                    .link(s(row, "title"))
+                                    .on_hover_text(s(row, "earlier_edition"))
+                                    .clicked()
+                                {
+                                    open = Some(s(row, "earlier_edition").to_owned());
+                                }
+                            });
+                        })
+                        .response;
+                    paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 4.0_f32, p.ink(tint));
+                });
             }
-            let who = s(row, "checker");
-            ui.horizontal_wrapped(|ui| {
-                let (av, _) = ui.allocate_exact_size(
-                    egui::vec2(20.0_f32, 20.0_f32),
-                    egui::Sense::hover(),
-                );
-                if who.starts_with("operator:") {
-                    theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, theme::palette(ui).muted);
-                } else {
-                    let work_id = s(&package.body, "work");
-                    app.paint_persona_sigil(
-                        ui,
-                        av,
-                        who,
-                        (!work_id.is_empty()).then_some(work_id),
-                    );
-                }
-                ui.strong(app.label(who));
-                let (label, tint) = observed(row);
-                theme::badge(ui, &label, tint);
-                if ui.link("Checking choice ↗").clicked() { open = Some(s(row,"checking_choice").to_owned()); }
-                if ui.link("Observation ↗").clicked() { open = Some(s(row,"observation").to_owned()); }
-            });
-            ui.label(s(row, "purpose"));
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(format!("Original issue · {}", app.label(s(row,"issuer"))));
-                if ui.link(s(row,"title")).on_hover_text(s(row,"earlier_edition")).clicked() {
-                    open = Some(s(row,"earlier_edition").to_owned());
-                }
-            });
+            widgets::pager(ui, &mut page, count, CHECKS_PER_PAGE, "earlier runs");
+            ui.data_mut(|d| d.insert_temp(page_id, page));
         });
     open
 }
@@ -419,97 +471,164 @@ impl App {
         ui.add_space(8.0_f32);
         panel(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let p = theme::palette(ui);
             ui.horizontal_wrapped(|ui| {
-                theme::glyph(ui, Icon::Activity, theme::palette(ui).ink(TEAL));
+                theme::glyph(ui, Icon::Activity, p.ink(TEAL));
                 heading(ui, "Receiving checks");
                 if !events.is_empty() {
-                    ui.weak(format!("{} on this edition", counted(events.len() as u64, "run", "runs")));
+                    ui.weak(format!(
+                        "{} on this edition",
+                        counted(events.len() as u64, "run", "runs")
+                    ));
                 }
             });
-            record = prior_file_checks(ui, self, package);
             if events.is_empty() {
+                ui.add_space(2.0_f32);
                 ui.weak("No receiving run was addressed to this edition.");
-                return;
-            }
-            ui.separator();
-            widgets::pager(ui, &mut page, events.len(), 1, "checks");
-            let seq = events[events.len() - 1 - page.min(events.len() - 1)];
-            let Ok(index) = self
-                .events
-                .binary_search_by_key(&seq, |e| e["event"].as_i64().unwrap_or(0))
-            else {
-                ui.weak("This receiving check event is not loaded in the current workspace view.");
-                return;
-            };
-            let event = &self.events[index];
-            let check = &event["body"];
-            let who = s(event, "actor");
-            let name = self.label(who);
-            let slip = check["dispatch"]
-                .as_u64()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|i| package.body["dispatches"].get(i as usize));
-            let receipt_meta = cached_receipt_meta(ui, &self.root, s(check, "receipt"));
-            ui.add_space(4.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                let (av, _) = ui.allocate_exact_size(
-                    egui::vec2(23.0_f32, 23.0_f32),
-                    egui::Sense::hover(),
-                );
-                if who.starts_with("operator:") {
-                    theme::paint_icon(ui.painter(), av.shrink(2.0_f32), Icon::People, theme::palette(ui).muted);
-                } else {
-                    let work_id = s(&package.body, "work");
-                    self.paint_persona_sigil(
-                        ui,
-                        av,
-                        who,
-                        (!work_id.is_empty()).then_some(work_id),
-                    );
-                }
-                ui.strong(name);
-                let scope = slip.map_or("Full delivery", |s| {
-                    s["recipient"].as_str().unwrap_or("Dispatch")
-                });
-                ui.label(format!("→ {scope}"));
-                ui.weak(RichText::new(short_utc(s(event, "created_utc"))).small())
-                    .on_hover_text(s(event, "created_utc"));
-            });
-            ui.add_space(3.0_f32);
-            receipt_status_bar(ui, check, receipt_meta.as_ref());
-            ui.add_space(2.0_f32);
-            ui.add(egui::Label::new(s(check, "purpose")).wrap());
-            ui.horizontal_wrapped(|ui| {
-                let count = check["files_staged"].as_u64().unwrap_or(0);
-                ui.small(format!(
-                    "{} staged",
-                    counted(count, "file", "files"),
-                ));
-                match s(check, "receiving_environment") {
-                    "receiving_launcher" => { ui.small("· Receiving toolchain").on_hover_text("A receiving launcher was selected. Inspect the run for its identity and result."); }
-                    "local_toolchain" => { ui.small("· Local toolchain").on_hover_text("Fresh files with the ordinary local toolchain."); }
-                    _ => {}
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Link::new("Inspect run"))
-                    .on_hover_text("Open the command, staged files, output and diagnostics")
-                    .clicked()
-                {
-                    inspect = check["receipt"].as_str().map(str::to_owned);
-                }
-                if let Some(work) = check["checking_work"].as_str().filter(|w| *w != s(&package.body, "work")) {
-                    if ui.link("Receiving activity ↗").on_hover_text(self.work_name(work)).clicked() {
-                        activity = Some(work.to_owned());
+            } else {
+                let max_page = events.len().saturating_sub(1) / CHECKS_PER_PAGE;
+                page = page.min(max_page);
+                let start = page * CHECKS_PER_PAGE;
+                let end = (start + CHECKS_PER_PAGE).min(events.len());
+                ui.add_space(4.0_f32);
+                for offset in start..end {
+                    let seq = events[events.len() - 1 - offset];
+                    ui.push_id(("receiving-check-card", seq), |ui| {
+                        let Ok(index) = self
+                            .events
+                            .binary_search_by_key(&seq, |e| e["event"].as_i64().unwrap_or(0))
+                        else {
+                            ui.weak(
+                                "This receiving check event is not loaded in the current workspace view.",
+                            );
+                            return;
+                        };
+                        let event = &self.events[index];
+                        let check = &event["body"];
+                        let who = s(event, "actor");
+                        let name = self.label(who);
+                        let slip = check["dispatch"]
+                            .as_u64()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|i| package.body["dispatches"].get(i as usize));
+                        let receipt_meta = cached_receipt_meta(ui, &self.root, s(check, "receipt"));
+                        let (_, passed) = classify_receiving_check(check);
+                        let stripe_col = p.ink(if passed {
+                            theme::GREEN
+                        } else {
+                            widgets::PEER_CONCERN_COLOR
+                        });
+                        let card_resp = egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.8_f32, p.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin {
+                                left: 11,
+                                right: 8,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    let (av, _) = ui.allocate_exact_size(
+                                        egui::vec2(22.0_f32, 22.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    if who.starts_with("operator:") {
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            av.shrink(2.0_f32),
+                                            Icon::People,
+                                            p.muted,
+                                        );
+                                    } else {
+                                        let work_id = s(&package.body, "work");
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            av,
+                                            who,
+                                            (!work_id.is_empty()).then_some(work_id),
+                                        );
+                                    }
+                                    ui.strong(name);
+                                    let scope = slip.map_or("Full delivery", |s| {
+                                        s["recipient"].as_str().unwrap_or("Dispatch")
+                                    });
+                                    ui.label(format!("→ {scope}"));
+                                    ui.weak(RichText::new(short_utc(s(event, "created_utc"))).small())
+                                        .on_hover_text(s(event, "created_utc"));
+                                });
+                                ui.add_space(3.0_f32);
+                                receipt_status_bar(ui, check, receipt_meta.as_ref());
+                                ui.add_space(2.0_f32);
+                                ui.add(egui::Label::new(s(check, "purpose")).wrap());
+                                ui.horizontal_wrapped(|ui| {
+                                    let count = check["files_staged"].as_u64().unwrap_or(0);
+                                    ui.small(format!(
+                                        "{} staged",
+                                        counted(count, "file", "files"),
+                                    ));
+                                    match s(check, "receiving_environment") {
+                                        "receiving_launcher" => {
+                                            ui.small("· Receiving toolchain").on_hover_text(
+                                                "A receiving launcher was selected. Inspect the run for its identity and result.",
+                                            );
+                                        }
+                                        "local_toolchain" => {
+                                            ui.small("· Local toolchain").on_hover_text(
+                                                "Fresh files with the ordinary local toolchain.",
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Link::new("Inspect run"))
+                                        .on_hover_text(
+                                            "Open the command, staged files, output and diagnostics",
+                                        )
+                                        .clicked()
+                                    {
+                                        inspect = check["receipt"].as_str().map(str::to_owned);
+                                    }
+                                    if let Some(work) = check["checking_work"]
+                                        .as_str()
+                                        .filter(|w| *w != s(&package.body, "work"))
+                                    {
+                                        if ui
+                                            .link("Receiving activity ↗")
+                                            .on_hover_text(self.work_name(work))
+                                            .clicked()
+                                        {
+                                            activity = Some(work.to_owned());
+                                        }
+                                    }
+                                });
+                                if let Some(link) = issue_and_check(ui, self, package, seq, who) {
+                                    record = Some(link);
+                                }
+                                if let Some(error) = check["error"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|e| !e.is_empty())
+                                {
+                                    ui.colored_label(p.ink(theme::ACCENT), error);
+                                }
+                            })
+                            .response;
+                        paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+                    });
+                    if offset + 1 < end {
+                        ui.add_space(5.0_f32);
                     }
                 }
-            });
-            record = issue_and_check(ui, self, package, seq, who).or(record.take());
-            if let Some(error) = check["error"]
-                .as_str()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-            {
-                ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
+                widgets::pager(ui, &mut page, events.len(), CHECKS_PER_PAGE, "checks");
+                ui.add_space(4.0_f32);
+                ui.separator();
+            }
+            ui.add_space(4.0_f32);
+            if let Some(prior_ref) = prior_file_checks(ui, self, package) {
+                record = Some(prior_ref);
             }
         });
         self.delivery_desk.check_page = page;

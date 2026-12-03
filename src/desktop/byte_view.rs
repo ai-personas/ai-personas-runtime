@@ -1,131 +1,1066 @@
-use super::{input, theme};
-use eframe::egui::{self, RichText, Ui};
-use std::{fmt::Write, fs::File, sync::Arc};
+use super::{design, input, theme};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui};
+use std::{fmt::Write, fs::File, os::unix::fs::MetadataExt, sync::Arc};
 
-const PAGE_BYTES: u64 = 1024;
+const PAGE_BYTES: u64 = 4096;
+const WINDOW_4K: usize = 4096;
+const WINDOW_16K: usize = 16 * 1024;
+const MAX_SEARCH_MATCHES: usize = 4096;
+
+#[derive(Clone)]
+struct ByteUiState {
+    file_key: (u64, u64, u64),
+    window_16k: bool,
+    selected: Option<u64>,
+    pending_target: Option<u64>,
+    scroll_to_row: Option<usize>,
+    inspector_h: Option<f32>,
+    goto_input: String,
+    goto_error: Option<String>,
+    search_query: String,
+    search_hex: bool,
+    match_index: usize,
+}
+
+impl ByteUiState {
+    fn new(file_key: (u64, u64, u64)) -> Self {
+        Self {
+            file_key,
+            window_16k: false,
+            selected: Some(0),
+            pending_target: None,
+            scroll_to_row: None,
+            inspector_h: None,
+            goto_input: String::new(),
+            goto_error: None,
+            search_query: String::new(),
+            search_hex: false,
+            match_index: 0,
+        }
+    }
+}
 
 pub(super) struct Page {
     pub file: Arc<File>,
     pub prefer_text: bool,
     pub length: u64,
+    file_key: (u64, u64, u64),
     index: u64,
     bytes: Vec<u8>,
-    text: String,
+    len_4k: usize,
+    len_16k: usize,
+    text_4k: String,
+    text_16k: String,
+    encoding: &'static str,
+}
+
+fn detect_encoding(head: &[u8]) -> &'static str {
+    if head.is_empty() {
+        return "Empty";
+    }
+    if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return "UTF-8 BOM";
+    }
+    if head.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return "UTF-32 BE";
+    }
+    if head.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return "UTF-32 LE";
+    }
+    if head.starts_with(&[0xFF, 0xFE]) {
+        return "UTF-16 LE";
+    }
+    if head.starts_with(&[0xFE, 0xFF]) {
+        return "UTF-16 BE";
+    }
+    let has_ctrl = head
+        .iter()
+        .any(|b| matches!(b, 0..=7 | 14..=26 | 28..=31 | 127));
+    if !has_ctrl {
+        if head.iter().all(u8::is_ascii) {
+            return "ASCII";
+        }
+        match std::str::from_utf8(head) {
+            Ok(_) => return "UTF-8",
+            Err(e) if e.error_len().is_none() => return "UTF-8",
+            Err(_) => {}
+        }
+    }
+    "Binary"
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn parse_offset(input: &str) -> Option<u64> {
+    let s = input.trim().trim_start_matches('+').replace('_', "");
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(hex) = s.strip_suffix('h').or_else(|| s.strip_suffix('H')) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<u64>().ok()
+    } else if s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u64::from_str_radix(&s, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_hex_needle(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = trimmed.replace([',', ':'], " ");
+    let tokens: Vec<&str> = cleaned.split_ascii_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    for token in tokens {
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if hex.len() == 1 {
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+        } else if hex.len() % 2 == 0 {
+            for pair in hex.as_bytes().chunks_exact(2) {
+                let s = std::str::from_utf8(pair).ok()?;
+                out.push(u8::from_str_radix(s, 16).ok()?);
+            }
+        } else {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn find_matches(slice: &[u8], query: &str, hex_mode: bool) -> (Vec<(usize, usize)>, bool) {
+    if query.trim().is_empty() || slice.is_empty() {
+        return (Vec::new(), true);
+    }
+    let mut hits = Vec::new();
+    if hex_mode {
+        let Some(needle) = parse_hex_needle(query) else {
+            return (Vec::new(), false);
+        };
+        if !needle.is_empty() && needle.len() <= slice.len() {
+            for (pos, win) in slice.windows(needle.len()).enumerate() {
+                if win == needle.as_slice() {
+                    hits.push((pos, needle.len()));
+                    if hits.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                }
+            }
+        }
+        (hits, true)
+    } else {
+        let needle = query.as_bytes();
+        if !needle.is_empty() && needle.len() <= slice.len() {
+            for (pos, win) in slice.windows(needle.len()).enumerate() {
+                if win.eq_ignore_ascii_case(needle) {
+                    hits.push((pos, needle.len()));
+                    if hits.len() >= MAX_SEARCH_MATCHES {
+                        break;
+                    }
+                }
+            }
+        }
+        (hits, true)
+    }
+}
+
+fn format_f32_clean(val: f32) -> String {
+    if val.is_nan() {
+        "NaN".into()
+    } else if val.is_infinite() {
+        if val.is_sign_positive() {
+            "+inf".into()
+        } else {
+            "-inf".into()
+        }
+    } else if val == 0.0_f32 {
+        "0".into()
+    } else if val.abs() >= 1e6_f32 || val.abs() < 1e-4_f32 {
+        format!("{val:.4e}")
+    } else {
+        let s = format!("{val:.5}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(0.75_f32, p.hairline))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(color),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+            );
+        });
+}
+
+fn format_hex_dump(base_offset: u64, slice: &[u8]) -> String {
+    let mut out = String::with_capacity(slice.len().saturating_mul(4));
+    for (row, chunk) in slice.chunks(16).enumerate() {
+        let _ = write!(
+            out,
+            "{:08X}  ",
+            base_offset.saturating_add(row.saturating_mul(16) as u64)
+        );
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = chunk.get(i) {
+                let _ = write!(out, "{b:02X} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            out.push(if b == b' ' || b.is_ascii_graphic() {
+                b as char
+            } else {
+                '.'
+            });
+        }
+        out.push_str("|\n");
+    }
+    out
+}
+
+fn format_ascii_dump(slice: &[u8]) -> String {
+    slice
+        .iter()
+        .map(|&b| {
+            if b == b'\n' || b == b'\r' || b == b'\t' || b == b' ' || b.is_ascii_graphic() {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
 }
 
 impl Page {
     pub fn read(file: Arc<File>, index: u64) -> Result<Self, String> {
-        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let length = meta.len();
+        let file_key = (meta.dev(), meta.ino(), length);
         let index = index.min(length.saturating_sub(1) / PAGE_BYTES);
-        let offset = index * PAGE_BYTES;
-        let mut bytes = input::read_at(&file, offset, PAGE_BYTES as usize + 3)?;
-        let end = bytes.len().min(PAGE_BYTES as usize);
-        let bom = input::read_at(&file, 0, 3)?;
-        let text = page_text(&bytes, end, index, &bom);
-        bytes.truncate(end);
+        let offset = index.saturating_mul(PAGE_BYTES);
+        let bytes = input::read_at(&file, offset, WINDOW_16K + 4)?;
+        let len_4k = bytes.len().min(WINDOW_4K);
+        let len_16k = bytes.len().min(WINDOW_16K);
+        let head = input::read_at(&file, 0, 512)?;
+        let bom = &head[..head.len().min(4)];
+        let encoding = detect_encoding(&head);
+        let text_4k = page_text(&bytes, len_4k, index, bom);
+        let text_16k = page_text(&bytes, len_16k, index, bom);
         Ok(Self {
             file,
             prefer_text: false,
             length,
+            file_key,
             index,
             bytes,
-            text,
+            len_4k,
+            len_16k,
+            text_4k,
+            text_16k,
+            encoding,
         })
     }
 
     pub fn ui(&self, ui: &mut Ui, text: &mut bool) -> Option<u64> {
-        let total = self.length.div_ceil(PAGE_BYTES).max(1);
-        let mut target = self.index + 1;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(text, false, "Hexadecimal");
-            ui.selectable_value(text, true, "Text");
-            ui.separator();
-            if ui
-                .add_enabled(target > 1, egui::Button::new("Previous"))
-                .clicked()
-            {
-                target -= 1;
-            }
-            ui.label("Page");
-            ui.add(egui::DragValue::new(&mut target).range(1..=total));
-            ui.weak(format!("of {total}"));
-            if ui
-                .add_enabled(target < total, egui::Button::new("Next"))
-                .clicked()
-            {
-                target += 1;
-            }
-            ui.weak(format!("{} bytes", self.length));
-        });
-        ui.add_space(6.);
         let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+
+        let state_id = ui.id().with("byte-inspector-state");
+        let mut state = ui
+            .data(|d| d.get_temp::<ByteUiState>(state_id))
+            .filter(|s| s.file_key == self.file_key)
+            .unwrap_or_else(|| ByteUiState::new(self.file_key));
+
+        let active_len = (if state.window_16k {
+            self.len_16k
+        } else {
+            self.len_4k
+        })
+        .min(self.bytes.len());
+        let slice = &self.bytes[..active_len];
+        let base_offset = self.index.saturating_mul(PAGE_BYTES);
+        let window_end = base_offset.saturating_add(slice.len() as u64);
+        let step_pages: u64 = if state.window_16k { 4 } else { 1 };
+        let window_bytes: u64 = step_pages.saturating_mul(PAGE_BYTES);
+        let max_page_index = self.length.saturating_sub(1) / PAGE_BYTES;
+        let total_windows = self.length.div_ceil(window_bytes).max(1);
+        let current_window = (self.index / step_pages)
+            .saturating_add(1)
+            .min(total_windows);
+
+        let mut requested_page: Option<u64> = None;
+
+        // Apply any deferred cross-page "Go to" target once its page arrives.
+        if let Some(target) = state.pending_target {
+            if target >= base_offset && target < window_end {
+                state.pending_target = None;
+                state.selected = Some(target);
+                if let Some(local) = target
+                    .checked_sub(base_offset)
+                    .and_then(|d| usize::try_from(d).ok())
+                {
+                    state.scroll_to_row = Some(local / 16);
+                }
+            }
+        }
+
+        // Ensure selected byte defaults inside the active window when none is in range.
+        if !slice.is_empty() {
+            let in_window = state
+                .selected
+                .is_some_and(|off| off >= base_offset && off < window_end);
+            if !in_window {
+                state.selected = Some(base_offset);
+            }
+        } else {
+            state.selected = None;
+        }
+
+        // Compute search matches inside the active window.
+        let (matches, search_valid) = find_matches(slice, &state.search_query, state.search_hex);
+        if !matches.is_empty() && state.match_index >= matches.len() {
+            state.match_index = 0;
+        }
+
+        // Top studio toolbar
+        let bar = egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(text, false, "Hex");
+                    ui.selectable_value(text, true, "Text");
+
+                    ui.separator();
+
+                    // Page window size selector (4 KiB / 16 KiB)
+                    for (label, is_16k) in [("4 KiB", false), ("16 KiB", true)] {
+                        let active = state.window_16k == is_16k;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(if active { p.accent } else { p.text }),
+                                )
+                                .small()
+                                .selected(active),
+                            )
+                            .on_hover_text("Bytes displayed per page window")
+                            .clicked()
+                        {
+                            state.window_16k = is_16k;
+                        }
+                    }
+
+                    ui.separator();
+
+                    // Page navigation
+                    let mut target_win = current_window;
+                    if ui
+                        .add_enabled(self.index > 0, egui::Button::new("Prev").small())
+                        .clicked()
+                    {
+                        state.pending_target = None;
+                        requested_page = Some(self.index.saturating_sub(step_pages));
+                    }
+                    ui.small("Page");
+                    if ui
+                        .add(egui::DragValue::new(&mut target_win).range(1..=total_windows))
+                        .changed()
+                    {
+                        let next_idx = target_win
+                            .saturating_sub(1)
+                            .saturating_mul(step_pages)
+                            .min(max_page_index);
+                        if next_idx != self.index {
+                            state.pending_target = None;
+                            requested_page = Some(next_idx);
+                        }
+                    }
+                    ui.small(RichText::new(format!("of {total_windows}")).color(p.muted));
+                    if ui
+                        .add_enabled(
+                            window_end < self.length,
+                            egui::Button::new("Next").small(),
+                        )
+                        .clicked()
+                    {
+                        let next_idx = self.index.saturating_add(step_pages).min(max_page_index);
+                        if next_idx != self.index {
+                            state.pending_target = None;
+                            requested_page = Some(next_idx);
+                        }
+                    }
+
+                    let enc_col = if self.encoding == "Binary" {
+                        p.muted
+                    } else {
+                        p.ink_on(Color32::from_rgb(56, 184, 152), p.plinth)
+                    };
+                    let size_label = format_size(self.length);
+                    let fits_right = ui.available_rect_before_wrap().width() >= 280.0_f32
+                        && ui.cursor().min.y <= ui.min_rect().min.y + 1.0_f32;
+                    if fits_right {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pill(ui, &size_label, p.muted, p);
+                            pill(ui, self.encoding, enc_col, p);
+                            if ui
+                                .small_button("Copy ASCII")
+                                .on_hover_text("Copy printable ASCII text of the current window")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(format_ascii_dump(slice));
+                            }
+                            if ui
+                                .small_button("Copy Hex")
+                                .on_hover_text("Copy formatted hex dump of the current window")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(format_hex_dump(base_offset, slice));
+                            }
+                        });
+                    } else {
+                        if ui
+                            .small_button("Copy Hex")
+                            .on_hover_text("Copy formatted hex dump of the current window")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(format_hex_dump(base_offset, slice));
+                        }
+                        if ui
+                            .small_button("Copy ASCII")
+                            .on_hover_text("Copy printable ASCII text of the current window")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(format_ascii_dump(slice));
+                        }
+                        pill(ui, self.encoding, enc_col, p);
+                        pill(ui, &size_label, p.muted, p);
+                    }
+                });
+
+                // Second compact row: Go to offset + Search within window
+                ui.add_space(4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(RichText::new("Go to:").color(p.muted));
+                    let goto_edit = ui.add(
+                        egui::TextEdit::singleline(&mut state.goto_input)
+                            .hint_text("0x0000 or dec…")
+                            .font(FontId::monospace(12.0_f32))
+                            .desired_width(116.0_f32),
+                    );
+                    let submit_goto = ui.small_button("Go").clicked()
+                        || (goto_edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if submit_goto {
+                        match parse_offset(&state.goto_input) {
+                            Some(off) if self.length > 0 => {
+                                let clamped = off.min(self.length.saturating_sub(1));
+                                state.goto_error = None;
+                                let target_idx = (clamped / PAGE_BYTES).min(max_page_index);
+                                if clamped >= base_offset && clamped < window_end {
+                                    state.pending_target = None;
+                                    state.selected = Some(clamped);
+                                    if let Some(local) = clamped
+                                        .checked_sub(base_offset)
+                                        .and_then(|d| usize::try_from(d).ok())
+                                    {
+                                        state.scroll_to_row = Some(local / 16);
+                                    }
+                                } else {
+                                    state.pending_target = Some(clamped);
+                                    requested_page = Some(target_idx);
+                                }
+                            }
+                            Some(_) => {
+                                state.goto_error = Some("Empty file".into());
+                            }
+                            None => {
+                                state.goto_error = Some("Invalid offset".into());
+                            }
+                        }
+                    }
+                    if let Some(err) = &state.goto_error {
+                        ui.small(RichText::new(err).color(p.ink(theme::ACCENT)));
+                    }
+
+                    if !*text {
+                        ui.separator();
+                        ui.small(RichText::new("Find:").color(p.muted));
+                        let find_edit = ui.add(
+                            egui::TextEdit::singleline(&mut state.search_query)
+                                .hint_text(if state.search_hex {
+                                    "Hex bytes (e.g. 89 50 4E)…"
+                                } else {
+                                    "ASCII text in window…"
+                                })
+                                .font(FontId::monospace(12.0_f32))
+                                .desired_width(165.0_f32),
+                        );
+                        if !state.search_query.is_empty() && ui.small_button("×").clicked() {
+                            state.search_query.clear();
+                            state.match_index = 0;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if state.search_hex { "Hex" } else { "ASCII" })
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.text),
+                                )
+                                .small(),
+                            )
+                            .on_hover_text("Switch search mode between ASCII text and Hex bytes")
+                            .clicked()
+                        {
+                            state.search_hex = !state.search_hex;
+                            state.match_index = 0;
+                        }
+                        if !state.search_query.trim().is_empty() {
+                            if !search_valid {
+                                ui.small(
+                                    RichText::new("Invalid hex").color(p.ink(theme::ACCENT)),
+                                );
+                            } else if matches.is_empty() {
+                                ui.small(RichText::new("0 matches").color(p.muted));
+                            } else {
+                                let enter_find = find_edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let prev_hit = ui.small_button("◀").clicked();
+                                let next_hit = ui.small_button("▶").clicked() || enter_find;
+                                if prev_hit {
+                                    state.match_index = state
+                                        .match_index
+                                        .checked_sub(1)
+                                        .unwrap_or_else(|| matches.len().saturating_sub(1));
+                                } else if next_hit {
+                                    state.match_index =
+                                        state.match_index.saturating_add(1) % matches.len();
+                                }
+                                if prev_hit || next_hit || find_edit.changed() {
+                                    if let Some(&(pos, _)) = matches.get(state.match_index) {
+                                        state.pending_target = None;
+                                        state.selected =
+                                            Some(base_offset.saturating_add(pos as u64));
+                                        state.scroll_to_row = Some(pos / 16);
+                                    }
+                                }
+                                let cap_note = if matches.len() >= MAX_SEARCH_MATCHES {
+                                    "+"
+                                } else {
+                                    ""
+                                };
+                                pill(
+                                    ui,
+                                    &format!(
+                                        "{}/{}{cap_note}",
+                                        state.match_index.saturating_add(1),
+                                        matches.len()
+                                    ),
+                                    p.amber,
+                                    p,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, dark);
+        ui.add_space(6.0_f32);
+
+        // Keyboard arrow nudging in Hex mode when not typing in an input.
+        if !*text && !slice.is_empty() && !ui.ctx().wants_keyboard_input() {
+            if let Some(sel) = state.selected {
+                let last_idx = slice.len().saturating_sub(1);
+                let local = usize::try_from(sel.saturating_sub(base_offset))
+                    .unwrap_or(last_idx)
+                    .min(last_idx);
+                let mut next_local: Option<usize> = None;
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+                    next_local = Some(local.saturating_sub(1));
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                {
+                    next_local = Some(local.saturating_add(1).min(last_idx));
+                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                {
+                    next_local = Some(local.saturating_sub(16));
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                {
+                    next_local = Some(local.saturating_add(16).min(last_idx));
+                }
+                if let Some(nl) = next_local {
+                    state.pending_target = None;
+                    state.selected = Some(base_offset.saturating_add(nl as u64));
+                    state.scroll_to_row = Some(nl / 16);
+                }
+            }
+        }
+
+        // Main content frame
+        let show_inspector = !*text && !slice.is_empty();
+        let inspector_reserve = if show_inspector {
+            let default_h = if ui.available_width() < 960.0_f32 {
+                68.0_f32
+            } else {
+                44.0_f32
+            };
+            state
+                .inspector_h
+                .unwrap_or(default_h)
+                .clamp(36.0_f32, 140.0_f32)
+        } else {
+            0.0_f32
+        };
+        let main_h = (ui.available_height() - inspector_reserve).clamp(160.0_f32, 1600.0_f32);
+
         egui::Frame::new()
             .fill(p.panel)
-            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
-            .inner_margin(14)
+            .inner_margin(egui::Margin::symmetric(0, 0))
             .show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                egui::ScrollArea::both()
-                    .id_salt(("bytes", self.index, *text))
-                    .show(ui, |ui| {
-                        if self.bytes.is_empty() {
-                            ui.weak("Empty file");
-                            return;
-                        }
-                        if *text {
-                            ui.label(RichText::new(&self.text).monospace());
-                        } else {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 18.;
-                                let mut offsets = String::new();
-                                let mut hex = String::new();
-                                let mut chars = String::new();
-                                for (row, chunk) in self.bytes.chunks(16).enumerate() {
-                                    let _ = writeln!(
-                                        offsets,
-                                        "{:08X}",
-                                        self.index * PAGE_BYTES + (row * 16) as u64
-                                    );
-                                    for (i, &byte) in chunk.iter().enumerate() {
-                                        if i == 8 {
-                                            hex.push(' ');
-                                        }
-                                        let _ = write!(hex, "{byte:02X} ");
-                                        chars.push(if byte == b' ' || byte.is_ascii_graphic() {
-                                            byte as char
-                                        } else {
-                                            '·'
-                                        });
-                                    }
-                                    hex.push('\n');
-                                    chars.push('\n');
-                                }
-                                for (label, body, color) in [
-                                    ("Offset", offsets, p.accent),
-                                    ("Bytes", hex, p.text),
-                                    ("ASCII", chars, p.muted),
-                                ] {
-                                    ui.vertical(|ui| {
-                                        ui.label(super::super::design::caption(label, p.muted));
-                                        ui.label(
-                                            RichText::new(body.trim_end_matches('\n'))
-                                                .monospace()
-                                                .color(color),
-                                        );
-                                    });
-                                }
-                            });
-                        }
+                ui.set_min_width(ui.available_width().max(1.0_f32));
+                ui.set_min_height(main_h);
+                ui.set_max_height(main_h);
+                if slice.is_empty() {
+                    ui.add_space(16.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0_f32);
+                        ui.weak("Empty file");
                     });
+                    return;
+                }
+                if *text {
+                    let body = if state.window_16k {
+                        &self.text_16k
+                    } else {
+                        &self.text_4k
+                    };
+                    egui::ScrollArea::both()
+                        .id_salt(("bytes-text", self.index, state.window_16k))
+                        .max_height(main_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(body).monospace())
+                                        .selectable(true),
+                                );
+                            });
+                        });
+                } else {
+                    self.hex_grid(ui, slice, base_offset, main_h, &matches, &mut state);
+                }
             });
-        (target - 1 != self.index).then_some(target - 1)
+
+        // Compact Data Inspector footer in Hex mode
+        if show_inspector {
+            let gap = 6.0_f32;
+            let item_gap = ui.spacing().item_spacing.y;
+            ui.add_space(gap);
+            let inspected = state
+                .selected
+                .filter(|&off| off >= base_offset && off < window_end)
+                .unwrap_or(base_offset);
+            if let Some(footer_h) = self.data_inspector(ui, base_offset, inspected) {
+                state.inspector_h = Some(footer_h + gap + item_gap + 2.0_f32);
+            }
+        }
+
+        ui.data_mut(|d| d.insert_temp(state_id, state));
+        requested_page
+    }
+
+    fn hex_grid(
+        &self,
+        ui: &mut Ui,
+        slice: &[u8],
+        base_offset: u64,
+        total_h: f32,
+        matches: &[(usize, usize)],
+        state: &mut ByteUiState,
+    ) {
+        let p = theme::palette(ui);
+        let mono = FontId::monospace(12.5_f32);
+        let header_font = FontId::monospace(11.5_f32);
+        let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(6.5_f32);
+
+        let pad_x = 12.0_f32;
+        let off_w = char_w * 9.0_f32;
+        let sep_w = char_w * 1.4_f32;
+        let hex_cell_w = char_w * 2.65_f32;
+        let mid_gap = char_w * 0.95_f32;
+        let asc_cell_w = char_w * 1.15_f32;
+
+        let x_off = pad_x;
+        let x_sep1 = x_off + off_w;
+        let x_hex0 = x_sep1 + sep_w;
+        let hex_col_x = |col: usize| -> f32 {
+            x_hex0 + col as f32 * hex_cell_w + if col >= 8 { mid_gap } else { 0.0_f32 }
+        };
+        let x_sep2 = hex_col_x(15) + hex_cell_w + char_w * 0.6_f32;
+        let x_asc0 = x_sep2 + sep_w;
+        let asc_col_x = |col: usize| -> f32 { x_asc0 + col as f32 * asc_cell_w };
+        let content_w = (asc_col_x(16) + pad_x).max(ui.available_width());
+
+        let header_h = 26.0_f32;
+        let row_h = 21.0_f32;
+        let num_rows = slice.len().div_ceil(16);
+
+        let printable_col = p.ink_on(Color32::from_rgb(56, 186, 152), p.panel);
+        let ctrl_col = p.ink_on(Color32::from_rgb(224, 154, 86), p.panel);
+        let high_col = p.ink_on(Color32::from_rgb(138, 166, 232), p.panel);
+        let match_fill = p.amber.gamma_multiply(0.28_f32);
+        let hover_fill = p.hover;
+
+        // Build fast lookup for whether a byte index lies in a search match.
+        let is_in_match = |byte_idx: usize| -> bool {
+            let p_idx = matches.partition_point(|&(start, _)| start <= byte_idx);
+            p_idx
+                .checked_sub(1)
+                .and_then(|i| matches.get(i))
+                .is_some_and(|&(start, len)| byte_idx < start.saturating_add(len))
+        };
+
+        egui::ScrollArea::horizontal()
+            .id_salt(("bytes-hex-h", self.index))
+            .max_height(total_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0_f32;
+
+                // Sticky column header
+                let (hrect, _) =
+                    ui.allocate_exact_size(egui::vec2(content_w, header_h), egui::Sense::hover());
+                let hp = ui.painter().with_clip_rect(hrect);
+                hp.rect_filled(
+                    hrect,
+                    egui::CornerRadius {
+                        nw: 8,
+                        ne: 8,
+                        sw: 0,
+                        se: 0,
+                    },
+                    p.header,
+                );
+                hp.hline(hrect.x_range(), hrect.bottom(), Stroke::new(1.0_f32, p.border));
+                let hy = hrect.center().y;
+                hp.text(
+                    Pos2::new(hrect.left() + x_off, hy),
+                    egui::Align2::LEFT_CENTER,
+                    "Offset",
+                    header_font.clone(),
+                    p.muted,
+                );
+                hp.vline(
+                    hrect.left() + x_sep1 + sep_w * 0.35_f32,
+                    hrect.y_range(),
+                    Stroke::new(0.75_f32, p.hairline),
+                );
+                for col in 0..16 {
+                    let cx = hrect.left() + hex_col_x(col) + hex_cell_w * 0.42_f32;
+                    hp.text(
+                        Pos2::new(cx, hy),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{col:02X}"),
+                        header_font.clone(),
+                        if col % 4 == 0 { p.text } else { p.muted },
+                    );
+                }
+                hp.vline(
+                    hrect.left() + x_sep2 + sep_w * 0.35_f32,
+                    hrect.y_range(),
+                    Stroke::new(0.75_f32, p.hairline),
+                );
+                hp.text(
+                    Pos2::new(hrect.left() + x_asc0, hy),
+                    egui::Align2::LEFT_CENTER,
+                    "ASCII",
+                    header_font,
+                    p.muted,
+                );
+
+                // Virtualized rows
+                let body_h = ui
+                    .available_height()
+                    .min(total_h - header_h)
+                    .max(80.0_f32);
+                let mut vscroll = egui::ScrollArea::vertical()
+                    .id_salt(("bytes-hex-v", self.index, state.window_16k))
+                    .max_height(body_h)
+                    .auto_shrink([false, false]);
+                if let Some(target_row) = state.scroll_to_row.take() {
+                    let row_stride = row_h + ui.spacing().item_spacing.y;
+                    vscroll = vscroll
+                        .vertical_scroll_offset(target_row.saturating_sub(2) as f32 * row_stride);
+                }
+
+                vscroll.show_rows(ui, row_h, num_rows, |ui, row_range| {
+                    for row in row_range {
+                        let start = row.saturating_mul(16);
+                        if start >= slice.len() {
+                            break;
+                        }
+                        let end = start.saturating_add(16).min(slice.len());
+                        let chunk = &slice[start..end];
+                        let row_abs = base_offset.saturating_add(start as u64);
+
+                        let (rrect, resp) = ui.allocate_exact_size(
+                            egui::vec2(content_w, row_h),
+                            egui::Sense::click(),
+                        );
+
+                        // Hit-test pointer against both Hex and ASCII columns for zero-lag sync!
+                        let hit_col = |pos: Pos2| -> Option<usize> {
+                            let rx = pos.x - rrect.left();
+                            for col in 0..chunk.len() {
+                                let hx = hex_col_x(col);
+                                if rx >= hx - 1.0_f32 && rx <= hx + hex_cell_w {
+                                    return Some(col);
+                                }
+                                let ax = asc_col_x(col);
+                                if rx >= ax && rx <= ax + asc_cell_w {
+                                    return Some(col);
+                                }
+                            }
+                            None
+                        };
+
+                        let hovered_col = resp.hover_pos().and_then(hit_col);
+                        if resp.clicked() {
+                            if let Some(col) = resp.interact_pointer_pos().and_then(hit_col) {
+                                state.pending_target = None;
+                                state.selected = Some(row_abs.saturating_add(col as u64));
+                            }
+                        }
+
+                        let selected_col = state.selected.and_then(|sel| {
+                            sel.checked_sub(row_abs)
+                                .and_then(|delta| usize::try_from(delta).ok())
+                                .filter(|&col| col < chunk.len())
+                        });
+
+                        let rp = ui.painter().with_clip_rect(rrect);
+                        let row_bg = if selected_col.is_some() {
+                            p.selection.gamma_multiply(0.24_f32)
+                        } else if row % 2 == 1 {
+                            p.field
+                        } else {
+                            p.panel
+                        };
+                        rp.rect_filled(rrect, 0.0_f32, row_bg);
+
+                        // Vertical column dividers
+                        rp.vline(
+                            rrect.left() + x_sep1 + sep_w * 0.35_f32,
+                            rrect.y_range(),
+                            Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.75_f32)),
+                        );
+                        rp.vline(
+                            rrect.left() + x_sep2 + sep_w * 0.35_f32,
+                            rrect.y_range(),
+                            Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.75_f32)),
+                        );
+
+                        let cy = rrect.center().y;
+                        // Offset label
+                        rp.text(
+                            Pos2::new(rrect.left() + x_off, cy),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{row_abs:08X}"),
+                            mono.clone(),
+                            if selected_col.is_some() {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
+                        );
+
+                        // Byte cells (Hex + ASCII synchronized)
+                        for (col, &byte) in chunk.iter().enumerate() {
+                            let local_idx = start.saturating_add(col);
+                            let is_sel = selected_col == Some(col);
+                            let is_hov = hovered_col == Some(col);
+                            let is_hit = is_in_match(local_idx);
+
+                            let hx = rrect.left() + hex_col_x(col);
+                            let hcell = Rect::from_min_max(
+                                Pos2::new(hx - 1.5_f32, rrect.top() + 1.5_f32),
+                                Pos2::new(hx + hex_cell_w - 2.0_f32, rrect.bottom() - 1.5_f32),
+                            );
+                            let ax = rrect.left() + asc_col_x(col);
+                            let acell = Rect::from_min_max(
+                                Pos2::new(ax, rrect.top() + 1.5_f32),
+                                Pos2::new(ax + asc_cell_w, rrect.bottom() - 1.5_f32),
+                            );
+
+                            if is_hit {
+                                rp.rect_filled(hcell, 3.0_f32, match_fill);
+                                rp.rect_filled(acell, 2.0_f32, match_fill);
+                            }
+                            if is_hov && !is_sel {
+                                rp.rect_filled(hcell, 3.0_f32, hover_fill);
+                                rp.rect_filled(acell, 2.0_f32, hover_fill);
+                            }
+                            if is_sel {
+                                rp.rect_filled(hcell, 3.0_f32, p.selection);
+                                rp.rect_stroke(
+                                    hcell,
+                                    3.0_f32,
+                                    Stroke::new(1.0_f32, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                rp.rect_filled(acell, 2.0_f32, p.selection);
+                                rp.rect_stroke(
+                                    acell,
+                                    2.0_f32,
+                                    Stroke::new(1.0_f32, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+
+                            let (hex_color, asc_color, asc_ch) = if byte == 0 {
+                                (
+                                    p.muted.gamma_multiply(0.42_f32),
+                                    p.muted.gamma_multiply(0.32_f32),
+                                    '·',
+                                )
+                            } else if byte == b' ' || byte.is_ascii_graphic() {
+                                (p.text, printable_col, byte as char)
+                            } else if byte < 0x20 || byte == 0x7F {
+                                (ctrl_col, ctrl_col.gamma_multiply(0.65_f32), '·')
+                            } else {
+                                (high_col, p.muted.gamma_multiply(0.45_f32), '·')
+                            };
+
+                            rp.text(
+                                hcell.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{byte:02X}"),
+                                mono.clone(),
+                                if is_sel { p.accent } else { hex_color },
+                            );
+                            rp.text(
+                                acell.center(),
+                                egui::Align2::CENTER_CENTER,
+                                asc_ch.to_string(),
+                                mono.clone(),
+                                if is_sel { p.accent } else { asc_color },
+                            );
+                        }
+                    }
+                });
+            });
+    }
+
+    fn data_inspector(&self, ui: &mut Ui, base_offset: u64, selected_offset: u64) -> Option<f32> {
+        let p = theme::palette(ui);
+        let local = selected_offset
+            .checked_sub(base_offset)
+            .and_then(|delta| usize::try_from(delta).ok())?;
+        let tail = self.bytes.get(local..).unwrap_or(&[]);
+        if tail.is_empty() {
+            return None;
+        }
+        let b0 = tail[0];
+        let u16_le = tail.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let u16_be = tail.get(0..2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+        let u32_le = tail
+            .get(0..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let u32_be = tail
+            .get(0..4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let f32_le = tail
+            .get(0..4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+
+        let frame_resp = egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().interact_size.y = 20.0_f32;
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(design::caption("Inspector", p.muted));
+                    pill(
+                        ui,
+                        &format!("0x{selected_offset:08X} ({selected_offset})"),
+                        p.accent,
+                        p,
+                    );
+                    pill(ui, &format!("u8 {b0} · i8 {}", b0 as i8), p.text, p);
+                    pill(ui, &format!("0b{b0:08b}"), p.muted, p);
+                    if let (Some(le), Some(be)) = (u16_le, u16_be) {
+                        pill(ui, &format!("u16 LE {le} · BE {be}"), p.text, p);
+                    }
+                    if let (Some(le), Some(be)) = (u32_le, u32_be) {
+                        pill(ui, &format!("u32 LE {le} · BE {be}"), p.text, p);
+                    }
+                    if let Some(f) = f32_le {
+                        pill(ui, &format!("f32 LE {}", format_f32_clean(f)), p.text, p);
+                    }
+                });
+            });
+        Some(frame_resp.response.rect.height())
     }
 }
 
 // A Unicode character crossing a page boundary belongs to the page where it starts.
 // The hexadecimal presentation always uses exactly the original page's bytes.
 fn page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
+    let end = end.min(bytes.len());
     let little = bom.starts_with(&[0xff, 0xfe]);
     if little || bom.starts_with(&[0xfe, 0xff]) {
         let unit = |b: &[u8]| {
@@ -137,8 +1072,9 @@ fn page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
         };
         let mut words: Vec<_> = bytes[..end].chunks_exact(2).map(unit).collect();
         if matches!(words.last(), Some(0xd800..=0xdbff)) {
-            if let Some(next) = bytes
-                .get(end..end + 2)
+            if let Some(next) = end
+                .checked_add(2)
+                .and_then(|next_end| bytes.get(end..next_end))
                 .map(unit)
                 .filter(|v| (0xdc00..=0xdfff).contains(v))
             {
@@ -165,5 +1101,6 @@ fn page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
         .iter()
         .take_while(|b| **b & 0xc0 == 0x80)
         .count();
-    String::from_utf8_lossy(&bytes[start.min(end)..end + continuation]).into_owned()
+    let tail_end = end.saturating_add(continuation).min(bytes.len());
+    String::from_utf8_lossy(&bytes[start.min(end)..tail_end]).into_owned()
 }

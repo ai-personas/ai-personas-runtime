@@ -227,7 +227,7 @@ pub(super) fn show(
         ui.spacing_mut().item_spacing.x = 6.0_f32;
         eyebrow(ui, "AI PERSONA PARTICIPATION");
         ui.label(
-            RichText::new("Select an Optical Astrolabe to inspect posted terms")
+            RichText::new("Select a persona to inspect posted terms")
                 .small()
                 .color(palette.muted),
         );
@@ -251,21 +251,17 @@ pub(super) fn show(
                 (s(m, "state"), palette.muted)
             };
             let on = panel.as_ref().is_some_and(|p| p.actor == actor);
-            let fill = if on {
-                widgets::dual_wash(palette, dark, hue)
+            let base_fill = if on {
+                palette.wash(hue)
             } else {
                 palette.panel
             };
-            let ink = palette.ink_on(hue, fill);
-            let stroke = if on {
-                Stroke::new(1.0_f32, widgets::dual_border(palette, dark, hue))
-            } else {
-                Stroke::new(0.9_f32, palette.border)
-            };
+            let ink = palette.ink_on(hue, base_fill);
             ui.push_id(actor, |ui| {
+                let bg_slot = ui.painter().add(egui::Shape::Noop);
                 let pill = egui::Frame::new()
-                    .fill(fill)
-                    .stroke(stroke)
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
                     .corner_radius(7)
                     .inner_margin(egui::Margin::symmetric(7, 4))
                     .show(ui, |ui| {
@@ -292,7 +288,7 @@ pub(super) fn show(
                             ui.painter().circle_filled(
                                 pip_r.center(),
                                 2.5_f32,
-                                palette.ink_on(pip_col, fill),
+                                palette.ink_on(pip_col, base_fill),
                             );
                             ui.add(
                                 egui::Label::new(
@@ -304,13 +300,49 @@ pub(super) fn show(
                             );
                         });
                     });
-                let resp = pill
-                    .response
-                    .interact(egui::Sense::click())
+                let rect = pill.response.rect;
+                let hit_id = ui.make_persistent_id(("persona-terms-pill", actor));
+                let resp = ui
+                    .interact(rect, hit_id, egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(
                         "Read posted offers, the persona’s choices and its recorded continuation",
                     );
+                let hovered = resp.hovered() || resp.has_focus();
+                let fill = if on {
+                    if hovered {
+                        base_fill.lerp_to_gamma(palette.hover, 0.35_f32)
+                    } else {
+                        base_fill
+                    }
+                } else if hovered {
+                    palette.hover
+                } else {
+                    palette.panel
+                };
+                let stroke = if resp.has_focus() {
+                    Stroke::new(1.5_f32, ink)
+                } else if on {
+                    Stroke::new(1.1_f32, palette.border_for(hue))
+                } else if hovered {
+                    Stroke::new(1.0_f32, palette.border_for(hue))
+                } else {
+                    Stroke::new(0.9_f32, palette.border)
+                };
+                let corner = egui::CornerRadius::same(7);
+                ui.painter().set(
+                    bg_slot,
+                    egui::Shape::Vec(vec![
+                        egui::epaint::RectShape::filled(rect, corner, fill).into(),
+                        egui::epaint::RectShape::stroke(
+                            rect,
+                            corner,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        )
+                        .into(),
+                    ]),
+                );
                 resp.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Button,
@@ -326,14 +358,6 @@ pub(super) fn show(
                         ),
                     )
                 });
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(
-                        resp.rect,
-                        7,
-                        Stroke::new(1.5_f32, ink),
-                        egui::StrokeKind::Inside,
-                    );
-                }
                 if resp.clicked() {
                     select = Some(if on { None } else { Some(actor) });
                 }
@@ -352,10 +376,7 @@ pub(super) fn show(
     ui.add_space(6.0_f32);
     let terms_card = egui::Frame::new()
         .fill(palette.panel)
-        .stroke(Stroke::new(
-            1.0_f32,
-            widgets::dual_border(palette, dark, actor_hue),
-        ))
+        .stroke(Stroke::new(1.0_f32, palette.border_for(actor_hue)))
         .corner_radius(8)
         .inner_margin(egui::Margin {
             left: 15,
@@ -363,10 +384,19 @@ pub(super) fn show(
             top: 11,
             bottom: 11,
         })
-        .shadow(widgets::folio_shadow(dark))
+        .shadow(palette.shadow())
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            eyebrow(ui, "Participation  /  Posted terms");
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::icon_button(ui, Icon::Close, "Close terms").clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        eyebrow(ui, "Participation  /  Posted terms");
+                    });
+                });
+            });
             ui.horizontal_wrapped(|ui| {
                 let label = member_label(&member_labels, &p.actor);
                 let (sig_rect, _) =
@@ -376,7 +406,7 @@ pub(super) fn show(
                     RichText::new(label)
                         .size(19.0_f32)
                         .strong()
-                        .color(palette.ink(actor_hue)),
+                        .color(palette.ink_on(actor_hue, palette.panel)),
                 )
                 .on_hover_text(&p.actor);
                 link(
@@ -385,7 +415,6 @@ pub(super) fn show(
                     &member["participation"],
                     &mut action,
                 );
-                close = ui.small_button("Close terms").clicked();
             });
             if member["state"] == "accepted" {
                 let c = &member["continuation"];
@@ -479,18 +508,9 @@ pub(super) fn show(
         ui.painter(),
         terms_card.response.rect,
         8.0_f32,
-        None,
+        Some(actor_hue),
         palette,
         dark,
-    );
-    let tr = terms_card.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(tr.left() + 1.0_f32, tr.top() + 7.0_f32),
-            egui::pos2(tr.left() + 3.5_f32, tr.bottom() - 7.0_f32),
-        ),
-        1.5_f32,
-        palette.ink(actor_hue),
     );
     if close {
         *panel = None;

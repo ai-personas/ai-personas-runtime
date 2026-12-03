@@ -1,5 +1,5 @@
 //! Compare a delivered or proposed file set with the actual scope of a finding.
-use super::{activity_title, card, data, excerpt, operator_call, s, theme, title, TEAL};
+use super::{activity_title, card, data, excerpt, operator_call, s, theme, title, widgets, TEAL};
 use ai_personas::neural::{
     self,
     cli::Command,
@@ -230,13 +230,35 @@ impl Desk {
         let mut save = None;
         let mut load = None;
         let mut publish = false;
-        let rect = ctx.content_rect().shrink(6.0_f32);
+        let rect = ctx.content_rect().shrink(12.0_f32);
         let bounds =
-            (rect.size() - egui::vec2(32.0_f32, 76.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
-        egui::Window::new("Package reviews")
+            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
+            ))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
+                    140
+                } else {
+                    48
+                }),
+            });
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let win_resp = egui::Window::new("Package reviews")
             .id(egui::Id::new("studio-package-reviews"))
             .open(&mut visible)
-            .min_size(egui::vec2(180.0_f32, 120.0_f32).min(bounds))
+            .collapsible(false)
+            .frame(modal_frame)
+            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
             .max_size(bounds)
             .default_size(egui::vec2(760.0_f32, 590.0_f32).min(bounds))
             .constrain_to(rect)
@@ -399,10 +421,11 @@ impl Desk {
                                 ui.horizontal_wrapped(|ui| {
                                     publish = ui
                                         .add_enabled(
-                                            !draft.picker.busy() && draft.verdict.is_some()
+                                            !draft.picker.busy()
+                                                && draft.verdict.is_some()
                                                 && !draft.criterion.trim().is_empty()
                                                 && !draft.finding.trim().is_empty(),
-                                            egui::Button::new("Publish review"),
+                                            theme::primary("Publish review"),
                                         )
                                         .clicked();
                                     cancel = ui.button("Cancel draft").clicked();
@@ -517,7 +540,19 @@ impl Desk {
                         }
                     });
             });
-        self.visible = visible && inspect.is_none() && save.is_none();
+        if self.draft.is_none()
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && win_resp
+                .as_ref()
+                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            visible = false;
+        }
+        self.visible = visible;
         if let Some(offset) = load {
             self.load(ctx, root, offset);
         }
@@ -569,12 +604,25 @@ fn choose_subject(ui: &mut Ui, selection: &mut Selection, status: &Value) -> boo
                 .hint_text("Additional governing input references, if any"),
         );
     } else {
+        let deliveries = status["deliveries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let selected_delivery_label = deliveries
+            .iter()
+            .find(|d| {
+                let r = &d["reference"];
+                format!("delivery:{}@{}", s(r, "id"), r["revision"]) == selection.delivery
+            })
+            .map(|d| excerpt(s(&d["body"], "title"), 42))
+            .unwrap_or_else(|| "Choose a delivery…".to_owned());
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("review-delivery-list")
-                .width(175.0_f32)
-                .selected_text("Choose a delivery…")
+                .width(210.0_f32)
+                .truncate()
+                .selected_text(selected_delivery_label)
                 .show_ui(ui, |ui| {
-                    for d in status["deliveries"].as_array().into_iter().flatten() {
+                    for d in deliveries {
                         let r = &d["reference"];
                         let handle = format!("delivery:{}@{}", s(r, "id"), r["revision"]);
                         if ui
@@ -656,8 +704,8 @@ fn review_card(ui: &mut Ui, item: &Value, selected: &Value, status: &Value, open
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let color = match s(review, "verdict") {
-                "supported" => TEAL,
-                "concern" => Color32::from_rgb(231, 165, 111),
+                "supported" => theme::GREEN,
+                "concern" => widgets::PEER_CONCERN_COLOR,
                 _ => theme::palette(ui).muted,
             };
             theme::badge(ui, &title(s(review, "verdict")), color);

@@ -342,53 +342,47 @@ pub(super) fn show(
             None => (0, 0),
         };
 
-        // Header bar: toggle + filtered count + pill filters + right-aligned toggles.
+        // Header bar: toggle + filtered count + pill filters + right-aligned toggles (wraps gracefully < 820px).
         let mut filter_changed = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0_f32;
-            ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
-            if toggle_heading(ui, false, p).clicked() {
-                state.collapsed = true;
-            }
-            let count_text = if rows_len == scoped_total {
-                format!(
-                    "{} {}",
-                    fmt_count(rows_len),
-                    if rows_len == 1 { "event" } else { "events" }
-                )
-            } else if scoped_total > rows_len && rows_len == MAX_ROWS {
-                format!(
-                    "latest {} of {}",
-                    fmt_count(rows_len),
-                    fmt_count(scoped_total)
-                )
-            } else {
-                format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
-            };
-            ui.label(RichText::new(count_text).monospace().size(10.5_f32).color(p.muted));
-            ui.add_space(4.0_f32);
-            for kind in KindFilter::ALL {
-                let active = state.filter == kind;
-                if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
-                    && state.filter != kind
-                {
-                    state.filter = kind;
-                    filter_changed = true;
+        let count_text = if rows_len == scoped_total {
+            format!(
+                "{} {}",
+                fmt_count(rows_len),
+                if rows_len == 1 { "event" } else { "events" }
+            )
+        } else if scoped_total > rows_len && rows_len == MAX_ROWS {
+            format!(
+                "latest {} of {}",
+                fmt_count(rows_len),
+                fmt_count(scoped_total)
+            )
+        } else {
+            format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
+        };
+        let hdr_w = ui.available_width();
+        if hdr_w < 820.0_f32 {
+            let ultra_compact = hdr_w < 640.0_f32;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+                if toggle_heading(ui, false, p).clicked() {
+                    state.collapsed = true;
                 }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
-                if pill_button(ui, "Bookkeeping", state.quiet, p.muted, p, dark)
-                    .on_hover_text("Show appraisal and bootstrap bookkeeping events")
-                    .clicked()
-                {
-                    state.quiet = !state.quiet;
-                    filter_changed = true;
+                ui.label(RichText::new(&count_text).monospace().size(10.5_f32).color(p.muted));
+                for kind in KindFilter::ALL {
+                    let active = state.filter == kind;
+                    if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
+                        && state.filter != kind
+                    {
+                        state.filter = kind;
+                        filter_changed = true;
+                    }
                 }
+                let focus_label = if ultra_compact { "Focus" } else { "Only focus" };
+                let quiet_label = if ultra_compact { "Quiet" } else { "Bookkeeping" };
                 ui.add_enabled_ui(has_focus, |ui| {
                     let active = has_focus && state.follow_focus;
-                    if pill_button(ui, "Only focus", active, p.accent, p, dark)
+                    if pill_button(ui, focus_label, active, p.accent, p, dark)
                         .on_hover_text("Filter timeline to events touching the current focus")
                         .clicked()
                     {
@@ -396,8 +390,55 @@ pub(super) fn show(
                         filter_changed = true;
                     }
                 });
+                if pill_button(ui, quiet_label, state.quiet, p.muted, p, dark)
+                    .on_hover_text("Show appraisal and bootstrap bookkeeping events")
+                    .clicked()
+                {
+                    state.quiet = !state.quiet;
+                    filter_changed = true;
+                }
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
+                if toggle_heading(ui, false, p).clicked() {
+                    state.collapsed = true;
+                }
+                ui.label(RichText::new(&count_text).monospace().size(10.5_f32).color(p.muted));
+                ui.add_space(4.0_f32);
+                for kind in KindFilter::ALL {
+                    let active = state.filter == kind;
+                    if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
+                        && state.filter != kind
+                    {
+                        state.filter = kind;
+                        filter_changed = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
+                    if pill_button(ui, "Bookkeeping", state.quiet, p.muted, p, dark)
+                        .on_hover_text("Show appraisal and bootstrap bookkeeping events")
+                        .clicked()
+                    {
+                        state.quiet = !state.quiet;
+                        filter_changed = true;
+                    }
+                    ui.add_enabled_ui(has_focus, |ui| {
+                        let active = has_focus && state.follow_focus;
+                        if pill_button(ui, "Only focus", active, p.accent, p, dark)
+                            .on_hover_text("Filter timeline to events touching the current focus")
+                            .clicked()
+                        {
+                            state.follow_focus = !state.follow_focus;
+                            filter_changed = true;
+                        }
+                    });
+                });
+            });
+        }
 
         let post_bucket_count = scrubber_bucket_count(ui.available_width());
         if filter_changed || post_bucket_count != bucket_count {
@@ -533,7 +574,9 @@ fn collapsed_bar(
                 }
             );
             ui.label(RichText::new(count_label).monospace().size(10.5_f32).color(p.muted));
-            mini_sparkline(ui, view, &cache.sparkline, cache.scoped_total, p);
+            if mini_sparkline(ui, view, &cache.sparkline, cache.scoped_total, p) {
+                expand = true;
+            }
 
             // Subtle vertical divider between sparkline and latest event ticker.
             let (sep_rect, _) =
@@ -624,46 +667,67 @@ fn mini_sparkline(
     buckets: &[Bucket],
     total_events: usize,
     p: theme::Palette,
-) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0_f32, 14.0_f32), egui::Sense::hover());
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0_f32, 18.0_f32), egui::Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
     let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(4), p.hover);
+    }
+    let inner = rect.shrink2(egui::vec2(2.0_f32, 2.0_f32));
     painter.line_segment(
         [
-            Pos2::new(rect.left(), rect.bottom() - 0.5_f32),
-            Pos2::new(rect.right(), rect.bottom() - 0.5_f32),
+            Pos2::new(inner.left(), inner.bottom() - 0.5_f32),
+            Pos2::new(inner.right(), inner.bottom() - 0.5_f32),
         ],
         Stroke::new(0.75_f32, p.hairline),
     );
-    if buckets.is_empty() || total_events == 0 {
-        return;
-    }
-    let bars = buckets.len();
-    let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
-    let slot_w = rect.width() / bars as f32;
-    let bar_w = (slot_w - 1.0_f32).max(2.0_f32);
-    for (i, b) in buckets.iter().enumerate() {
-        if b.count == 0 {
-            continue;
+    if !buckets.is_empty() && total_events > 0 {
+        let bars = buckets.len();
+        let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
+        let slot_w = inner.width() / bars as f32;
+        let bar_w = (slot_w - 1.0_f32).max(2.0_f32);
+        for (i, b) in buckets.iter().enumerate() {
+            if b.count == 0 {
+                continue;
+            }
+            let frac = b.count as f32 / max_count as f32;
+            let h = 2.0_f32 + (inner.height() - 3.0_f32) * frac;
+            let x0 = inner.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5_f32;
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(x0, inner.bottom() - 1.0_f32 - h),
+                Pos2::new(x0 + bar_w, inner.bottom() - 1.0_f32),
+            );
+            let raw = b
+                .dominant_actor
+                .as_deref()
+                .map_or(p.accent, |actor| actor_color(view, actor, p));
+            let col = p.ink_on(raw, if hovered { p.hover } else { p.panel });
+            painter.rect_filled(bar_rect, CornerRadius::same(1), col);
         }
-        let frac = b.count as f32 / max_count as f32;
-        let h = 2.0_f32 + (rect.height() - 3.0_f32) * frac;
-        let x0 = rect.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5_f32;
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(x0, rect.bottom() - 1.0_f32 - h),
-            Pos2::new(x0 + bar_w, rect.bottom() - 1.0_f32),
-        );
-        let raw = b
-            .dominant_actor
-            .as_deref()
-            .map_or(p.accent, |actor| actor_color(view, actor, p));
-        let col = p.ink_on(raw, p.panel);
-        painter.rect_filled(bar_rect, CornerRadius::same(1), col);
     }
-    resp.on_hover_text(format!(
-        "{} {} · click ACTIVITY to inspect",
-        fmt_count(total_events),
-        if total_events == 1 { "event" } else { "events" }
-    ));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{} {} · click to expand activity timeline",
+            fmt_count(total_events),
+            if total_events == 1 { "event" } else { "events" }
+        ))
+        .clicked()
+}
+
+fn entry_hover_tip(view: &View, e: &Entry) -> String {
+    let who = view.model.label(&e.actor);
+    let target = if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
+        format!(" → {}", view.model.label(&e.target))
+    } else {
+        String::new()
+    };
+    let body = if !e.summary.is_empty() {
+        e.summary.as_str()
+    } else {
+        e.full_text.as_str()
+    };
+    format!("#{} · {} UTC · {who}{target}\n{body}", e.seq, clock(e.created))
 }
 
 fn ticker_latest(
@@ -720,7 +784,8 @@ fn ticker_latest(
         })
         .inner
         .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(entry_hover_tip(view, e));
 
     if selected || resp.hovered() {
         let fill = if selected { p.selection } else { p.hover };
@@ -920,7 +985,7 @@ fn scrubber(
 ) {
     let width = ui.available_width().max(64.0_f32);
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(width, 18.0_f32),
+        egui::vec2(width, 22.0_f32),
         egui::Sense::click_and_drag(),
     );
     let painter = ui.painter();
@@ -932,7 +997,34 @@ fn scrubber(
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink2(egui::vec2(4.0_f32, 2.0_f32));
+    let show_edge_times =
+        !cache.rows.is_empty() && cache.t_min > 0 && cache.t_max > 0 && width >= 240.0_f32;
+    let edge_pad = if show_edge_times { 40.0_f32 } else { 4.0_f32 };
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + edge_pad, rect.top() + 3.0_f32),
+        Pos2::new(
+            (rect.right() - edge_pad).max(rect.left() + edge_pad + 1.0_f32),
+            rect.bottom() - 3.0_f32,
+        ),
+    );
+    if show_edge_times {
+        let time_col = p.muted.gamma_multiply(0.85_f32);
+        let time_font = egui::FontId::monospace(9.5_f32);
+        painter.text(
+            Pos2::new(rect.left() + 5.0_f32, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            clock(cache.t_min),
+            time_font.clone(),
+            time_col,
+        );
+        painter.text(
+            Pos2::new(rect.right() - 5.0_f32, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            clock(cache.t_max),
+            time_font,
+            time_col,
+        );
+    }
     if cache.rows.is_empty() || cache.buckets.is_empty() || inner.width() <= 4.0_f32 {
         painter.line_segment(
             [
@@ -1178,7 +1270,8 @@ fn row(
         })
         .response
         .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(entry_hover_tip(view, e));
 
     let hovered = resp.hovered();
     if selected {

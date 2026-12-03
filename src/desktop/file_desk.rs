@@ -140,18 +140,16 @@ impl Desk {
     }
 
     fn desired_title(&self) -> String {
+        let trail = self.viewer.breadcrumb_trail();
+        if !trail.is_empty() {
+            let parts: Vec<&str> = trail.iter().rev().map(String::as_str).collect();
+            return format!("{} · {DEFAULT_TITLE}", parts.join(" · "));
+        }
         self.selected
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|name| format!("{} · {DEFAULT_TITLE}", name.to_string_lossy()))
             .unwrap_or_else(|| DEFAULT_TITLE.to_owned())
-    }
-
-    fn active_file(&self) -> Option<&OpenFile> {
-        let selected = self.selected.as_deref()?;
-        self.files
-            .iter()
-            .find(|entry| entry.path.as_path() == selected)
     }
 
     fn choose(&mut self, ctx: &egui::Context) {
@@ -177,6 +175,7 @@ impl Desk {
         }
         self.message = None;
         let mut first = None;
+        let mut errors: Vec<String> = Vec::new();
         for path in paths {
             match std::fs::metadata(&path) {
                 Ok(m) if m.is_file() => {
@@ -190,14 +189,28 @@ impl Desk {
                     }
                     first.get_or_insert(path);
                 }
-                Ok(_) => {
-                    self.message = Some(format!(
-                        "Choose a regular file. {} is a directory or device.",
-                        path.display()
-                    ))
-                }
-                Err(e) => self.message = Some(format!("Could not open {}. {e}", path.display())),
+                Ok(_) => errors.push(format!(
+                    "Choose a regular file. {} is a directory or device.",
+                    path.display()
+                )),
+                Err(e) => errors.push(format!("Could not open {}. {e}", path.display())),
             }
+        }
+        if !errors.is_empty() {
+            self.message = Some(if errors.len() == 1 {
+                errors.remove(0)
+            } else {
+                const MAX_SHOWN: usize = 5;
+                let mut lines: Vec<String> = errors.iter().take(MAX_SHOWN).cloned().collect();
+                if errors.len() > MAX_SHOWN {
+                    lines.push(format!("… and {} more.", errors.len() - MAX_SHOWN));
+                }
+                format!(
+                    "{} paths could not be opened:\n{}",
+                    errors.len(),
+                    lines.join("\n")
+                )
+            });
         }
         if let Some(path) = first {
             self.select(path);
@@ -243,6 +256,50 @@ impl Desk {
         }
     }
 
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.selected.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
+        {
+            if let Some(active) = self.selected.clone() {
+                self.remove_file(&active);
+            }
+        }
+        if self.selected.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R))
+        {
+            if let Some(active) = self.selected.clone() {
+                if let Ok(meta) = std::fs::metadata(&active) {
+                    if let Some(entry) = self.files.iter_mut().find(|e| e.path == active) {
+                        entry.size = meta.len();
+                    }
+                }
+            }
+            self.viewer.reload_current();
+        }
+        if self.selected.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            self.viewer.focus_find();
+        }
+        if !egui::Popup::is_any_open(ctx) {
+            if self.message.is_some()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.message = None;
+            } else if !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                if self.path_field.is_some() {
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    self.path_field = None;
+                    self.focus_path_field = false;
+                } else if self.viewer.dismiss_find() {
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                }
+            }
+        }
+    }
+
     fn ui(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.picker {
             match rx.try_recv() {
@@ -258,67 +315,93 @@ impl Desk {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        self.handle_shortcuts(ctx);
         let title = self.desired_title();
         if self.window_title != title {
             self.window_title = title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
         let p = theme::Palette::new(ctx.style().visuals.dark_mode);
-        let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let active_meta = self.active_file().map(|f| (f.path.clone(), f.size));
+        let hovered_files = ctx.input(|i| i.raw.hovered_files.clone());
+        let trail = self.viewer.breadcrumb_trail();
+        let active_full_path = self
+            .selected
+            .as_ref()
+            .map(|path| path.display().to_string());
+        let mut navigate_depth: Option<usize> = None;
+
         egui::TopBottomPanel::top("file-window-header")
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(16, 7)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    design::breadcrumb(ui, "Studio", "File viewer");
-                    if ui.available_width() >= 270.0_f32 {
-                        design::action_at_right(ui, |ui| self.open_controls(ui, ctx, false));
-                    } else {
-                        self.open_controls(ui, ctx, true);
-                    }
-                });
-                if let Some((path, size)) = &active_meta {
-                    ui.add_space(4.0_f32);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        ui.label(
-                            RichText::new(size_label(*size))
-                                .monospace()
-                                .size(theme::SMALL_TEXT)
-                                .color(p.muted),
-                        )
-                        .on_hover_text(format!("{} bytes", format_u64(*size)));
-                        if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                            ui.label(RichText::new("·").size(theme::SMALL_TEXT).color(p.muted));
-                            let dir = parent.display().to_string();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&dir)
-                                        .monospace()
-                                        .size(theme::SMALL_TEXT)
-                                        .color(p.muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(path.display().to_string());
-                        }
-                    });
-                }
-                if dragging_files {
-                    ui.add_space(4.0_f32);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Drop files anywhere in this window to open them.")
-                                .size(theme::SMALL_TEXT)
-                                .color(p.accent),
-                        )
-                        .wrap(),
+                egui::Sides::new()
+                    .shrink_left()
+                    .spacing(10.0_f32)
+                    .height(28.0_f32)
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                theme::glyph(ui, Icon::Workspaces, p.muted);
+                                ui.label(RichText::new("Studio").size(13.0_f32).color(p.muted));
+                                ui.label(RichText::new("/").size(13.0_f32).color(p.muted));
+                                if trail.is_empty() {
+                                    ui.label(
+                                        RichText::new("File viewer")
+                                            .size(13.0_f32)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("File viewer")
+                                            .size(13.0_f32)
+                                            .color(p.muted),
+                                    );
+                                    for (i, segment) in trail.iter().enumerate() {
+                                        ui.label(RichText::new("/").size(13.0_f32).color(p.muted));
+                                        let is_last = i + 1 == trail.len();
+                                        if is_last {
+                                            let tip = active_full_path
+                                                .as_deref()
+                                                .unwrap_or(segment.as_str());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(segment)
+                                                        .size(13.0_f32)
+                                                        .strong()
+                                                        .color(p.text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(tip);
+                                        } else {
+                                            let link = RichText::new(segment)
+                                                .size(13.0_f32)
+                                                .color(p.ink_on(p.accent, p.panel));
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(link)
+                                                        .frame(false)
+                                                        .truncate(),
+                                                )
+                                                .on_hover_text(format!("Return to {segment}"))
+                                                .clicked()
+                                            {
+                                                navigate_depth = Some(i);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        },
+                        |ui| self.open_controls(ui, ctx, false),
                     );
-                }
+
                 let mut open_path = None;
                 let mut cancel_path = false;
                 if let Some(value) = &mut self.path_field {
@@ -363,22 +446,47 @@ impl Desk {
                     }
                 }
                 if let Some(note) = self.message.clone() {
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&note)
-                                    .size(theme::SMALL_TEXT)
-                                    .color(p.ink(theme::ACCENT)),
-                            )
-                            .wrap(),
-                        );
-                        if ui.small_button("Dismiss").clicked() {
-                            self.message = None;
-                        }
-                    });
+                    ui.add_space(6.0_f32);
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(egui::Stroke::new(0.75_f32, p.border))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            egui::Sides::new()
+                                .height(20.0_f32)
+                                .shrink_left()
+                                .spacing(8.0_f32)
+                                .show(
+                                    ui,
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&note)
+                                                    .size(theme::SMALL_TEXT)
+                                                    .color(p.ink_on(theme::ACCENT, p.field)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                    |ui| {
+                                        if ui
+                                            .small_button("Dismiss")
+                                            .on_hover_text("Dismiss notice (Esc)")
+                                            .clicked()
+                                        {
+                                            self.message = None;
+                                        }
+                                    },
+                                );
+                        });
                 }
             });
+
+        if let Some(depth) = navigate_depth {
+            self.viewer.navigate_trail(depth);
+        }
+
         let viewport_w = ctx.content_rect().width();
         if viewport_w >= 760.0_f32 {
             let max_shelf_w = (viewport_w * 0.36_f32).clamp(180.0_f32, 340.0_f32);
@@ -445,8 +553,8 @@ impl Desk {
                         .show(ui, |ui| {
                             let avail_w = ui.available_width().max(1.0_f32);
                             let card_w = avail_w.min(540.0_f32);
-                            let pad =
-                                ((ui.available_height() - 250.0_f32) * 0.30_f32).clamp(8.0_f32, 110.0_f32);
+                            let pad = ((ui.available_height() - 250.0_f32) * 0.30_f32)
+                                .clamp(8.0_f32, 110.0_f32);
                             ui.add_space(pad);
                             ui.vertical_centered(|ui| {
                                 egui::Frame::new()
@@ -468,11 +576,14 @@ impl Desk {
                                                 ui.painter(),
                                                 r.shrink(11.0_f32),
                                                 Icon::Files,
-                                                p.accent,
+                                                p.ink_on(p.accent, p.selection),
                                             );
                                             ui.add_space(12.0_f32);
-                                            let heading_size =
-                                                if avail_w < 420.0_f32 { 28.0_f32 } else { 36.0_f32 };
+                                            let heading_size = if avail_w < 420.0_f32 {
+                                                28.0_f32
+                                            } else {
+                                                36.0_f32
+                                            };
                                             ui.add(
                                                 egui::Label::new(
                                                     design::display(
@@ -503,11 +614,11 @@ impl Desk {
                                             {
                                                 self.choose(ctx);
                                             }
-                                            ui.add_space(8.0_f32);
+                                            ui.add_space(10.0_f32);
                                             let shortcut = if cfg!(target_os = "macos") {
-                                                "Shortcut: ⌘O"
+                                                "⌘O Open · ⌘W Close · ⌘R Reload · ⌘F Find"
                                             } else {
-                                                "Shortcut: Ctrl+O"
+                                                "Ctrl+O Open · Ctrl+W Close · Ctrl+R Reload · Ctrl+F Find"
                                             };
                                             ui.label(
                                                 RichText::new(shortcut)
@@ -521,6 +632,85 @@ impl Desk {
                         });
                 }
             });
+
+        // Clean visual drag-and-drop overlay whenever OS files hover over the window.
+        if !hovered_files.is_empty() {
+            let screen = ctx.content_rect();
+            let dark = ctx.style().visuals.dark_mode;
+            let scrim = if dark {
+                egui::Color32::from_rgba_unmultiplied(16, 18, 21, 178)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(242, 238, 230, 200)
+            };
+            let subtitle = if hovered_files.len() == 1 {
+                hovered_files[0]
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| format!("Release to inspect {}", name.to_string_lossy()))
+                    .unwrap_or_else(|| "Release to inspect file".to_owned())
+            } else {
+                format!(
+                    "Release to inspect {} files in Persona Studio",
+                    hovered_files.len()
+                )
+            };
+            egui::Area::new(egui::Id::new("file-desk-drop-overlay"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 0, scrim);
+                    let inset_rect = rect.shrink(16.0_f32);
+                    if inset_rect.width() > 40.0_f32 && inset_rect.height() > 40.0_f32 {
+                        painter.rect_stroke(
+                            inset_rect,
+                            12,
+                            egui::Stroke::new(2.0_f32, p.accent.gamma_multiply(0.75_f32)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let card_w = (rect.width() - 64.0_f32).clamp(240.0_f32, 440.0_f32);
+                    let card_h = 156.0_f32;
+                    let card_rect =
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(card_w, card_h));
+                    painter.rect_filled(card_rect, 12, p.panel);
+                    painter.rect_stroke(
+                        card_rect,
+                        12,
+                        egui::Stroke::new(1.5_f32, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    let badge_rect = egui::Rect::from_center_size(
+                        egui::pos2(card_rect.center().x, card_rect.top() + 42.0_f32),
+                        egui::Vec2::splat(42.0_f32),
+                    );
+                    painter.rect_filled(badge_rect, 10, p.selection);
+                    theme::paint_icon(
+                        painter,
+                        badge_rect.shrink(10.0_f32),
+                        Icon::Files,
+                        p.ink_on(p.accent, p.selection),
+                    );
+                    painter.text(
+                        egui::pos2(card_rect.center().x, card_rect.top() + 86.0_f32),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop files to open",
+                        egui::FontId::new(24.0_f32, egui::FontFamily::Name("Studio display".into())),
+                        p.text,
+                    );
+                    painter.text(
+                        egui::pos2(card_rect.center().x, card_rect.top() + 118.0_f32),
+                        egui::Align2::CENTER_CENTER,
+                        subtitle,
+                        egui::FontId::proportional(theme::SMALL_TEXT),
+                        p.muted,
+                    );
+                });
+        }
     }
 
     fn open_controls(&mut self, ui: &mut Ui, ctx: &egui::Context, wrap: bool) {
@@ -561,9 +751,45 @@ impl Desk {
                     name.as_ref(),
                 )
             });
+            let row_hovered = ui.rect_contains_pointer(r);
+            let show_close = row_hovered || selected || response.has_focus();
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(r.right() - 16.0_f32, r.center().y),
+                egui::Vec2::splat(20.0_f32),
+            );
+            let close_resp = if show_close {
+                let resp = ui
+                    .interact(
+                        close_rect,
+                        ui.id().with(("open-file-close", path)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Close file (Ctrl+W)")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        true,
+                        format!("Close {name}"),
+                    )
+                });
+                Some(resp)
+            } else {
+                None
+            };
+            let close_hovered = close_resp.as_ref().is_some_and(|c| c.hovered());
+            let close_clicked = close_resp.as_ref().is_some_and(|c| c.clicked());
+
             let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-            if response.hovered() || response.has_focus() || selected {
-                painter.rect_filled(r, 6, if selected { p.selection } else { p.hover });
+            let row_fill = if selected {
+                p.selection
+            } else if row_hovered || response.has_focus() {
+                p.hover
+            } else {
+                p.panel
+            };
+            if row_hovered || response.has_focus() || selected {
+                painter.rect_filled(r, 6, row_fill);
             }
             if selected {
                 painter.rect_filled(
@@ -594,7 +820,8 @@ impl Desk {
                 .to_ascii_lowercase();
             design::file_stamp(ui, stamp, &ext);
             let text_left = r.left() + 40.0_f32;
-            let text_w = (r.right() - text_left - 8.0_f32).max(1.0_f32);
+            let right_reserve = if show_close { 32.0_f32 } else { 8.0_f32 };
+            let text_w = (r.right() - text_left - right_reserve).max(1.0_f32);
             let title_text = if selected {
                 RichText::new(name.as_ref()).size(13.5_f32).strong()
             } else {
@@ -630,6 +857,34 @@ impl Desk {
                 meta_galley,
                 p.muted,
             );
+
+            if show_close {
+                let close_bg = if close_hovered {
+                    p.panel.lerp_to_gamma(p.border, 0.65_f32)
+                } else {
+                    row_fill
+                };
+                if close_hovered {
+                    painter.rect_filled(close_rect, 4, close_bg);
+                }
+                let x_col = if close_hovered {
+                    p.ink_on(p.accent, close_bg)
+                } else {
+                    p.ink_on(p.muted, close_bg)
+                };
+                let c = close_rect.center();
+                let d = 3.6_f32;
+                let stroke = egui::Stroke::new(1.35_f32, x_col);
+                painter.line_segment(
+                    [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
+                    stroke,
+                );
+            }
+
             let tooltip = format!("{}\n{}", path.display(), size_label(entry.size));
             let response = response
                 .on_hover_text(tooltip)
@@ -644,7 +899,9 @@ impl Desk {
                     ui.close();
                 }
             });
-            if response.clicked() {
+            if close_clicked {
+                remove = Some(path.clone());
+            } else if response.clicked() && !close_hovered {
                 choice = Some(path.clone());
                 ui.close_kind(egui::UiKind::Menu);
             }
@@ -667,16 +924,4 @@ fn size_label(size: u64) -> String {
     } else {
         format!("{size} B")
     }
-}
-
-fn format_u64(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }

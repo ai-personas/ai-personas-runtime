@@ -1,7 +1,11 @@
-use super::{number, size, theme, Icon};
+use super::{design, number, size, theme, Icon};
+use crate::desktop::renderers::probe_path;
 use ai_personas::neural::input_files::CapturedFile;
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, RichText, Stroke, Ui};
 use std::{path::PathBuf, sync::mpsc};
+
+const ROW_HEIGHT: f32 = 28.0_f32;
+const ROW_SPACING_Y: f32 = 2.0_f32;
 
 /// Each draft owns its picker. A slow read can finish after the user switches
 /// activities, recipients or dialogs without attaching files to another draft.
@@ -30,34 +34,76 @@ impl Picker {
 
     pub(super) fn show(&mut self, ui: &mut Ui, files: &mut Vec<CapturedFile>) {
         self.poll(files);
-        ui.horizontal(|ui| self.button(ui, files.len()));
+        ui.horizontal_wrapped(|ui| self.button(ui, files.len()));
         self.details(ui, files);
     }
 
     pub(super) fn button(&mut self, ui: &mut Ui, file_count: usize) {
+        let p = theme::palette(ui);
         if self.pending.is_some() {
             ui.add(egui::Spinner::new().size(13.0_f32));
             ui.small("Adding files…");
             return;
         }
-        ui.add_enabled_ui(!self.entering_path, |ui| {
-            let label = if file_count > Self::visible_rows(ui) {
-                format!("Attach files… ({file_count})")
+        let label = if file_count > Self::visible_rows(ui) {
+            format!("Attach files… ({file_count})")
+        } else {
+            "Attach files…".to_owned()
+        };
+        if ui
+            .add_enabled(
+                !self.entering_path,
+                egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Choose local files to attach")
+            .clicked()
+        {
+            self.read(ui.ctx(), None);
+        }
+
+        let path_label = if self.entering_path {
+            "Hide path"
+        } else {
+            "Paste path…"
+        };
+        let path_fill = if self.entering_path {
+            p.wash(p.accent)
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let path_ink = if self.entering_path {
+            p.ink_on(p.accent, path_fill)
+        } else {
+            p.muted
+        };
+        let mut path_btn = egui::Button::new(
+            RichText::new(path_label)
+                .size(theme::SMALL_TEXT)
+                .color(path_ink),
+        )
+        .small()
+        .wrap_mode(egui::TextWrapMode::Extend);
+        if self.entering_path {
+            path_btn = path_btn
+                .fill(path_fill)
+                .stroke(Stroke::new(0.85_f32, p.border_for(p.accent)));
+        } else {
+            path_btn = path_btn.frame_when_inactive(false);
+        }
+        if ui
+            .add(path_btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Paste or enter a local file path directly")
+            .clicked()
+        {
+            self.entering_path = !self.entering_path;
+            if self.entering_path {
+                self.focus_path = true;
             } else {
-                "Attach files…".to_owned()
-            };
-            ui.menu_button(label, |ui| {
-                if ui.button("Choose files…").clicked() {
-                    ui.close();
-                    self.read(ui.ctx(), None);
-                }
-                if ui.button("Enter file path…").clicked() {
-                    ui.close();
-                    self.entering_path = true;
-                    self.focus_path = true;
-                }
-            });
-        });
+                self.path.clear();
+            }
+        }
     }
 
     pub(super) fn poll(&mut self, files: &mut Vec<CapturedFile>) {
@@ -118,123 +164,261 @@ impl Picker {
     }
 
     pub(super) fn details(&mut self, ui: &mut Ui, files: &mut Vec<CapturedFile>) {
+        let p = theme::palette(ui);
+
         if self.entering_path {
-            ui.horizontal_wrapped(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.path)
-                        .hint_text("Local file path")
-                        .desired_width((ui.available_width() - 100.0_f32).clamp(60.0_f32, 430.0_f32)),
-                );
-                if std::mem::take(&mut self.focus_path) {
-                    field.request_focus();
-                }
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let add = ui
-                    .add_enabled(!self.path.is_empty(), egui::Button::new("Add").small())
-                    .clicked();
-                if !self.path.is_empty() && (enter || add) {
-                    self.entering_path = false;
-                    self.read(ui.ctx(), Some(vec![PathBuf::from(&self.path)]));
-                }
-                if ui.small_button("Cancel").clicked() {
-                    self.path.clear();
-                    self.entering_path = false;
-                }
-            });
+            ui.add_space(4.0_f32);
+            egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.85_f32, p.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.path)
+                                .hint_text("Local file path…")
+                                .desired_width(
+                                    (ui.available_width() - 116.0_f32).clamp(80.0_f32, 440.0_f32),
+                                ),
+                        );
+                        if std::mem::take(&mut self.focus_path) {
+                            field.request_focus();
+                        }
+                        let trimmed = self.path.trim();
+                        let has_path = !trimmed.is_empty();
+                        let enter =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let add = ui
+                            .add_enabled(has_path, egui::Button::new("Add").small())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked();
+                        if has_path && (enter || add) {
+                            let target = PathBuf::from(trimmed);
+                            self.entering_path = false;
+                            self.read(ui.ctx(), Some(vec![target]));
+                        }
+                        if esc
+                            || ui
+                                .small_button("Cancel")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            self.path.clear();
+                            self.entering_path = false;
+                        }
+                    });
+                });
         }
+
         if let Some(issue) = &self.issue {
-            let dismiss = ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 20.0_f32),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    let clicked = ui.small_button("Dismiss").clicked();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width().max(1.0_f32), 20.0_f32),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(issue)
-                                        .small()
-                                        .color(ui.visuals().error_fg_color),
+            ui.add_space(4.0_f32);
+            let err_fill = p.wash(theme::CORAL);
+            let err_border = p.border_for(theme::CORAL);
+            let err_ink = p.ink_on(theme::CORAL, err_fill);
+            let mut dismissed = false;
+            egui::Frame::new()
+                .fill(err_fill)
+                .stroke(Stroke::new(1.0_f32, err_border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::Sides::new()
+                        .height(24.0_f32)
+                        .shrink_left()
+                        .spacing(8.0_f32)
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                theme::glyph(ui, Icon::Alert, err_ink);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(issue)
+                                            .size(theme::SMALL_TEXT)
+                                            .color(err_ink),
+                                    )
+                                    .wrap(),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(issue);
-                        },
-                    );
-                    clicked
-                },
-            );
-            if dismiss.inner {
+                                .on_hover_text(issue);
+                            },
+                            |ui| {
+                                if ui
+                                    .small_button("Dismiss")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    dismissed = true;
+                                }
+                            },
+                        );
+                });
+            if dismissed {
                 self.issue = None;
             }
         }
+
         if files.is_empty() {
             return;
         }
-        let p = theme::palette(ui);
+
+        ui.add_space(4.0_f32);
         let mut remove = None;
-        let rows = files.len().min(Self::visible_rows(ui)) as f32;
-        let height = rows * 20.0_f32 + (rows - 1.0_f32) * ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical()
-            .id_salt("attached-files")
-            .max_height(height)
-            .min_scrolled_height(height)
-            .auto_shrink([false, true])
-            .show_rows(ui, 20.0_f32, files.len(), |ui, rows| {
-                for index in rows {
-                    let file = &files[index];
-                    let name = file.name();
-                    let bytes = file.len() as u64;
-                    let duplicate_name = files
-                        .iter()
-                        .any(|other| other.name() == name && other.sha256() != file.sha256());
-                    ui.push_id((name, file.sha256()), |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 20.0_f32),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let button = ui.small_button("Remove");
-                                button.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
-                                        ui.is_enabled(),
-                                        if duplicate_name {
-                                            format!("Remove {name} ({})", &file.sha256()[..10])
-                                        } else {
-                                            format!("Remove {name}")
-                                        },
-                                    )
+        let visible = files.len().min(Self::visible_rows(ui)) as f32;
+        let height = visible * ROW_HEIGHT + (visible - 1.0_f32).max(0.0_f32) * ROW_SPACING_Y;
+
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = ROW_SPACING_Y;
+                    egui::ScrollArea::vertical()
+                        .id_salt("attached-files")
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, ROW_HEIGHT, files.len(), |ui, rows| {
+                            let start_idx = rows.start;
+                            for index in rows {
+                                let file = &files[index];
+                                let name = file.name();
+                                let bytes = file.len() as u64;
+                                let probed = probe_path(name, None);
+                                let duplicate_name = files.iter().any(|other| {
+                                    other.name() == name && other.sha256() != file.sha256()
                                 });
-                                if button.on_hover_text(format!("Remove {name}")).clicked() {
-                                    remove = Some(index);
-                                }
-                                ui.label(RichText::new(size(bytes)).small().color(p.muted))
-                                    .on_hover_text(format!("{} bytes", number(bytes)));
-                                if duplicate_name {
-                                    ui.label(
-                                        RichText::new(&file.sha256()[..10]).small().color(p.muted),
-                                    )
-                                    .on_hover_text(file.sha256());
-                                }
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width().max(1.0_f32), 20.0_f32),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        if ui.available_width() > 140.0_f32 {
-                                            theme::glyph(ui, Icon::Files, p.muted);
-                                        }
-                                        ui.add(egui::Label::new(name).truncate()).on_hover_text(
-                                            format!("{name}\nSHA-256 {}", file.sha256()),
+                                ui.push_id((name, file.sha256()), |ui| {
+                                    let row_w = ui.available_width().max(80.0_f32);
+                                    let row_resp = ui.allocate_ui_with_layout(
+                                        egui::vec2(row_w, ROW_HEIGHT),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+
+                                            // Crisp `×` remove icon button with full accessible label
+                                            let (rm_rect, rm_resp) = ui.allocate_exact_size(
+                                                egui::vec2(22.0_f32, 22.0_f32),
+                                                egui::Sense::click(),
+                                            );
+                                            let rm_resp = rm_resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(format!("Remove {name}"));
+                                            rm_resp.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    ui.is_enabled(),
+                                                    if duplicate_name {
+                                                        format!(
+                                                            "Remove {name} ({})",
+                                                            &file.sha256()[..10]
+                                                        )
+                                                    } else {
+                                                        format!("Remove {name}")
+                                                    },
+                                                )
+                                            });
+                                            if rm_resp.hovered() || rm_resp.has_focus() {
+                                                ui.painter().rect_filled(rm_rect, 4.0_f32, p.hover);
+                                            }
+                                            if rm_resp.has_focus() {
+                                                ui.painter().rect_stroke(
+                                                    rm_rect,
+                                                    4.0_f32,
+                                                    Stroke::new(1.0_f32, p.accent),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            }
+                                            theme::paint_icon(
+                                                ui.painter(),
+                                                rm_rect.shrink(5.5_f32),
+                                                Icon::Close,
+                                                if rm_resp.hovered() {
+                                                    p.ink_on(theme::CORAL, p.hover)
+                                                } else {
+                                                    p.muted
+                                                },
+                                            );
+                                            if rm_resp.clicked() {
+                                                remove = Some(index);
+                                            }
+
+                                            ui.label(
+                                                RichText::new(size(bytes))
+                                                    .monospace()
+                                                    .size(11.0_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .on_hover_text(format!("{} bytes", number(bytes)));
+
+                                            if duplicate_name {
+                                                ui.label(
+                                                    RichText::new(&file.sha256()[..10])
+                                                        .monospace()
+                                                        .size(10.5_f32)
+                                                        .color(p.muted),
+                                                )
+                                                .on_hover_text(file.sha256());
+                                            }
+
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(
+                                                    ui.available_width().max(1.0_f32),
+                                                    ROW_HEIGHT,
+                                                ),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                    if ui.available_width() > 120.0_f32 {
+                                                        design::pill_tag(
+                                                            ui,
+                                                            probed.tag,
+                                                            probed.color,
+                                                            true,
+                                                            false,
+                                                        );
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(name)
+                                                                .size(13.0_f32)
+                                                                .color(p.text),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{name}\n{}\nSHA-256 {}",
+                                                        probed.display_name,
+                                                        file.sha256()
+                                                    ));
+                                                },
+                                            );
+                                        },
+                                    );
+                                    if index > start_idx {
+                                        let r = row_resp.response.rect;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(r.left(), r.top() - 1.0_f32),
+                                                egui::pos2(r.right(), r.top() - 1.0_f32),
+                                            ],
+                                            Stroke::new(0.75_f32, p.hairline),
                                         );
-                                    },
-                                );
-                            },
-                        );
-                    });
-                }
+                                    }
+                                });
+                            }
+                        });
+                });
             });
+
         if let Some(index) = remove {
             files.remove(index);
         }

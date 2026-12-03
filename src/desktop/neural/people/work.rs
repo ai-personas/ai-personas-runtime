@@ -31,82 +31,14 @@ fn activity_kind_label(kind: &str) -> Option<&'static str> {
 }
 
 fn status_pill(ui: &mut Ui, text: &str, color: Color32, with_dot: bool, hover: &str) {
-    let p = theme::palette(ui);
-    let ink = p.ink(color);
-    let max_text_w = (ui.max_rect().width() - 20.0_f32).max(40.0_f32);
-    let galley = egui::WidgetText::from(RichText::new(text).size(12.0_f32)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(7.0_f32, 2.5_f32);
-    let dot_w = if with_dot { 9.0_f32 } else { 0.0_f32 };
-    let size = egui::vec2(
-        (galley.size().x + dot_w + pad.x * 2.0_f32).min(ui.max_rect().width().max(40.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        6,
-        ink.gamma_multiply(0.11_f32),
-        Stroke::new(0.8_f32, ink.gamma_multiply(0.32_f32)),
-        egui::StrokeKind::Inside,
-    );
-    let text_x = if with_dot {
-        let dot_center = egui::pos2(rect.left() + pad.x + 3.0_f32, rect.center().y);
-        ui.painter().circle_filled(dot_center, 3.0_f32, ink);
-        rect.left() + pad.x + dot_w
-    } else {
-        rect.left() + pad.x
-    };
-    ui.painter().galley(
-        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
-        galley,
-        ink,
-    );
+    let resp = design::pill_tag(ui, text, color, false, with_dot);
     if !hover.is_empty() {
         resp.on_hover_text(hover);
     }
 }
 
 fn mono_format_pill(ui: &mut Ui, text: &str, color: Color32) {
-    let ink = theme::palette(ui).ink(color);
-    let max_text_w = (ui.max_rect().width() - 16.0_f32).max(36.0_f32);
-    let galley = egui::WidgetText::from(
-        RichText::new(text)
-            .monospace()
-            .strong()
-            .size(10.5_f32),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(6.0_f32, 2.0_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(36.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        5,
-        ink.gamma_multiply(0.12_f32),
-        Stroke::new(0.8_f32, ink.gamma_multiply(0.36_f32)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
+    let _ = design::pill_tag(ui, text, color, true, false);
 }
 
 impl App {
@@ -361,200 +293,208 @@ impl App {
             ),
         ];
 
+        // Flattened telemetry ribbon sitting cleanly on p.canvas without a stacked p.header container
         let mut action: Option<Action> = None;
-        egui::Frame::new()
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border.gamma_multiply(0.75_f32)))
-            .corner_radius(7)
-            .inner_margin(egui::Margin::symmetric(9, 4))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-                    for (label, val, sub, hover_txt, tint, target) in &chips {
-                        let ink = p.ink(*tint);
-                        let resp = egui::Frame::new()
-                            .fill(p.panel.lerp_to_gamma(
-                                ink,
-                                if dark { 0.08_f32 } else { 0.045_f32 },
-                            ))
-                            .stroke(Stroke::new(0.85_f32, ink.gamma_multiply(0.32_f32)))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(8, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(*label).size(11.5_f32).color(p.muted),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(val.as_str())
-                                                .monospace()
-                                                .size(12.0_f32)
-                                                .strong()
-                                                .color(ink),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("· {sub}"))
-                                                .size(11.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(false),
-                                    );
-                                });
-                            })
-                            .response;
-                        let sense = if target.is_some() {
-                            egui::Sense::click()
-                        } else {
-                            egui::Sense::hover()
-                        };
-                        let mut hit = ui.interact(
-                            resp.rect,
-                            ui.id().with(("profile-ribbon-chip", *label)),
-                            sense,
-                        );
-                        if target.is_some() {
-                            if hit.hovered() {
-                                ui.painter().rect_stroke(
-                                    resp.rect,
-                                    6.0_f32,
-                                    Stroke::new(1.1_f32, ink),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        let clicked = hit.clicked();
-                        hit.on_hover_text(hover_txt.as_str());
-                        if clicked {
-                            if let Some(t) = target {
-                                action = Some(t.clone());
-                            }
-                        }
-                    }
-
-                    // Dynamic Authored Discipline Pill Bar (computed from live owned assets, 0px extra height)
-                    if !disciplines.is_empty() {
-                        let summary_hover = format!(
-                            "Authored disciplines ({} current library {})\n{}\nClick to browse Authored files",
-                            number(active_library_files as u64),
-                            if active_library_files == 1 { "file" } else { "files" },
-                            disciplines
-                                .iter()
-                                .map(|(tag, cnt, _)| format!("{cnt} {tag}"))
-                                .collect::<Vec<_>>()
-                                .join(" · ")
-                        );
-                        let (div_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(1.0_f32, 18.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(div_rect.center().x, div_rect.top() + 2.0_f32),
-                                egui::pos2(div_rect.center().x, div_rect.bottom() - 2.0_f32),
-                            ],
-                            Stroke::new(1.0_f32, p.border.gamma_multiply(0.75_f32)),
-                        );
-                        let disc_resp = egui::Frame::new()
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.85_f32, p.border.gamma_multiply(0.70_f32)))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0_f32;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("Disciplines")
-                                                .size(11.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .selectable(false),
-                                    );
-                                    if disciplines.len() >= 2 && active_library_files > 0 {
-                                        let (bar_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(34.0_f32, 6.0_f32),
-                                            egui::Sense::hover(),
-                                        );
-                                        let total_f = active_library_files as f32;
-                                        let mut cursor = bar_rect.left();
-                                        let painter = ui.painter_at(bar_rect);
-                                        for (idx, &(_, cnt, col)) in disciplines.iter().enumerate() {
-                                            let frac = (cnt as f32 / total_f).clamp(0.0_f32, 1.0_f32);
-                                            let seg_w = if idx + 1 == disciplines.len() {
-                                                (bar_rect.right() - cursor).max(1.0_f32)
-                                            } else {
-                                                (bar_rect.width() * frac).max(2.0_f32)
-                                            };
-                                            let seg_end = (cursor + seg_w).min(bar_rect.right());
-                                            let seg = egui::Rect::from_min_max(
-                                                egui::pos2(cursor, bar_rect.top()),
-                                                egui::pos2(seg_end, bar_rect.bottom()),
-                                            );
-                                            painter.rect_filled(seg, 1.5_f32, p.ink(col));
-                                            cursor = seg_end + 1.0_f32;
-                                            if cursor >= bar_rect.right() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    for &(tag, cnt, col) in disciplines.iter().take(3) {
-                                        mono_format_pill(ui, &format!("{cnt} {tag}"), col);
-                                    }
-                                    if disciplines.len() > 3 {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "+{}",
-                                                    disciplines.len() - 3
-                                                ))
-                                                .monospace()
-                                                .size(10.5_f32)
-                                                .color(p.muted),
-                                            )
-                                            .wrap_mode(egui::TextWrapMode::Extend)
-                                            .selectable(false),
-                                        );
-                                    }
-                                });
-                            })
-                            .response;
-                        let hit = ui
-                            .interact(
-                                disc_resp.rect,
-                                ui.id().with(("profile-disciplines-bar", id)),
-                                egui::Sense::click(),
+        let ribbon_w = ui.available_width().max(240.0_f32);
+        let inline_disciplines = ribbon_w >= 1140.0_f32;
+        let draw_disciplines = |ui: &mut Ui, action: &mut Option<Action>| {
+            if disciplines.is_empty() {
+                return;
+            }
+            let summary_hover = format!(
+                "Authored disciplines ({} current library {})\n{}\nClick to browse Authored files",
+                number(active_library_files as u64),
+                if active_library_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                },
+                disciplines
+                    .iter()
+                    .map(|(tag, cnt, _)| format!("{cnt} {tag}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+            let disc_resp = egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(0.9_f32, p.border))
+                .shadow(p.shadow())
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0_f32;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Disciplines")
+                                    .size(11.0_f32)
+                                    .color(p.muted),
                             )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if hit.hovered() {
-                            ui.painter().rect_stroke(
-                                disc_resp.rect,
-                                6.0_f32,
-                                Stroke::new(1.0_f32, p.ink(theme::BLUE)),
-                                egui::StrokeKind::Inside,
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(false),
+                        );
+                        if disciplines.len() >= 2 && active_library_files > 0 {
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(34.0_f32, 6.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            let total_f = active_library_files as f32;
+                            let mut cursor = bar_rect.left();
+                            let painter = ui.painter_at(bar_rect);
+                            for (idx, &(_, cnt, col)) in disciplines.iter().enumerate() {
+                                let frac = (cnt as f32 / total_f).clamp(0.0_f32, 1.0_f32);
+                                let seg_w = if idx + 1 == disciplines.len() {
+                                    (bar_rect.right() - cursor).max(1.0_f32)
+                                } else {
+                                    (bar_rect.width() * frac).max(2.0_f32)
+                                };
+                                let seg_end = (cursor + seg_w).min(bar_rect.right());
+                                let seg = egui::Rect::from_min_max(
+                                    egui::pos2(cursor, bar_rect.top()),
+                                    egui::pos2(seg_end, bar_rect.bottom()),
+                                );
+                                painter.rect_filled(seg, 1.5_f32, p.ink_on(col, p.panel));
+                                cursor = seg_end + 1.0_f32;
+                                if cursor >= bar_rect.right() {
+                                    break;
+                                }
+                            }
+                        }
+                        for &(tag, cnt, col) in disciplines.iter().take(3) {
+                            mono_format_pill(ui, &format!("{cnt} {tag}"), col);
+                        }
+                        if disciplines.len() > 3 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("+{}", disciplines.len() - 3))
+                                        .monospace()
+                                        .size(10.5_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
                             );
                         }
-                        let disc_clicked = hit.clicked();
-                        hit.on_hover_text(summary_hover);
-                        if disc_clicked {
-                            action = Some(Action::ProfileTab(ProfileView::Files));
-                        }
+                    });
+                })
+                .response;
+            let hit = ui
+                .interact(
+                    disc_resp.rect,
+                    ui.id().with(("profile-disciplines-bar", id)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if hit.hovered() {
+                ui.painter().rect_stroke(
+                    disc_resp.rect,
+                    6.0_f32,
+                    Stroke::new(1.0_f32, p.ink_on(theme::BLUE, p.panel)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let disc_clicked = hit.clicked();
+            hit.on_hover_text(summary_hover);
+            if disc_clicked {
+                *action = Some(Action::ProfileTab(ProfileView::Files));
+            }
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(ribbon_w, 0.0_f32),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(ribbon_w);
+                ui.spacing_mut().item_spacing.y = 5.0_f32;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 5.0_f32);
+                    for (label, val, sub, hover_txt, tint, target) in &chips {
+                let chip_fill = p
+                    .panel
+                    .lerp_to_gamma(*tint, if dark { 0.08_f32 } else { 0.045_f32 });
+                let ink = p.ink_on(*tint, chip_fill);
+                let border = p.border_for(*tint);
+                let resp = egui::Frame::new()
+                    .fill(chip_fill)
+                    .stroke(Stroke::new(0.9_f32, border))
+                    .shadow(p.shadow())
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(9, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(*label).size(11.5_f32).color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(val.as_str())
+                                        .monospace()
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(ink),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("· {sub}"))
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .selectable(false),
+                            );
+                        });
+                    })
+                    .response;
+                let sense = if target.is_some() {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let mut hit = ui.interact(
+                    resp.rect,
+                    ui.id().with(("profile-ribbon-chip", *label)),
+                    sense,
+                );
+                if target.is_some() {
+                    if hit.hovered() {
+                        ui.painter().rect_stroke(
+                            resp.rect,
+                            6.0_f32,
+                            Stroke::new(1.1_f32, ink),
+                            egui::StrokeKind::Inside,
+                        );
                     }
+                    hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                let clicked = hit.clicked();
+                hit.on_hover_text(hover_txt.as_str());
+                if clicked {
+                    if let Some(t) = target {
+                        action = Some(t.clone());
+                    }
+                }
+            }
+
+            // Dynamic Authored Discipline Pill Bar (inline when wide, dedicated row below otherwise)
+            if inline_disciplines && !disciplines.is_empty() {
+                design::divider_v(ui, 18.0_f32);
+                draw_disciplines(ui, &mut action);
+            }
                 });
-            });
+                if !inline_disciplines && !disciplines.is_empty() {
+                    ui.horizontal(|ui| {
+                        draw_disciplines(ui, &mut action);
+                    });
+                }
+            },
+        );
 
         if let Some(target) = action {
             self.apply_profile_work_action(ui.ctx(), id, target);
@@ -597,20 +537,18 @@ impl App {
             } else {
                 "No live runner work observed right now."
             };
+            design::section_header(ui, "Live work", Some("Idle"));
             egui::Frame::new()
                 .fill(p.field)
-                .stroke(Stroke::new(1.0_f32, p.border))
+                .stroke(Stroke::new(1.0_f32, p.hairline))
                 .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(10, 4))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(design::caption("Live work", p.muted));
-                        ui.label(RichText::new(message).small().color(p.muted));
-                    });
+                    ui.label(RichText::new(message).size(12.0_f32).color(p.muted));
                 });
         } else {
-            section(ui, "Current work", &projects.len().to_string());
+            design::section_header(ui, "Current work", Some(&projects.len().to_string()));
         }
         for (work, observations) in &projects {
             let live_worker = self.runner_observation.has_worker(work, id);
@@ -648,15 +586,13 @@ impl App {
                 .iter()
                 .copied()
                 .find(|part| s(part, "work") == *work);
-            let stripe_ink = p.ink(status_tint);
+            let stripe_ink = p.ink_on(status_tint, p.panel);
 
             ui.push_id(("profile-current", work), |ui| {
                 let resp = egui::Frame::new()
                     .fill(p.panel)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        p.border.lerp_to_gamma(status_tint, 0.28_f32),
-                    ))
+                    .stroke(Stroke::new(1.0_f32, p.border_for(status_tint)))
+                    .shadow(p.shadow())
                     .corner_radius(8)
                     .inner_margin(egui::Margin {
                         left: 15,
@@ -735,7 +671,7 @@ impl App {
             } else {
                 "Other activities"
             };
-            section(ui, title, &other.len().to_string());
+            design::section_header(ui, title, Some(&other.len().to_string()));
             let mut participation = |ui: &mut Ui, part: &Value| {
                 let work = s(part, "work");
                 let state = self.home_membership_state(part);
@@ -748,12 +684,13 @@ impl App {
                 let stripe_color = if state_tint == p.muted {
                     p.border
                 } else {
-                    p.ink(state_tint)
+                    p.ink_on(state_tint, p.panel)
                 };
                 ui.push_id(("profile-participation", work), |ui| {
                     let resp = egui::Frame::new()
                         .fill(p.panel)
                         .stroke(Stroke::new(1.0_f32, p.border))
+                        .shadow(p.shadow())
                         .corner_radius(8)
                         .inner_margin(egui::Margin {
                             left: 15,
@@ -875,33 +812,40 @@ impl App {
         }
         let p = theme::palette(ui);
         let heading = format!("Latest deliveries by {person_name}");
-        let all_label = if ui.available_width() >= 480.0_f32 {
+        let all_label = if ui.available_width() >= 500.0_f32 {
             format!("Delivered packages ({}) →", owned_deliveries.len())
         } else {
             format!("All packages ({}) →", owned_deliveries.len())
         };
-        if ui.available_width() >= 460.0_f32 {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .link(RichText::new(&all_label).small())
-                        .on_hover_text("View all packages delivered by this persona")
-                        .clicked()
-                    {
-                        *action = Some(Action::ProfileTab(ProfileView::Packages));
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&heading).strong()).truncate())
+        if ui.available_width() >= 420.0_f32 {
+            egui::Sides::new()
+                .height(20.0_f32)
+                .shrink_left()
+                .spacing(8.0_f32)
+                .show(
+                    ui,
+                    |ui| {
+                        ui.add(egui::Label::new(design::caption(&heading, p.muted)).truncate())
                             .on_hover_text(&heading);
-                    });
-                });
-            });
+                    },
+                    |ui| {
+                        if ui
+                            .link(RichText::new(&all_label).size(11.5_f32))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("View all packages delivered by this persona")
+                            .clicked()
+                        {
+                            *action = Some(Action::ProfileTab(ProfileView::Packages));
+                        }
+                    },
+                );
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Label::new(RichText::new(&heading).strong()).truncate())
+                ui.add(egui::Label::new(design::caption(&heading, p.muted)).truncate())
                     .on_hover_text(&heading);
                 if ui
-                    .link(RichText::new(&all_label).small())
+                    .link(RichText::new(&all_label).size(11.5_f32))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("View all packages delivered by this persona")
                     .clicked()
                 {
@@ -909,7 +853,9 @@ impl App {
                 }
             });
         }
-        ui.add_space(4.0_f32);
+        ui.add_space(2.0_f32);
+        design::divider_h(ui);
+        ui.add_space(5.0_f32);
 
         let asset_paths: BTreeMap<&str, &str> = self
             .snapshot
@@ -968,6 +914,7 @@ impl App {
                 let frame_resp = egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
+                    .shadow(p.shadow())
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(pad_x, 6))
                     .show(ui, |ui| {
@@ -1028,11 +975,13 @@ impl App {
                         }
                         ui.add_space(3.0_f32);
                         egui::Sides::new()
+                            .height(22.0_f32)
                             .shrink_left()
                             .spacing(6.0_f32)
                             .show(
                                 ui,
                                 |ui| {
+                                    ui.spacing_mut().interact_size.y = 22.0_f32;
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(counted(
@@ -1079,16 +1028,14 @@ impl App {
                             );
                     })
                     .response;
-                let r = frame_resp.rect;
-                if r.width() > 16.0_f32 {
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(r.left() + 8.0_f32, r.top() + 1.0_f32),
-                            egui::pos2(r.right() - 8.0_f32, r.top() + 1.0_f32),
-                        ],
-                        Stroke::new(2.0_f32, p.ink(scope_tint)),
-                    );
-                }
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    frame_resp.rect,
+                    8.0_f32,
+                    Some(scope_tint),
+                    p,
+                    p.dark,
+                );
             });
         };
 
@@ -1153,7 +1100,9 @@ impl App {
         let member = activity.members.iter().any(|person| person == id);
         let person = self.label(id);
         let action_button = |ui: &mut Ui, caption: &str, description: String| {
-            let response = ui.small_button(caption);
+            let response = ui
+                .small_button(caption)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
@@ -1163,58 +1112,44 @@ impl App {
             });
             response.on_hover_text(description).clicked()
         };
-        if ui.available_width() >= 480.0_f32 {
-            ui.horizontal_top(|ui| {
-                let spacing = ui.spacing();
-                let per_button = 2.0_f32 * spacing.button_padding.x + spacing.item_spacing.x;
-                let mut actions_width = spacing.item_spacing.x + 10.0_f32;
-                for caption in ["Timeline", "Message", "Earlier work"] {
-                    if member || caption != "Message" {
-                        let text = egui::WidgetText::from(caption).into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::TextStyle::Button,
-                        );
-                        actions_width += text.size().x + per_button;
-                    }
-                }
-                let title_width = (ui.available_width() - actions_width).max(140.0_f32);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(title_width, 0.0_f32),
-                    egui::Layout::top_down(egui::Align::Min),
+        if ui.available_width() >= 540.0_f32 {
+            egui::Sides::new()
+                .height(24.0_f32)
+                .shrink_left()
+                .spacing(8.0_f32)
+                .show(
+                    ui,
                     |ui| {
-                        ui.set_width(title_width);
-                        ui.set_max_width(title_width);
                         title(ui);
                     },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                        if action_button(
+                            ui,
+                            "Earlier work",
+                            format!("Files from earlier activities used by {person} in {name}"),
+                        ) {
+                            *action = Some(Action::EarlierWork(work.into()));
+                        }
+                        if member
+                            && action_button(ui, "Message", format!("Message {person} in {name}"))
+                        {
+                            *action = Some(Action::Message(work.into()));
+                        }
+                        if action_button(
+                            ui,
+                            "Timeline",
+                            format!("Open {person}’s timeline in {name}"),
+                        ) {
+                            *action = Some(Action::Timeline(work.into()));
+                        }
+                    },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if action_button(
-                        ui,
-                        "Earlier work",
-                        format!("Files from earlier activities used by {person} in {name}"),
-                    ) {
-                        *action = Some(Action::EarlierWork(work.into()));
-                    }
-                    if member
-                        && action_button(ui, "Message", format!("Message {person} in {name}"))
-                    {
-                        *action = Some(Action::Message(work.into()));
-                    }
-                    if action_button(
-                        ui,
-                        "Timeline",
-                        format!("Open {person}’s timeline in {name}"),
-                    ) {
-                        *action = Some(Action::Timeline(work.into()));
-                    }
-                });
-            });
         } else {
             title(ui);
             ui.add_space(4.0_f32);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
                 if action_button(
                     ui,
                     "Timeline",

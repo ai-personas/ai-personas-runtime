@@ -278,22 +278,22 @@ impl Panel {
                     paint_sigil(ui, owner_rect, &self.owner);
                     ui.label(RichText::new("→").monospace().size(13.0_f32).color(p.muted));
                     let (partner_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0_f32, 28.0_f32), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(34.0_f32, 34.0_f32), egui::Sense::hover());
                     match person.kind {
                         Kind::Persona => paint_sigil(ui, partner_rect, &person.id),
                         Kind::Operator => {
                             let c = partner_rect.center();
-                            let r = 14.0_f32;
+                            let r = 17.0_f32;
                             let blue = p.ink(theme::BLUE);
                             ui.painter().circle_filled(c, r, p.plinth);
                             ui.painter().circle_stroke(
                                 c,
                                 r - 0.75_f32,
-                                Stroke::new(1.2_f32, blue.gamma_multiply(0.7_f32)),
+                                Stroke::new(1.25_f32, blue.gamma_multiply(0.7_f32)),
                             );
                             theme::paint_icon(
                                 ui.painter(),
-                                egui::Rect::from_center_size(c, egui::Vec2::splat(16.0_f32)),
+                                egui::Rect::from_center_size(c, egui::Vec2::splat(19.0_f32)),
                                 theme::Icon::People,
                                 blue,
                             );
@@ -307,6 +307,7 @@ impl Panel {
                     if person.kind == Kind::Persona
                         && ui
                             .small_button("Switch viewpoint")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(format!("Read {partner}’s own account of {owner}"))
                             .clicked()
                     {
@@ -337,92 +338,108 @@ impl Panel {
             });
             ui.add_space(6.0_f32);
             let history = &view.history;
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_value(&mut self.tab, 0, "Account").clicked() {
-                    self.tab_user_chosen = true;
-                }
-                if ui
-                    .selectable_value(
-                        &mut self.tab,
-                        1,
-                        format!("Encounters ({})", history["total"]),
-                    )
-                    .clicked()
-                {
-                    self.tab_user_chosen = true;
-                }
-                if ui
-                    .selectable_value(
-                        &mut self.tab,
-                        2,
-                        format!("Revisions ({})", history["revision_count"]),
-                    )
-                    .clicked()
-                {
-                    self.tab_user_chosen = true;
-                }
-                if let Some(r) = history["current"]["reference"].as_str() {
-                    if ui
-                        .selectable_label(self.tab == 3, "Decision trace")
-                        .clicked()
-                    {
-                        self.tab_user_chosen = true;
+            let p = theme::palette(ui);
+            let mut tabs: Vec<(usize, &str, Option<usize>)> = vec![
+                (0, "Account", None),
+                (
+                    1,
+                    "Encounters",
+                    Some(history["total"].as_u64().unwrap_or(0) as usize),
+                ),
+                (
+                    2,
+                    "Revisions",
+                    Some(history["revision_count"].as_u64().unwrap_or(0) as usize),
+                ),
+            ];
+            let current_trace_ref = history["current"]["reference"].as_str();
+            if current_trace_ref.is_some() {
+                tabs.push((3, "Decision trace", None));
+            }
+            if design::segmented_tabs(
+                ui,
+                ("relationship-tabs", &self.owner, &person.id),
+                &mut self.tab,
+                &tabs,
+                None,
+            ) {
+                self.tab_user_chosen = true;
+                if self.tab == 3 {
+                    if let Some(r) = current_trace_ref {
                         action = Some(Action::Trace(r.to_owned()));
                     }
                 }
-            });
-            ui.separator();
+            }
+            ui.add_space(6.0_f32);
+            design::divider_h(ui);
+            ui.add_space(8.0_f32);
             match self.tab {
                 1 => {
                     for entry in items(history, "encounters") {
                         let ref_str = s(entry, "reference");
                         ui.push_id(ref_str, |ui| {
-                            let direction = match s(entry, "direction") {
-                                "received" => format!("From {partner}"),
-                                "sent" => format!("To {partner}"),
-                                _ => format!("Shared by {partner}"),
-                            };
-                            let dir_color = match s(entry, "direction") {
-                                "received" => PURPLE,
-                                "sent" => TEAL,
-                                _ => theme::palette(ui).muted,
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                theme::badge(ui, &direction, dir_color);
-                                ui.strong(title(s(entry, "kind")));
-                                ui.small(s(entry, "created_utc"));
-                            });
-                            if let Some(ev) = reader::event(events, ref_str) {
-                                let body = &ev["body"];
-                                if let Some(extract) = [
-                                    "text",
-                                    "reason",
-                                    "title",
-                                    "contribution",
-                                    "finding",
-                                    "description",
-                                ]
-                                .iter()
-                                .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
-                                {
-                                    let clean = map::strip_inline_markdown(extract);
-                                    ui.add(
-                                        egui::Label::new(widgets::short_text(&clean, 150)).truncate(),
-                                    )
-                                    .on_hover_text(widgets::short_text(&clean, 480));
+                            row_card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                let direction = match s(entry, "direction") {
+                                    "received" => format!("From {partner}"),
+                                    "sent" => format!("To {partner}"),
+                                    _ => format!("Shared by {partner}"),
+                                };
+                                let dir_color = match s(entry, "direction") {
+                                    "received" => PURPLE,
+                                    "sent" => TEAL,
+                                    _ => p.muted,
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::badge(ui, &direction, dir_color);
+                                    ui.strong(title(s(entry, "kind")));
+                                    ui.label(
+                                        RichText::new(s(entry, "created_utc"))
+                                            .monospace()
+                                            .size(11.0_f32)
+                                            .color(p.muted),
+                                    );
+                                });
+                                if let Some(ev) = reader::event(events, ref_str) {
+                                    let body = &ev["body"];
+                                    if let Some(extract) = [
+                                        "text",
+                                        "reason",
+                                        "title",
+                                        "contribution",
+                                        "finding",
+                                        "description",
+                                    ]
+                                    .iter()
+                                    .find_map(|key| {
+                                        body[*key].as_str().filter(|v| !v.trim().is_empty())
+                                    }) {
+                                        let clean = map::strip_inline_markdown(extract);
+                                        ui.add_space(3.0_f32);
+                                        ui.add(
+                                            egui::Label::new(widgets::short_text(&clean, 150))
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(widgets::short_text(&clean, 480));
+                                    }
                                 }
-                            }
-                            ui.label(
-                                RichText::new(excerpt(work_name(status, s(entry, "work")), 110))
+                                ui.add_space(2.0_f32);
+                                ui.label(
+                                    RichText::new(excerpt(
+                                        work_name(status, s(entry, "work")),
+                                        110,
+                                    ))
                                     .small()
-                                    .color(theme::palette(ui).muted),
-                            )
-                            .on_hover_text(work_name(status, s(entry, "work")));
-                            ui.horizontal_wrapped(|ui| {
-                                link(ui, "Open exchange ↗", &entry["reference"], &mut action);
-                                link(ui, "In reply to ↗", &entry["linked_to"], &mut action);
+                                    .color(p.muted),
+                                )
+                                .on_hover_text(work_name(status, s(entry, "work")));
+                                ui.add_space(4.0_f32);
+                                ui.horizontal_wrapped(|ui| {
+                                    link(ui, "Open exchange ↗", &entry["reference"], &mut action);
+                                    link(ui, "In reply to ↗", &entry["linked_to"], &mut action);
+                                });
                             });
-                            ui.separator();
+                            ui.add_space(6.0_f32);
                         });
                     }
                     if let Some(offset) =
@@ -440,28 +457,53 @@ impl Panel {
                     }
                     for revision in items(history, "revisions") {
                         ui.push_id(s(revision, "reference"), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(format!("Revision {}", revision["revision"]));
-                                ui.label(if revision["status"] == "retired" {
-                                    "Retired"
-                                } else {
-                                    "Authored account"
+                            row_card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(format!("Revision {}", revision["revision"]));
+                                    let retired = revision["status"] == "retired";
+                                    design::pill_tag(
+                                        ui,
+                                        if retired {
+                                            "Retired"
+                                        } else {
+                                            "Authored account"
+                                        },
+                                        if retired { p.muted } else { theme::BLUE },
+                                        false,
+                                        false,
+                                    );
+                                    if revision["reference"] == history["current"]["reference"] {
+                                        theme::badge(ui, "Latest", TEAL);
+                                    }
+                                    if ui
+                                        .small_button("Decision trace")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        action =
+                                            Some(Action::Trace(s(revision, "reference").into()));
+                                    }
+                                    link(
+                                        ui,
+                                        "Read this revision ↗",
+                                        &revision["reference"],
+                                        &mut action,
+                                    );
                                 });
-                                if revision["reference"] == history["current"]["reference"] {
-                                    theme::badge(ui, "Latest", TEAL);
-                                }
-                                if ui.small_button("Decision trace").clicked() {
-                                    action = Some(Action::Trace(s(revision, "reference").into()));
-                                }
-                                link(
-                                    ui,
-                                    "Read this revision ↗",
-                                    &revision["reference"],
-                                    &mut action,
-                                );
+                                ui.add_space(3.0_f32);
+                                let work = work_name(status, s(revision, "work"));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(excerpt(work, 110))
+                                            .size(theme::SMALL_TEXT)
+                                            .color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(work);
                             });
-                            ui.label(excerpt(work_name(status, s(revision, "work")), 110));
-                            ui.separator();
+                            ui.add_space(6.0_f32);
                         });
                     }
                     if let Some(offset) = pager(
@@ -495,88 +537,134 @@ impl Panel {
                             .as_array()
                             .filter(|v| !v.is_empty())
                         {
-                            egui::CollapsingHeader::new(format!(
-                                "Shared edition received in {} peer {}",
-                                reads.len(),
-                                if reads.len() == 1 {
-                                    "decision"
-                                } else {
-                                    "decisions"
-                                }
-                            ))
-                            .id_salt(("shared-edition-inputs", s(trace, "reference")))
-                            .show(ui, |ui| {
-                                for input in reads.iter().skip(self.recipient_start).take(PAGE) {
-                                    ui.push_id(s(input, "decision"), |ui| {
-                                        ui.strong(format!(
-                                            "{} · {}",
-                                            name(status, s(input, "reader")),
-                                            s(input, "accepted_utc")
-                                        ));
-                                        let work = work_name(status, s(input, "work"));
-                                        ui.label(excerpt(work, 90)).on_hover_text(work);
-                                        ui.horizontal_wrapped(|ui| {
-                                            link(
-                                                ui,
-                                                "Owner’s message ↗",
-                                                &input["shared_via"],
-                                                &mut action,
-                                            );
-                                            link(
-                                                ui,
-                                                "Recipient input ↗",
-                                                &input["input"],
-                                                &mut action,
-                                            );
-                                            link(
-                                                ui,
-                                                "Recipient decision ↗",
-                                                &input["decision"],
-                                                &mut action,
-                                            );
+                            ui.add_space(6.0_f32);
+                            row_card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                egui::CollapsingHeader::new(format!(
+                                    "Shared edition received in {} peer {}",
+                                    reads.len(),
+                                    if reads.len() == 1 {
+                                        "decision"
+                                    } else {
+                                        "decisions"
+                                    }
+                                ))
+                                .id_salt(("shared-edition-inputs", s(trace, "reference")))
+                                .show(ui, |ui| {
+                                    for input in reads.iter().skip(self.recipient_start).take(PAGE)
+                                    {
+                                        ui.push_id(s(input, "decision"), |ui| {
+                                            ui.add_space(4.0_f32);
+                                            egui::Frame::new()
+                                                .fill(p.field)
+                                                .stroke(Stroke::new(0.85_f32, p.border))
+                                                .corner_radius(6)
+                                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.strong(format!(
+                                                        "{} · {}",
+                                                        name(status, s(input, "reader")),
+                                                        s(input, "accepted_utc")
+                                                    ));
+                                                    let work = work_name(status, s(input, "work"));
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(excerpt(work, 90))
+                                                                .size(theme::SMALL_TEXT)
+                                                                .color(p.muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(work);
+                                                    ui.add_space(3.0_f32);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        link(
+                                                            ui,
+                                                            "Owner’s message ↗",
+                                                            &input["shared_via"],
+                                                            &mut action,
+                                                        );
+                                                        link(
+                                                            ui,
+                                                            "Recipient input ↗",
+                                                            &input["input"],
+                                                            &mut action,
+                                                        );
+                                                        link(
+                                                            ui,
+                                                            "Recipient decision ↗",
+                                                            &input["decision"],
+                                                            &mut action,
+                                                        );
+                                                    });
+                                                });
                                         });
-                                    });
-                                }
-                                if let Some(next) =
-                                    pager(ui, self.recipient_start, reads.len() as u64)
-                                {
-                                    self.recipient_start = next;
-                                }
+                                    }
+                                    if let Some(next) =
+                                        pager(ui, self.recipient_start, reads.len() as u64)
+                                    {
+                                        self.recipient_start = next;
+                                    }
+                                });
                             });
                         }
+                        ui.add_space(6.0_f32);
                         let decisions = trace["decisions"]
                             .as_array()
                             .map(Vec::as_slice)
                             .unwrap_or_default();
                         for row in decisions.iter().skip(self.trace_start).take(PAGE) {
                             ui.push_id(s(row, "decision"), |ui| {
-                                ui.add_space(5.0_f32);
-                                let work = work_name(status, s(row, "work"));
-                                ui.label(RichText::new(excerpt(work, 100)).strong())
-                                    .on_hover_text(work);
-                                ui.small(s(row, "accepted_utc"));
-                                ui.horizontal_wrapped(|ui| {
-                                    for signal in items(row, "signals").filter_map(Value::as_str) {
-                                        let label = match signal {
-                                            "authored" => "Authored revision",
-                                            "cue" => "Address supplied",
-                                            "selected_body" => "Selected body received",
-                                            "read_body" => "Read result received",
-                                            "returned_body" => "Write result received",
-                                            "selected_for_next" => "Selected for next input",
-                                            "requested_read" => "Requested read",
-                                            "revised_from" => "Revised from this version",
-                                            "cited_in_message" => "Cited in peer message",
-                                            _ => signal,
-                                        };
-                                        ui.label(label);
-                                    }
+                                row_card(ui).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let work = work_name(status, s(row, "work"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(excerpt(work, 100)).strong())
+                                            .on_hover_text(work);
+                                        ui.label(
+                                            RichText::new(s(row, "accepted_utc"))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(p.muted),
+                                        );
+                                    });
+                                    ui.add_space(4.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                                        for signal in
+                                            items(row, "signals").filter_map(Value::as_str)
+                                        {
+                                            let (label, tone) = match signal {
+                                                "authored" => ("Authored revision", TEAL),
+                                                "cue" => ("Address supplied", PURPLE),
+                                                "selected_body" => ("Selected body received", TEAL),
+                                                "read_body" => ("Read result received", theme::BLUE),
+                                                "returned_body" => {
+                                                    ("Write result received", theme::GREEN)
+                                                }
+                                                "selected_for_next" => {
+                                                    ("Selected for next input", theme::ACCENT)
+                                                }
+                                                "requested_read" => ("Requested read", theme::BLUE),
+                                                "revised_from" => {
+                                                    ("Revised from this version", PURPLE)
+                                                }
+                                                "cited_in_message" => {
+                                                    ("Cited in peer message", theme::ACCENT)
+                                                }
+                                                _ => (signal, p.muted),
+                                            };
+                                            design::pill_tag(ui, label, tone, false, false);
+                                        }
+                                    });
+                                    ui.add_space(5.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        link(ui, "Open input ↗", &row["input"], &mut action);
+                                        link(ui, "Open decision ↗", &row["decision"], &mut action);
+                                    });
                                 });
-                                ui.horizontal_wrapped(|ui| {
-                                    link(ui, "Open input ↗", &row["input"], &mut action);
-                                    link(ui, "Open decision ↗", &row["decision"], &mut action);
-                                });
-                                ui.separator();
+                                ui.add_space(6.0_f32);
                             });
                         }
                         if let Some(next) = pager(ui, self.trace_start, decisions.len() as u64) {
@@ -587,58 +675,88 @@ impl Panel {
                 _ => {
                     let note = &view.account;
                     if note.is_null() {
-                        ui.label(format!(
-                            "{owner} has no saved account of working with {partner}."
-                        ));
-                        if ui.button("Browse their encounters").clicked() {
-                            self.tab = 1;
-                            self.tab_user_chosen = true;
-                        }
+                        row_card(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{owner} has no saved account of working with {partner}."
+                                ))
+                                .wrap(),
+                            );
+                            ui.add_space(6.0_f32);
+                            if ui
+                                .button("Browse their encounters")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.tab = 1;
+                                self.tab_user_chosen = true;
+                            }
+                        });
                         return;
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        eyebrow(
-                            ui,
-                            if note["status"] == "retired" {
-                                "Retired account"
-                            } else {
-                                "Personal account"
-                            },
-                        );
-                        ui.small(format!("Revision {}", history["current"]["revision"]));
-                    });
-                    if note["status"] == "retired" {
-                        ui.label(s(note, "reason"));
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(s(note, "interpretation")).size(16.0_f32),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(8.0_f32);
-                        eyebrow(ui, "Scope and uncertainty");
-                        ui.label(s(note, "scope"));
-                        ui.add_space(8.0_f32);
-                        eyebrow(ui, "Cited experiences");
-                        for citation in items(note, "evidence") {
-                            let reference = s(citation, "experience");
-                            let label = format!(
-                                "{} · {}",
-                                title(s(citation, "kind")),
-                                reference
-                                    .trim_start_matches("experience:")
-                                    .trim_end_matches("@1")
+                    row_card(ui).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            eyebrow(
+                                ui,
+                                if note["status"] == "retired" {
+                                    "Retired account"
+                                } else {
+                                    "Personal account"
+                                },
                             );
-                            link(ui, &label, &citation["experience"], &mut action);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Revision {}",
+                                    history["current"]["revision"]
+                                ))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                            );
+                        });
+                        ui.add_space(4.0_f32);
+                        if note["status"] == "retired" {
+                            ui.add(egui::Label::new(s(note, "reason")).wrap());
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(s(note, "interpretation")).size(16.0_f32),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0_f32);
+                            eyebrow(ui, "Scope and uncertainty");
+                            ui.add(egui::Label::new(s(note, "scope")).wrap());
+                            ui.add_space(8.0_f32);
+                            eyebrow(ui, "Cited experiences");
+                            ui.add_space(2.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                for citation in items(note, "evidence") {
+                                    let reference = s(citation, "experience");
+                                    let label = format!(
+                                        "{} · {}",
+                                        title(s(citation, "kind")),
+                                        reference
+                                            .trim_start_matches("experience:")
+                                            .trim_end_matches("@1")
+                                    );
+                                    link(ui, &label, &citation["experience"], &mut action);
+                                }
+                            });
                         }
-                    }
-                    if let Some(call) = note["decision"].as_str() {
-                        ui.add_space(6.0_f32);
-                        if ui.small_button("Open authoring decision ↗").clicked() {
-                            action = Some(Action::Inspect(format!("experience:{call}@1")));
+                        if let Some(call) = note["decision"].as_str() {
+                            ui.add_space(8.0_f32);
+                            if ui
+                                .small_button("Open authoring decision ↗")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                action = Some(Action::Inspect(format!("experience:{call}@1")));
+                            }
                         }
-                    }
+                    });
                 }
             }
         });
@@ -673,9 +791,23 @@ fn contact_label(status: &Value, p: &Contact) -> String {
 fn items<'a>(value: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
     value[field].as_array().into_iter().flatten()
 }
+fn row_card(ui: &Ui) -> egui::Frame {
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .shadow(p.shadow())
+}
 fn link(ui: &mut Ui, label: &str, reference: &Value, action: &mut Option<Action>) {
     if let Some(reference) = reference.as_str() {
-        if ui.small_button(label).on_hover_text(reference).clicked() {
+        if ui
+            .small_button(label)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(reference)
+            .clicked()
+        {
             *action = Some(Action::Inspect(reference.into()));
         }
     }
@@ -684,30 +816,24 @@ fn pager(ui: &mut Ui, start: usize, total: u64) -> Option<usize> {
     if total <= PAGE as u64 {
         return None;
     }
-    let mut offset = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(start > 0, egui::Button::new("← Newer"))
-            .clicked()
-        {
-            offset = Some(start.saturating_sub(PAGE));
-        }
-        ui.small(format!(
-            "{}–{} of {total}",
-            start + 1,
-            (start as u64 + PAGE as u64).min(total)
-        ));
-        if ui
-            .add_enabled(
-                (start + PAGE) < total as usize,
-                egui::Button::new("Older →"),
-            )
-            .clicked()
-        {
-            offset = Some(start + PAGE);
-        }
-    });
-    offset
+    let range = format!(
+        "{}–{} of {total}",
+        start + 1,
+        (start as u64 + PAGE as u64).min(total)
+    );
+    let (prev, next) = design::editorial_pager(
+        ui,
+        &range,
+        start > 0,
+        (start + PAGE) < total as usize,
+    );
+    if prev {
+        Some(start.saturating_sub(PAGE))
+    } else if next {
+        Some(start + PAGE)
+    } else {
+        None
+    }
 }
 
 impl App {

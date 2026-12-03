@@ -11,7 +11,10 @@ use super::{
     Action, Actions, Focus, View,
 };
 use crate::desktop::theme;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
+use eframe::egui::{
+    self, pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    StrokeKind, TextStyle, TextWrapMode, WidgetText,
+};
 
 const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
 const TEAL_REVIEW: Color32 = Color32::from_rgb(103, 198, 185);
@@ -58,7 +61,7 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                             .color(amber_ink)
                             .extra_letter_spacing(0.7_f32),
                     );
-                    egui::ScrollArea::horizontal()
+                    let scroll_out = egui::ScrollArea::horizontal()
                         .id_salt("stage-needs-scroll")
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -86,6 +89,13 @@ pub(super) fn show(ctx: &egui::Context, view: &View, focus: &mut Focus, actions:
                                 }
                             });
                         });
+                    let overflow_right = scroll_out.content_size.x
+                        > scroll_out.inner_rect.width() + 2.0_f32
+                        && scroll_out.state.offset.x + scroll_out.inner_rect.width()
+                            < scroll_out.content_size.x - 2.0_f32;
+                    if overflow_right {
+                        paint_overflow_fade(ui.painter(), scroll_out.inner_rect, bg, amber_ink);
+                    }
                 });
             });
         let r = bar.response.rect;
@@ -180,6 +190,29 @@ fn is_unreviewed_partial(d: &DeliveryNode) -> bool {
         && !matches!(d.scope.as_str(), "complete" | "claimed_complete")
 }
 
+fn paint_overflow_fade(painter: &egui::Painter, rect: Rect, bg: Color32, cue_ink: Color32) {
+    let fade_w = 30.0_f32.min(rect.width() * 0.4_f32);
+    if fade_w < 6.0_f32 {
+        return;
+    }
+    let fade_rect = Rect::from_min_max(pos2(rect.right() - fade_w, rect.top()), rect.max);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(fade_rect.left_top(), Color32::TRANSPARENT);
+    mesh.colored_vertex(fade_rect.right_top(), bg);
+    mesh.colored_vertex(fade_rect.right_bottom(), bg);
+    mesh.colored_vertex(fade_rect.left_bottom(), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+    painter.text(
+        pos2(fade_rect.right() - 5.0_f32, fade_rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        "›",
+        FontId::proportional(13.0_f32),
+        cue_ink.gamma_multiply(0.85_f32),
+    );
+}
+
 fn separator(ui: &mut egui::Ui, p: theme::Palette) {
     let (sep, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), egui::Sense::hover());
     ui.painter().line_segment(
@@ -266,8 +299,25 @@ fn item(
     };
 
     let selected = target != Focus::None && *focus == target;
+
+    // Combine Request & Review into ONE sleek compound clickable pill (`[dot] Name asks · … | Reply →`).
+    if matches!(need.kind, NeedKind::Request | NeedKind::Review) {
+        let cta = if need.kind == NeedKind::Request {
+            "Reply →"
+        } else {
+            "Review →"
+        };
+        if paint_compound_need_pill(ui, &text, cta, tone, selected, hover, p, strip_bg, dark)
+            && target != Focus::None
+        {
+            *focus = target;
+        }
+        return;
+    }
+
+    // NeedKind::Paused keeps the focus chip + separate Resume action button (since Resume mutates scheduling).
     if chip(ui, &text, tone, selected).on_hover_text(hover).clicked() && target != Focus::None {
-        *focus = target.clone();
+        *focus = target;
     }
 
     let btn_fill = strip_bg.lerp_to_gamma(tone, if dark { 0.22_f32 } else { 0.14_f32 });
@@ -283,19 +333,97 @@ fn item(
     .corner_radius(CornerRadius::same(7))
     .wrap_mode(egui::TextWrapMode::Extend);
 
-    let enabled = !view.busy || need.kind != NeedKind::Paused;
     if ui
-        .add_enabled(enabled, btn)
+        .add_enabled(!view.busy, btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
     {
-        match need.kind {
-            NeedKind::Request | NeedKind::Review => {
-                *focus = target;
-            }
-            NeedKind::Paused => {
-                actions.push(Action::Enable(need.reference.clone()));
-            }
-        }
+        actions.push(Action::Enable(need.reference.clone()));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_compound_need_pill(
+    ui: &mut egui::Ui,
+    summary: &str,
+    cta: &str,
+    tone: Color32,
+    selected: bool,
+    hover: &str,
+    p: theme::Palette,
+    strip_bg: Color32,
+    dark: bool,
+) -> bool {
+    let base_fill = if selected {
+        p.selection
+    } else {
+        strip_bg.lerp_to_gamma(tone, if dark { 0.14_f32 } else { 0.09_f32 })
+    };
+    let summary_galley = WidgetText::from(RichText::new(summary).size(11.5_f32))
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let cta_galley = WidgetText::from(RichText::new(cta).size(11.0_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+
+    let left_pad = 8.0_f32;
+    let dot_zone = 11.0_f32;
+    let div_pad = 7.0_f32;
+    let right_pad = 9.0_f32;
+    let pill_w =
+        left_pad + dot_zone + summary_galley.size().x + div_pad * 2.0_f32 + 1.0_f32 + cta_galley.size().x + right_pad;
+    let pill_h = summary_galley
+        .size()
+        .y
+        .max(cta_galley.size().y)
+        .max(14.0_f32)
+        + 7.0_f32;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w.ceil(), pill_h.ceil()), Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let fill = if selected {
+        p.selection
+    } else if hovered {
+        strip_bg.lerp_to_gamma(tone, if dark { 0.24_f32 } else { 0.16_f32 })
+    } else {
+        base_fill
+    };
+    let ink = p.ink_on(tone, fill);
+    let summary_col = if selected { p.text } else { ink };
+    let border_col = if selected {
+        ink.gamma_multiply(0.92_f32)
+    } else if hovered {
+        ink.gamma_multiply(0.75_f32)
+    } else {
+        ink.gamma_multiply(0.45_f32)
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(if selected { 1.4_f32 } else { 0.85_f32 }, border_col),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let mut x = rect.left() + left_pad;
+    painter.circle_filled(pos2(x + 2.8_f32, cy), 2.8_f32, ink);
+    x += dot_zone;
+
+    let s_sz = summary_galley.size();
+    painter.galley(pos2(x, cy - s_sz.y * 0.5_f32), summary_galley, summary_col);
+    x += s_sz.x + div_pad;
+
+    painter.line_segment(
+        [pos2(x, rect.top() + 4.5_f32), pos2(x, rect.bottom() - 4.5_f32)],
+        Stroke::new(0.8_f32, ink.gamma_multiply(0.35_f32)),
+    );
+    x += 1.0_f32 + div_pad;
+
+    let c_sz = cta_galley.size();
+    painter.galley(pos2(x, cy - c_sz.y * 0.5_f32), cta_galley, ink);
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
 }

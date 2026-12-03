@@ -44,12 +44,7 @@ pub fn format(path: &str) -> Option<&'static str> {
         "drl" | "xln" | "exc" => Some("Excellon"),
         "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
         | "gbp" | "gko" | "gml" | "gm1" => Some("Gerber"),
-        _ if ext
-            .strip_prefix('g')
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())) =>
-        {
-            Some("Gerber")
-        }
+        other if crate::desktop::neural::widgets::is_numbered_gerber_ext(other) => Some("Gerber"),
         _ => None,
     }
 }

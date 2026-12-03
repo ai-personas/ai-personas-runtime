@@ -1,6 +1,9 @@
 //! Prefer positive signatures. Only infer unmarked text formats when a filename
 //! provides no more specific meaning (a JSON fixture can also be source code).
-use std::{fs::File, io::Read};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+};
 
 pub(super) fn generic(ext: &str) -> bool {
     matches!(ext, "" | "bin" | "data" | "dat" | "blob" | "tmp")
@@ -58,6 +61,10 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
         (b"SQLite format 3\0", "sqlite"),
         (b"7z\xbc\xaf\x27\x1c", "7z"),
         (b"Rar!\x1a\x07", "rar"),
+        (b"\x1f\x8b", "gz"),
+        (b"BZh", "bz2"),
+        (b"\xfd7zXZ\0", "xz"),
+        (b"\x28\xb5\x2f\xfd", "zst"),
     ]
     .iter()
     .find(|(magic, _)| header.starts_with(magic))
@@ -68,32 +75,325 @@ pub(super) fn identify(header: &[u8], ext: &str, file: &File) -> String {
             .strip_prefix(&[0xef, 0xbb, 0xbf])
             .unwrap_or(header)
             .trim_ascii_start();
-        let lead = String::from_utf8_lossy(&start[..start.len().min(2048)]).to_ascii_lowercase();
-        if lead.starts_with("<svg") || (lead.starts_with("<?xml") && lead.contains("<svg")) {
-            "svg"
-        } else if lead.starts_with("<!doctype html") || lead.starts_with("<html") {
-            "html"
-        } else if generic(ext) && (start.starts_with(b"{") || start.starts_with(b"[")) {
-            "json"
-        } else {
-            ext
-        }
+        sniff_text(start, ext)
     };
     signature.to_owned()
 }
 
-fn zip_type<'a>(file: &File, ext: &'a str) -> &'a str {
+fn sniff_text<'a>(start: &[u8], ext: &'a str) -> &'a str {
+    let raw = String::from_utf8_lossy(&start[..start.len().min(8192)]);
+    let lead = raw.to_ascii_lowercase();
+    if lead.starts_with("<svg") || (lead.starts_with("<?xml") && lead.contains("<svg")) {
+        return "svg";
+    }
+    if lead.starts_with("<!doctype html") || lead.starts_with("<html") {
+        return "html";
+    }
+    if start.starts_with(b"{")
+        && (generic(ext) || matches!(ext, "json" | "txt" | "ipynb" | "gbrjob" | "kicad_pro"))
+    {
+        if raw.contains("\"nbformat\"") && raw.contains("\"cells\"") {
+            return "ipynb";
+        }
+        if raw.contains("\"Header\"")
+            && (raw.contains("\"GenerationSoftware\"")
+                || raw.contains("\"FilesAttributes\"")
+                || raw.contains("\"GeneralSpecs\"")
+                || raw.contains("\"GbrJob\""))
+        {
+            return "gbrjob";
+        }
+        if raw.contains(".kicad_pro")
+            || (raw.contains("\"board\"")
+                && (raw.contains("\"net_settings\"")
+                    || raw.contains("\"design_settings\"")
+                    || raw.contains("\"pcbnew\"")))
+            || (raw.contains("\"schematic\"")
+                && raw.contains("\"erc\"")
+                && raw.contains("\"libraries\""))
+        {
+            return "kicad_pro";
+        }
+        if generic(ext) {
+            return "json";
+        }
+    }
+    if generic(ext) && start.starts_with(b"[") {
+        return "json";
+    }
+    if start.starts_with(b"(")
+        && (generic(ext)
+            || matches!(
+                ext,
+                "txt"
+                    | "sexp"
+                    | "kicad_pcb"
+                    | "kicad_sch"
+                    | "kicad_mod"
+                    | "kicad_sym"
+                    | "kicad_wks"
+                    | "net"
+            ))
+    {
+        if starts_sexp(&lead, "kicad_pcb") {
+            return "kicad_pcb";
+        }
+        if starts_sexp(&lead, "kicad_sch") {
+            return "kicad_sch";
+        }
+        if starts_sexp(&lead, "kicad_symbol_lib") {
+            return "kicad_sym";
+        }
+        if starts_sexp(&lead, "kicad_wks") {
+            return "kicad_wks";
+        }
+        if (starts_sexp(&lead, "footprint") || starts_sexp(&lead, "module"))
+            && (lead.contains("(layer ") || lead.contains("(pad ") || lead.contains("(at "))
+        {
+            return "kicad_mod";
+        }
+        if starts_sexp(&lead, "export")
+            && lead.contains("(design")
+            && lead.contains("(components")
+        {
+            return "net";
+        }
+    }
+    if (generic(ext) || matches!(ext, "txt" | "diff" | "patch" | "log")) && is_diff(&raw) {
+        return if ext == "patch" { "patch" } else { "diff" };
+    }
+    if (generic(ext)
+        || matches!(
+            ext,
+            "txt"
+                | "gbr"
+                | "ger"
+                | "gerber"
+                | "pho"
+                | "art"
+                | "top"
+                | "bot"
+                | "sol"
+                | "cmp"
+                | "plc"
+                | "pls"
+                | "stc"
+                | "sts"
+                | "oln"
+                | "fab"
+        ))
+        && is_gerber(&raw)
+    {
+        return "gbr";
+    }
+    if (generic(ext)
+        || matches!(
+            ext,
+            "txt" | "drl" | "xln" | "exc" | "ncd" | "tap" | "drill"
+        ))
+        && is_excellon(&raw)
+    {
+        return "drl";
+    }
+    if (generic(ext) || matches!(ext, "txt" | "dot" | "gv")) && is_dot(&raw) {
+        return if ext == "gv" { "gv" } else { "dot" };
+    }
+    if (generic(ext) || matches!(ext, "txt" | "mmd" | "mermaid")) && is_mermaid(&raw) {
+        return if ext == "mermaid" { "mermaid" } else { "mmd" };
+    }
+    ext
+}
+
+fn starts_sexp(lead: &str, tag: &str) -> bool {
+    let Some(rest) = lead.strip_prefix('(') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(after) = rest.strip_prefix(tag) else {
+        return false;
+    };
+    after.is_empty()
+        || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
+}
+
+fn is_diff(raw: &str) -> bool {
+    if raw.starts_with("diff --git ") || raw.contains("\ndiff --git ") {
+        return true;
+    }
+    if raw.starts_with("@@ ") && raw.contains(" @@") {
+        return true;
+    }
+    let has_old = raw.starts_with("--- ") || raw.contains("\n--- ");
+    let has_new = raw.contains("\n+++ ");
+    let has_hunk = raw.contains("\n@@ ") || raw.contains("\n@@-");
+    has_old && has_new && has_hunk
+}
+
+fn is_gerber(raw: &str) -> bool {
+    for line in raw.lines().take(64) {
+        let t = line.trim();
+        if t.starts_with("%FSLA")
+            || t.starts_with("%FSTA")
+            || t.starts_with("%MOMM*")
+            || t.starts_with("%MOIN*")
+            || (t.starts_with("%MO") && t.contains("*%"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_excellon(raw: &str) -> bool {
+    let Some(first) = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with(';'))
+    else {
+        return false;
+    };
+    let is_m48 = first == "M48"
+        || first
+            .strip_prefix("M48")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ';'));
+    if !is_m48 {
+        return false;
+    }
+    let upper = raw.to_ascii_uppercase();
+    upper.contains("METRIC")
+        || upper.contains("INCH")
+        || upper.contains("FMAT")
+        || upper.contains("T01")
+        || upper.contains("T1C")
+        || upper.contains("\n%")
+}
+
+fn is_dot(raw: &str) -> bool {
+    let mut s = raw.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("/*") {
+            let Some(end) = rest.find("*/") else {
+                return false;
+            };
+            s = rest[end + 2..].trim_start();
+        } else if s.starts_with("//") || s.starts_with('#') {
+            match s.find('\n') {
+                Some(nl) => s = s[nl + 1..].trim_start(),
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    let header_ok = lower.starts_with("digraph ")
+        || lower.starts_with("digraph{")
+        || lower.starts_with("graph ")
+        || lower.starts_with("graph{")
+        || lower.starts_with("strict digraph ")
+        || lower.starts_with("strict digraph{")
+        || lower.starts_with("strict graph ")
+        || lower.starts_with("strict graph{");
+    header_ok
+        && lower.contains('{')
+        && (lower.contains("->") || lower.contains("--") || lower.contains('}') || lower.contains('['))
+}
+
+fn is_mermaid(raw: &str) -> bool {
+    let mut lines = raw.lines().peekable();
+    // Skip optional YAML frontmatter (`--- ... ---`)
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        let mut closed = false;
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return false;
+        }
+    }
+    let Some(first) = lines
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("%%"))
+    else {
+        return false;
+    };
+    let lower = first.to_ascii_lowercase();
+    if lower.starts_with("flowchart ")
+        || lower.starts_with("graph td")
+        || lower.starts_with("graph tb")
+        || lower.starts_with("graph lr")
+        || lower.starts_with("graph rl")
+        || lower.starts_with("graph bt")
+        || lower.starts_with("sequencediagram")
+        || lower.starts_with("classdiagram")
+        || lower.starts_with("statediagram")
+        || lower.starts_with("erdiagram")
+        || lower.starts_with("gitgraph")
+        || lower.starts_with("requirementdiagram")
+        || lower.starts_with("xychart-beta")
+        || lower.starts_with("quadrantchart")
+        || lower.starts_with("block-beta")
+        || lower.starts_with("sankey-beta")
+        || lower.starts_with("c4context")
+        || lower.starts_with("c4container")
+        || lower.starts_with("c4component")
+        || lower == "mindmap"
+    {
+        return true;
+    }
+    let body_lower = raw.to_ascii_lowercase();
+    if lower == "gantt" && (body_lower.contains("section ") || body_lower.contains("dateformat")) {
+        return true;
+    }
+    if lower == "pie" || lower.starts_with("pie showdata") || lower.starts_with("pie title") {
+        return true;
+    }
+    (lower == "timeline" || lower == "journey")
+        && (body_lower.contains("title") || body_lower.contains("section"))
+}
+
+fn zip_type<'a>(mut file: &File, ext: &'a str) -> &'a str {
+    let saved = file.stream_position().ok();
+    let _ = file.rewind();
+    let kind = zip_type_inner(file, ext);
+    if let Some(pos) = saved {
+        let _ = file.seek(SeekFrom::Start(pos));
+    } else {
+        let _ = file.rewind();
+    }
+    kind
+}
+
+fn zip_type_inner<'a>(file: &File, ext: &'a str) -> &'a str {
     if let Ok(mut zip) = zip::ZipArchive::new(file) {
+        if zip.index_for_name("3D/3dmodel.model").is_some()
+            || zip
+                .file_names()
+                .take(64)
+                .any(|n| n.eq_ignore_ascii_case("3d/3dmodel.model"))
+        {
+            return "3mf";
+        }
         if zip.index_for_name("[Content_Types].xml").is_some() {
-            for (name, kind) in [
-                ("word/document.xml", "docx"),
-                ("xl/workbook.xml", "xlsx"),
-                ("xl/workbook.bin", "xlsb"),
-                ("ppt/presentation.xml", "pptx"),
-            ] {
-                if zip.index_for_name(name).is_some() {
-                    return kind;
-                }
+            if zip.index_for_name("word/document.xml").is_some() {
+                return "docx";
+            }
+            if zip.index_for_name("xl/workbook.xml").is_some() {
+                return match ext {
+                    "xlsm" => "xlsm",
+                    "xlam" => "xlam",
+                    _ => "xlsx",
+                };
+            }
+            if zip.index_for_name("xl/workbook.bin").is_some() {
+                return "xlsb";
+            }
+            if zip.index_for_name("ppt/presentation.xml").is_some() {
+                return "pptx";
             }
         }
         if let Ok(member) = zip.by_name("mimetype") {
@@ -103,19 +403,96 @@ fn zip_type<'a>(file: &File, ext: &'a str) -> &'a str {
                     "application/vnd.oasis.opendocument.text" => return "odt",
                     "application/vnd.oasis.opendocument.spreadsheet" => return "ods",
                     "application/vnd.oasis.opendocument.presentation" => return "odp",
+                    "application/epub+zip" => return "epub",
                     _ => {}
                 }
             }
         }
+        if zip
+            .file_names()
+            .take(512)
+            .any(|n| n.ends_with(".dist-info/WHEEL"))
+        {
+            return "whl";
+        }
+        if zip.index_for_name("META-INF/MANIFEST.MF").is_some()
+            && zip.index_for_name("AndroidManifest.xml").is_none()
+        {
+            return if matches!(ext, "war" | "ear") {
+                ext
+            } else {
+                "jar"
+            };
+        }
     }
     if matches!(
         ext,
-        "fcstd" | "docx" | "pptx" | "xlsx" | "odt" | "ods" | "odp"
+        "fcstd"
+            | "docx"
+            | "pptx"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "xlam"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "3mf"
+            | "epub"
+            | "whl"
+            | "jar"
     ) {
         ext
     } else {
         "zip"
     }
+}
+
+pub(super) fn detect_encoding(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return ("UTF-16 LE", "");
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return ("UTF-16 BE", "");
+    }
+    if !looks_text(bytes) {
+        return ("Binary", "");
+    }
+    let has_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
+    let body = if has_bom { &bytes[3..] } else { bytes };
+    let encoding = if has_bom {
+        "UTF-8 BOM"
+    } else if body.is_ascii() {
+        "ASCII / UTF-8"
+    } else {
+        "UTF-8"
+    };
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let mut cr = 0usize;
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] == b'\r' {
+            if body.get(i + 1) == Some(&b'\n') {
+                crlf += 1;
+                i += 2;
+                continue;
+            } else {
+                cr += 1;
+            }
+        } else if body[i] == b'\n' {
+            lf += 1;
+        }
+        i += 1;
+    }
+    let eol = match (crlf > 0, lf > 0, cr > 0) {
+        (true, false, false) => "CRLF",
+        (false, true, false) => "LF",
+        (false, false, true) => "CR",
+        (false, false, false) => "",
+        _ => "Mixed",
+    };
+    (encoding, eol)
 }
 
 pub(super) fn looks_text(bytes: &[u8]) -> bool {
@@ -177,6 +554,7 @@ pub(super) fn structured(ext: &str) -> bool {
             | "obj"
             | "glb"
             | "gltf"
+            | "3mf"
             | "wasm"
             | "json"
             | "csv"

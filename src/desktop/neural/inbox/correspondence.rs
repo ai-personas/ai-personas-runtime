@@ -198,25 +198,14 @@ impl App {
         }
         let offset = page["offset"].as_u64().unwrap_or(0) as usize;
         if total > PAGE {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(offset > 0, egui::Button::new("Newer"))
-                    .clicked()
-                {
-                    self.inbox.correspondence.go(offset.saturating_sub(PAGE));
-                }
-                ui.small(format!(
-                    "{}–{} of {total}",
-                    offset + 1,
-                    (offset + PAGE).min(total)
-                ));
-                if ui
-                    .add_enabled(offset + PAGE < total, egui::Button::new("Older"))
-                    .clicked()
-                {
-                    self.inbox.correspondence.go(offset + PAGE);
-                }
-            });
+            let range = format!("{}–{} of {total}", offset + 1, (offset + PAGE).min(total));
+            let (prev, next) = design::editorial_pager(ui, &range, offset > 0, offset + PAGE < total);
+            if prev {
+                self.inbox.correspondence.go(offset.saturating_sub(PAGE));
+            }
+            if next {
+                self.inbox.correspondence.go(offset + PAGE);
+            }
         }
         // A reply carries the authenticated exact revision of its root report,
         // including when an intervening requester message is its direct parent.
@@ -229,37 +218,85 @@ impl App {
                 groups.push((revision, vec![row]));
             }
         }
+        let p = theme::palette(ui);
         for (revision, mut members) in groups {
             members.sort_by_key(|row| row["sequence"].as_i64());
             ui.add_space(7.0_f32);
             ui.push_id(("request-returns", revision), |ui| {
-                card(ui).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let has_report = members
-                        .iter()
-                        .any(|row| matches!(s(row, "kind"), "human_report" | "human_progress" | "field_packet"));
-                    if !has_report {
-                        if let Some((_, n)) = revision.rsplit_once('@') {
-                            if ui
-                                .link(format!("Report revision {n}"))
-                                .on_hover_text(revision)
-                                .clicked()
-                            {
-                                self.open_resource(ui.ctx(), revision.to_owned());
-                            }
+                let has_report = members
+                    .iter()
+                    .any(|row| matches!(s(row, "kind"), "human_report" | "human_progress" | "field_packet"));
+                if !has_report {
+                    if let Some((_, n)) = revision.rsplit_once('@') {
+                        if ui
+                            .link(format!("Report revision {n}"))
+                            .on_hover_text(revision)
+                            .clicked()
+                        {
+                            self.open_resource(ui.ctx(), revision.to_owned());
                         }
+                        ui.add_space(3.0_f32);
                     }
-                    for (i, row) in members.iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(5.0_f32);
-                            ui.separator();
-                            ui.add_space(3.0_f32);
+                }
+                for (i, row) in members.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0_f32);
+                    }
+                    let row_kind = s(row, "kind");
+                    let row_human = matches!(row_kind, "human_report" | "human_progress");
+                    let row_author = s(row, "author");
+                    let rail_color = if row_human {
+                        match s(row, "action") {
+                            "take" | "release" => p.muted,
+                            "contribute" => TEAL,
+                            "complete" => theme::GREEN,
+                            "unable" => theme::ACCENT,
+                            _ => PURPLE,
                         }
-                        ui.push_id(s(row, "experience"), |ui| {
-                            self.correspondence_row(ui, row, requester, work)
-                        });
-                    }
-                });
+                    } else if !row_author.is_empty() {
+                        persona_color(row_author)
+                    } else {
+                        TEAL
+                    };
+                    let fill = if row_human { p.panel } else { p.field };
+                    let indent = if !row_human && i > 0 { 12 } else { 0 };
+                    ui.push_id(s(row, "experience"), |ui| {
+                        let card_resp = egui::Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(7)
+                            .outer_margin(egui::Margin {
+                                left: indent,
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                            })
+                            .inner_margin(egui::Margin {
+                                left: 14,
+                                right: 11,
+                                top: 9,
+                                bottom: 9,
+                            })
+                            .show(ui, |ui| {
+                                let inner_w = ui.available_width().max(120.0_f32);
+                                ui.set_width(inner_w);
+                                ui.set_max_width(inner_w);
+                                self.correspondence_row(ui, row, requester, work);
+                            })
+                            .response;
+                        let cr = card_resp.rect;
+                        if cr.height() > 14.0_f32 {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(cr.left() + 2.0_f32, cr.top() + 6.0_f32),
+                                    egui::pos2(cr.left() + 5.0_f32, cr.bottom() - 6.0_f32),
+                                ),
+                                1.5_f32,
+                                p.ink(rail_color),
+                            );
+                        }
+                    });
+                }
             });
         }
     }

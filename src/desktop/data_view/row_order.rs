@@ -70,8 +70,18 @@ impl RowOrder {
                     .size(theme::SMALL_TEXT)
                     .color(p.muted),
             );
+            let line_w = ui.max_rect().width().max(1.0_f32);
+            let avail_col = ui.available_width();
+            let col_w = (if avail_col >= 72.0_f32 {
+                avail_col
+            } else {
+                line_w
+            })
+            .min(155.0_f32)
+            .min(line_w)
+            .max(1.0_f32);
             ComboBox::from_id_salt("order-column")
-                .width(155.0_f32)
+                .width(col_w)
                 .truncate()
                 .selected_text(
                     self.column
@@ -92,8 +102,17 @@ impl RowOrder {
                     }
                 });
             if self.column.is_some() {
+                let avail_mode = ui.available_width();
+                let mode_w = (if avail_mode >= 72.0_f32 {
+                    avail_mode
+                } else {
+                    line_w
+                })
+                .min(116.0_f32)
+                .min(line_w)
+                .max(1.0_f32);
                 ComboBox::from_id_salt("order-mode")
-                    .width(116.0_f32)
+                    .width(mode_w)
                     .truncate()
                     .selected_text(self.mode.label())
                     .show_ui(ui, |ui| {

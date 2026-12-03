@@ -248,9 +248,30 @@ impl Preview {
     fn show(&mut self, ctx: &egui::Context, root: &Path, exporting: bool) -> (bool, bool) {
         self.poll(ctx, root);
         let viewport = ctx.content_rect();
-        let max_width = (viewport.width() - 30.0_f32).max(150.0_f32);
-        let width = max_width.min(655.0_f32);
-        let height = (viewport.height() - 100.0_f32).clamp(120.0_f32, 780.0_f32);
+        let rect = viewport.shrink(12.0_f32);
+        let bounds =
+            (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(160.0_f32, 160.0_f32));
+        let width = bounds.x.min(680.0_f32);
+        let default_height = bounds.y.min(780.0_f32);
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(
+                1.0_f32,
+                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
+            ))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
+                    140
+                } else {
+                    48
+                }),
+            });
         let mut open = true;
         let mut close = false;
         let mut save = false;
@@ -258,22 +279,22 @@ impl Preview {
             .id(egui::Id::new("retained-html-print"))
             .open(&mut open)
             .collapsible(false)
-            .resizable([true, false])
+            .frame(modal_frame)
+            .resizable(true)
             .fade_out(false)
-            .min_width(max_width.min(250.0_f32))
-            .default_width(width)
-            .default_height(height)
-            .max_width(max_width)
-            .max_height(height)
+            .min_size(egui::vec2(bounds.x.min(260.0_f32), bounds.y.min(240.0_f32)))
+            .default_size(egui::vec2(width, default_height))
+            .max_size(bounds)
+            .constrain_to(rect)
             .default_pos(egui::pos2(
                 viewport.center().x - width * 0.5_f32,
                 viewport.top() + 26.0_f32,
             ))
             .show(ctx, |ui| {
-                ui.set_max_height(height);
+                let live_h = ui.available_height().max(180.0_f32);
                 egui::ScrollArea::vertical()
                     .id_salt("print-window-scroll")
-                    .max_height(height)
+                    .max_height(live_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let top = ui.cursor().top();
@@ -380,7 +401,7 @@ impl Preview {
                         }
                         ui.add_space(5.0_f32);
                         self.pages.height_limit = Some(
-                            (height - (ui.cursor().top() - top) - 8.0_f32).max(100.0_f32),
+                            (live_h - (ui.cursor().top() - top) - 8.0_f32).max(140.0_f32),
                         );
                         match &self.state {
                             State::Working(_) if self.document.is_some() => self.pages.loading(ui),

@@ -138,10 +138,18 @@ impl Map {
             ui.weak("No named contacts have been recorded yet.");
             return None;
         }
-        let field = egui::TextEdit::singleline(&mut self.filter)
-            .hint_text("Find a person or operator…")
-            .desired_width(ui.available_width().min(340.0_f32));
-        let changed = ui.add(field).changed();
+        let search_w = ui.available_width().min(340.0_f32);
+        let changed = ui
+            .scope(|ui| {
+                ui.set_max_width(search_w);
+                design::search_field(
+                    ui,
+                    &mut self.filter,
+                    "Find a person or operator…",
+                    ("correspondence-map-search", owner),
+                )
+            })
+            .inner;
         if changed
             || !self
                 .source
@@ -215,21 +223,13 @@ impl Map {
         };
         ui.add_space(6.0_f32);
         if total > PAGE_SIZE {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(start > 0, egui::Button::new("Previous").small())
-                    .clicked()
-                {
-                    self.page -= 1;
-                }
-                ui.small(format!("{}–{end} of {total}", start + 1));
-                if ui
-                    .add_enabled(end < total, egui::Button::new("Next").small())
-                    .clicked()
-                {
-                    self.page += 1;
-                }
-            });
+            let range = format!("{}–{end} of {total}", start + 1);
+            let (prev, next) = design::editorial_pager(ui, &range, start > 0, end < total);
+            if prev {
+                self.page -= 1;
+            } else if next {
+                self.page += 1;
+            }
         }
         ui.weak("Sent and received count addressed exchanges. Shared counts contributions visible in a common activity.");
         let encounter = latest_encounters(ui, visible, events, status, paint_sigil);
@@ -274,11 +274,16 @@ fn paint_contact_card(
     }
     let text_x = icon_rect.right() + 10.0_f32;
     let max_text_w = (rect.right() - text_x - 10.0_f32).max(40.0_f32);
-    let name_galley = painter.layout(
-        format!("{} · {}", contact.name, contact.role),
-        egui::FontId::proportional(14.5_f32),
-        p.text,
+    let name_galley = egui::WidgetText::from(
+        RichText::new(format!("{} · {}", contact.name, contact.role))
+            .size(14.5_f32)
+            .color(p.text),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
         max_text_w,
+        egui::FontSelection::Default,
     );
     painter.galley(
         egui::pos2(text_x, rect.top() + 11.0_f32),
@@ -289,11 +294,17 @@ fn paint_contact_card(
         "{} sent · {} received · {} shared",
         contact.sent, contact.received, contact.shared
     );
-    let counts_galley = painter.layout(
-        counts,
-        egui::FontId::monospace(11.5_f32),
-        p.muted,
+    let counts_galley = egui::WidgetText::from(
+        RichText::new(counts)
+            .monospace()
+            .size(11.5_f32)
+            .color(p.muted),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
         max_text_w,
+        egui::FontSelection::Default,
     );
     painter.galley(
         egui::pos2(text_x, rect.bottom() - 22.0_f32),
@@ -326,43 +337,117 @@ fn latest_encounters(
     ui.add_space(4.0_f32);
     let mut action = None;
     for (contact, reference, event) in entries {
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let (sig_rect, _) =
-                ui.allocate_exact_size(egui::vec2(22.0_f32, 22.0_f32), egui::Sense::hover());
-            match contact.person.kind {
-                Kind::Persona => paint_sigil(ui, sig_rect, &contact.person.id),
-                Kind::Operator => paint_operator_crest(ui, sig_rect, p),
+        ui.push_id(("latest-encounter", reference), |ui| {
+            let card_id = ui.id().with("card-hover");
+            let was_hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+            let accent = match contact.person.kind {
+                Kind::Persona => p.ink(persona_color(&contact.person.id)),
+                Kind::Operator => p.ink(theme::BLUE),
+            };
+            let fill = if was_hovered { p.hover } else { p.panel };
+            let border = if was_hovered {
+                accent.gamma_multiply(0.70_f32)
+            } else {
+                p.border
+            };
+            let extract_clean = event.and_then(|ev| {
+                let body = &ev["body"];
+                [
+                    "text",
+                    "reason",
+                    "title",
+                    "contribution",
+                    "finding",
+                    "description",
+                ]
+                .iter()
+                .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
+                .map(strip_inline_markdown)
+            });
+            let frame_resp = egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(if was_hovered { 1.2_f32 } else { 1.0_f32 }, border))
+                .corner_radius(7)
+                .inner_margin(egui::Margin::symmetric(11, 8))
+                .shadow(p.shadow())
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        let (sig_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(22.0_f32, 22.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        match contact.person.kind {
+                            Kind::Persona => paint_sigil(ui, sig_rect, &contact.person.id),
+                            Kind::Operator => paint_operator_crest(ui, sig_rect, p),
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&contact.label).strong().color(p.text),
+                            )
+                            .selectable(false),
+                        );
+                        let kind = event
+                            .map(|e| {
+                                format!(
+                                    "{} from {}",
+                                    title(s(e, "kind")),
+                                    reader::sender(status, e)
+                                )
+                            })
+                            .unwrap_or_else(|| "Open exchange".to_owned());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(kind)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.ink(TEAL)),
+                            )
+                            .selectable(false),
+                        );
+                        if let Some(ev) = event {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(s(ev, "created_utc"))
+                                        .monospace()
+                                        .size(11.0_f32)
+                                        .color(p.muted),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                    });
+                    if let Some(clean) = &extract_clean {
+                        ui.add_space(3.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(widgets::short_text(clean, 160))
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    }
+                })
+                .response;
+            let hover_tip = match &extract_clean {
+                Some(clean) => format!("{}\n\n{reference}", widgets::short_text(clean, 480)),
+                None => reference.to_owned(),
+            };
+            let click_resp = ui
+                .interact(frame_resp.rect, card_id, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hover_tip);
+            let is_hovered = click_resp.hovered() || click_resp.has_focus();
+            if is_hovered != was_hovered {
+                ui.data_mut(|d| d.insert_temp(card_id, is_hovered));
+                ui.ctx().request_repaint();
             }
-            ui.strong(&contact.label);
-            let kind = event
-                .map(|e| format!("{} from {}", title(s(e, "kind")), reader::sender(status, e)))
-                .unwrap_or_else(|| "Open exchange".to_owned());
-            if ui.link(kind).on_hover_text(reference).clicked() {
+            if click_resp.clicked() {
                 action = Some(Action::Inspect(reference.to_owned()));
             }
-            if let Some(event) = event {
-                ui.small(s(event, "created_utc"));
-            }
         });
-        if let Some(event) = event {
-            let body = &event["body"];
-            if let Some(extract) = [
-                "text",
-                "reason",
-                "title",
-                "contribution",
-                "finding",
-                "description",
-            ]
-            .iter()
-            .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
-            {
-                let clean = strip_inline_markdown(extract);
-                ui.add(egui::Label::new(widgets::short_text(&clean, 160)).truncate())
-                    .on_hover_text(widgets::short_text(&clean, 480));
-            }
-        }
+        ui.add_space(6.0_f32);
     }
     action
 }
@@ -590,14 +675,14 @@ fn graph(
         egui::pos2(bounds.left() + 14.0_f32, hdr_y),
         egui::Align2::LEFT_CENTER,
         "BOND CHORDS",
-        FontId::monospace(9.2_f32),
+        FontId::monospace(10.0_f32),
         palette.muted,
     );
     painter.text(
         egui::pos2(bounds.right() - 14.0_f32, hdr_y),
         egui::Align2::RIGHT_CENTER,
         "↑ sent   ↓ recv   ┈ shared",
-        FontId::monospace(9.0_f32),
+        FontId::monospace(10.0_f32),
         palette.muted,
     );
 
@@ -722,18 +807,34 @@ fn graph(
     // Center Optical Astrolabe crystal for the owner persona (zero monogram circles!)
     let sigil_rect = egui::Rect::from_center_size(center, egui::Vec2::splat(56.0_f32));
     paint_sigil(ui, sigil_rect, owner);
-    let label = egui::Rect::from_center_size(
-        center + egui::vec2(0.0_f32, 42.0_f32),
-        egui::vec2((width - 2.0_f32 * node_width - 56.0_f32).max(60.0_f32), 20.0_f32),
+    let owner_ink = palette.ink(persona_color(owner));
+    let owner_max_w = (width - 2.0_f32 * node_width - 56.0_f32).max(60.0_f32);
+    let owner_galley = egui::WidgetText::from(
+        RichText::new(owner_name).strong().color(owner_ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        owner_max_w,
+        egui::FontSelection::Default,
     );
-    ui.place(
-        label,
-        egui::Label::new(
-            RichText::new(owner_name)
-                .strong()
-                .color(palette.ink(persona_color(owner))),
-        )
-        .truncate(),
+    let owner_sz = owner_galley.size();
+    let owner_rect = egui::Rect::from_center_size(
+        center + egui::vec2(0.0_f32, 42.0_f32),
+        egui::vec2(owner_sz.x.min(owner_max_w), owner_sz.y.max(16.0_f32)),
+    );
+    painter.galley(
+        egui::pos2(
+            owner_rect.center().x - owner_sz.x * 0.5_f32,
+            owner_rect.center().y - owner_sz.y * 0.5_f32,
+        ),
+        owner_galley,
+        owner_ink,
+    );
+    ui.interact(
+        owner_rect,
+        ui.id().with(("correspondence-owner-label", owner)),
+        egui::Sense::hover(),
     )
     .on_hover_text(owner_name);
 
@@ -759,8 +860,14 @@ fn graph(
         } else {
             purple_ink
         };
-        let badge_w = (badge_text.chars().count() as f32 * 5.9_f32 + 14.0_f32).max(52.0_f32);
-        let badge_h = 18.0_f32;
+        let badge_galley = painter.layout_no_wrap(
+            badge_text,
+            FontId::monospace(10.0_f32),
+            badge_col,
+        );
+        let badge_sz = badge_galley.size();
+        let badge_w = (badge_sz.x + 14.0_f32).max(52.0_f32);
+        let badge_h = (badge_sz.y + 6.0_f32).max(18.0_f32);
         let bx = slot.mid.x.clamp(
             bounds.left() + badge_w * 0.5_f32 + 6.0_f32,
             (bounds.right() - badge_w * 0.5_f32 - 6.0_f32).max(bounds.left() + badge_w * 0.5_f32 + 6.0_f32),
@@ -781,11 +888,12 @@ fn graph(
             Stroke::new(1.0_f32, badge_col.gamma_multiply(0.80_f32)),
             egui::StrokeKind::Inside,
         );
-        painter.text(
-            badge_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            badge_text,
-            FontId::monospace(9.6_f32),
+        painter.galley(
+            egui::pos2(
+                badge_rect.center().x - badge_sz.x * 0.5_f32,
+                badge_rect.center().y - badge_sz.y * 0.5_f32,
+            ),
+            badge_galley,
             badge_col,
         );
     }

@@ -1,4 +1,5 @@
-//! Controls for reading a rendered page. The source and renderer never see the view transform.
+//! Controls for reading a rendered page or multi-sheet specimen.
+//! The source and renderer never see the view transform.
 use super::theme;
 use eframe::egui::{self, Color32, Painter, Rect, RichText, TextureId, Ui, Vec2};
 
@@ -8,12 +9,33 @@ pub(super) const SAMPLING: egui::TextureOptions = egui::TextureOptions {
     ..egui::TextureOptions::LINEAR
 };
 
-/// One-based PDF page index (not the page label printed on the sheet).
+/// One-based page index (not the page label printed on the sheet).
 pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, jump: &mut String) {
+    controls_with_unit(ui, page, count, jump, "Page");
+}
+
+/// One-based navigation controls parameterized by unit noun (e.g. `"Page"`, `"Sheet"`, `"Slide"`).
+pub(super) fn controls_with_unit(
+    ui: &mut Ui,
+    page: &mut usize,
+    count: Option<usize>,
+    jump: &mut String,
+    unit: &str,
+) {
     let p = theme::palette(ui);
+    let unit_trimmed = unit.trim();
+    let unit_title = if unit_trimmed.is_empty() {
+        "Page"
+    } else {
+        unit_trimmed
+    };
+    let unit_lower = unit_title.to_ascii_lowercase();
+    let unit_plural_lower = pluralize(&unit_lower);
+    let unit_plural_title = pluralize(unit_title);
+
     let Some(count) = count else {
         ui.label(
-            RichText::new(format!("Page {}", format_count(*page)))
+            RichText::new(format!("{unit_title} {}", format_count(*page)))
                 .monospace()
                 .size(theme::SMALL_TEXT)
                 .color(p.muted),
@@ -22,12 +44,15 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
     };
     if count == 0 {
         ui.label(
-            RichText::new("No pages")
+            RichText::new(format!("No {unit_plural_lower}"))
                 .size(theme::SMALL_TEXT)
                 .color(p.muted),
         );
         return;
     }
+
+    *page = (*page).clamp(1, count);
+
     if count == 1 && *page == 1 {
         egui::Frame::new()
             .fill(p.plinth)
@@ -36,21 +61,43 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
             .inner_margin(egui::Margin::symmetric(7, 2))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Page 1 / 1")
+                    RichText::new(format!("{unit_title} 1 / 1"))
                         .monospace()
                         .size(11.5_f32)
                         .color(p.muted),
                 )
-                .on_hover_text("Single-page document");
+                .on_hover_text(format!("Single-{unit_lower} document"));
             });
         return;
     }
+
+    // Keyboard paging when no text input has focus and no popup is open.
+    if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+        let prev_key = ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+        });
+        let next_key = if prev_key {
+            false
+        } else {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            })
+        };
+        if prev_key && *page > 1 {
+            *page -= 1;
+        } else if next_key && *page < count {
+            *page += 1;
+        }
+    }
+
     if ui
         .add_enabled(
             *page > 1,
             egui::Button::new(RichText::new("Previous").size(theme::SMALL_TEXT)).small(),
         )
-        .on_hover_text("Previous page")
+        .on_hover_text(format!("Previous {unit_lower} (← / PageUp)"))
         .clicked()
     {
         *page -= 1;
@@ -59,7 +106,7 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
         .add(
             egui::Button::new(
                 RichText::new(format!(
-                    "Page {} of {}…",
+                    "{unit_title} {} of {}…",
                     format_count(*page),
                     format_count(count)
                 ))
@@ -68,7 +115,9 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
             )
             .small(),
         )
-        .on_hover_text("Go to a PDF page. Count the first sheet as page 1.");
+        .on_hover_text(format!(
+            "Go to a {unit_lower}. Count the first {unit_lower} as 1."
+        ));
     if choose.clicked() {
         jump.clear();
     }
@@ -79,10 +128,13 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
         .width(popup_width)
         .show(|ui| {
             ui.vertical(|ui| {
-                let label =
-                    ui.label(RichText::new("Go to PDF page").size(theme::SMALL_TEXT).strong());
+                let label = ui.label(
+                    RichText::new(format!("Go to {unit_lower}"))
+                        .size(theme::SMALL_TEXT)
+                        .strong(),
+                );
                 ui.label(
-                    RichText::new(format!("Pages 1–{}", format_count(count)))
+                    RichText::new(format!("{unit_plural_title} 1–{}", format_count(count)))
                         .monospace()
                         .size(11.5_f32)
                         .color(p.muted),
@@ -111,7 +163,7 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "Enter a whole page number from 1 to {}.",
+                                "Enter a whole {unit_lower} number from 1 to {}.",
                                 format_count(count)
                             ))
                             .size(theme::SMALL_TEXT)
@@ -125,8 +177,11 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
                     if ui
                         .add_enabled(
                             number.is_some(),
-                            egui::Button::new(RichText::new("Open page").size(theme::SMALL_TEXT))
-                                .small(),
+                            egui::Button::new(
+                                RichText::new(format!("Open {unit_lower}"))
+                                    .size(theme::SMALL_TEXT),
+                            )
+                            .small(),
                         )
                         .clicked()
                         || enter
@@ -145,7 +200,7 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
                             egui::Button::new(RichText::new("First").size(theme::SMALL_TEXT))
                                 .small(),
                         )
-                        .on_hover_text("Jump to page 1")
+                        .on_hover_text(format!("Jump to {unit_lower} 1"))
                         .clicked()
                     {
                         *page = 1;
@@ -158,7 +213,7 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
                             egui::Button::new(RichText::new("Last").size(theme::SMALL_TEXT))
                                 .small(),
                         )
-                        .on_hover_text(format!("Jump to page {}", format_count(count)))
+                        .on_hover_text(format!("Jump to {unit_lower} {}", format_count(count)))
                         .clicked()
                     {
                         *page = count;
@@ -173,14 +228,14 @@ pub(super) fn navigation(ui: &mut Ui, page: &mut usize, count: Option<usize>, ju
             *page < count,
             egui::Button::new(RichText::new("Next").size(theme::SMALL_TEXT)).small(),
         )
-        .on_hover_text("Next page")
+        .on_hover_text(format!("Next {unit_lower} (→ / PageDown)"))
         .clicked()
     {
         *page += 1;
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum Orientation {
     #[default]
     Original,
@@ -190,41 +245,93 @@ pub(super) enum Orientation {
 }
 
 impl Orientation {
-    fn label(self) -> &'static str {
+    pub fn rotate_cw(self) -> Self {
         match self {
-            Self::Original => "Original",
-            Self::Right => "90° right",
+            Self::Original => Self::Right,
+            Self::Right => Self::Half,
+            Self::Half => Self::Left,
+            Self::Left => Self::Original,
+        }
+    }
+
+    pub fn rotate_ccw(self) -> Self {
+        match self {
+            Self::Original => Self::Left,
+            Self::Left => Self::Half,
+            Self::Half => Self::Right,
+            Self::Right => Self::Original,
+        }
+    }
+
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Original => 0,
+            Self::Right => 90,
+            Self::Half => 180,
+            Self::Left => 270,
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Original => "0°",
+            Self::Right => "90°",
             Self::Half => "180°",
-            Self::Left => "90° left",
+            Self::Left => "270°",
         }
     }
 
     pub fn control(&mut self, ui: &mut Ui) -> bool {
         let before = *self;
         let p = theme::palette(ui);
-        let combo_width = 132.0_f32.min(ui.max_rect().width().max(84.0_f32));
-        let selected = RichText::new(format!("View: {}", self.label()))
-            .size(theme::SMALL_TEXT)
-            .color(if *self == Self::Original {
-                p.text
-            } else {
-                p.accent
-            });
-        egui::ComboBox::from_id_salt("page-orientation")
-            .width(combo_width)
-            .truncate()
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for turn in [Self::Original, Self::Right, Self::Half, Self::Left] {
-                    ui.selectable_value(
-                        self,
-                        turn,
-                        RichText::new(turn.label()).size(theme::SMALL_TEXT),
-                    );
-                }
-            })
-            .response
-            .on_hover_text("Turn the view, not the file. Applies while reading this document.");
+
+        if !ui.ctx().wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::R)) {
+                *self = self.rotate_ccw();
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R)) {
+                *self = self.rotate_cw();
+            }
+        }
+
+        if ui
+            .add(
+                egui::Button::new(RichText::new("⟲").size(theme::SMALL_TEXT).color(p.text))
+                    .small(),
+            )
+            .on_hover_text("Rotate 90° counter-clockwise (Shift+R). Turns the view, not the file.")
+            .clicked()
+        {
+            *self = self.rotate_ccw();
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("⟳").size(theme::SMALL_TEXT).color(p.text))
+                    .small(),
+            )
+            .on_hover_text("Rotate 90° clockwise (R). Turns the view, not the file.")
+            .clicked()
+        {
+            *self = self.rotate_cw();
+        }
+        if *self != Self::Original {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(self.short_label())
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.accent),
+                    )
+                    .small()
+                    .selected(true),
+                )
+                .on_hover_text("Reset view orientation to original (0°)")
+                .clicked()
+            {
+                *self = Self::Original;
+            }
+        }
+
         *self != before
     }
 
@@ -258,6 +365,19 @@ impl Orientation {
             };
         }
         painter.add(mesh);
+    }
+}
+
+fn pluralize(word: &str) -> String {
+    if word.ends_with('s') || word.ends_with('x') || word.ends_with('z') {
+        format!("{word}es")
+    } else if let Some(stem) = word.strip_suffix('y') {
+        if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) {
+            return format!("{stem}ies");
+        }
+        format!("{word}s")
+    } else {
+        format!("{word}s")
     }
 }
 

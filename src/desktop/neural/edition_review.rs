@@ -9,25 +9,40 @@ pub(super) fn summary(ui: &mut Ui, review: &Value) -> bool {
     let Some(accepted) = review["accepted"].as_bool() else {
         return false;
     };
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let latest = review["decision_count"]
         .as_u64()
         .filter(|n| *n > 1)
         .map(|n| format!("Latest of {n} decisions · "))
         .unwrap_or_default();
-    let verdict = if accepted {
-        "Accepted"
+    let (verdict, color) = if accepted {
+        ("✓ Accepted", theme::GREEN)
     } else {
-        "Changes requested"
+        ("! Changes requested", widgets::PEER_CONCERN_COLOR)
     };
     let basis = review["reviewed_brief"]
         .as_str()
         .map(|r| format!("brief {}", revision(r)))
         .unwrap_or_else(|| "review basis not recorded".into());
-    ui.small(format!(
-        "{latest}{verdict} · {} · {basis}",
-        s(review, "reviewer")
-    ))
-    .on_hover_text(s(review, "reference"));
+    let wash = widgets::dual_wash(p, dark, color);
+    let ink = p.ink_on(color, wash);
+    let border = widgets::dual_border(p, dark, color);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+        egui::Frame::new()
+            .fill(wash)
+            .stroke(Stroke::new(0.8_f32, border))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(verdict).size(11.5_f32).strong().color(ink));
+            })
+            .response
+            .on_hover_text(s(review, "reference"));
+        ui.small(format!("{latest}{} · {basis}", s(review, "reviewer")))
+            .on_hover_text(s(review, "reference"));
+    });
     true
 }
 
@@ -146,21 +161,58 @@ impl Form {
         let mut ready = false;
         let mut load_issued = false;
         let mut refreshed = false;
-        let accent = theme::palette(ui).ink(theme::ACCENT);
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         if let Some((issued, current, now)) =
             basis(app, &self.edition).filter(|(i, _, _)| *i == self.issued_under)
         {
             let stale = current != self.confirmed_head;
             if stale {
-                ui.colored_label(
-                    accent,
-                    "The brief changed. Your draft has not moved.",
-                );
-                if let Some(amendment) = now["amendments"].as_array().and_then(|a| a.last()) {
-                    ui.strong(format!("Latest amendment · {}", s(amendment, "author")));
-                    ui.label(document::excerpt(s(amendment, "text"), 240));
+                let wash = widgets::dual_wash(p, dark, theme::ACCENT);
+                let warn_ink = p.ink_on(theme::ACCENT, wash);
+                let callout = egui::Frame::new()
+                    .fill(wash)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        widgets::dual_border(p, dark, theme::ACCENT),
+                    ))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("! The brief changed. Your draft has not moved.")
+                                .strong()
+                                .color(warn_ink),
+                        );
+                        if let Some(amendment) =
+                            now["amendments"].as_array().and_then(|a| a.last())
+                        {
+                            ui.add_space(3.0_f32);
+                            ui.strong(format!("Latest amendment · {}", s(amendment, "author")));
+                            ui.add(
+                                egui::Label::new(document::excerpt(s(amendment, "text"), 240))
+                                    .wrap(),
+                            );
+                        }
+                        ui.add_space(4.0_f32);
+                        brief_terms::show(ui, current, now, "Current terms", &mut inspect);
+                    })
+                    .response;
+                let rect = callout.rect;
+                if rect.height() > 8.0_f32 {
+                    let stripe = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 3.0_f32, rect.top() + 5.0_f32),
+                        egui::pos2(rect.left() + 6.0_f32, rect.bottom() - 5.0_f32),
+                    );
+                    ui.painter().rect_filled(stripe, 2_u8, warn_ink);
                 }
-                brief_terms::show(ui, current, now, "Current terms", &mut inspect);
+                ui.add_space(4.0_f32);
             }
             if self.reviewed != current {
                 if !stale {
@@ -203,10 +255,25 @@ impl Form {
             }
             ready = !stale;
         } else {
-            ui.colored_label(
-                accent,
-                "The issuing or current brief is unavailable. Your draft is kept.",
-            );
+            let wash = widgets::dual_wash(p, dark, theme::ACCENT);
+            let warn_ink = p.ink_on(theme::ACCENT, wash);
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    widgets::dual_border(p, dark, theme::ACCENT),
+                ))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(
+                            "The issuing or current brief is unavailable. Your draft is kept.",
+                        )
+                        .color(warn_ink),
+                    );
+                });
         }
         if refreshed {
             app.error = None;
@@ -229,24 +296,43 @@ impl Form {
         );
         ui.small("Records your decision on this edition. Does not resume work.");
         let mut command = None;
+        let can_submit = ready && self.pending_issued.is_none() && !self.reason.trim().is_empty();
         ui.horizontal_wrapped(|ui| {
-            for (reject, label) in [(false, "Accept edition"), (true, "Request changes")] {
-                if ui
-                    .add_enabled(
-                        ready && self.pending_issued.is_none() && !self.reason.trim().is_empty(),
-                        egui::Button::new(label),
-                    )
-                    .clicked()
-                {
-                    command = Some(Command::Accept {
-                        delivery: self.edition.clone(),
-                        brief: self.reviewed.clone(),
-                        current_brief: (self.confirmed_head != self.reviewed)
-                            .then(|| self.confirmed_head.clone()),
-                        reject,
-                        reason: self.reason.clone(),
-                    });
-                }
+            if ui
+                .add_enabled(can_submit, theme::primary("Accept edition"))
+                .clicked()
+            {
+                command = Some(Command::Accept {
+                    delivery: self.edition.clone(),
+                    brief: self.reviewed.clone(),
+                    current_brief: (self.confirmed_head != self.reviewed)
+                        .then(|| self.confirmed_head.clone()),
+                    reject: false,
+                    reason: self.reason.clone(),
+                });
+            }
+            let concern_fill = widgets::dual_wash(p, dark, widgets::PEER_CONCERN_COLOR);
+            let concern_ink = p.ink_on(widgets::PEER_CONCERN_COLOR, concern_fill);
+            let concern_border = widgets::dual_border(p, dark, widgets::PEER_CONCERN_COLOR);
+            let reject_btn = egui::Button::new(
+                RichText::new("Request changes")
+                    .color(if can_submit { concern_ink } else { p.muted })
+                    .strong(),
+            )
+            .fill(if can_submit { concern_fill } else { p.header })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if can_submit { concern_border } else { p.border },
+            ));
+            if ui.add_enabled(can_submit, reject_btn).clicked() {
+                command = Some(Command::Accept {
+                    delivery: self.edition.clone(),
+                    brief: self.reviewed.clone(),
+                    current_brief: (self.confirmed_head != self.reviewed)
+                        .then(|| self.confirmed_head.clone()),
+                    reject: true,
+                    reason: self.reason.clone(),
+                });
             }
         });
         command

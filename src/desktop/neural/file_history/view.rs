@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::renderers::{probe_path, ShellAction};
 
 fn revision(reference: &str) -> &str {
     reference.rsplit_once('@').map_or("?", |(_, n)| n)
@@ -34,7 +35,10 @@ fn evidence_link(response: egui::Response, target: &str, action: &mut Option<Act
         let width = (bounds.x - 24.).clamp(1., 460.);
         ui.set_max_width(width);
         let mut job = egui::text::LayoutJob::simple(
-            target.into(), FontId::monospace(12.), ui.visuals().text_color(), width,
+            target.into(),
+            FontId::monospace(12.),
+            ui.visuals().text_color(),
+            width,
         );
         job.wrap.break_anywhere = true;
         job.wrap.max_rows = ((bounds.y - 24.) / 18.).floor().clamp(1., 8.) as usize;
@@ -48,13 +52,49 @@ fn evidence_link(response: egui::Response, target: &str, action: &mut Option<Act
 // The same pane moves between columns and tabs. Keep scroll position and
 // expanded sections with the edition, not its current place in the UI tree.
 fn reading_pane(ui: &mut Ui, id: egui::Id, height: f32, contents: impl FnOnce(&mut Ui)) {
+    let clamped = height.max(60.0_f32);
     ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
         egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .min_scrolled_height(1.)
-            .max_height(height)
+            .auto_shrink([false, false])
+            .min_scrolled_height(clamped)
+            .max_height(clamped)
             .show(ui, contents);
     });
+}
+
+fn status_pill(ui: &mut Ui, text: &str, tone: Color32, surface: Color32, dark: bool) {
+    let p = theme::palette(ui);
+    let fill = surface.lerp_to_gamma(tone, if dark { 0.22_f32 } else { 0.14_f32 });
+    let ink = p.ink_on(tone, fill);
+    let border = ink.gamma_multiply(0.40_f32);
+    let galley = egui::WidgetText::from(RichText::new(text).monospace().strong().size(10.0_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+    let pad = egui::vec2(5.5_f32, 2.0_f32);
+    let sz = egui::vec2(
+        galley.size().x + pad.x * 2.0_f32,
+        galley.size().y + pad.y * 2.0_f32,
+    );
+    let (rect, _) = ui.allocate_exact_size(sz, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        4.0_f32,
+        fill,
+        Stroke::new(0.8_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
 }
 
 impl App {
@@ -62,84 +102,122 @@ impl App {
         &mut self,
         ui: &mut Ui,
         width: f32,
-        margin: i8,
+        height: f32,
         action: &mut Option<Action>,
-    ) {
+    ) -> bool {
         ui.set_width(width);
-        let viewport = ui.ctx().content_rect();
-        let compact = width < 790. || viewport.height() < 450.;
         let p = theme::palette(ui);
-        ui.horizontal(|ui| {
-            if width >= 220. {
-                theme::glyph(ui, Icon::Files, p.accent);
-            }
-            ui.strong(RichText::new("File history").size(if width < 220. { 16. } else { 20. }));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    ui.close();
-                }
-            });
-        });
-        let page = self.file_history.page.result.as_ref()
-            .and_then(|r| r.as_ref().ok()).cloned();
+        let page = self
+            .file_history
+            .page
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .cloned();
+
+        let path_title = if self.file_history.opened_path.is_empty() {
+            self.file_history.opened.as_str()
+        } else {
+            self.file_history.opened_path.as_str()
+        };
+        let subtitle = match page.as_ref().and_then(|pg| pg["total"].as_u64()) {
+            Some(total) => format!(
+                "{path_title}  ·  {}",
+                counted(total, "retained revision", "retained revisions")
+            ),
+            None => path_title.to_owned(),
+        };
+
+        let closed = design::sheet_header_bar(ui, "File history", Some(&subtitle), true);
+
+        let compact = width < 760.0_f32 || height < 340.0_f32;
         if compact && page.is_some() {
-            let history = &mut self.file_history;
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut history.show_list, false, format!("Revision {}", revision(&history.selected)));
-                ui.selectable_value(&mut history.show_list, true, "All revisions");
-            });
+            let rev_label = format!("Revision {}", revision(&self.file_history.selected));
+            let total = page
+                .as_ref()
+                .and_then(|pg| pg["total"].as_u64())
+                .map(|n| n as usize);
+            design::segmented_tabs(
+                ui,
+                "file-history-compact-tabs",
+                &mut self.file_history.show_list,
+                &[
+                    (false, rev_label.as_str(), None),
+                    (true, "All revisions", total),
+                ],
+                None,
+            );
+            ui.add_space(6.0_f32);
         }
-        ui.separator();
-        let height = (viewport.bottom() - ui.cursor().top() - f32::from(margin) - 8.).clamp(1., 640.);
+
+        let body_height = ui.available_height().max(120.0_f32);
         let list_id = egui::Id::new(("file-history-list", &self.file_history.opened));
         let detail_id = egui::Id::new(("file-history-edition", &self.file_history.selected));
+
         if let Some(page) = page.filter(|_| !compact) {
-            ui.horizontal_top(|ui| {
-                let left = (width * 0.28).clamp(220., 280.);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(left);
-                        reading_pane(ui, list_id, height, |ui| self.revision_list(ui, &page, action));
-                    },
-                );
-                ui.separator();
-                let right = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right, height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(right);
-                        reading_pane(ui, detail_id, height, |ui| self.history_pane(ui, false, action));
-                    },
-                );
-            });
+            let split_id = egui::Id::new(("file-history-split", &self.file_history.opened));
+            let default_left = (width * 0.30_f32).clamp(240.0_f32, 330.0_f32);
+            let max_left = (width * 0.48_f32).max(240.0_f32);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, body_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(width, body_height));
+                    ui.set_max_size(egui::vec2(width, body_height));
+                    egui::SidePanel::left(split_id)
+                        .resizable(true)
+                        .default_width(default_left)
+                        .width_range(210.0_f32..=max_left)
+                        .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin {
+                            left: 0,
+                            right: 10,
+                            top: 2,
+                            bottom: 2,
+                        }))
+                        .show_inside(ui, |ui| {
+                            let h = ui.available_height().max(80.0_f32);
+                            reading_pane(ui, list_id, h, |ui| self.revision_list(ui, &page, action));
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin {
+                            left: 10,
+                            right: 0,
+                            top: 2,
+                            bottom: 2,
+                        }))
+                        .show_inside(ui, |ui| {
+                            let h = ui.available_height().max(80.0_f32);
+                            reading_pane(ui, detail_id, h, |ui| {
+                                self.history_pane(ui, false, action)
+                            });
+                        });
+                },
+            );
         } else {
             let list = compact && self.file_history.show_list;
-            reading_pane(ui, if list { list_id } else { detail_id }, height, |ui| {
+            reading_pane(ui, if list { list_id } else { detail_id }, body_height, |ui| {
                 self.history_pane(ui, list, action)
             });
         }
+
+        closed
     }
 
     fn history_pane(&mut self, ui: &mut Ui, list: bool, action: &mut Option<Action>) {
+        let p = theme::palette(ui);
         let history = &self.file_history;
-        let name = if history.opened_path.is_empty() {
-            &history.opened
-        } else {
-            &history.opened_path
-        };
-        ui.add(
-            egui::Label::new(
-                RichText::new(name)
-                    .size(if ui.available_width() < 500. { 18. } else { 22. })
-                    .strong(),
-            )
-            .wrap(),
-        );
         let loaded = history.page.result.clone();
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
             let mut focus = |ui: &mut Ui, label: String, r: &str| {
                 if r == history.selected || history.page.pending.is_some() {
-                    ui.weak(label).on_hover_text(r);
-                } else if ui.link(label).on_hover_text(r).clicked() {
+                    ui.label(RichText::new(label).size(12.5_f32).color(p.muted))
+                        .on_hover_text(r);
+                } else if ui
+                    .link(RichText::new(label).size(12.5_f32))
+                    .on_hover_text(r)
+                    .clicked()
+                {
                     *action = Some(Action::Select(r.into()));
                 }
             };
@@ -158,33 +236,43 @@ impl App {
                         ui.weak("·  Current head unavailable");
                     }
                 }
-                if let Some(total) = page["total"].as_u64() {
-                    ui.weak(format!(
-                        "·  {}",
-                        counted(total, "retained revision", "retained revisions")
-                    ));
-                }
             }
             if history.page.pending.is_some() {
                 ui.add(egui::Spinner::new().size(13.));
             }
         });
-        ui.add_space(4.);
-        ui.separator();
+        ui.add_space(4.0_f32);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
+
         let page = match loaded {
             None => {
-                ui.weak("Reading retained revisions…");
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Reading retained revisions…",
+                    "Verifying revision chain, authorship, and byte digests.",
+                    |_| {},
+                );
                 return;
             }
             Some(Err(reason)) => {
-                ui.strong("File history unavailable");
-                ui.add(egui::Label::new(reason).wrap());
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Retry history").clicked() {
-                        *action = Some(Action::RetryHistory);
-                    }
-                    link(ui, "Open exact file", Some(&history.opened), action);
-                });
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "File history unavailable",
+                    &reason,
+                    |ui| {
+                        if ui
+                            .button("Retry history")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            *action = Some(Action::RetryHistory);
+                        }
+                        link(ui, "Open exact file", Some(&history.opened), action);
+                    },
+                );
                 return;
             }
             Some(Ok(page)) => page,
@@ -194,72 +282,206 @@ impl App {
         } else if let Some(row) = rows(&page).iter().find(|r| r["reference"] == history.selected) {
             self.revision_detail(ui, row, action);
         } else if history.page.pending.is_some() {
-            ui.weak("Locating this revision…");
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(13.0_f32));
+                ui.weak("Locating this revision…");
+            });
         } else {
-            ui.weak("This page has no retained file revisions.");
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No revisions on this page",
+                "This page has no retained file revisions.",
+                |_| {},
+            );
         }
     }
 
     fn revision_list(&self, ui: &mut Ui, page: &Value, action: &mut Option<Action>) {
-        ui.strong("Retained revisions");
         let total = page["total"].as_u64().unwrap_or(0) as usize;
         let offset = page["offset"].as_u64().unwrap_or(0) as usize;
+        let meta = counted(total as u64, "revision", "revisions");
+        design::section_header(ui, "Retained revisions", Some(&meta));
+
         if total > PAGE {
-            ui.horizontal_wrapped(|ui| {
-                let ready = self.file_history.page.pending.is_none();
-                if ui
-                    .add_enabled(ready && offset > 0, egui::Button::new("Newer").small())
-                    .clicked()
-                {
-                    *action = Some(Action::Page(offset.saturating_sub(PAGE)));
-                }
-                ui.small(format!(
-                    "{}–{} of {total}",
-                    offset + 1,
-                    (offset + PAGE).min(total)
-                ));
-                if ui
-                    .add_enabled(
-                        ready && offset + PAGE < total,
-                        egui::Button::new("Older").small(),
-                    )
-                    .clicked()
-                {
-                    *action = Some(Action::Page(offset + PAGE));
-                }
-            });
+            let ready = self.file_history.page.pending.is_none();
+            let range_text = format!(
+                "{}–{} of {total}",
+                offset + 1,
+                (offset + PAGE).min(total)
+            );
+            let (prev, next) = design::editorial_pager(
+                ui,
+                &range_text,
+                ready && offset > 0,
+                ready && offset + PAGE < total,
+            );
+            if prev {
+                *action = Some(Action::Page(offset.saturating_sub(PAGE)));
+            } else if next {
+                *action = Some(Action::Page(offset + PAGE));
+            }
+            ui.add_space(4.0_f32);
         }
+
+        let dark = ui.visuals().dark_mode;
         for row in rows(page) {
             let reference = s(row, "reference");
             ui.push_id(reference, |ui| {
-                ui.add_space(5.);
+                ui.add_space(5.0_f32);
                 let selected = reference == self.file_history.selected;
                 let p = theme::palette(ui);
-                let highlight = if selected { p.selection } else { p.panel };
+                let highlight = if selected {
+                    p.panel
+                        .lerp_to_gamma(p.accent, if dark { 0.16_f32 } else { 0.12_f32 })
+                } else {
+                    p.panel
+                };
+                let border = if selected {
+                    p.border_for(p.accent)
+                } else {
+                    p.hairline
+                };
+                let text_ink = p.ink_on(p.text, highlight);
+                let muted_ink = p.ink_on(p.muted, highlight);
+
                 let response = egui::Frame::new()
                     .fill(highlight)
-                    .inner_margin(8)
+                    .stroke(Stroke::new(if selected { 1.1_f32 } else { 0.85_f32 }, border))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
                     .corner_radius(6)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0_f32;
+
+                        // Row 1: Revision title + crisp status pills
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!("Revision {}", revision(reference)));
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 3.0_f32);
+                            ui.label(
+                                RichText::new(format!("Revision {}", revision(reference)))
+                                    .size(13.5_f32)
+                                    .strong()
+                                    .color(text_ink),
+                            );
                             if row["current"] == true {
-                                ui.small("Current");
+                                status_pill(ui, "Current", theme::GREEN, highlight, dark);
                             }
                             if reference == self.file_history.opened {
-                                ui.small("Opened");
+                                status_pill(ui, "Opened", TEAL, highlight, dark);
+                            }
+                            if row["retired"] == true {
+                                status_pill(ui, "Retired", p.muted, highlight, dark);
                             }
                         });
-                        ui.label(match row["editor"]["person"].as_str() {
-                            Some(who) => format!("{} by {}", verb(s(row, "tool")), self.label(who)),
-                            None => "Editor unverified".into(),
+
+                        // Row 2: Editor with Optical Astrolabe persona_sigil
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            match row["editor"]["person"].as_str() {
+                                Some(who) => {
+                                    let is_persona = self.is_persona(who);
+                                    if is_persona {
+                                        let (sig_rect, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(17.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            sig_rect,
+                                            who,
+                                            row["editor"]["work"].as_str(),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(verb(s(row, "tool")))
+                                            .size(12.0_f32)
+                                            .color(muted_ink),
+                                    );
+                                    let who_col = if is_persona {
+                                        p.ink_on(persona_color(who), highlight)
+                                    } else {
+                                        text_ink
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(self.label(who))
+                                                .size(12.0_f32)
+                                                .strong()
+                                                .color(who_col),
+                                        )
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::hover()),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new("Editor unverified")
+                                            .size(12.0_f32)
+                                            .color(muted_ink),
+                                    );
+                                }
+                            }
                         });
-                        if let Some(stamp) = row["created_utc"].as_str() {
-                            ui.small(RichText::new(stamp).color(p.muted));
-                        }
+
+                        // Row 3: Timestamp + human-readable file size
+                        ui.horizontal(|ui| {
+                            let bytes = row["bytes"].as_u64();
+                            if let Some(b) = bytes {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(size(b))
+                                                .monospace()
+                                                .size(10.5_f32)
+                                                .color(muted_ink),
+                                        )
+                                        .on_hover_text(counted(b, "byte", "bytes"));
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                if let Some(stamp) = row["created_utc"].as_str() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(stamp)
+                                                                .monospace()
+                                                                .size(10.5_f32)
+                                                                .color(muted_ink),
+                                                        )
+                                                        .truncate()
+                                                        .selectable(false)
+                                                        .sense(egui::Sense::hover()),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            } else if let Some(stamp) = row["created_utc"].as_str() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(stamp)
+                                            .monospace()
+                                            .size(10.5_f32)
+                                            .color(muted_ink),
+                                    )
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(egui::Sense::hover()),
+                                );
+                            }
+                        });
                     })
                     .response;
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    response.rect,
+                    6.0_f32,
+                    selected.then_some(p.accent),
+                    p,
+                    dark,
+                );
                 let button = ui
                     .interact(response.rect, ui.id().with("select"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -272,7 +494,7 @@ impl App {
                         format!("Revision {}", revision(reference)),
                     )
                 });
-                if button.has_focus() || button.hovered() {
+                if button.has_focus() || (button.hovered() && !selected) {
                     ui.painter().rect_stroke(
                         response.rect,
                         6.0_f32,
@@ -288,34 +510,75 @@ impl App {
     }
 
     fn revision_detail(&mut self, ui: &mut Ui, row: &Value, action: &mut Option<Action>) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
         let reference = s(row, "reference");
+        let path = s(row, "path");
+        let media = s(row, "media");
+        let probed = probe_path(path, (!media.is_empty()).then_some(media));
+
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
             ui.label(
                 RichText::new(format!("Revision {}", revision(reference)))
-                    .size(20.)
-                    .strong(),
+                    .size(19.0_f32)
+                    .strong()
+                    .color(p.text),
             );
-            if row["retired"] == true {
-                ui.small("Retired");
+            design::pill_tag(ui, probed.tag, probed.color, true, false);
+            if row["current"] == true {
+                status_pill(ui, "Current", theme::GREEN, p.canvas, dark);
             }
-            link(ui, "Open exact file", Some(reference), action);
-            let path = s(row, "path");
-            if row["record_verified"] == true && print_preview::is_html(path, s(row, "media"))
-                && ui.add_enabled(row["bytes_verified"] == true, egui::Button::new("Print preview"))
-                    .on_disabled_hover_text("The retained contents are unavailable.").clicked()
+            if reference == self.file_history.opened {
+                status_pill(ui, "Opened", TEAL, p.canvas, dark);
+            }
+            if row["retired"] == true {
+                status_pill(ui, "Retired", p.muted, p.canvas, dark);
+            }
+            if let Some(bytes) = row["bytes"].as_u64() {
+                ui.label(
+                    RichText::new(size(bytes))
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                )
+                .on_hover_text(counted(bytes, "byte", "bytes"));
+            }
+            link(ui, "Open exact file ↗", Some(reference), action);
+            if row["record_verified"] == true
+                && print_preview::is_html(path, media)
+                && ui
+                    .add_enabled(
+                        row["bytes_verified"] == true,
+                        egui::Button::new("Print preview").small(),
+                    )
+                    .on_disabled_hover_text("The retained contents are unavailable.")
+                    .clicked()
             {
-                *action = Some(Action::Print { reference: reference.into(), path: path.into() });
+                *action = Some(Action::Print {
+                    reference: reference.into(),
+                    path: path.into(),
+                });
             }
         });
-        if let Some(path) = row["path"].as_str() {
-            if path != self.file_history.opened_path {
-                ui.add(egui::Label::new(path).wrap());
+        if let Some(row_path) = row["path"].as_str() {
+            if row_path != self.file_history.opened_path {
+                ui.add(
+                    egui::Label::new(RichText::new(row_path).monospace().size(12.0_f32).color(p.muted))
+                        .wrap(),
+                );
             }
         }
         if row["record_verified"] != true {
-            ui.weak("The retained version record could not be verified.");
+            ui.label(
+                RichText::new("The retained version record could not be verified.")
+                    .size(12.0_f32)
+                    .color(p.ink(theme::ACCENT)),
+            );
         }
-        ui.add_space(5.);
+        ui.add_space(5.0_f32);
+
+        // Provenance summary
         let editor = &row["editor"];
         let origin = &row["content_origin"];
         let same_source = editor.is_object() && editor == origin;
@@ -325,10 +588,25 @@ impl App {
             } else {
                 verb(s(editor, "tool"))
             };
-            ui.label(RichText::new(format!("{} by {}", edit, self.label(who))).strong())
-                .on_hover_text(who);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                let is_persona = self.is_persona(who);
+                if is_persona {
+                    let (sig_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                    self.paint_persona_sigil(ui, sig_rect, who, editor["work"].as_str());
+                }
+                ui.label(RichText::new(format!("{edit} by")).color(p.muted));
+                let who_col = if is_persona {
+                    p.ink_on(persona_color(who), p.canvas)
+                } else {
+                    p.text
+                };
+                ui.label(RichText::new(self.label(who)).strong().color(who_col))
+                    .on_hover_text(who);
+            });
         } else {
-            ui.label("Revision editor unverified");
+            ui.label(RichText::new("Revision editor unverified").color(p.muted));
         }
         self.file_evidence(ui, editor, "Revision", action);
         if same_source {
@@ -343,6 +621,12 @@ impl App {
                 _ => "Content supplied by",
             };
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                if self.is_persona(who) {
+                    let (sig_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+                    self.paint_persona_sigil(ui, sig_rect, who, origin["work"].as_str());
+                }
                 ui.label(format!("{role} {}", self.label(who)))
                     .on_hover_text(who);
                 if let Some(source) = origin["reference"].as_str().filter(|r| *r != reference) {
@@ -361,11 +645,11 @@ impl App {
             ui.weak("Content origin unverified");
         }
         let capture = &origin["command_capture"];
-        if let Some(path) = capture["path"].as_str() {
+        if let Some(capture_path) = capture["path"].as_str() {
             egui::CollapsingHeader::new("Matching command capture")
                 .id_salt(("file-capture", reference))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(path).wrap().selectable(true));
+                    ui.add(egui::Label::new(capture_path).wrap().selectable(true));
                     ui.small(if capture["seen_in"] == origin["decision"] {
                         "The registering decision received this command’s file index."
                     } else {
@@ -373,60 +657,59 @@ impl App {
                     });
                     ui.weak("A capture is not proof that the program created the file or that the persona read its contents.");
                     ui.horizontal_wrapped(|ui| {
-                        link(ui, "Command receipt", capture["command_receipt"].as_str(), action);
-                        link(ui, "Receiving decision", capture["seen_in"].as_str(), action);
+                        link(
+                            ui,
+                            "Command receipt",
+                            capture["command_receipt"].as_str(),
+                            action,
+                        );
+                        link(
+                            ui,
+                            "Receiving decision",
+                            capture["seen_in"].as_str(),
+                            action,
+                        );
                     });
                 });
         }
         self.file_deliveries(ui, reference, action);
-        ui.add_space(6.);
-        ui.separator();
-        ui.add_space(3.);
-        if let Some(previous) = row["previous"].as_str() {
-            ui.label(
-                RichText::new(format!("Changes from revision {}", revision(previous)))
-                    .size(17.)
-                    .strong(),
-            );
-            let changed = fields(row);
-            if !changed.is_empty() {
-                ui.small(format!("Changed metadata · {}", changed.join(", ")));
-            }
-            let pair = &self.file_history.comparing;
-            if pair
-                .as_ref()
-                .is_none_or(|(a, b)| a != reference || b != previous)
-            {
-                ui.weak("Reading both revisions…");
-            } else if let Some(result) = self.file_history.comparison.result.clone() {
-                match result {
-                    Ok(comparison) => {
-                        show_comparison(ui, &comparison, &mut self.file_history.diff_page, action)
-                    }
-                    Err(reason) => {
-                        ui.strong("Comparison unavailable");
-                        ui.add(egui::Label::new(reason).wrap());
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("Retry comparison").clicked() {
-                                *action = Some(Action::RetryComparison);
-                            }
-                            link(ui, "Open previous file", Some(previous), action);
-                            link(ui, "Open selected file", Some(reference), action);
-                        });
-                    }
-                }
-            } else {
-                ui.weak("Reading both revisions…");
-            }
-        } else if row["changes"]["content"] == "created" {
-            ui.strong("First retained revision");
-            if let Some(bytes) = row["bytes"].as_u64() {
-                ui.label(counted(bytes, "byte", "bytes"));
-            }
+
+        ui.add_space(6.0_f32);
+        design::divider_h(ui);
+        ui.add_space(6.0_f32);
+
+        // Mode switcher: Changes (Diff / Comparison) vs Inline preview (ViewerShell)
+        let previous = row["previous"].as_str();
+        let changes_tab_label = if previous.is_some() {
+            "Changes"
         } else {
-            ui.weak("No verified adjacent revision is available for comparison.");
+            "Summary"
+        };
+        let tab_changed = design::segmented_tabs(
+            ui,
+            ("file-history-detail-tab", reference),
+            &mut self.file_history.detail_tab,
+            &[
+                (DetailTab::Changes, changes_tab_label, None),
+                (DetailTab::Preview, "Inline preview", None),
+            ],
+            None,
+        );
+        if tab_changed && self.file_history.detail_tab == DetailTab::Preview {
+            self.file_history.sync_inline_preview(ui.ctx(), &self.root);
         }
-        ui.add_space(6.);
+        ui.add_space(6.0_f32);
+
+        match self.file_history.detail_tab {
+            DetailTab::Changes => {
+                self.revision_changes_section(ui, row, reference, previous, action);
+            }
+            DetailTab::Preview => {
+                self.revision_preview_section(ui, reference, previous, action);
+            }
+        }
+
+        ui.add_space(8.0_f32);
         egui::CollapsingHeader::new("Exact references")
             .id_salt(("file-history-refs", reference))
             .show(ui, |ui| {
@@ -440,6 +723,194 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(sha).monospace()).wrap());
                 }
             });
+    }
+
+    fn revision_changes_section(
+        &mut self,
+        ui: &mut Ui,
+        row: &Value,
+        reference: &str,
+        previous: Option<&str>,
+        action: &mut Option<Action>,
+    ) {
+        let p = theme::palette(ui);
+        if let Some(previous) = previous {
+            ui.label(
+                RichText::new(format!("Changes from revision {}", revision(previous)))
+                    .size(16.0_f32)
+                    .strong()
+                    .color(p.text),
+            );
+            let changed = fields(row);
+            if !changed.is_empty() {
+                ui.label(
+                    RichText::new(format!("Changed metadata · {}", changed.join(", ")))
+                        .size(12.0_f32)
+                        .color(p.muted),
+                );
+            }
+            ui.add_space(4.0_f32);
+            let pair_matches = self
+                .file_history
+                .comparing
+                .as_ref()
+                .is_some_and(|(a, b)| a == reference && b == previous);
+            let comp_result = self.file_history.comparison.result.clone();
+            if !pair_matches || comp_result.is_none() {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Reading both revisions…",
+                    "Comparing exact retained bytes and computing line alignment.",
+                    |_| {},
+                );
+            } else if let Some(result) = comp_result {
+                match result {
+                    Ok(comparison) => {
+                        let diff_view = self
+                            .file_history
+                            .diff_view
+                            .as_mut()
+                            .filter(|(a, b, _)| {
+                                *a == comparison.before.reference
+                                    && *b == comparison.after.reference
+                            })
+                            .map(|(_, _, view)| view);
+                        show_comparison(ui, &comparison, diff_view, action);
+                    }
+                    Err(reason) => {
+                        design::state_card(
+                            ui,
+                            design::StateKind::Error,
+                            "Comparison unavailable",
+                            &reason,
+                            |ui| {
+                                if ui
+                                    .small_button("Retry comparison")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    *action = Some(Action::RetryComparison);
+                                }
+                                link(ui, "Open previous file", Some(previous), action);
+                                link(ui, "Open selected file", Some(reference), action);
+                            },
+                        );
+                    }
+                }
+            }
+        } else if row["changes"]["content"] == "created" {
+            let detail = row["bytes"]
+                .as_u64()
+                .map(|b| format!("{} ({})", size(b), counted(b, "byte", "bytes")))
+                .unwrap_or_else(|| "Initial retained revision.".to_owned());
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "First retained revision",
+                &detail,
+                |ui| {
+                    if theme::tinted_btn(
+                        ui,
+                        &format!("Preview revision {}", revision(reference)),
+                        TEAL,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(Action::Preview(PreviewSide::Selected));
+                    }
+                },
+            );
+        } else {
+            ui.label(
+                RichText::new("No verified adjacent revision is available for comparison.")
+                    .size(12.5_f32)
+                    .color(p.muted),
+            );
+        }
+    }
+
+    fn revision_preview_section(
+        &mut self,
+        ui: &mut Ui,
+        reference: &str,
+        previous: Option<&str>,
+        action: &mut Option<Action>,
+    ) {
+        if let Some(prev) = previous {
+            let sel_label = format!("Revision {} (selected)", revision(reference));
+            let prev_label = format!("Revision {} (previous)", revision(prev));
+            let changed = design::segmented_tabs(
+                ui,
+                ("file-history-preview-side", reference),
+                &mut self.file_history.preview_side,
+                &[
+                    (PreviewSide::Selected, sel_label.as_str(), None),
+                    (PreviewSide::Previous, prev_label.as_str(), None),
+                ],
+                None,
+            );
+            if changed {
+                self.file_history.sync_inline_preview(ui.ctx(), &self.root);
+            }
+            ui.add_space(6.0_f32);
+        }
+
+        let target_ref = match (self.file_history.preview_side, previous) {
+            (PreviewSide::Previous, Some(prev)) => prev,
+            _ => reference,
+        };
+        let loading = self.file_history.preview_read.pending.is_some()
+            || self.file_history.preview_ref != target_ref;
+        if loading {
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                &format!("Loading revision {}…", revision(target_ref)),
+                "Probing format and preparing rendered preview.",
+                |_| {},
+            );
+            return;
+        }
+        if let Some(Err(reason)) = self.file_history.preview_read.result.as_ref().cloned() {
+            design::state_card(
+                ui,
+                design::StateKind::Error,
+                "Inline preview unavailable",
+                &reason,
+                |ui| {
+                    if ui
+                        .small_button("Retry preview")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *action = Some(Action::RetryPreview);
+                    }
+                    link(ui, "Open in full viewer", Some(target_ref), action);
+                },
+            );
+            return;
+        }
+
+        let viewport_h = ui.ctx().content_rect().height();
+        let preview_h = (viewport_h * 0.50_f32).clamp(280.0_f32, 560.0_f32);
+        let avail_w = ui.available_width().max(200.0_f32);
+        let shell_actions = ui
+            .allocate_ui_with_layout(
+                egui::vec2(avail_w, preview_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(avail_w, preview_h));
+                    ui.set_max_height(preview_h);
+                    self.file_history.preview_shell.ui(ui)
+                },
+            )
+            .inner;
+        for act in shell_actions {
+            if let ShellAction::CopyText(text) = act {
+                ui.ctx().copy_text(text);
+            }
+        }
     }
 
     fn file_evidence(&self, ui: &mut Ui, source: &Value, label: &str, action: &mut Option<Action>) {
@@ -496,43 +967,89 @@ fn fields(row: &Value) -> Vec<String> {
 fn show_comparison(
     ui: &mut Ui,
     comparison: &compare::Comparison,
-    page: &mut usize,
+    diff_view: Option<&mut crate::desktop::renderers::diff::DiffView>,
     action: &mut Option<Action>,
 ) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let previous = &comparison.before;
     let current = &comparison.after;
-    egui::Frame::new()
-        .inner_margin(8)
-        .fill(theme::palette(ui).panel)
-        .corner_radius(5)
+
+    let card_resp = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .fill(p.panel)
+        .stroke(Stroke::new(0.85_f32, p.border))
+        .corner_radius(6)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            for file in [previous, current] {
+            for (role, file) in [("Previous", previous), ("Selected", current)] {
+                let probed = probe_path(&file.path, None);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(RichText::new(role).monospace().size(10.5_f32).color(p.muted));
                     link(
                         ui,
                         &format!("Revision {}", revision(&file.reference)),
                         Some(&file.reference),
                         action,
                     );
-                    ui.small(format!(
-                        "{}  ·  {}",
-                        file.format,
-                        counted(file.bytes, "byte", "bytes")
-                    ));
+                    design::pill_tag(ui, probed.tag, probed.color, true, false);
+                    ui.label(
+                        RichText::new(format!("{}  ·  {}", file.format, size(file.bytes)))
+                            .size(12.0_f32)
+                            .color(p.muted),
+                    )
+                    .on_hover_text(counted(file.bytes, "byte", "bytes"));
                     if previous.path != current.path {
-                        ui.small(&file.path);
+                        ui.label(
+                            RichText::new(&file.path)
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
                     }
                 });
             }
-        });
-    ui.add_space(3.);
+        })
+        .response;
+    design::specimen_card_chrome(ui.painter(), card_resp.rect, 6.0_f32, None, p, dark);
+    ui.add_space(6.0_f32);
+
     match &comparison.content {
         compare::Content::Identical => {
-            ui.label("File bytes are identical.");
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "File bytes are identical",
+                "Only metadata or path organization changed between these revisions.",
+                |_| {},
+            );
         }
         compare::Content::Summary(reason) => {
-            ui.add(egui::Label::new(*reason).wrap());
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "Inline line diff unavailable",
+                reason,
+                |ui| {
+                    if theme::tinted_btn(
+                        ui,
+                        &format!("Preview revision {}", revision(&current.reference)),
+                        TEAL,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(Action::Preview(PreviewSide::Selected));
+                    }
+                    if ui
+                        .button(format!("Preview revision {}", revision(&previous.reference)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *action = Some(Action::Preview(PreviewSide::Previous));
+                    }
+                },
+            );
         }
         compare::Content::Region {
             before,
@@ -540,118 +1057,142 @@ fn show_comparison(
             before_count,
             after_count,
         } => {
-            ui.label("The differing region is too large to align inline. These excerpts start after the common prefix.");
-            for (file, lines, n) in [
-                (previous, before, before_count),
-                (current, after, after_count),
+            ui.label(
+                RichText::new(
+                    "The differing region is too large to align inline. These excerpts start after the common prefix.",
+                )
+                .size(12.5_f32)
+                .color(p.muted),
+            );
+            ui.add_space(4.0_f32);
+            let max_line = before
+                .iter()
+                .chain(after.iter())
+                .flat_map(|l| [l.old, l.new])
+                .flatten()
+                .max()
+                .unwrap_or(1);
+            let num_width = max_line.to_string().len().max(2);
+            for (file, lines, n, is_after) in [
+                (previous, before, before_count, false),
+                (current, after, after_count, true),
             ] {
-                ui.small(format!(
-                    "Revision {} · first {} of {} lines in the region",
-                    revision(&file.reference),
-                    lines.len(),
-                    n
-                ));
-                for line in lines {
-                    source_line(ui, line, false);
-                }
+                ui.label(
+                    RichText::new(format!(
+                        "Revision {} · first {} of {} lines in the region",
+                        revision(&file.reference),
+                        lines.len(),
+                        n
+                    ))
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(p.muted),
+                );
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.85_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(0, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        for line in lines {
+                            region_source_line(ui, line, num_width, is_after);
+                        }
+                    });
+                ui.add_space(6.0_f32);
             }
         }
         compare::Content::Lines {
-            rows,
             added,
             removed,
             shortened,
+            ..
         } => {
-            ui.label(format!(
-                "{} added  ·  {} removed",
-                counted(*added as u64, "line", "lines"),
-                counted(*removed as u64, "line", "lines")
-            ));
-            if *shortened {
-                ui.small(
-                    "Long lines are shortened here. Both complete revisions are available above.",
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                design::pill_tag(
+                    ui,
+                    &format!("+{} added", number(*added as u64)),
+                    theme::GREEN,
+                    true,
+                    false,
                 );
+                design::pill_tag(
+                    ui,
+                    &format!("−{} removed", number(*removed as u64)),
+                    theme::CORAL,
+                    true,
+                    false,
+                );
+            });
+            if *shortened {
+                ui.label(
+                    RichText::new(
+                        "Long lines are shortened here. Switch to Inline preview or open either revision to inspect complete lines.",
+                    )
+                    .size(12.0_f32)
+                    .color(p.muted),
+                );
+                ui.add_space(4.0_f32);
             }
-            const CHUNK: usize = 24;
-            *page = (*page).min(rows.len().saturating_sub(1) / CHUNK);
-            if rows.len() > CHUNK {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(*page > 0, egui::Button::new("Previous lines").small())
-                        .clicked()
-                    {
-                        *page -= 1;
-                    }
-                    ui.small(format!(
-                        "{}–{} of {} lines shown",
-                        *page * CHUNK + 1,
-                        ((*page + 1) * CHUNK).min(rows.len()),
-                        rows.len()
-                    ));
-                    if ui
-                        .add_enabled(
-                            (*page + 1) * CHUNK < rows.len(),
-                            egui::Button::new("Next lines").small(),
-                        )
-                        .clicked()
-                    {
-                        *page += 1;
-                    }
-                });
-            }
-            for line in rows.iter().skip(*page * CHUNK).take(CHUNK) {
-                if line.gap {
-                    ui.separator();
-                }
-                source_line(ui, line, true);
+            if let Some(view) = diff_view {
+                let viewport_h = ui.ctx().content_rect().height();
+                let diff_h = (viewport_h * 0.46_f32).clamp(240.0_f32, 540.0_f32);
+                let avail_w = ui.available_width().max(200.0_f32);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail_w, diff_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(avail_w, diff_h));
+                        ui.set_max_height(diff_h);
+                        view.ui(ui);
+                    },
+                );
             }
         }
     }
 }
 
-fn source_line(ui: &mut Ui, line: &compare::Line, edits: bool) {
+fn region_source_line(ui: &mut Ui, line: &compare::Line, num_width: usize, is_after: bool) {
     let p = theme::palette(ui);
-    let kind = if !edits || line.new.is_some() && line.old.is_some() {
-        0
-    } else if line.old.is_none() {
-        1
-    } else {
-        -1
-    };
     let dark = ui.visuals().dark_mode;
-    let (color, mark) = match kind {
-        1 => (
-            if dark {
-                Color32::from_rgb(128, 214, 175)
-            } else {
-                Color32::from_rgb(21, 105, 65)
-            },
-            "+",
-        ),
-        -1 => (
-            if dark {
-                Color32::from_rgb(242, 166, 151)
-            } else {
-                Color32::from_rgb(147, 54, 44)
-            },
-            "−",
-        ),
-        _ => (p.muted, " "),
-    };
-    ui.horizontal_top(|ui| {
-        let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-        let numbers = format!("{:>3} {:>3} {}", number(line.old), number(line.new), mark);
-        ui.label(RichText::new(numbers).monospace().small().color(color))
-            .on_hover_text("Previous line · selected line · change");
-        ui.add(
-            egui::Label::new(
-                RichText::new(&line.text)
-                    .monospace()
-                    .size(13.)
-                    .color(if kind == 0 { p.text } else { color }),
-            )
-            .wrap()
-            .selectable(true),
-        );
-    });
+    let tone = if is_after { theme::GREEN } else { theme::CORAL };
+    let row_bg = p
+        .field
+        .lerp_to_gamma(tone, if dark { 0.12_f32 } else { 0.10_f32 });
+    let gutter_ink = p.ink_on(tone, row_bg);
+    let text_ink = p.ink_on(p.text, row_bg);
+    let mark = if is_after { "+" } else { "−" };
+    let num = line
+        .old
+        .or(line.new)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let gutter = format!(" {:>width$} {mark} ", num, width = num_width);
+
+    egui::Frame::new()
+        .fill(row_bg)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(
+                    RichText::new(gutter)
+                        .monospace()
+                        .size(12.0_f32)
+                        .color(gutter_ink),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&line.text)
+                            .monospace()
+                            .size(13.0_f32)
+                            .color(text_ink),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            });
+        });
 }

@@ -10,7 +10,149 @@ pub(super) use view::View;
 pub(super) const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECORDS: usize = 131_072;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Radix {
+    #[default]
+    Hex,
+    Bin,
+    Dec,
+}
+
+impl Radix {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bin => "Bin",
+            Self::Hex => "Hex",
+            Self::Dec => "Dec",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitClass {
+    Unrecorded,
+    Unknown,
+    HighZ,
+    Zero,
+    One,
+    Bus,
+}
+
+fn classify_bits(bits: &str, width: usize) -> BitClass {
+    if bits.is_empty() || bits == "not recorded" {
+        return BitClass::Unrecorded;
+    }
+    if bits.bytes().any(|b| b == b'x' || b == b'X') {
+        return BitClass::Unknown;
+    }
+    if bits.bytes().any(|b| b == b'z' || b == b'Z') {
+        return BitClass::HighZ;
+    }
+    if width <= 1 {
+        if bits.as_bytes().first() == Some(&b'1') {
+            BitClass::One
+        } else {
+            BitClass::Zero
+        }
+    } else {
+        BitClass::Bus
+    }
+}
+
+fn format_bits(bits: &str, width: usize, radix: Radix) -> String {
+    if bits.is_empty() || bits == "not recorded" {
+        return "—".into();
+    }
+    if width <= 1 {
+        return bits.to_ascii_uppercase();
+    }
+    match radix {
+        Radix::Bin => {
+            let n = bits.len();
+            let mut out = String::with_capacity(n + n / 4 + 2);
+            out.push_str("0b");
+            for (i, ch) in bits.chars().enumerate() {
+                if i > 0 && (n - i) % 4 == 0 {
+                    out.push('_');
+                }
+                out.push(ch);
+            }
+            out
+        }
+        Radix::Hex => {
+            let rem = bits.len() % 4;
+            let pad = if rem == 0 { 0 } else { 4 - rem };
+            let lead = match bits.as_bytes()[0] {
+                b'x' | b'X' => b'x',
+                b'z' | b'Z' => b'z',
+                _ => b'0',
+            };
+            let mut padded = Vec::with_capacity(bits.len() + pad);
+            for _ in 0..pad {
+                padded.push(lead);
+            }
+            padded.extend_from_slice(bits.as_bytes());
+            let mut out = String::with_capacity(2 + padded.len() / 4);
+            out.push_str("0x");
+            for nibble in padded.chunks_exact(4) {
+                if nibble.iter().any(|&b| b == b'x' || b == b'X') {
+                    out.push('X');
+                } else if nibble.iter().any(|&b| b == b'z' || b == b'Z') {
+                    out.push('Z');
+                } else {
+                    let mut val = 0u8;
+                    for &b in nibble {
+                        val = (val << 1) | u8::from(b == b'1');
+                    }
+                    let ch = if val < 10 {
+                        (b'0' + val) as char
+                    } else {
+                        (b'A' + (val - 10)) as char
+                    };
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        Radix::Dec => {
+            if bits.bytes().any(|b| b == b'x' || b == b'X') {
+                return "X".into();
+            }
+            if bits.bytes().any(|b| b == b'z' || b == b'Z') {
+                return "Z".into();
+            }
+            if bits.len() <= 128 {
+                let mut val = 0u128;
+                for b in bits.bytes() {
+                    val = (val << 1) | u128::from(b == b'1');
+                }
+                val.to_string()
+            } else {
+                let mut digits = vec![0u8];
+                for b in bits.bytes() {
+                    let mut carry = u8::from(b == b'1');
+                    for d in &mut digits {
+                        let v = (*d << 1) + carry;
+                        *d = v % 10;
+                        carry = v / 10;
+                    }
+                    if carry > 0 {
+                        digits.push(carry);
+                    }
+                }
+                digits
+                    .into_iter()
+                    .rev()
+                    .map(|d| (b'0' + d) as char)
+                    .collect()
+            }
+        }
+    }
+}
+
 struct Declaration {
+    scope: String,
+    leaf: String,
     path: String,
     kind: String,
     signal: usize,
@@ -174,12 +316,16 @@ impl Trace {
                         }
                         let code = name(&mut w)?;
                         let local = name(&mut w)?;
-                        let mut path = scopes.join(".");
+                        let range = suffix(&mut w)?;
+                        let scope = scopes.join(".");
+                        let mut leaf = String::with_capacity(local.len() + range.len());
+                        leaf.push_str(local);
+                        leaf.push_str(&range);
+                        let mut path = scope.clone();
                         if !path.is_empty() {
                             path.push('.');
                         }
-                        path.push_str(local);
-                        path.push_str(&suffix(&mut w)?);
+                        path.push_str(&leaf);
                         if path.len() > 1024 {
                             return Err("VCD signal path exceeds the preview limit.".into());
                         }
@@ -196,6 +342,8 @@ impl Trace {
                             return Err("VCD aliases have inconsistent widths.".into());
                         }
                         declarations.push(Declaration {
+                            scope,
+                            leaf,
                             path,
                             kind: kind.into(),
                             signal,
@@ -267,10 +415,19 @@ impl Trace {
         })
     }
 
+    fn first_tick(&self) -> u64 {
+        self.records.first().map_or(0, |r| r.tick)
+    }
+
     fn time(&self, ticks: i128) -> String {
         let (n, unit) = self.scale.unwrap_or((1, "ticks"));
         format!("{} {unit}", ticks * i128::from(n))
     }
+
+    fn time_delta(&self, start_tick: u64, stop_tick: u64) -> String {
+        self.time(i128::from(stop_tick) - i128::from(start_tick))
+    }
+
     fn value(&self, row: usize) -> String {
         let r = &self.records[row];
         let lead = match r.value.as_bytes()[0] {
@@ -280,6 +437,7 @@ impl Trace {
         };
         lead.repeat(self.signals[r.signal].width - r.value.len()) + &r.value
     }
+
     fn state(&self, signal: usize, before_row: usize) -> String {
         let rows = &self.signals[signal].records;
         let end = rows.partition_point(|r| *r < before_row);
@@ -289,6 +447,48 @@ impl Trace {
             self.value(rows[end - 1])
         }
     }
+
+    fn state_row_at_tick(&self, signal: usize, tick: u64) -> Option<usize> {
+        let rows = &self.signals[signal].records;
+        let pos = rows.partition_point(|&r| self.records[r].tick <= tick);
+        if pos == 0 {
+            None
+        } else {
+            Some(rows[pos - 1])
+        }
+    }
+
+    fn state_at_tick(&self, signal: usize, tick: u64) -> String {
+        match self.state_row_at_tick(signal, tick) {
+            Some(row) => self.value(row),
+            None => "not recorded".into(),
+        }
+    }
+
+    fn prev_edge(&self, signal: usize, tick: u64) -> Option<usize> {
+        let rows = &self.signals[signal].records;
+        let pos = rows.partition_point(|&r| self.records[r].tick < tick);
+        if pos == 0 {
+            None
+        } else {
+            Some(rows[pos - 1])
+        }
+    }
+
+    fn next_edge(&self, signal: usize, tick: u64) -> Option<usize> {
+        let rows = &self.signals[signal].records;
+        let pos = rows.partition_point(|&r| self.records[r].tick <= tick);
+        rows.get(pos).copied()
+    }
+
+    fn record_at_tick(&self, tick: u64) -> Option<usize> {
+        if self.records.is_empty() {
+            return None;
+        }
+        let pos = self.records.partition_point(|r| r.tick <= tick);
+        Some(pos.saturating_sub(1))
+    }
+
     fn assignment(&self, row: usize) -> String {
         let r = &self.records[row];
         let sig = &self.signals[r.signal];
@@ -302,20 +502,43 @@ impl Trace {
             self.value(row)
         )
     }
+
     fn interval(&self, start: usize, stop: usize) -> String {
         self.time(i128::from(self.records[stop].tick) - i128::from(self.records[start].tick))
     }
-    fn report(&self, file: &str, row: usize, reference: Option<usize>) -> String {
+
+    fn report_with_ticks(
+        &self,
+        file: &str,
+        row: usize,
+        cursor_tick: u64,
+        reference: Option<usize>,
+        ref_tick: Option<u64>,
+        radix: Radix,
+    ) -> String {
         let mut out = format!(
-            "{file}\nSHA-256: {}\nVCD · {}\nCursor: {}\n",
+            "{file}\nSHA-256: {}\nVCD · {} · Radix: {}\nCursor time: {}\n",
             self.digest,
             self.scale.map_or_else(
                 || "timescale not declared".to_owned(),
                 |_| format!("1 tick = {}", self.time(1))
             ),
-            self.assignment(row)
+            radix.label(),
+            self.time(cursor_tick.into()),
         );
-        if let Some(a) = reference {
+        if row < self.records.len() {
+            out.push_str(&format!("Cursor record: {}\n", self.assignment(row)));
+        }
+        if let Some(rt) = ref_tick {
+            out.push_str(&format!(
+                "Reference time: {}\nΔt (Cursor − Reference): {}\n",
+                self.time(rt.into()),
+                self.time_delta(rt, cursor_tick)
+            ));
+            if let Some(a) = reference.filter(|&a| a < self.records.len()) {
+                out.push_str(&format!("Reference record: {}\n", self.assignment(a)));
+            }
+        } else if let Some(a) = reference.filter(|&a| a < self.records.len() && row < self.records.len()) {
             out.push_str(&format!(
                 "Reference: {}\nCursor − reference: {}\n",
                 self.assignment(a),

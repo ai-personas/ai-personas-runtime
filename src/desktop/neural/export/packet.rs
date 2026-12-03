@@ -59,8 +59,9 @@ impl App {
             digest: s(&record["reference"], "digest").into(),
         };
         let title = s(b, "title");
+        let files = b["artifacts"].as_array().map_or(0, Vec::len);
         if with_sheet {
-            self.save_handoff(packet, title, b["artifacts"].as_array().map_or(0, Vec::len));
+            self.save_handoff(packet, title, files);
         } else {
             let name = format!(
                 "{}-edition-{}.zip",
@@ -70,7 +71,11 @@ impl App {
             self.export_generation += 1;
             self.export_dialog = Some(Dialog::new(
                 self.export_generation,
-                Contents::Package(packet),
+                Contents::Package {
+                    packet,
+                    title: title.to_owned(),
+                    files: Some(files),
+                },
                 name,
             ));
         }

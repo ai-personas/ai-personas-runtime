@@ -442,6 +442,11 @@ impl App {
                                     && call["stage"] == "ordinary"
                                     && fresh.runner.has_worker(s(call, "work"), s(call, "actor"))
                             });
+                            let any_active = !active.is_empty()
+                                || matches!(
+                                    fresh.runner,
+                                    ai_personas::neural::live::RunnerObservation::Observed { .. }
+                                );
                             let err_cleared = last_error.take().is_some();
                             let changed = !delivered_once
                                 || err_cleared
@@ -459,7 +464,13 @@ impl App {
                                 }
                                 ctx.request_repaint();
                             }
-                            Duration::from_millis(if receiving { 120 } else { 450 })
+                            Duration::from_millis(if receiving {
+                                120
+                            } else if any_active {
+                                300
+                            } else {
+                                1000
+                            })
                         }
                         Err(e) => {
                             let changed =

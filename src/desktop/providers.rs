@@ -25,7 +25,7 @@ pub enum ApiProvider { OpenAi, OpenRouter, Anthropic, OpenCode }
 impl ApiProvider {
     pub const ALL: [Self; 4] = [Self::OpenAi, Self::OpenRouter, Self::Anthropic, Self::OpenCode];
     pub fn label(self) -> &'static str { match self {
-        Self::OpenAi => "OpenAI", Self::OpenRouter => "OpenRouter", Self::Anthropic => "Anthropic / Claude", Self::OpenCode => "OpenCode Console (Zen)",
+        Self::OpenAi => "OpenAI", Self::OpenRouter => "OpenRouter", Self::Anthropic => "Anthropic", Self::OpenCode => "OpenCode",
     }}
     pub fn mode(self) -> AccessMode { match self {
         Self::OpenAi => AccessMode::PlatformApiKey, Self::OpenRouter => AccessMode::OpenRouterApiKey,
@@ -64,7 +64,7 @@ impl Credentials {
     }
     pub fn configured(&self) -> BTreeSet<ApiProvider> { self.keys.keys().copied().collect() }
     pub fn key(&self, provider: ApiProvider) -> Result<String> {
-        self.keys.get(&provider).cloned().ok_or_else(|| format!("Add the {} API key in Settings → Providers.", provider.label()))
+        self.keys.get(&provider).cloned().ok_or_else(|| format!("Add the {} API key in Workspace settings.", provider.label()))
     }
     pub fn save_key(&mut self, j: &Journal, provider: ApiProvider, key: String) -> Result<()> {
         journal::require(!key.is_empty() && key.bytes().all(|c| c.is_ascii_graphic()), "Enter a nonempty API key without spaces.")?;
@@ -155,7 +155,7 @@ pub fn catalogue(provider: ApiProvider, key: String, cancel: super::helpers::Can
             for m in data {
                 let id = m["id"].as_str().filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)).ok_or("The provider returned an invalid model ID.")?;
                 models.push(json!({"slug":id,"display_name":m["display_name"].as_str().or(m["name"].as_str()).unwrap_or(id),
-                    "description":m["description"].as_str().unwrap_or("Availability is listed by the provider; inference compatibility is checked when used."),
+                    "description":m["description"].as_str().unwrap_or("Listed by provider"),
                     "default_effort":"default","efforts":[],"max_output_tokens":m["max_tokens"]}));
             }
             if provider != ApiProvider::Anthropic || value["has_more"] != true { break; }

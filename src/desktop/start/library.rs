@@ -66,30 +66,76 @@ impl App {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        let (theme_label, theme_hover) = if dark {
+                        let (theme_label, theme_hover, swatch_fill, swatch_ring) = if dark {
                             (
                                 "Graphite",
                                 "Current theme: Graphite dark — click to switch to Paper light",
+                                Color32::from_rgb(38, 40, 44),
+                                Color32::from_rgb(235, 155, 111),
                             )
                         } else {
                             (
                                 "Paper",
                                 "Current theme: Paper light — click to switch to Graphite dark",
+                                Color32::from_rgb(252, 249, 242),
+                                Color32::from_rgb(144, 63, 41),
                             )
                         };
-                        let theme_btn = egui::Button::new(
-                            RichText::new(theme_label)
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.muted),
+                        let galley = egui::WidgetText::from(
+                            RichText::new(theme_label).monospace().size(11.0_f32),
                         )
-                        .fill(p.field)
-                        .stroke(top_bar_button_stroke(p, dark))
-                        .corner_radius(10)
-                        .min_size(egui::vec2(0.0_f32, 24.0_f32))
-                        .wrap_mode(egui::TextWrapMode::Extend);
-                        if ui
-                            .add(theme_btn)
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        );
+                        let pill_w = (galley.size().x + 30.0_f32).ceil();
+                        let (pill_rect, pill_resp) = ui.allocate_exact_size(
+                            egui::vec2(pill_w, 24.0_f32),
+                            Sense::click(),
+                        );
+                        pill_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                theme_label,
+                            )
+                        });
+                        let pill_fill = if pill_resp.hovered() || pill_resp.has_focus() {
+                            p.hover
+                        } else {
+                            p.field
+                        };
+                        let pill_border = if pill_resp.has_focus() {
+                            Stroke::new(1.25_f32, p.accent)
+                        } else if pill_resp.hovered() {
+                            Stroke::new(1.0_f32, p.muted)
+                        } else {
+                            Stroke::new(
+                                1.0_f32,
+                                p.border.lerp_to_gamma(p.muted, if dark { 0.35_f32 } else { 0.45_f32 }),
+                            )
+                        };
+                        ui.painter().rect(
+                            pill_rect,
+                            12.0_f32,
+                            pill_fill,
+                            pill_border,
+                            egui::StrokeKind::Inside,
+                        );
+                        let dot_c = Pos2::new(pill_rect.left() + 11.0_f32, pill_rect.center().y);
+                        ui.painter().circle_filled(dot_c, 4.2_f32, swatch_fill);
+                        ui.painter()
+                            .circle_stroke(dot_c, 4.2_f32, Stroke::new(1.2_f32, swatch_ring));
+                        let fg = if pill_resp.hovered() { p.text } else { p.ink_on(p.text, pill_fill) };
+                        let gh = galley.size().y;
+                        ui.painter().galley(
+                            Pos2::new(pill_rect.left() + 20.0_f32, pill_rect.center().y - gh * 0.5_f32),
+                            galley,
+                            fg,
+                        );
+                        if pill_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(theme_hover)
                             .clicked()
@@ -159,6 +205,7 @@ impl App {
                                             .clicked()
                                         {
                                             self.open_path = true;
+                                            self.open_path_focus = true;
                                             ui.close();
                                         }
                                         if ui
@@ -462,36 +509,66 @@ impl App {
         if self.open_path {
             let mut open = true;
             let mut submit_path = false;
-            egui::Window::new("Open workspace by path")
-                .open(&mut open)
+            let scrim_id = egui::Id::new("open-path-scrim");
+            let win_id = egui::Id::new("open-workspace-by-path");
+            let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+            ctx.set_sublayer(
+                egui::LayerId::new(egui::Order::Foreground, scrim_id),
+                egui::LayerId::new(egui::Order::Foreground, win_id),
+            );
+            let viewport = ctx.content_rect().shrink(14.0_f32);
+            let modal_w = (viewport.width() - 32.0_f32).clamp(260.0_f32, 490.0_f32);
+            let modal_frame = egui::Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    p.border.lerp_to_gamma(p.muted, 0.25_f32),
+                ))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .shadow(p.elevated_shadow());
+            let win_resp = egui::Window::new("Open workspace by path")
+                .id(win_id)
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .frame(modal_frame)
                 .collapsible(false)
-                .default_width(470.0_f32)
+                .resizable(false)
+                .constrain_to(viewport)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .min_width(1.0_f32)
+                .max_width(modal_w)
+                .default_width(modal_w)
                 .show(ctx, |ui| {
+                    ui.set_width(modal_w);
                     let p = theme::palette(ui);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Enter the folder path of a saved persona workspace or session journal.",
-                            )
-                            .size(13.0_f32)
-                            .color(p.muted),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(6.0_f32);
+                    if design::sheet_header_bar(
+                        ui,
+                        "Open workspace by path",
+                        Some(
+                            "Enter the folder path of a saved persona workspace or session journal.",
+                        ),
+                        true,
+                    ) {
+                        open = false;
+                    }
                     let title = ui.label(
                         RichText::new("Workspace folder")
                             .size(13.0_f32)
                             .strong()
                             .color(p.text),
                     );
-                    ui.add_space(3.0_f32);
+                    ui.add_space(4.0_f32);
                     let edit = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.existing_root)
+                                .hint_text("/path/to/workspace…")
                                 .desired_width(f32::INFINITY),
                         )
                         .labelled_by(title.id);
+                    if std::mem::take(&mut self.open_path_focus) {
+                        edit.request_focus();
+                    }
                     let can_open = !self.busy && !self.existing_root.trim().is_empty();
                     if can_open
                         && edit.lost_focus()
@@ -499,15 +576,38 @@ impl App {
                     {
                         submit_path = true;
                     }
+                    ui.add_space(10.0_f32);
+                    design::divider_h(ui);
                     ui.add_space(8.0_f32);
-                    if ui
-                        .add_enabled(can_open, theme::primary("Open workspace"))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        submit_path = true;
-                    }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0_f32;
+                            if ui
+                                .add_enabled_ui(can_open, |ui| {
+                                    theme::primary_btn(ui, "Open workspace")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                submit_path = true;
+                            }
+                            if theme::ghost_btn(ui, "Cancel").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
                 });
+            if let Some(resp) = win_resp {
+                let layer_painter = ctx.layer_painter(resp.response.layer_id);
+                design::specimen_card_chrome(
+                    &layer_painter,
+                    resp.response.rect,
+                    10.0_f32,
+                    Some(p.accent),
+                    p,
+                    dark,
+                );
+            }
             if submit_path {
                 self.open(
                     ctx,
@@ -737,17 +837,17 @@ impl App {
                 ui.add_space(4.0_f32);
                 library_count_pill(ui, &count_detail);
                 design::action_at_right(ui, |ui| {
-                    if !self.library_filter.is_empty()
-                        && ui.small_button("×").on_hover_text("Clear search").clicked()
-                    {
-                        self.library_filter.clear();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.library_filter)
-                            .id_salt("library-search")
-                            .margin(egui::Margin::symmetric(10, 5))
-                            .desired_width(272.0_f32)
-                            .hint_text("Find workspace or persona…"),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(272.0_f32, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            design::search_field(
+                                ui,
+                                &mut self.library_filter,
+                                "Find workspace or persona…",
+                                "library-search",
+                            );
+                        },
                     );
                 });
             });
@@ -758,36 +858,17 @@ impl App {
                 library_count_pill(ui, &count_detail);
             });
             ui.add_space(6.0_f32);
-            let search_margin = egui::Margin::symmetric(10, 5);
-            let search_row = egui::vec2(
-                ui.available_width().max(1.0_f32),
-                ui.spacing()
-                    .interact_size
-                    .y
-                    .max(ui.text_style_height(&egui::TextStyle::Body) + search_margin.sum().y),
-            );
-            ui.allocate_ui_with_layout(
-                search_row,
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if !self.library_filter.is_empty()
-                        && ui.small_button("×").on_hover_text("Clear search").clicked()
-                    {
-                        self.library_filter.clear();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.library_filter)
-                            .id_salt("library-search")
-                            .margin(search_margin)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Find workspace or persona…"),
-                    );
-                },
+            design::search_field(
+                ui,
+                &mut self.library_filter,
+                "Find workspace or persona…",
+                "library-search",
             );
         }
         ui.add_space(8.0_f32);
         let mut selected = None;
         let mut clear_filter = false;
+        let mut start_create_empty = false;
         {
             let query = self.library_filter.trim().to_lowercase();
             let matches: Vec<_> = self
@@ -799,68 +880,87 @@ impl App {
                 let is_reading = self.library_read.is_some();
                 let saved_empty = self.saved.is_empty();
                 let show_quickstart = !is_reading && saved_empty && query.is_empty();
-                egui::Frame::new()
+                let empty_card = egui::Frame::new()
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(20, 20))
+                    .shadow(p.shadow())
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let header_wide = ui.available_width() >= 520.0_f32;
-                        let draw_header = |ui: &mut Ui, clear_filter: &mut bool| {
-                            if is_reading {
-                                ui.spinner();
-                            } else {
-                                let icon = if !query.is_empty() {
-                                    Icon::Search
+                        let busy = self.busy;
+                        let draw_header =
+                            |ui: &mut Ui, clear_filter: &mut bool, start_create: &mut bool| {
+                                if is_reading {
+                                    ui.spinner();
                                 } else {
-                                    Icon::Workspaces
-                                };
-                                theme::glyph(ui, icon, p.muted);
-                            }
-                            ui.add_space(6.0_f32);
-                            ui.vertical(|ui| {
-                                let (headline, detail) = if is_reading {
-                                    (
-                                        "Reading saved workspaces…",
-                                        "Scanning local studio folders on this computer.",
-                                    )
-                                } else if saved_empty {
-                                    (
-                                        "No saved workspaces yet",
-                                        "Use + New workspace above to create your first workspace in three steps, or open an existing folder.",
-                                    )
-                                } else {
-                                    (
-                                        "No matching workspaces",
-                                        "Try another workspace folder name or persona name.",
-                                    )
-                                };
-                                ui.label(
-                                    RichText::new(headline)
-                                        .strong()
-                                        .size(15.5_f32)
-                                        .color(p.text),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(detail).size(13.0_f32).color(p.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            if !query.is_empty() {
-                                design::action_at_right(ui, |ui| {
-                                    if ui.button("Clear search").clicked() {
-                                        *clear_filter = true;
-                                    }
+                                    let icon = if !query.is_empty() {
+                                        Icon::Search
+                                    } else {
+                                        Icon::Workspaces
+                                    };
+                                    theme::glyph(ui, icon, p.muted);
+                                }
+                                ui.add_space(6.0_f32);
+                                ui.vertical(|ui| {
+                                    let (headline, detail) = if is_reading {
+                                        (
+                                            "Reading saved workspaces…",
+                                            "Scanning local studio folders on this computer.",
+                                        )
+                                    } else if saved_empty {
+                                        (
+                                            "No saved workspaces yet",
+                                            "Create your first workspace in three steps, or open an existing folder.",
+                                        )
+                                    } else {
+                                        (
+                                            "No matching workspaces",
+                                            "Try another workspace folder name or persona name.",
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(headline)
+                                            .strong()
+                                            .size(15.5_f32)
+                                            .color(p.text),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(detail).size(13.0_f32).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
                                 });
-                            }
-                        };
+                                if !query.is_empty() {
+                                    design::action_at_right(ui, |ui| {
+                                        if ui.button("Clear search").clicked() {
+                                            *clear_filter = true;
+                                        }
+                                    });
+                                } else if !is_reading && saved_empty {
+                                    design::action_at_right(ui, |ui| {
+                                        if ui
+                                            .add_enabled_ui(!busy, |ui| {
+                                                theme::primary_btn(ui, "+ New workspace")
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            *start_create = true;
+                                        }
+                                    });
+                                }
+                            };
                         if header_wide {
-                            ui.horizontal(|ui| draw_header(ui, &mut clear_filter));
+                            ui.horizontal(|ui| {
+                                draw_header(ui, &mut clear_filter, &mut start_create_empty)
+                            });
                         } else {
-                            ui.horizontal_wrapped(|ui| draw_header(ui, &mut clear_filter));
+                            ui.horizontal_wrapped(|ui| {
+                                draw_header(ui, &mut clear_filter, &mut start_create_empty)
+                            });
                         }
                         if show_quickstart {
                             ui.add_space(16.0_f32);
@@ -909,6 +1009,14 @@ impl App {
                             }
                         }
                     });
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    empty_card.response.rect,
+                    10.0_f32,
+                    None,
+                    p,
+                    dark,
+                );
             } else {
                 let columns = if ui.available_width() >= 980.0_f32 && matches.len() != 4 {
                     3
@@ -939,6 +1047,11 @@ impl App {
         if clear_filter {
             self.library_filter.clear();
         }
+        if start_create_empty {
+            self.create_mode = true;
+            self.error = None;
+            self.refresh_default_paths();
+        }
         ui.add_space(6.0_f32);
         if ui.available_width() >= 480.0_f32 {
             ui.horizontal(|ui| {
@@ -963,6 +1076,7 @@ impl App {
                         .clicked()
                     {
                         self.open_path = true;
+                        self.open_path_focus = true;
                     }
                 });
             });
@@ -988,6 +1102,7 @@ impl App {
                     .clicked()
                 {
                     self.open_path = true;
+                    self.open_path_focus = true;
                 }
             });
         }
@@ -1712,7 +1827,7 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let (name, promoted_from_state) = workspace_display_title(root);
     let (r, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 164.0_f32), Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 176.0_f32), Sense::click());
     let enabled = ui.is_enabled();
     let ui_ref: &Ui = ui;
     response.widget_info(|| {
@@ -1998,7 +2113,12 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
     }
 
     // Row 4: Crisp live telemetry badges (Personas · Works · Deliveries).
-    let telemetry_cy = ((path_bottom + divider_y) * 0.5_f32).max(path_bottom + 11.5_f32);
+    let badge_h = 19.0_f32;
+    let min_cy = path_bottom + badge_h * 0.5_f32 + 4.0_f32;
+    let max_cy = divider_y - badge_h * 0.5_f32 - 5.0_f32;
+    let telemetry_cy = ((path_bottom + divider_y) * 0.5_f32)
+        .max(min_cy)
+        .min(max_cy);
     let muted_dot = p.border.lerp_to_gamma(p.muted, 0.55_f32);
     let mut badges: Vec<(Option<usize>, &'static str, Color32, bool)> = Vec::with_capacity(3);
     if entry.editable {
@@ -2028,7 +2148,6 @@ fn workspace_tile(ui: &mut Ui, entry: &SavedWorkspace) -> egui::Response {
         badges.push((None, "Session archive", p.muted, false));
     }
 
-    let badge_h = 19.0_f32;
     let badge_pad_x = 6.0_f32;
     let dot_r = 2.4_f32;
     let dot_gap = 4.5_f32;

@@ -2,10 +2,10 @@ use super::*;
 
 pub(super) fn switch_heading(ui: &mut Ui, row: &Value) {
     ui.horizontal_wrapped(|ui| {
-        ui.strong(if row["next_model_choice"] == "rollback" {
-            "Rollback choice"
-        } else {
-            "Activation choice"
+        ui.strong(match row["next_model_choice"].as_str() {
+            Some("rollback") => "Rollback choice",
+            Some("activate") => "Activation choice",
+            _ => "Model choice",
         });
         if let Some(n) = row["model_transition"]["reference"]
             .as_str()
@@ -51,12 +51,27 @@ pub(super) fn at_choice(
                     origin: origin(),
                 });
             }
-        } else if row["next_model_choice"] == "preserve" {
-            ui.small("Chose to keep the model");
-        } else if row["next_model_choice"] == "rollback" {
-            ui.label("Chose rollback · switch unverified");
         } else {
-            ui.label("Chose activation · switch unverified");
+            match row["next_model_choice"].as_str() {
+                Some("preserve") => {
+                    ui.small("Chose to keep the model");
+                }
+                Some("rollback") => {
+                    ui.label(
+                        RichText::new("Chose rollback · switch unverified")
+                            .color(theme::palette(ui).ink(theme::ACCENT)),
+                    );
+                }
+                Some("activate") => {
+                    ui.label(
+                        RichText::new("Chose activation · switch unverified")
+                            .color(theme::palette(ui).ink(theme::ACCENT)),
+                    );
+                }
+                _ => {
+                    ui.weak("No model switch");
+                }
+            }
         }
     });
     if row["input_package"].is_string() && row["character_use"].is_null() && row["character_use_error"].is_null() {

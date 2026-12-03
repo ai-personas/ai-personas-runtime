@@ -1,5 +1,8 @@
 //! Read-only history of an exact retained file, with independent drill-downs.
 use super::*;
+use crate::desktop::renderers::{
+    diff::DiffView, ProvenanceBadge, RenderInput, RenderProfile, ViewerShell,
+};
 use std::path::Path;
 
 mod compare;
@@ -67,6 +70,20 @@ struct Origin {
     package: Option<delivery_desk::ReturnTo>,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    #[default]
+    Changes,
+    Preview,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PreviewSide {
+    #[default]
+    Selected,
+    Previous,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     visible: bool,
@@ -79,7 +96,13 @@ pub(super) struct History {
     generation: u64,
     comparing: Option<(String, String)>,
     comparison: Read<compare::Comparison>,
-    diff_page: usize,
+    diff_view: Option<(String, String, DiffView)>,
+    detail_tab: DetailTab,
+    preview_side: PreviewSide,
+    preview_ref: String,
+    preview_read: Read<RenderInput>,
+    preview_shell: ViewerShell,
+    preview_shell_loaded: String,
     show_list: bool,
     uses: deliveries::Uses,
 }
@@ -89,8 +112,37 @@ enum Action {
     Page(usize),
     Open(Target),
     Print { reference: String, path: String },
+    Preview(PreviewSide),
     RetryHistory,
     RetryComparison,
+    RetryPreview,
+}
+
+fn load_revision_input(root: &Path, reference: &str) -> Result<RenderInput, String> {
+    let db = data::open(root).map_err(|e| e.to_string())?;
+    let record = ai_personas::neural::store::exact(&db, reference).map_err(|e| e.to_string())?;
+    if record.reference.kind != "asset" || record.reference.handle() != reference {
+        return Err("An exact retained file revision is required.".into());
+    }
+    let path = record.body["path"].as_str().unwrap_or(reference);
+    let digest = record.body["blob"]
+        .as_str()
+        .ok_or_else(|| "This revision has no retained byte reference.".to_owned())?;
+    let (bytes, _projected) = data::preview_bytes(&db, digest).map_err(|e| e.to_string())?;
+    let media: String = db
+        .query_row("SELECT media FROM objects WHERE digest=?1", [digest], |r| r.get(0))
+        .unwrap_or_default();
+    let display_name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(path)
+        .to_owned();
+    Ok(RenderInput::from_bytes(
+        display_name,
+        bytes,
+        (!media.is_empty()).then_some(media.as_str()),
+    ))
 }
 
 impl History {
@@ -132,6 +184,95 @@ impl History {
         });
     }
 
+    fn sync_diff_view(&mut self) {
+        let Some(Ok(comp)) = &self.comparison.result else {
+            return;
+        };
+        let key_matches = self
+            .diff_view
+            .as_ref()
+            .is_some_and(|(a, b, _)| *a == comp.before.reference && *b == comp.after.reference);
+        if key_matches {
+            return;
+        }
+        if let compare::Content::Lines {
+            rows, shortened, ..
+        } = &comp.content
+        {
+            let diff = DiffView::from_aligned_lines(
+                comp.after.path.clone(),
+                rows.iter().map(|l| (l.old, l.new, l.text.clone(), l.gap)),
+            )
+            .with_toolbar(true)
+            .with_truncated(*shortened)
+            .with_id_salt(format!(
+                "file-history-diff-{}-{}",
+                comp.before.reference, comp.after.reference
+            ));
+            self.diff_view = Some((
+                comp.before.reference.clone(),
+                comp.after.reference.clone(),
+                diff,
+            ));
+        } else {
+            self.diff_view = None;
+        }
+    }
+
+    fn sync_inline_preview(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.detail_tab != DetailTab::Preview {
+            return;
+        }
+        let prev_ref: Option<String> = self
+            .page
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|p| rows(p).iter().find(|r| r["reference"] == self.selected))
+            .and_then(|r| r["previous"].as_str().map(str::to_owned));
+        let target_ref = match self.preview_side {
+            PreviewSide::Previous => prev_ref.unwrap_or_else(|| self.selected.clone()),
+            PreviewSide::Selected => self.selected.clone(),
+        };
+        if !target_ref.is_empty()
+            && self.preview_ref != target_ref
+            && self.preview_read.pending.is_none()
+        {
+            self.preview_ref = target_ref.clone();
+            self.preview_read.result = None;
+            self.preview_shell.clear();
+            self.preview_shell_loaded.clear();
+            let root_owned = root.to_owned();
+            self.preview_read
+                .start(ctx, move || load_revision_input(&root_owned, &target_ref));
+        }
+        self.preview_read.poll();
+        if !self.preview_ref.is_empty() && self.preview_shell_loaded != self.preview_ref {
+            if let Some(Ok(input_arc)) = &self.preview_read.result {
+                let input = (**input_arc).clone();
+                self.preview_shell
+                    .open_input(input, None, RenderProfile::FullDesk);
+                let prov = self
+                    .page
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|p| rows(p).iter().find(|r| r["reference"] == self.preview_ref))
+                    .and_then(|r| {
+                        let sha = r["sha256"].as_str()?;
+                        let verified = r["bytes_verified"] == true;
+                        Some(if verified {
+                            ProvenanceBadge::verified(sha)
+                        } else {
+                            ProvenanceBadge::unverified(sha)
+                        })
+                    });
+                self.preview_shell.set_provenance(prov);
+                self.preview_shell_loaded = self.preview_ref.clone();
+            }
+        }
+    }
+
     fn observe(&mut self, ctx: &egui::Context, root: &Path, assets: &[Value], generation: u64) {
         if self.page.poll() {
             if let Some(Ok(page)) = &self.page.result {
@@ -168,7 +309,9 @@ impl History {
                 }
             }
         }
-        self.comparison.poll();
+        if self.comparison.poll() {
+            self.sync_diff_view();
+        }
         let row = self
             .page
             .result
@@ -184,7 +327,7 @@ impl History {
         if self.comparing != pair && self.comparison.pending.is_none() {
             self.comparing = pair.clone();
             self.comparison.result = None;
-            self.diff_page = 0;
+            self.diff_view = None;
             if let Some((selected, previous)) = pair {
                 let change = s(&row.unwrap()["changes"], "content").to_owned();
                 let root = root.to_owned();
@@ -195,6 +338,8 @@ impl History {
                 });
             }
         }
+        self.sync_diff_view();
+        self.sync_inline_preview(ctx, root);
     }
 }
 
@@ -225,7 +370,9 @@ impl App {
             profile: self.profile_view,
             edition: match self.tool {
                 Some(Tool::Delivery) => Some(self.layout.delivery.clone()),
-                Some(Tool::Artifacts) if self.selected_reference == reference => self.preview_package.clone(),
+                Some(Tool::Artifacts) if self.selected_reference == reference => {
+                    self.preview_package.clone()
+                }
                 _ => None,
             },
             package,
@@ -236,6 +383,7 @@ impl App {
             selected: reference.into(),
             origin: Some(origin),
             generation: self.home_index.generation,
+            preview_shell: ViewerShell::new().with_id_salt("file-history-inline-preview"),
             ..Default::default()
         };
         self.file_history.read_page(ctx, &self.root, None);
@@ -277,8 +425,11 @@ impl App {
                 }
             }
             Some(Tool::Artifacts) => {
-                if self.selected_reference != origin.asset || self.preview_package != origin.edition {
-                    let selected = origin.edition.map(|edition| self.issued_selection(edition, &origin.asset));
+                if self.selected_reference != origin.asset || self.preview_package != origin.edition
+                {
+                    let selected = origin
+                        .edition
+                        .map(|edition| self.issued_selection(edition, &origin.asset));
                     self.open_named_resource(ui.ctx(), origin.asset.clone(), selected);
                 }
                 self.delivery_desk.set_return(&origin.asset, origin.package);
@@ -302,35 +453,65 @@ impl App {
         );
         let mut action = None;
         let id = egui::Id::new("retained-file-history");
-        let size = ctx.content_rect().size();
-        let tight = size.x < 390. || size.y < 340.;
-        let margin: i8 = if tight { 6 } else { 16 };
-        let width = (size.x - 2. * f32::from(margin) - 14.).clamp(1., 1080.);
-        // A centered modal can keep its previous frame's height after a resize.
-        // Anchor the controls; only the reading panes should need scrolling.
-        let area = egui::Modal::default_area(id).anchor(
-            egui::Align2::CENTER_TOP,
-            egui::vec2(0., if tight { 4. } else { (size.y * 0.06).clamp(6., 48.) }),
-        );
-        let response = egui::Modal::new(id)
-            .area(area)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::Palette::new(self.layout.dark).canvas)
+        let viewport = ctx.content_rect();
+        let tight = viewport.width() < 420.0_f32 || viewport.height() < 360.0_f32;
+        let margin: i8 = if tight { 8 } else { 16 };
+        let outer_pad = if tight { 12.0_f32 } else { 44.0_f32 };
+        let sheet_w = (viewport.width() - outer_pad).clamp(220.0_f32, 1220.0_f32);
+        let sheet_h = (viewport.height() * 0.82_f32)
+            .clamp(240.0_f32, (viewport.height() - 24.0_f32).max(240.0_f32));
+        let inner_w = (sheet_w - 2.0_f32 * f32::from(margin)).max(180.0_f32);
+        let inner_h = (sheet_h - 2.0_f32 * f32::from(margin)).max(180.0_f32);
+
+        let scrim = design::backdrop_scrim(ctx, id.with("scrim"), egui::Order::Middle);
+        let p = theme::Palette::new(self.layout.dark);
+        let dark = self.layout.dark;
+        let mut closed = false;
+
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .movable(false)
+            .constrain_to(viewport.shrink(4.0_f32))
+            .show(ctx, |ui| {
+                let frame_resp = egui::Frame::new()
+                    .fill(p.canvas)
                     .inner_margin(margin)
                     .corner_radius(10)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        theme::Palette::new(self.layout.dark).border,
-                    )),
-            )
-            .show(ctx, |ui| {
-                self.file_history_contents(ui, width, margin, &mut action);
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .shadow(p.elevated_shadow())
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        if self.file_history_contents(ui, inner_w, inner_h, &mut action) {
+                            closed = true;
+                        }
+                    })
+                    .response;
+                design::specimen_card_chrome(
+                    ui.painter(),
+                    frame_resp.rect,
+                    10.0_f32,
+                    None,
+                    p,
+                    dark,
+                );
             });
-        if response.should_close() {
+
+        // Escape check runs after ViewerShell so its Find bar consumes Escape first.
+        if !closed
+            && !egui::Popup::is_any_open(ctx)
+            && (scrim.clicked()
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            closed = true;
+        }
+        if closed {
             self.file_history = Default::default();
             return;
         }
+
         match action {
             Some(Action::Select(r)) => {
                 let here = self
@@ -341,6 +522,7 @@ impl App {
                     .and_then(|p| p.as_ref().ok())
                     .is_some_and(|page| rows(page).iter().any(|row| row["reference"] == r));
                 self.file_history.selected = r;
+                self.file_history.preview_side = PreviewSide::Selected;
                 self.file_history.show_list = false;
                 if !here {
                     self.file_history.read_page(ctx, &self.root, None);
@@ -349,8 +531,20 @@ impl App {
             Some(Action::Page(offset)) => {
                 self.file_history.read_page(ctx, &self.root, Some(offset))
             }
+            Some(Action::Preview(side)) => {
+                self.file_history.detail_tab = DetailTab::Preview;
+                self.file_history.preview_side = side;
+                self.file_history.sync_inline_preview(ctx, &self.root);
+            }
             Some(Action::RetryHistory) => self.file_history.read_page(ctx, &self.root, None),
             Some(Action::RetryComparison) => self.file_history.comparing = None,
+            Some(Action::RetryPreview) => {
+                self.file_history.preview_ref.clear();
+                self.file_history.preview_read = Default::default();
+                self.file_history.preview_shell.clear();
+                self.file_history.preview_shell_loaded.clear();
+                self.file_history.sync_inline_preview(ctx, &self.root);
+            }
             Some(Action::Print { reference, path }) => {
                 self.file_history.visible = false;
                 self.open_history_file(ctx, &reference);
@@ -372,9 +566,18 @@ impl App {
     }
 
     fn open_history_file(&mut self, ctx: &egui::Context, reference: &str) {
-        let target = self.file_history.origin.as_ref().and_then(|o| o.package.clone());
-        let selected = self.file_history.origin.as_ref().filter(|_| self.file_history.opened == reference)
-            .and_then(|o| o.edition.clone()).map(|edition| self.issued_selection(edition, reference));
+        let target = self
+            .file_history
+            .origin
+            .as_ref()
+            .and_then(|o| o.package.clone());
+        let selected = self
+            .file_history
+            .origin
+            .as_ref()
+            .filter(|_| self.file_history.opened == reference)
+            .and_then(|o| o.edition.clone())
+            .map(|edition| self.issued_selection(edition, reference));
         self.open_named_resource(ctx, reference.into(), selected);
         self.delivery_desk.set_return(reference, target);
     }

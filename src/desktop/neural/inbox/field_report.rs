@@ -67,58 +67,153 @@ impl Reader {
     }
 
     pub fn show(&mut self, ui: &mut Ui, root: &Path, reference: &str, files: &[CapturedFile]) {
-        if let Some(report) = &self.report {
-            ui.strong(format!("Field report from {}", report.observer()))
-                .on_hover_text("Name entered by the observer on the returned form");
-            ui.small(format!(
-                "From request edition {}",
-                report.request().rsplit_once('@').map_or("?", |v| v.1)
-            ))
-            .on_hover_text(report.request());
-            ui.add(
-                egui::Label::new(excerpt(report.observations(), 480))
-                    .wrap()
-                    .selectable(true),
-            );
-            if report.observations().chars().nth(480).is_some() {
-                ui.collapsing("Read full field report", |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("field-observations", reference))
-                        .max_height(180.0_f32)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(report.observations())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        });
-                });
-            }
-            let missing = report.missing_evidence(files);
-            if !missing.is_empty() {
-                ui.label("Attach these original evidence files before sending");
-                let row_height = ui.text_style_height(&egui::TextStyle::Small).max(16.0_f32);
-                egui::ScrollArea::vertical()
-                    .id_salt(("field-evidence", reference))
-                    .max_height(75.0_f32)
-                    .show_rows(ui, row_height, missing.len(), |ui, rows| {
-                        for index in rows {
-                            let file = missing[index];
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{} · {}", file.name, size(file.bytes)))
-                                        .small(),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(format!("{}\nSHA-256 {}", file.name, file.sha256));
-                        }
+        let p = theme::palette(ui);
+        if let Some(report) = self.report.clone() {
+            let mut remove = false;
+            let preview_resp = egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(1.0_f32, p.border_for(TEAL)))
+                .corner_radius(7)
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 11,
+                    top: 9,
+                    bottom: 9,
+                })
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width().max(120.0_f32);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(ui, "Field report", TEAL, false, true);
+                        ui.strong(report.observer())
+                            .on_hover_text("Name entered by the observer on the returned form");
+                        ui.small(
+                            RichText::new(format!(
+                                "Edition {}",
+                                report.request().rsplit_once('@').map_or("?", |v| v.1)
+                            ))
+                            .color(p.muted),
+                        )
+                        .on_hover_text(report.request());
                     });
-            } else {
-                ui.small("The original field report will accompany your response.")
-                    .on_hover_text(report.source().sha256());
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::Label::new(excerpt(report.observations(), 480))
+                            .wrap()
+                            .selectable(true),
+                    );
+                    if report.observations().chars().nth(480).is_some() {
+                        ui.collapsing("Read full field report", |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("field-observations", reference))
+                                .max_height(180.0_f32)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(report.observations())
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                });
+                        });
+                    }
+                    let missing = report.missing_evidence(files);
+                    ui.add_space(5.0_f32);
+                    if !missing.is_empty() {
+                        egui::Frame::new()
+                            .fill(p.wash(theme::ACCENT))
+                            .stroke(Stroke::new(1.0_f32, p.border_for(theme::ACCENT)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                let box_w = ui.available_width().max(120.0_f32);
+                                ui.set_width(box_w);
+                                ui.set_max_width(box_w);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Attach {} before sending",
+                                        counted(
+                                            missing.len() as u64,
+                                            "original evidence file",
+                                            "original evidence files",
+                                        )
+                                    ))
+                                    .size(theme::SMALL_TEXT)
+                                    .strong()
+                                    .color(p.ink(theme::ACCENT)),
+                                );
+                                ui.add_space(3.0_f32);
+                                let row_height = ui
+                                    .text_style_height(&egui::TextStyle::Small)
+                                    .max(20.0_f32);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("field-evidence", reference))
+                                    .auto_shrink([false, true])
+                                    .max_height(132.0_f32)
+                                    .show_rows(ui, row_height, missing.len(), |ui, rows| {
+                                        ui.set_width(ui.available_width());
+                                        for index in rows {
+                                            let file = missing[index];
+                                            let pres = crate::desktop::renderers::probe_path(
+                                                &file.name,
+                                                None,
+                                            );
+                                            ui.horizontal(|ui| {
+                                                design::pill_tag(
+                                                    ui,
+                                                    pres.tag,
+                                                    pres.color,
+                                                    true,
+                                                    false,
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{} · {}",
+                                                    pres.display_name, pres.discipline
+                                                ));
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            file.name,
+                                                            size(file.bytes)
+                                                        ))
+                                                        .small(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{}\nSHA-256 {}",
+                                                    file.name, file.sha256
+                                                ));
+                                            });
+                                        }
+                                    });
+                            });
+                    } else {
+                        ui.small(
+                            RichText::new("The original field report will accompany your response.")
+                                .color(p.muted),
+                        )
+                        .on_hover_text(report.source().sha256());
+                    }
+                    ui.add_space(4.0_f32);
+                    if theme::ghost_btn(ui, "Remove field report").clicked() {
+                        remove = true;
+                    }
+                })
+                .response;
+            let pr = preview_resp.rect;
+            if pr.height() > 14.0_f32 {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(pr.left() + 2.0_f32, pr.top() + 6.0_f32),
+                        egui::pos2(pr.left() + 5.0_f32, pr.bottom() - 6.0_f32),
+                    ),
+                    1.5_f32,
+                    p.ink(TEAL),
+                );
             }
-            if ui.small_button("Remove field report").clicked() {
+            if remove {
                 self.report = None;
             }
         } else if self.pending.is_some() {
@@ -127,12 +222,12 @@ impl Reader {
                 ui.label("Reading field report…");
             });
         } else if self.choosing {
-            ui.label("Open the JSON saved from Request.html");
+            ui.label("Enter the path to the saved field report file (.json)");
             ui.horizontal_wrapped(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.path)
-                        .desired_width((ui.available_width() - 115.0_f32).clamp(74.0_f32, 340.0_f32))
-                        .hint_text("Local field report path"),
+                        .desired_width((ui.available_width() - 140.0_f32).max(120.0_f32))
+                        .hint_text("Local field report path (.json)"),
                 );
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if !self.path.trim().is_empty()

@@ -37,7 +37,7 @@ impl App {
         self.revision_uses.owner = owner;
         self.revision_uses.question = question;
         self.revision_uses.load(ctx, &self.root, Query {
-            reference: change, work: None, basis: None, offset: 0, page_size: 6,
+            reference: change, work: None, basis: None, offset: 0, page_size: 12,
         });
     }
 
@@ -112,14 +112,25 @@ impl App {
                             if let Some(reason) = body["choice"]["reason"].as_str() {
                                 ui.label(reason);
                             }
+                            ui.add_space(4.0_f32);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("Inspect later decisions").clicked() {
                                     inspect = Some(reference.clone());
                                 }
-                                ui.collapsing("Change record", |ui| {
-                                    super::super::data_view::parameters(ui, body)
-                                });
                             });
+                            ui.add_space(5.0_f32);
+                            let p = theme::palette(ui);
+                            egui::Frame::new()
+                                .fill(p.field)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.collapsing("Change record", |ui| {
+                                        super::super::data_view::parameters(ui, body)
+                                    });
+                                });
                         });
                     });
                     ui.add_space(6.);
@@ -174,20 +185,10 @@ impl App {
                 }
                 ui.add_space(10.);
                 section(ui, "Active package", "Immutable fingerprints");
-                ui.small("Package");
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&character.baseline.model)
-                            .monospace()
-                            .size(12.),
-                    )
-                    .wrap(),
-                );
-                ui.small("Numerical model");
-                ui.add(
-                    egui::Label::new(RichText::new(&character.numerical).monospace().size(12.))
-                        .wrap(),
-                );
+                design::code_block(ui, Some("Package"), &character.baseline.model, true);
+                ui.add_space(6.0_f32);
+                design::code_block(ui, Some("Numerical model"), &character.numerical, true);
+                ui.add_space(6.0_f32);
                 if ui.small_button("Inspect model JSON").clicked() {
                     self.open_resource(ui.ctx(), format!("object:{}", character.baseline.model));
                 }
@@ -201,7 +202,7 @@ impl App {
                     work: None,
                     basis: None,
                     offset: 0,
-                    page_size: 6,
+                    page_size: 12,
                 },
             );
         }
@@ -255,132 +256,196 @@ impl Panel {
         let mut query = self.query.clone()?;
         let mut refresh = false;
         let mut action = None;
-        let area = egui::ScrollArea::vertical().id_salt((
-            "revision-use-report",
-            &query.reference,
-            query.offset,
-        ));
-        area.show(ui, |ui| {
-            if let Some(Ok(report)) = &self.report {
-                subject_header(ui, report);
+        if let Some(Ok(report)) = &self.report {
+            subject_header(ui, report);
+        }
+        ui.add_space(6.0_f32);
+        let old_basis = query.basis;
+        let old_work = query.work.clone();
+        ui.horizontal_wrapped(|ui| {
+            for (basis, label) in [
+                (None, "All inputs"),
+                (Some(Basis::Baseline), "Baseline"),
+                (Some(Basis::Contextual), "Contextual"),
+            ] {
+                ui.selectable_value(&mut query.basis, basis, label);
             }
-            ui.add_space(6.);
-            let old_basis = query.basis;
-            let old_work = query.work.clone();
-            ui.horizontal_wrapped(|ui| {
-                for (basis, label) in [
-                    (None, "All inputs"),
-                    (Some(Basis::Baseline), "Baseline"),
-                    (Some(Basis::Contextual), "Contextual"),
-                ] {
-                    ui.selectable_value(&mut query.basis, basis, label);
-                }
-                let selected = query
-                    .work
-                    .as_deref()
-                    .map(|id| excerpt(relationships::work_name(status, id), 28))
-                    .unwrap_or_else(|| "All activities".into());
-                egui::ComboBox::from_id_salt("revision-activity")
-                    .width(160.)
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut query.work, None, "All activities");
-                        for item in status["work"].as_array().into_iter().flatten() {
-                            let b = &item["body"];
-                            let name = activity_title(b);
-                            ui.selectable_value(
-                                &mut query.work,
-                                Some(s(b, "id").to_owned()),
-                                excerpt(name, 52),
-                            )
-                            .on_hover_text(name);
-                        }
-                    });
-                refresh |= ui.small_button("Refresh").clicked();
-            });
-            if old_basis != query.basis || old_work != query.work {
-                query.offset = 0;
-                refresh = true;
-            }
-            ui.separator();
-            let report = match &self.report {
+            let selected = query
+                .work
+                .as_deref()
+                .map(|id| excerpt(relationships::work_name(status, id), 28))
+                .unwrap_or_else(|| "All activities".into());
+            egui::ComboBox::from_id_salt("revision-activity")
+                .width(160.0_f32)
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut query.work, None, "All activities");
+                    for item in status["work"].as_array().into_iter().flatten() {
+                        let b = &item["body"];
+                        let name = activity_title(b);
+                        ui.selectable_value(
+                            &mut query.work,
+                            Some(s(b, "id").to_owned()),
+                            excerpt(name, 52),
+                        )
+                        .on_hover_text(name);
+                    }
+                });
+            refresh |= ui.small_button("Refresh").clicked();
+        });
+        if old_basis != query.basis || old_work != query.work {
+            query.offset = 0;
+            refresh = true;
+        }
+        ui.separator();
+        if !refresh {
+            match &self.report {
                 None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Checking the recorded decisions…");
-                    });
-                    return;
+                    design::state_card(
+                        ui,
+                        design::StateKind::Loading,
+                        "Checking recorded decisions",
+                        "Evaluating the selected revision against exact recorded inputs…",
+                        |_| {},
+                    );
                 }
                 Some(Err(error)) => {
-                    ui.colored_label(theme::palette(ui).ink(theme::ACCENT), error);
-                    return;
+                    design::state_card(
+                        ui,
+                        design::StateKind::Error,
+                        "Could not inspect revision",
+                        error,
+                        |_| {},
+                    );
                 }
-                Some(Ok(report)) => report,
-            };
-            if refresh {
-                return;
-            }
-            let Some(rows) = report["decisions"].as_array() else {
-                return;
-            };
-            let unavailable = report["unavailable_decisions"].as_array().map(Vec::as_slice).unwrap_or_default();
-            refresh = page_controls(ui, report, rows.len() + unavailable.len(), &mut query);
-            if !unavailable.is_empty() {
-                egui::CollapsingHeader::new(format!("Evidence unavailable for {} on this page", unavailable.len()))
-                    .default_open(rows.is_empty()).show(ui, |ui| {
-                        ui.weak("Not counted as a changed or equal result.");
-                        for entry in unavailable {
-                            ui.label(s(entry, "decision"));
-                            ui.weak(s(entry, "reason"));
+                Some(Ok(report)) => {
+                    if let Some(rows) = report["decisions"].as_array() {
+                        if !rows.is_empty() && self.selected >= rows.len() {
+                            self.selected = 0;
                         }
-                    });
-            }
-            if !rows.is_empty() {
-                let width = ui.available_width();
-                ui.add_space(4.);
-                if width >= 640. {
-                    let list_width = (width * 0.33).clamp(205., 320.);
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(list_width, 0.),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                decision_list(ui, rows, status, &mut self.selected);
-                            },
+                        let unavailable = report["unavailable_decisions"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        refresh = page_controls(
+                            ui,
+                            report,
+                            rows.len() + unavailable.len(),
+                            &mut query,
                         );
-                        if let Some(row) = rows.get(self.selected) {
-                            ui.vertical(|ui| decision_card(ui, report, row, status, &mut action));
+                        if !unavailable.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Evidence unavailable for {} on this page",
+                                unavailable.len()
+                            ))
+                            .default_open(rows.is_empty())
+                            .show(ui, |ui| {
+                                ui.weak("Not counted as a changed or equal result.");
+                                for entry in unavailable {
+                                    ui.label(s(entry, "decision"));
+                                    ui.weak(s(entry, "reason"));
+                                }
+                            });
                         }
-                    });
-                } else {
-                    decision_list(ui, rows, status, &mut self.selected);
-                    ui.add_space(6.);
-                    if let Some(row) = rows.get(self.selected) {
-                        decision_card(ui, report, row, status, &mut action);
+                        let width = ui.available_width();
+                        if !rows.is_empty() && width >= 640.0_f32 {
+                            ui.add_space(4.0_f32);
+                            let list_width = (width * 0.33_f32).clamp(205.0_f32, 320.0_f32);
+                            let detail_width = (width - list_width - 14.0_f32).max(260.0_f32);
+                            let pane_h = (ui.available_height() - 6.0_f32).max(260.0_f32);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0_f32;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(list_width, pane_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(list_width);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt((
+                                                "revision-use-list",
+                                                &query.reference,
+                                                query.offset,
+                                            ))
+                                            .max_height(pane_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                decision_list(ui, rows, status, &mut self.selected);
+                                            });
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(detail_width, pane_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(detail_width);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt((
+                                                "revision-use-detail",
+                                                &query.reference,
+                                                query.offset,
+                                                self.selected,
+                                            ))
+                                            .max_height(pane_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                if let Some(row) = rows.get(self.selected) {
+                                                    decision_card(
+                                                        ui,
+                                                        report,
+                                                        row,
+                                                        status,
+                                                        &mut action,
+                                                    );
+                                                }
+                                                ui.add_space(6.0_f32);
+                                                model_transition_records(ui, report, &mut action);
+                                            });
+                                    },
+                                );
+                            });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt((
+                                    "revision-use-report",
+                                    &query.reference,
+                                    query.offset,
+                                ))
+                                .show(ui, |ui| {
+                                    if !rows.is_empty() {
+                                        ui.add_space(4.0_f32);
+                                        decision_list(ui, rows, status, &mut self.selected);
+                                        ui.add_space(6.0_f32);
+                                        if let Some(row) = rows.get(self.selected) {
+                                            decision_card(ui, report, row, status, &mut action);
+                                        }
+                                    }
+                                    ui.add_space(6.0_f32);
+                                    model_transition_records(ui, report, &mut action);
+                                });
+                        }
                     }
                 }
             }
-            ui.add_space(6.);
-            ui.collapsing("Model and transition records", |ui| {
-                for (label, reference) in [
-                    ("Origin", &report["subject"]["reference"]),
-                    ("Supplied package", &report["supplied_package"]),
-                    ("Comparison package", &report["comparison_package"]),
-                    (
-                        "Authoring decision",
-                        &report["subject"]["proposal_decision"],
-                    ),
-                    ("Switch decision", &report["subject"]["decision"]),
-                ] {
-                    open_link(ui, label, reference, &mut action);
-                }
-            });
-        });
+        }
         if refresh {
             self.load(ui.ctx(), root, query);
         }
         action
     }
+}
+
+fn model_transition_records(ui: &mut Ui, report: &Value, action: &mut Option<Action>) {
+    ui.collapsing("Model and transition records", |ui| {
+        for (label, reference) in [
+            ("Origin", &report["subject"]["reference"]),
+            ("Supplied package", &report["supplied_package"]),
+            ("Comparison package", &report["comparison_package"]),
+            ("Authoring decision", &report["subject"]["proposal_decision"]),
+            ("Switch decision", &report["subject"]["decision"]),
+        ] {
+            open_link(ui, label, reference, action);
+        }
+    });
 }
 
 fn subject_header(ui: &mut Ui, report: &Value) {
@@ -417,37 +482,38 @@ fn page_controls(ui: &mut Ui, report: &Value, rows: usize, query: &mut Query) ->
     let page = &report["on_page"];
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        if rows == 0 {
+        if rows == 0 && total == 0 {
             ui.label("No decisions match these filters.");
         } else {
-            ui.strong(format!(
-                "Decisions {}–{} of {total}",
-                query.offset + 1,
-                query.offset + rows
-            ));
+            let range = if rows == 0 {
+                format!("0 of {total}")
+            } else {
+                format!(
+                    "Decisions {}–{} of {total}",
+                    query.offset + 1,
+                    query.offset + rows
+                )
+            };
+            let (prev, next) = design::editorial_pager(
+                ui,
+                &range,
+                query.offset > 0,
+                query.offset + rows < total,
+            );
+            if prev {
+                query.offset = query.offset.saturating_sub(query.page_size);
+                changed = true;
+            }
+            if next {
+                query.offset += query.page_size;
+                changed = true;
+            }
         }
         if report["comparison_package"].is_string() && rows > 0 {
             ui.small(format!(
                 "{} changed · {} equal on this page",
                 page["different_outputs"], page["equal_outputs"]
             ));
-        }
-        if ui
-            .add_enabled(query.offset > 0, egui::Button::new("Newer").small())
-            .clicked()
-        {
-            query.offset = query.offset.saturating_sub(query.page_size);
-            changed = true;
-        }
-        if ui
-            .add_enabled(
-                query.offset + rows < total,
-                egui::Button::new("Older").small(),
-            )
-            .clicked()
-        {
-            query.offset += query.page_size;
-            changed = true;
         }
     });
     changed
@@ -591,35 +657,63 @@ fn decision(ui: &mut Ui, report: &Value, row: &Value, status: &Value, action: &m
                     },
                 );
             });
+            let pal = theme::palette(ui);
+            let teal_ink = pal.ink(TEAL);
+            let purple_ink = pal.ink(PURPLE);
             for change in changes {
                 ui.push_id(s(change, "axis"), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(title(s(change, "axis")));
-                        let (a, b) = (
-                            change["before"].as_f64().unwrap_or_default(),
-                            change["after"].as_f64().unwrap_or_default(),
+                        let axis_name = title(s(change, "axis"));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(116.0_f32, 20.0_f32),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(116.0_f32);
+                                ui.set_max_width(116.0_f32);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&axis_name).size(13.0_f32),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&axis_name);
+                            },
                         );
+                        let (Some(a), Some(b)) = (
+                            change["before"].as_f64().filter(|v| v.is_finite()),
+                            change["after"].as_f64().filter(|v| v.is_finite()),
+                        ) else {
+                            ui.weak("Value unavailable");
+                            return;
+                        };
                         let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(105., 18.), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(105.0_f32, 18.0_f32), egui::Sense::hover());
                         let y = rect.center().y;
                         let x = |v: f64| {
-                            rect.left() + 4. + ((v as f32 + 1.) / 2.) * (rect.width() - 8.)
+                            rect.left()
+                                + 4.0_f32
+                                + ((v.clamp(-1.0_f64, 1.0_f64) as f32 + 1.0_f32) * 0.5_f32)
+                                    * (rect.width() - 8.0_f32)
                         };
-                        let p = ui.painter();
-                        p.line_segment(
-                            [egui::pos2(x(-1.), y), egui::pos2(x(1.), y)],
-                            Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                        let painter = ui.painter();
+                        painter.line_segment(
+                            [egui::pos2(x(-1.0), y), egui::pos2(x(1.0), y)],
+                            Stroke::new(1.0_f32, pal.border),
                         );
-                        p.line_segment(
-                            [egui::pos2(x(0.), y - 4.), egui::pos2(x(0.), y + 4.)],
-                            Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+                        painter.line_segment(
+                            [egui::pos2(x(0.0), y - 4.0_f32), egui::pos2(x(0.0), y + 4.0_f32)],
+                            Stroke::new(1.0_f32, pal.muted),
                         );
-                        p.line_segment(
+                        painter.line_segment(
                             [egui::pos2(x(a), y), egui::pos2(x(b), y)],
-                            Stroke::new(2.0_f32, TEAL),
+                            Stroke::new(2.0_f32, teal_ink),
                         );
-                        p.circle_stroke(egui::pos2(x(a), y), 4.0_f32, Stroke::new(1.5_f32, PURPLE));
-                        p.circle_filled(egui::pos2(x(b), y), 2.6, TEAL);
+                        painter.circle_stroke(
+                            egui::pos2(x(a), y),
+                            4.0_f32,
+                            Stroke::new(1.5_f32, purple_ink),
+                        );
+                        painter.circle_filled(egui::pos2(x(b), y), 2.6_f32, teal_ink);
                         response.on_hover_text("Inclination scale from −1 through 0 to +1");
                         ui.monospace(format!("{a:+.4} → {b:+.4}"))
                             .on_hover_text(format!(

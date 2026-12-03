@@ -30,19 +30,25 @@ fn inbox(ui: &mut Ui, summary: &Value) {
         };
         ui.label(format!("{label}: {list}"));
     }
-    ui.small("A repeated entry is not another send or execution. This compares the numbered inbox entries, not all files or images.");
+    muted_note(
+        ui,
+        "A repeated entry is not another send or execution. This compares the numbered inbox entries, not all files or images.",
+    );
 }
 
 fn working_note(ui: &mut Ui, comparison: &Value) {
     ui.strong("Working note in the later input");
-    ui.small(match s(comparison, "working_note_comparison") {
-        "same_text" => "Same text as in the earlier input",
-        "different_text" => "Different text from the earlier input",
-        "neither_has_previous_choice" => "Neither input names a previous work decision",
-        "only_later" => "The earlier input had no previous work decision",
-        "only_first" => "The later input had no previous work decision",
-        _ => "Working-note comparison unavailable",
-    });
+    muted_note(
+        ui,
+        match s(comparison, "working_note_comparison") {
+            "same_text" => "Same text as in the earlier input",
+            "different_text" => "Different text from the earlier input",
+            "neither_has_previous_choice" => "Neither input names a previous work decision",
+            "only_later" => "The earlier input had no previous work decision",
+            "only_first" => "The later input had no previous work decision",
+            _ => "Working-note comparison unavailable",
+        },
+    );
     if let Some(text) = comparison["later_working_note"].as_str() {
         if text.is_empty() {
             ui.weak("Empty working note");
@@ -56,13 +62,16 @@ pub(super) fn roster(ui: &mut Ui, app: &App, report: &Value) {
     let Some(rows) = report["proposed_roster_selections"].as_array() else { return };
     ui.add_space(6.);
     ui.strong("Desk updates proposed for the next input");
-    ui.small("The response named these updates. Its selections were not adopted.");
+    muted_note(ui, "The response named these updates. Its selections were not adopted.");
     for (i, row) in rows.iter().enumerate() {
         let source = &row["shown_on_work_roster"];
         let Some(event) = source["event"].as_i64() else { ui.weak(s(row, "unavailable")); continue };
         let label = format!("#{event} · {} to the desk", app.label(s(source, "author")));
         egui::CollapsingHeader::new(label).id_salt((s(report,"invocation"),"roster",i)).show(ui, |ui| {
-            ui.small(format!("Shown on {}’s team roster, not in their inbox.", app.label(s(source, "shown_to"))));
+            muted_note(
+                ui,
+                &format!("Shown on {}’s team roster, not in their inbox.", app.label(s(source, "shown_to"))),
+            );
             ui.add(egui::Label::new(s(row, "text")).wrap().selectable(true));
             let selected = &row["selection"];
             if let Some(reference) = selected.as_str().or_else(|| selected["reference"].as_str()) {
@@ -72,8 +81,10 @@ pub(super) fn roster(ui: &mut Ui, app: &App, report: &Value) {
                 });
             }
             if let (Some(start), Some(end)) = (selected["start"].as_u64(), selected["end"].as_u64()) {
-                ui.small(format!("Proposed bytes {start}–{end} (end exclusive)"));
-            } else { ui.small("Proposed the whole update"); }
+                muted_note(ui, &format!("Proposed bytes {start}–{end} (end exclusive)"));
+            } else {
+                muted_note(ui, "Proposed the whole update");
+            }
         });
     }
 }

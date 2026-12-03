@@ -29,82 +29,11 @@ pub(super) fn safe_display(text: &str, size: f32, color: Color32) -> RichText {
     }
 }
 
-/// Interactive self-measured pill button for the compact Field Triage Command Bar.
-fn clickable_triage_pill(
-    ui: &mut Ui,
-    text: &str,
-    color: Color32,
-    selected: bool,
-    hover: &str,
-) -> egui::Response {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let base_ink = p.ink(color);
-    let max_text_w = (ui.max_rect().width() - 18.0_f32).max(48.0_f32);
-    let mut rt = RichText::new(text).size(12.0_f32);
-    if selected {
-        rt = rt.strong();
-    }
-    let galley = egui::WidgetText::from(rt).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
-    let pad = egui::vec2(8.0_f32, 3.5_f32);
-    let size = egui::vec2(
-        (galley.size().x + pad.x * 2.0_f32).min(ui.max_rect().width().max(48.0_f32)),
-        galley.size().y + pad.y * 2.0_f32,
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            text,
-        )
-    });
-    let fill = if selected {
-        base_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
-    } else if resp.hovered() || resp.has_focus() {
-        base_ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
-    } else {
-        base_ink.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 })
-    };
-    let text_ink = p.ink_on(color, fill);
-    let stroke_w = if selected { 1.1_f32 } else { 0.8_f32 };
-    let stroke_col = base_ink.gamma_multiply(if selected { 0.72_f32 } else { 0.38_f32 });
-    ui.painter()
-        .rect(rect, 6, fill, Stroke::new(stroke_w, stroke_col), egui::StrokeKind::Inside);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(0.5_f32),
-            egui::CornerRadius::same(6),
-            Stroke::new(1.5_f32, p.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        text_ink,
-    );
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if !hover.is_empty() {
-        resp.on_hover_text(hover)
-    } else {
-        resp
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Inbox {
     tab: InboxTab,
     selected: String,
+    messages_page: usize,
     drafts: BTreeMap<String, Draft>,
     detail_tab: Option<DetailTab>,
     correspondence: correspondence::Panel,
@@ -298,44 +227,6 @@ fn context_strip(ui: &mut Ui, rail_color: Color32, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn epoch_micro_badge(ui: &mut Ui, epoch: u64, hue: Color32) {
-    let p = theme::palette(ui);
-    let ink = p.ink(hue);
-    let galley = egui::WidgetText::from(
-        RichText::new(format!("E{epoch}"))
-            .monospace()
-            .size(10.5_f32)
-            .strong(),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        60.0_f32,
-        egui::TextStyle::Monospace,
-    );
-    let pad = egui::vec2(5.0_f32, 1.5_f32);
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(galley.size().x + pad.x * 2.0_f32, galley.size().y + pad.y * 2.0_f32),
-        egui::Sense::hover(),
-    );
-    ui.painter().rect(
-        rect,
-        5,
-        ink.gamma_multiply(0.11_f32),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.35_f32)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x,
-            rect.center().y - galley.size().y * 0.5_f32,
-        ),
-        galley,
-        ink,
-    );
-    resp.on_hover_text(format!("Active character epoch {epoch}"));
-}
-
 fn paint_format_spectrum_bar(
     ui: &mut Ui,
     format_counts: &BTreeMap<&'static str, (usize, Color32)>,
@@ -445,20 +336,24 @@ fn truncated_link(
 
 fn wrapped_title_link(ui: &mut Ui, text: &str, size: f32, hover: &str) -> egui::Response {
     let p = theme::palette(ui);
-    let id = ui.id().with(("inbox-title-hover", text, hover));
-    let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    let col = if hovered { p.accent } else { p.text };
-    let mut resp = ui
-        .add(
-            egui::Label::new(RichText::new(text).size(size).strong().color(col))
-                .wrap()
-                .sense(egui::Sense::click()),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let max_w = ui.available_width().max(60.0_f32);
+    let galley = egui::WidgetText::from(RichText::new(text).size(size).strong()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        max_w,
+        egui::FontSelection::Default,
+    );
+    let (rect, mut resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let active = resp.hovered() || resp.has_focus();
+    let col = if active { p.accent } else { p.text };
+    ui.painter().galley(rect.min, galley, col);
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), text)
+    });
     if !hover.is_empty() {
         resp = resp.on_hover_text(hover);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id, resp.hovered()));
     resp
 }
 
@@ -738,8 +633,9 @@ impl App {
         let tab = (ui.available_width() < 870.0_f32)
             .then_some(self.inbox.detail_tab)
             .flatten();
+        let messages_page = (self.inbox.tab == InboxTab::Messages).then_some(self.inbox.messages_page);
         egui::ScrollArea::vertical()
-            .id_salt(("human-inbox", &self.inbox.selected, self.inbox.tab, tab))
+            .id_salt(("human-inbox", &self.inbox.selected, self.inbox.tab, tab, messages_page))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let content_w = (ui.available_width() - 6.0_f32).max(240.0_f32);
@@ -865,6 +761,7 @@ impl App {
                     })
                     .count();
                 let urgent_count = active_count + paused_controls.len();
+                let action_required_count = urgent_count + unreviewed_deliveries.len();
                 let mut resume_all_clicked = false;
                 let command_accent = if runtime_error_count > 0 {
                     ALERT_RED
@@ -891,10 +788,10 @@ impl App {
                         ui.set_width(inner_w);
                         ui.set_max_width(inner_w);
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 5.0_f32);
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 5.0_f32);
                             ui.label(design::display("Needs you", 24.0_f32).color(palette.text));
-                            ui.separator();
-                            if urgent_count == 0 && unreviewed_deliveries.is_empty() {
+                            design::divider_v(ui, 18.0_f32);
+                            if action_required_count == 0 {
                                 pill_badge(
                                     ui,
                                     "✓ All clear",
@@ -902,93 +799,44 @@ impl App {
                                     "No paused personas, open operator requests, or unreviewed deliveries",
                                 );
                             } else {
+                                let mut parts = Vec::new();
                                 if !paused_controls.is_empty() {
-                                    let pause_lbl = if paused_persona_count == paused_controls.len() {
-                                        counted(
-                                            paused_persona_count as u64,
-                                            "paused persona",
-                                            "paused personas",
-                                        )
-                                    } else {
-                                        counted(
-                                            paused_controls.len() as u64,
-                                            "paused hold",
-                                            "paused holds",
-                                        )
-                                    };
-                                    let pause_tint = if runtime_error_count > 0 {
-                                        ALERT_RED
-                                    } else {
-                                        theme::ACCENT
-                                    };
-                                    if clickable_triage_pill(
-                                        ui,
-                                        &pause_lbl,
-                                        pause_tint,
-                                        self.inbox.tab == InboxTab::Paused,
-                                        "View paused personas and scheduling holds",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.inbox.tab = InboxTab::Paused;
-                                    }
+                                    parts.push(counted(
+                                        paused_controls.len() as u64,
+                                        "paused",
+                                        "paused",
+                                    ));
                                 }
                                 if active_count > 0 {
-                                    let req_lbl = counted(
+                                    parts.push(counted(
                                         active_count as u64,
-                                        "operator request",
-                                        "operator requests",
-                                    );
-                                    let req_target = if open == 0 && in_progress > 0 {
-                                        InboxTab::InProgress
-                                    } else {
-                                        InboxTab::Open
-                                    };
-                                    if clickable_triage_pill(
-                                        ui,
-                                        &req_lbl,
-                                        theme::ACCENT,
-                                        matches!(
-                                            self.inbox.tab,
-                                            InboxTab::Open | InboxTab::InProgress
-                                        ),
-                                        &format!("{open} open · {in_progress} in progress"),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.inbox.tab = req_target;
-                                    }
+                                        "request",
+                                        "requests",
+                                    ));
                                 }
                                 if !unreviewed_deliveries.is_empty() {
-                                    let deliv_lbl = counted(
+                                    parts.push(counted(
                                         unreviewed_deliveries.len() as u64,
-                                        "unreviewed delivery",
-                                        "unreviewed deliveries",
-                                    );
-                                    if clickable_triage_pill(
-                                        ui,
-                                        &deliv_lbl,
-                                        PURPLE,
-                                        self.inbox.tab == InboxTab::Deliveries,
-                                        "Issued deliveries awaiting an operator review verdict",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.inbox.tab = InboxTab::Deliveries;
-                                    }
+                                        "delivery to review",
+                                        "deliveries to review",
+                                    ));
                                 }
-                            }
-                            if messages_count > 0 {
-                                if clickable_triage_pill(
-                                    ui,
-                                    &format!("{messages_count} inbox"),
-                                    TEAL,
-                                    self.inbox.tab == InboxTab::Messages,
-                                    "Messages addressed to the shared workspace inbox",
-                                )
-                                .clicked()
-                                {
-                                    self.inbox.tab = InboxTab::Messages;
+                                ui.label(
+                                    RichText::new(counted(
+                                        action_required_count as u64,
+                                        "item awaiting action",
+                                        "items awaiting action",
+                                    ))
+                                    .size(13.5_f32)
+                                    .strong()
+                                    .color(palette.text),
+                                );
+                                if parts.len() > 1 {
+                                    ui.label(
+                                        RichText::new(parts.join(" · "))
+                                            .size(theme::SMALL_TEXT)
+                                            .color(palette.muted),
+                                    );
                                 }
                             }
                             if !paused_controls.is_empty() {
@@ -1003,22 +851,21 @@ impl App {
                                     format!("Resume all paused ({})", paused_controls.len())
                                 };
                                 if ui
-                                    .add_enabled(!self.busy, theme::primary(&resume_all_lbl))
+                                    .add_enabled_ui(!self.busy, |ui| {
+                                        theme::primary_btn(ui, &resume_all_lbl)
+                                    })
+                                    .inner
                                     .on_hover_text(
                                         "Set all paused personas and scheduling holds back to running",
                                     )
+                                    .on_disabled_hover_text("Waiting for the current action to finish.")
                                     .clicked()
                                 {
                                     resume_all_clicked = true;
                                 }
                             }
                             if total_deliveries > 0
-                                && ui
-                                    .add(
-                                        egui::Button::new("Deliveries →")
-                                            .small()
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                    )
+                                && theme::ghost_btn(ui, "Deliveries →")
                                     .on_hover_text("Browse issued editions")
                                     .clicked()
                             {
@@ -1043,52 +890,23 @@ impl App {
                 }
                 ui.add_space(7.0_f32);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
-                    for (tab, label, count, tip) in [
-                        (
-                            InboxTab::Active,
-                            "Action required",
-                            urgent_count,
-                            "Open requests, paused controls, and deliveries awaiting your review",
-                        ),
-                        (
-                            InboxTab::Deliveries,
-                            "Deliveries to review",
-                            unreviewed_deliveries.len(),
-                            "Issued delivery packages without a recorded operator verdict yet",
-                        ),
-                        (
-                            InboxTab::Paused,
-                            "Paused",
-                            paused_controls.len(),
-                            "Paused personas and scheduling holds",
-                        ),
-                        (InboxTab::Open, "Open", open, "Unclaimed operator requests"),
-                        (
-                            InboxTab::InProgress,
-                            "In progress",
-                            in_progress,
-                            "Operator requests currently claimed and in progress",
-                        ),
-                        (
-                            InboxTab::Closed,
-                            "Closed",
-                            closed,
-                            "Completed, unable, or withdrawn requests",
-                        ),
-                        (
-                            InboxTab::Messages,
-                            "Workspace inbox",
-                            messages_count,
-                            "Messages personas addressed to the shared workspace inbox",
-                        ),
-                    ] {
-                        ui.selectable_value(&mut self.inbox.tab, tab, format!("{label}  {count}"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tip);
-                    }
-                });
+                let tabs = [
+                    (InboxTab::Active, "Action required", Some(action_required_count)),
+                    (
+                        InboxTab::Deliveries,
+                        "Deliveries to review",
+                        Some(unreviewed_deliveries.len()),
+                    ),
+                    (InboxTab::Paused, "Paused", Some(paused_controls.len())),
+                    (InboxTab::Open, "Open", Some(open)),
+                    (InboxTab::InProgress, "In progress", Some(in_progress)),
+                    (InboxTab::Closed, "Closed", Some(closed)),
+                    (InboxTab::Messages, "Workspace inbox", Some(messages_count)),
+                ];
+                if design::segmented_tabs(ui, "inbox-triage-tabs", &mut self.inbox.tab, &tabs, None)
+                {
+                    self.inbox.messages_page = 0;
+                }
                 ui.add_space(9.0_f32);
 
                 if self.inbox.tab == InboxTab::Deliveries {
@@ -1234,8 +1052,31 @@ impl App {
                                 .wrap(),
                             );
                         });
+                        return;
                     }
-                    for e in messages {
+                    const MESSAGES_PAGE: usize = 12;
+                    let total_messages = messages.len();
+                    let max_page = total_messages.saturating_sub(1) / MESSAGES_PAGE;
+                    self.inbox.messages_page = self.inbox.messages_page.min(max_page);
+                    let start = self.inbox.messages_page * MESSAGES_PAGE;
+                    let end = (start + MESSAGES_PAGE).min(total_messages);
+                    if total_messages > MESSAGES_PAGE {
+                        let range = format!("{}–{} of {total_messages}", start + 1, end);
+                        let (prev, next) = design::editorial_pager(
+                            ui,
+                            &range,
+                            self.inbox.messages_page > 0,
+                            self.inbox.messages_page < max_page,
+                        );
+                        if prev {
+                            self.inbox.messages_page = self.inbox.messages_page.saturating_sub(1);
+                        }
+                        if next {
+                            self.inbox.messages_page = (self.inbox.messages_page + 1).min(max_page);
+                        }
+                        ui.add_space(6.0_f32);
+                    }
+                    for e in messages.into_iter().skip(start).take(MESSAGES_PAGE) {
                         let b = &e["body"];
                         let work_id = s(&e, "work").to_owned();
                         let work_title = (!work_id.is_empty()).then(|| self.work_name(&work_id));
@@ -1251,7 +1092,7 @@ impl App {
                                         palette.accent,
                                         theme::SMALL_TEXT,
                                         false,
-                                        title_str,
+                                        &format!("Open activity · {title_str}"),
                                     )
                                     .clicked()
                                     {
@@ -1297,17 +1138,6 @@ impl App {
                                             )),
                                         });
                                     }
-                                    if !work_id.is_empty()
-                                        && ui
-                                            .add(
-                                                egui::Button::new("Open activity →")
-                                                    .small()
-                                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                            )
-                                            .clicked()
-                                    {
-                                        open_activity = true;
-                                    }
                                 });
                             });
                         });
@@ -1315,6 +1145,21 @@ impl App {
                             self.open_home_activity(&work_id);
                         }
                         ui.add_space(8.0_f32);
+                    }
+                    if total_messages > MESSAGES_PAGE {
+                        let range = format!("{}–{} of {total_messages}", start + 1, end);
+                        let (prev, next) = design::editorial_pager(
+                            ui,
+                            &range,
+                            self.inbox.messages_page > 0,
+                            self.inbox.messages_page < max_page,
+                        );
+                        if prev {
+                            self.inbox.messages_page = self.inbox.messages_page.saturating_sub(1);
+                        }
+                        if next {
+                            self.inbox.messages_page = (self.inbox.messages_page + 1).min(max_page);
+                        }
                     }
                     return;
                 }
@@ -1655,6 +1500,13 @@ impl App {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     if let (Some(pid), Some(ref pname)) = (persona_id, &persona_name) {
                         let hue = persona_color(pid);
+                        let mut person_tip = format!("Open {pname} profile ({pid})");
+                        if let Some(ep) = persona_epoch {
+                            person_tip.push_str(&format!("\nEpoch {ep}"));
+                        }
+                        if let Some(ref drives) = top_drives_text {
+                            person_tip.push_str(&format!("\nDrives: {drives}"));
+                        }
                         let (mark, mark_resp) = ui.allocate_exact_size(
                             egui::Vec2::splat(28.0_f32),
                             egui::Sense::click(),
@@ -1662,7 +1514,7 @@ impl App {
                         self.paint_persona_sigil(ui, mark, pid, associated_work.as_deref());
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Open {pname} profile ({pid})"))
+                            .on_hover_text(&person_tip)
                             .clicked()
                         {
                             action = Some(PausedAction::OpenPerson(pid.to_owned()));
@@ -1673,14 +1525,11 @@ impl App {
                             palette.ink(hue),
                             theme::BODY_TEXT,
                             true,
-                            pid,
+                            &person_tip,
                         )
                         .clicked()
                         {
                             action = Some(PausedAction::OpenPerson(pid.to_owned()));
-                        }
-                        if let Some(ep) = persona_epoch {
-                            epoch_micro_badge(ui, ep, hue);
                         }
                     } else if let Some(ref wtitle) = associated_work_title {
                         theme::glyph(ui, Icon::Task, palette.ink(accent));
@@ -1704,7 +1553,7 @@ impl App {
                         ui,
                         &state_label,
                         accent,
-                        &format!("Scheduling state: {state}"),
+                        &format!("Scheduling state: {state}\nScope: {scope_tag}\n{scope_hover}"),
                     );
                     if is_quota {
                         pill_badge(
@@ -1730,7 +1579,6 @@ impl App {
                     } else if origin_kind == "persona" {
                         pill_badge(ui, "Persona hold", PURPLE, "Paused by persona");
                     }
-                    pill_badge(ui, &scope_tag, palette.muted, &scope_hover);
                     if let Some(ts) = updated {
                         ui.label(
                             RichText::new(time_label(ts))
@@ -1740,12 +1588,27 @@ impl App {
                     }
                 });
 
+                let mut meta_parts = Vec::new();
+                if open_outcomes > 0 {
+                    meta_parts.push(counted(
+                        open_outcomes as u64,
+                        "open outcome",
+                        "open outcomes",
+                    ));
+                }
+                if open_requests > 0 {
+                    meta_parts.push(counted(
+                        open_requests as u64,
+                        "active request",
+                        "active requests",
+                    ));
+                }
+                if let Some(ref note) = recovery_note {
+                    meta_parts.push(note.clone());
+                }
                 let has_diagnosis = last_summary.is_some()
                     || (!reason.is_empty() && last_summary.as_deref() != Some(reason))
-                    || recovery_note.is_some()
-                    || open_outcomes > 0
-                    || open_requests > 0
-                    || top_drives_text.is_some();
+                    || !meta_parts.is_empty();
                 if has_diagnosis {
                     ui.add_space(4.0_f32);
                     context_strip(ui, accent, |ui| {
@@ -1770,63 +1633,25 @@ impl App {
                                 .wrap(),
                             );
                         }
-                        let has_meta = recovery_note.is_some()
-                            || open_outcomes > 0
-                            || open_requests > 0
-                            || top_drives_text.is_some();
-                        if has_meta {
+                        if !meta_parts.is_empty() {
                             if last_summary.is_some()
                                 || (!reason.is_empty() && last_summary.as_deref() != Some(reason))
                             {
                                 ui.add_space(3.0_f32);
                             }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
-                                if open_outcomes > 0 {
-                                    pill_badge(
-                                        ui,
-                                        &counted(
-                                            open_outcomes as u64,
-                                            "open outcome",
-                                            "open outcomes",
-                                        ),
-                                        theme::ACCENT,
-                                        "Unfinished outcomes owned by this paused persona",
-                                    );
-                                }
-                                if open_requests > 0 {
-                                    pill_badge(
-                                        ui,
-                                        &counted(
-                                            open_requests as u64,
-                                            "active request",
-                                            "active requests",
-                                        ),
-                                        PURPLE,
-                                        "Active operator requests waiting on this persona",
-                                    );
-                                }
-                                if let Some(ref note) = recovery_note {
-                                    ui.label(
-                                        RichText::new(note)
-                                            .size(11.5_f32)
-                                            .color(palette.muted),
-                                    );
-                                }
-                                if let Some(ref drives) = top_drives_text {
-                                    ui.label(
-                                        RichText::new(format!("STANCE · {drives}"))
-                                            .monospace()
-                                            .size(10.5_f32)
-                                            .color(palette.muted),
-                                    )
-                                    .on_hover_text("Recorded dominant character drives");
-                                }
-                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(meta_parts.join(" · "))
+                                        .size(11.5_f32)
+                                        .color(palette.muted),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
                 }
-                if persona_id.is_some() {
+                let linked_activity_inline = persona_id.is_some() && associated_work_title.is_some();
+                if linked_activity_inline {
                     if let (Some(ref wid), Some(ref wtitle)) =
                         (&associated_work, &associated_work_title)
                     {
@@ -1837,7 +1662,7 @@ impl App {
                             palette.accent,
                             theme::SMALL_TEXT,
                             false,
-                            wtitle,
+                            &format!("Open activity · {wtitle}"),
                         )
                         .clicked()
                         {
@@ -1862,27 +1687,17 @@ impl App {
                             reason: format!("Operator enabled scheduling for {scope} in Studio"),
                         });
                     }
-                    if let Some(ref wid) = associated_work {
-                        if ui
-                            .add(
-                                egui::Button::new("Open activity →")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                        {
-                            action = Some(PausedAction::OpenActivity(wid.clone()));
-                        }
-                    }
-                    if let Some(pid) = persona_id {
-                        if ui
-                            .add(
-                                egui::Button::new("Open persona →")
-                                    .small()
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                        {
-                            action = Some(PausedAction::OpenPerson(pid.to_owned()));
+                    if !linked_activity_inline {
+                        if let Some(ref wid) = associated_work {
+                            if ui
+                                .add(
+                                    egui::Button::new("Open activity →")
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PausedAction::OpenActivity(wid.clone()));
+                            }
                         }
                     }
                     if let Some(ref receipt) = last_receipt {
@@ -1905,7 +1720,7 @@ impl App {
                                     .small()
                                     .wrap_mode(egui::TextWrapMode::Extend),
                             )
-                            .on_hover_text(rec)
+                            .on_hover_text(format!("{scope_tag}\n{rec}"))
                             .clicked()
                         {
                             action = Some(PausedAction::OpenResource(rec.clone()));
@@ -2036,9 +1851,13 @@ impl App {
                         );
                     }
                     if !owner.is_empty() {
+                        let owner_tip = match owner_epoch {
+                            Some(ep) => format!("Open {owner_label} profile ({owner})\nEpoch {ep}"),
+                            None => format!("Open {owner_label} profile ({owner})"),
+                        };
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Open {owner_label} profile ({owner})"))
+                            .on_hover_text(&owner_tip)
                             .clicked()
                         {
                             action = Some(DeliveryAction::OpenPerson(owner.to_owned()));
@@ -2049,19 +1868,17 @@ impl App {
                             palette.ink(owner_hue),
                             theme::BODY_TEXT,
                             true,
-                            owner,
+                            &owner_tip,
                         )
                         .clicked()
                         {
                             action = Some(DeliveryAction::OpenPerson(owner.to_owned()));
                         }
-                        if let Some(ep) = owner_epoch {
-                            epoch_micro_badge(ui, ep, owner_hue);
-                        }
                     } else {
                         ui.strong(&owner_label);
                     }
 
+                    // Max 3 high-signal header pills: Status, Scope, Key Warning/Check.
                     pill_badge(
                         ui,
                         "Awaiting review",
@@ -2074,6 +1891,7 @@ impl App {
                         scope_color,
                         "Issuer's declared scope for this delivery edition",
                     );
+                    let check_has_issue = check_summary.as_ref().is_some_and(|s| s.has_issues());
                     if let Some(ref summary) = check_summary {
                         if summary.all_passed() || summary.has_issues() {
                             let is_issue = summary.has_issues();
@@ -2094,43 +1912,65 @@ impl App {
                             seal_resp.on_hover_text(summary.hover_text());
                         }
                     }
-                    if let Some((ref label, color, ref hover)) = check_badge {
-                        pill_badge(ui, label, color, hover);
+                    let mut warning_used = false;
+                    let mut showed_ended_pill = false;
+                    if check_has_issue {
+                        if let Some((ref label, color, ref hover)) = check_badge {
+                            pill_badge(ui, label, color, hover);
+                            warning_used = true;
+                        }
                     }
-                    if !gaps.is_empty() {
+                    if !warning_used && !gaps.is_empty() {
                         pill_badge(
                             ui,
                             &format!("{} open at issue", gaps.len()),
                             theme::ACCENT,
                             gaps.first().copied().unwrap_or(""),
                         );
+                        warning_used = true;
                     }
+                    if !warning_used {
+                        if let Some((ref label, color, ref hover)) = check_badge {
+                            pill_badge(ui, label, color, hover);
+                        } else if work_ended {
+                            pill_badge(
+                                ui,
+                                "Activity ended",
+                                palette.muted,
+                                "The originating activity has ended",
+                            );
+                            showed_ended_pill = true;
+                        }
+                    }
+
+                    let mut meta_bits = Vec::new();
                     if let Some(ref r) = rev {
-                        pill_badge(ui, &format!("v{r}"), palette.muted, &href);
+                        meta_bits.push(format!("v{r}"));
                     }
                     if let Some(ref br) = brief_rev {
-                        pill_badge(
-                            ui,
-                            &format!("brief {br}"),
-                            palette.muted,
-                            "Brief revision active when this delivery was issued",
-                        );
+                        meta_bits.push(format!("brief {br}"));
                     }
-                    if work_ended {
-                        pill_badge(
-                            ui,
-                            "Activity ended",
-                            palette.muted,
-                            "The originating activity has ended",
-                        );
+                    if work_ended && !showed_ended_pill {
+                        meta_bits.push("activity ended".to_owned());
                     }
-                    if let Some((ref short, ref hover)) = issued_time {
+                    if let Some((ref short, _)) = issued_time {
+                        meta_bits.push(short.clone());
+                    }
+                    if !meta_bits.is_empty() {
+                        let mut tip = href.clone();
+                        if let Some((_, ref hover)) = issued_time {
+                            tip.push('\n');
+                            tip.push_str(hover);
+                        }
+                        if work_ended {
+                            tip.push_str("\nThe originating activity has ended.");
+                        }
                         ui.label(
-                            RichText::new(short)
+                            RichText::new(meta_bits.join(" · "))
                                 .size(11.5_f32)
                                 .color(palette.muted),
                         )
-                        .on_hover_text(hover);
+                        .on_hover_text(tip);
                     }
                 });
 
@@ -2148,7 +1988,7 @@ impl App {
                         palette.accent,
                         theme::SMALL_TEXT,
                         false,
-                        wtitle,
+                        &format!("Open activity · {wtitle}"),
                     )
                     .clicked()
                     {
@@ -2211,7 +2051,7 @@ impl App {
                 if file_count > 0 || !format_counts.is_empty() {
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                         theme::glyph(ui, Icon::Files, palette.muted);
                         ui.label(
                             RichText::new(counted(file_count as u64, "file", "files"))
@@ -2219,20 +2059,29 @@ impl App {
                                 .color(palette.muted),
                         );
                         paint_format_spectrum_bar(ui, &format_counts, file_count);
-                        for (tag, (count, col)) in format_counts.iter().take(6) {
-                            let label = if *count > 1 {
-                                format!("{count} {tag}")
+                        if !format_counts.is_empty() {
+                            let summary = format_counts
+                                .iter()
+                                .take(3)
+                                .map(|(tag, (count, _))| {
+                                    if *count > 1 {
+                                        format!("{count} {tag}")
+                                    } else {
+                                        (*tag).to_owned()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let suffix = if format_counts.len() > 3 {
+                                format!("{summary} +{}", format_counts.len() - 3)
                             } else {
-                                (*tag).to_owned()
+                                summary
                             };
-                            pill_badge(ui, &label, *col, "Listed file format in this delivery");
-                        }
-                        if format_counts.len() > 6 {
-                            pill_badge(
-                                ui,
-                                &format!("+{}", format_counts.len() - 6),
-                                palette.muted,
-                                "Additional file formats in this delivery",
+                            ui.label(
+                                RichText::new(suffix)
+                                    .monospace()
+                                    .size(11.0_f32)
+                                    .color(palette.muted),
                             );
                         }
                     });
@@ -2250,16 +2099,6 @@ impl App {
                             href.clone(),
                             work.to_owned(),
                         ));
-                    }
-                    if !work.is_empty()
-                        && ui
-                            .add(
-                                egui::Button::new("Open activity →")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                    {
-                        action = Some(DeliveryAction::OpenActivity(work.to_owned()));
                     }
                     if ui
                         .add(
@@ -2305,8 +2144,13 @@ impl App {
                         .id_salt(("inbox-delivery-contents", &href))
                         .show(ui, |ui| {
                             for (file_ref, path) in &file_items {
+                                let pres = crate::desktop::renderers::probe_path(path, None);
                                 ui.horizontal(|ui| {
-                                    theme::glyph(ui, Icon::Files, palette.muted);
+                                    design::pill_tag(ui, pres.tag, pres.color, true, false)
+                                        .on_hover_text(format!(
+                                            "{} · {}",
+                                            pres.display_name, pres.discipline
+                                        ));
                                     let hover = if path == file_ref {
                                         file_ref.clone()
                                     } else {
@@ -2475,6 +2319,10 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     let clickable_person = !requester.is_empty() && !from_people;
+                    let requester_tip = match requester_epoch {
+                        Some(ep) => format!("Open {requester_name} profile ({requester})\nEpoch {ep}"),
+                        None => format!("Open {requester_name} profile ({requester})"),
+                    };
                     let (mark, mark_resp) = ui.allocate_exact_size(
                         egui::Vec2::splat(28.0_f32),
                         if clickable_person {
@@ -2497,7 +2345,7 @@ impl App {
                     if clickable_person {
                         if mark_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Open {requester_name} profile ({requester})"))
+                            .on_hover_text(&requester_tip)
                             .clicked()
                         {
                             action = Some(RequestCardAction::OpenPerson(requester.to_owned()));
@@ -2508,20 +2356,22 @@ impl App {
                             palette.ink(requester_hue),
                             theme::BODY_TEXT,
                             true,
-                            requester,
+                            &requester_tip,
                         )
                         .clicked()
                         {
                             action = Some(RequestCardAction::OpenPerson(requester.to_owned()));
                         }
                     } else {
-                        ui.strong(&requester_name).on_hover_text(requester);
-                    }
-                    if let Some(ep) = requester_epoch {
-                        epoch_micro_badge(ui, ep, requester_hue);
+                        let static_tip = match requester_epoch {
+                            Some(ep) => format!("{requester}\nEpoch {ep}"),
+                            None => requester.to_owned(),
+                        };
+                        ui.strong(&requester_name).on_hover_text(static_tip);
                     }
 
-                    pill_badge(ui, status, color, &format!("Request state: {status}"));
+                    // Max 3 high-signal header pills: Status, Owner/Claim, Key Warning.
+                    pill_badge(ui, status, color, &format!("Request state: {status}\n{req_handle}"));
                     if let Some(ref who) = claimed_by {
                         let verb = if state == "in_progress" {
                             "Taken by"
@@ -2542,38 +2392,7 @@ impl App {
                             "No operator has taken responsibility for this step yet",
                         );
                     }
-                    if has_field_packet {
-                        pill_badge(
-                            ui,
-                            "Field packet",
-                            PURPLE,
-                            "Includes a printable field packet and fillable return form",
-                        );
-                    }
-                    if requester_waiting {
-                        pill_badge(
-                            ui,
-                            "Requester waiting",
-                            TEAL,
-                            "Requesting persona is currently parked waiting for your return on this edition",
-                        );
-                    }
-                    if peers_following > 0 {
-                        pill_badge(
-                            ui,
-                            &counted(peers_following as u64, "peer following", "peers following"),
-                            palette.muted,
-                            "Peers tracking status changes on this outside step",
-                        );
-                    }
-                    if let Some(ref human) = observation_by {
-                        pill_badge(
-                            ui,
-                            &format!("Observation · {human}"),
-                            TEAL,
-                            "Recent observation filed without changing holder",
-                        );
-                    }
+                    let mut third_pill_kind = "";
                     if requester_paused {
                         pill_badge(
                             ui,
@@ -2581,24 +2400,66 @@ impl App {
                             ALERT_RED,
                             "Scheduling is currently paused for the requesting persona",
                         );
-                    }
-                    if work_ended {
+                        third_pill_kind = "paused";
+                    } else if has_field_packet {
+                        pill_badge(
+                            ui,
+                            "Field packet",
+                            PURPLE,
+                            "Includes a printable field packet and fillable return form",
+                        );
+                        third_pill_kind = "packet";
+                    } else if requester_waiting {
+                        pill_badge(
+                            ui,
+                            "Requester waiting",
+                            TEAL,
+                            "Requesting persona is currently parked waiting for your return on this edition",
+                        );
+                        third_pill_kind = "waiting";
+                    } else if work_ended {
                         pill_badge(
                             ui,
                             "Activity ended",
                             palette.muted,
                             "The originating activity has ended",
                         );
+                        third_pill_kind = "ended";
                     }
+
+                    let mut meta_bits = Vec::new();
                     if let Some(ref r) = rev {
-                        pill_badge(ui, &format!("v{r}"), palette.muted, &req_handle);
+                        meta_bits.push(format!("v{r}"));
+                    }
+                    if has_field_packet && third_pill_kind != "packet" {
+                        meta_bits.push("field packet".to_owned());
+                    }
+                    if requester_waiting && third_pill_kind != "waiting" {
+                        meta_bits.push("requester waiting".to_owned());
+                    }
+                    if peers_following > 0 {
+                        meta_bits.push(counted(
+                            peers_following as u64,
+                            "peer following",
+                            "peers following",
+                        ));
+                    }
+                    if let Some(ref human) = observation_by {
+                        meta_bits.push(format!("observation · {human}"));
+                    }
+                    if work_ended && third_pill_kind != "ended" {
+                        meta_bits.push("activity ended".to_owned());
                     }
                     if let Some(ref ts) = updated_label {
+                        meta_bits.push(ts.clone());
+                    }
+                    if !meta_bits.is_empty() {
                         ui.label(
-                            RichText::new(ts)
+                            RichText::new(meta_bits.join(" · "))
                                 .size(11.5_f32)
                                 .color(palette.muted),
-                        );
+                        )
+                        .on_hover_text(&req_handle);
                     }
                 });
 
@@ -2613,7 +2474,7 @@ impl App {
                         palette.accent,
                         theme::SMALL_TEXT,
                         false,
-                        wtitle,
+                        &format!("Open activity · {wtitle}"),
                     )
                     .clicked()
                     {
@@ -2684,16 +2545,6 @@ impl App {
                         {
                             action = Some(RequestCardAction::InspectDelivery(deliv.clone()));
                         }
-                    }
-                    if !work_id.is_empty()
-                        && ui
-                            .add(
-                                egui::Button::new("Open activity →")
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            )
-                            .clicked()
-                    {
-                        action = Some(RequestCardAction::OpenActivity(work_id.to_owned()));
                     }
                     if files_count > 0 {
                         theme::glyph(ui, Icon::Files, palette.muted);
@@ -2860,44 +2711,31 @@ impl App {
         if wide {
             let gap = 16.0_f32;
             let width = (ui.available_width() - gap).max(200.0_f32);
-            let thread_width = (width * 0.56_f32).floor();
-            let side_width = (width - thread_width).max(120.0_f32);
-            let has_returns = body["last_report"].is_object();
+            let left_width = (width * 0.48_f32).floor();
+            let right_width = (width - left_width).max(120.0_f32);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
-                    egui::vec2(thread_width, 0.0_f32),
+                    egui::vec2(left_width, 0.0_f32),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(thread_width);
-                        ui.set_max_width(thread_width);
-                        if has_returns {
-                            self.request_correspondence(ui, &reference, work, requester, true);
-                        } else {
-                            self.request_instructions(ui, body);
-                            self.request_materials(ui, &reference, body);
-                        }
+                        ui.set_width(left_width);
+                        ui.set_max_width(left_width);
+                        self.request_instructions(ui, body);
+                        self.request_materials(ui, &reference, body);
                     },
                 );
                 ui.allocate_ui_with_layout(
-                    egui::vec2(side_width, 0.0_f32),
+                    egui::vec2(right_width, 0.0_f32),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_width(side_width);
-                        ui.set_max_width(side_width);
+                        ui.set_width(right_width);
+                        ui.set_max_width(right_width);
                         if response_visible {
                             self.request_response(ui, &reference, body, active);
+                            ui.add_space(12.0_f32);
                         }
-                        if has_returns {
-                            if response_visible {
-                                ui.add_space(10.0_f32);
-                            }
-                            self.request_instructions(ui, body);
-                            self.request_materials(ui, &reference, body);
-                        } else {
-                            ui.add_space(10.0_f32);
-                            self.request_correspondence(ui, &reference, work, requester, true);
-                        }
+                        self.request_correspondence(ui, &reference, work, requester, true);
                     },
                 );
             });
@@ -2911,13 +2749,20 @@ impl App {
             if tab == DetailTab::Response && !response_visible {
                 tab = default;
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut tab, DetailTab::Request, "Request & files");
-                ui.selectable_value(&mut tab, DetailTab::Conversation, "Correspondence");
-                if response_visible {
-                    ui.selectable_value(&mut tab, DetailTab::Response, "Your response");
-                }
-            });
+            let mut detail_tabs = vec![
+                (DetailTab::Request, "Request & files", None),
+                (DetailTab::Conversation, "Correspondence", None),
+            ];
+            if response_visible {
+                detail_tabs.push((DetailTab::Response, "Your response", None));
+            }
+            design::segmented_tabs(
+                ui,
+                ("inbox-detail-tabs", &reference),
+                &mut tab,
+                &detail_tabs,
+                None,
+            );
             self.inbox.detail_tab = Some(tab);
             ui.add_space(7.0_f32);
             match tab {
@@ -3272,7 +3117,8 @@ impl App {
         }
         let mut action = None;
         let mut retry = None;
-        ui.add_enabled_ui(!self.busy, |ui| {
+        let busy = self.busy;
+        ui.add_enabled_ui(!busy, |ui| {
             retry = retry_return(ui, draft, &operator);
             draft.field.show(ui, &self.root, reference, &draft.attachments);
             if draft.basis != reference {
@@ -3291,52 +3137,131 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
             draft.picker.show(ui, &mut draft.attachments);
-            ui.add_enabled_ui(
-                draft.basis == reference && !operator.is_empty() && !draft.picker.busy() && !draft.field.busy()
-                    && draft.field.report.as_ref().is_none_or(|report| report.missing_evidence(&draft.attachments).is_empty()),
-                |ui| {
-                    let imported = draft.field.report.is_some();
-                    let written = imported || !draft.note.trim().is_empty();
-                    ui.horizontal_wrapped(|ui| {
-                        if body["state"] == "open"
-                            && ui.add(theme::primary(if imported { "Take & send report" } else { "Take request" })).clicked()
-                        {
-                            action = Some(Response::Take);
-                        }
-                        if holder != Some(operator.as_str()) {
-                            let send = if may_manage { egui::Button::new("Send observation") } else { theme::primary("Send observation") };
-                            if ui.add_enabled(written || !draft.attachments.is_empty(), send)
-                                .on_hover_text("Send your report to the requesting persona. Keep the current status and holder.").clicked() {
-                                action = Some(Response::Contribute);
+            let missing_evidence = draft
+                .field
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.missing_evidence(&draft.attachments).is_empty());
+            let form_blocked: Option<&str> = if busy {
+                Some("Waiting for the current action to finish.")
+            } else if draft.basis != reference {
+                Some("Switch to or review the displayed request revision before sending.")
+            } else if operator.is_empty() {
+                Some("Set an operator name before submitting a response.")
+            } else if draft.picker.busy() || draft.field.busy() {
+                Some("Wait for file selection or field report import to finish.")
+            } else if missing_evidence {
+                Some("Attach all missing field report evidence files before sending.")
+            } else {
+                None
+            };
+            let form_ready = form_blocked.is_none();
+            let imported = draft.field.report.is_some();
+            let written = imported || !draft.note.trim().is_empty();
+            let has_evidence = written || !draft.attachments.is_empty();
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 6.0_f32);
+                if body["state"] == "open" {
+                    let take_label = if imported {
+                        "Take & send report"
+                    } else {
+                        "Take request"
+                    };
+                    if ui
+                        .add_enabled_ui(form_ready, |ui| theme::primary_btn(ui, take_label))
+                        .inner
+                        .on_disabled_hover_text(form_blocked.unwrap_or(""))
+                        .clicked()
+                    {
+                        action = Some(Response::Take);
+                    }
+                }
+                if holder != Some(operator.as_str()) {
+                    let obs_enabled = form_ready && has_evidence;
+                    let obs_disabled_tip = form_blocked
+                        .unwrap_or("Write a note, import a field report, or attach a file first.");
+                    let obs_resp = ui
+                        .add_enabled_ui(obs_enabled, |ui| {
+                            if may_manage {
+                                theme::tinted_btn(ui, "Send observation", TEAL)
+                            } else {
+                                theme::primary_btn(ui, "Send observation")
                             }
-                        }
-                        if !may_manage { return; }
-                        if body["state"] == "in_progress"
-                            && ui
-                                .add_enabled(written, theme::primary("Send progress"))
-                                .clicked()
-                        {
-                            action = Some(Response::Update);
-                        }
-                        if ui
-                            .add_enabled(written, egui::Button::new("Report completion"))
-                            .clicked()
-                        {
-                            action = Some(Response::Complete);
-                        }
-                        if ui
-                            .add_enabled(written, egui::Button::new("Unable to complete"))
-                            .clicked()
-                        {
-                            action = Some(Response::Unable);
-                        }
-                        if body["state"] == "in_progress" && ui.button(if imported { "Release & send report" } else { "Release request" }).clicked()
-                        {
-                            action = Some(Response::Release);
-                        }
-                    });
-                },
-            );
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Send your report to the requesting persona. Keep the current status and holder.",
+                        )
+                        .on_disabled_hover_text(obs_disabled_tip);
+                    if obs_resp.clicked() {
+                        action = Some(Response::Contribute);
+                    }
+                }
+                if !may_manage {
+                    return;
+                }
+                let note_enabled = form_ready && written;
+                if body["state"] == "in_progress" {
+                    let prog_disabled_tip = form_blocked
+                        .unwrap_or("Write a progress note or import a field report first.");
+                    if ui
+                        .add_enabled_ui(note_enabled, |ui| {
+                            theme::primary_btn(ui, "Send progress")
+                        })
+                        .inner
+                        .on_disabled_hover_text(prog_disabled_tip)
+                        .clicked()
+                    {
+                        action = Some(Response::Update);
+                    }
+                }
+                let complete_disabled_tip = form_blocked
+                    .unwrap_or("Write a completion summary or import a field report first.");
+                if ui
+                    .add_enabled_ui(note_enabled, |ui| {
+                        theme::tinted_btn(ui, "Report completion", theme::GREEN)
+                    })
+                    .inner
+                    .on_hover_text("Mark this outside step complete and send your summary.")
+                    .on_disabled_hover_text(complete_disabled_tip)
+                    .clicked()
+                {
+                    action = Some(Response::Complete);
+                }
+                let unable_disabled_tip = form_blocked.unwrap_or(
+                    "Explain why this step cannot be completed in the note above first.",
+                );
+                if ui
+                    .add_enabled_ui(note_enabled, |ui| {
+                        theme::tinted_btn(ui, "Unable to complete", theme::CORAL)
+                    })
+                    .inner
+                    .on_hover_text("Report that this outside step cannot be completed.")
+                    .on_disabled_hover_text(unable_disabled_tip)
+                    .clicked()
+                {
+                    action = Some(Response::Unable);
+                }
+                if body["state"] == "in_progress" {
+                    let release_label = if imported {
+                        "Release & send report"
+                    } else {
+                        "Release request"
+                    };
+                    if ui
+                        .add_enabled_ui(form_ready, |ui| theme::ghost_btn(ui, release_label))
+                        .inner
+                        .on_hover_text(
+                            "Release this step back to open so another operator can take it.",
+                        )
+                        .on_disabled_hover_text(form_blocked.unwrap_or(""))
+                        .clicked()
+                    {
+                        action = Some(Response::Release);
+                    }
+                }
+            });
         });
         if let Some(action) = action {
             if let Some(attempt) = draft.attempt.as_ref().filter(|old| {

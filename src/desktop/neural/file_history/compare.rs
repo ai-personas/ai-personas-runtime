@@ -1,8 +1,9 @@
+use crate::desktop::renderers::probe_path;
 use ai_personas::neural::{self, store};
 use rusqlite::Connection;
 use std::path::Path;
 
-// Display budgets only. The ordinary viewer can open either whole revision.
+// Display budgets only. The inline Preview tab or full viewer can inspect either whole revision.
 const INLINE_BYTES: u64 = 1024 * 1024;
 const ALIGNMENT_CELLS: usize = 2_000_000;
 const LINE_DISPLAY: usize = 360;
@@ -66,12 +67,15 @@ impl File {
         let detected = ai_personas::neural::context::image_media(&header)
             .or_else(|| ai_personas::pdf_preview::is_pdf(&header).then_some("application/pdf"));
         let media = detected.unwrap_or(&media);
+        let probed = probe_path(path, (!media.is_empty()).then_some(media));
         let extension = Path::new(path)
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_uppercase();
-        let format = if media == "application/octet-stream" {
+        let format = if probed.tag != "FILE" {
+            probed.display_name.to_owned()
+        } else if media == "application/octet-stream" {
             if extension.is_empty() {
                 "Unspecified format".into()
             } else {
@@ -111,15 +115,15 @@ pub(super) fn read(
         "unchanged" if before.digest == after.digest => Content::Identical,
         "changed" if before.digest != after.digest => {
             if before.binary || after.binary {
-                Content::Summary("The retained bytes changed. Open either revision to inspect the file in its native viewer.")
+                Content::Summary("The retained bytes changed. Switch to Inline preview to inspect either revision directly, or open in the full viewer.")
             } else if before.bytes.max(after.bytes) > INLINE_BYTES {
-                Content::Summary("The retained bytes changed. The inline text comparison supports files up to 1 MiB each.")
+                Content::Summary("The retained bytes changed. Inline line diff supports text files up to 1 MiB each — switch to Inline preview to inspect either revision.")
             } else {
                 let old = store::bytes(db, &before.digest)?;
                 let new = store::bytes(db, &after.digest)?;
                 match (plain_text(&old), plain_text(&new)) {
                     (Some(a), Some(b)) => compare_text(a, b),
-                    _ => Content::Summary("The retained bytes changed. A line comparison requires two UTF-8 text files."),
+                    _ => Content::Summary("The retained bytes changed. A line comparison requires two UTF-8 text files — switch to Inline preview to inspect either revision."),
                 }
             }
         }

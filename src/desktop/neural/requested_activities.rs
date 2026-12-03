@@ -174,46 +174,55 @@ impl Window {
                         se: 0,
                     })
                     .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let close_btn = egui::Button::new(
-                                RichText::new("×").size(14.0_f32).strong().color(p.text),
-                            )
-                            .fill(p.field)
-                            .stroke(Stroke::new(0.8_f32, p.border))
-                            .corner_radius(5)
-                            .min_size(egui::vec2(24.0_f32, 22.0_f32));
-                            if ui
-                                .add(close_btn)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Close (Esc)")
-                                .clicked()
-                            {
-                                visible = false;
-                            }
-                            if ui.small_button("Refresh").clicked() {
-                                reload = true;
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                theme::glyph(ui, Icon::Activity, p.ink(TEAL));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Requested activities")
-                                            .size(14.5_f32)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
-                                );
-                                if let Some(n) = total_badge {
-                                    ui.label(
-                                        RichText::new(counted(n, "REQUEST", "REQUESTS"))
-                                            .monospace()
-                                            .size(10.0_f32)
-                                            .color(p.muted),
+                        ui.set_min_height(28.0_f32);
+                        egui::Sides::new()
+                            .height(28.0_f32)
+                            .shrink_left()
+                            .spacing(8.0_f32)
+                            .truncate()
+                            .show(
+                                ui,
+                                |ui| {
+                                    theme::glyph(ui, Icon::Activity, p.ink(TEAL));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Requested activities")
+                                                .size(14.5_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        )
+                                        .truncate(),
                                     );
-                                }
-                            });
-                        });
+                                    if let Some(n) = total_badge {
+                                        ui.label(
+                                            RichText::new(counted(n, "REQUEST", "REQUESTS"))
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                },
+                                |ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("×").size(14.0_f32).strong().color(p.text),
+                                    )
+                                    .fill(p.field)
+                                    .stroke(Stroke::new(0.8_f32, p.border))
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(24.0_f32, 22.0_f32));
+                                    if ui
+                                        .add(close_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Close (Esc)")
+                                        .clicked()
+                                    {
+                                        visible = false;
+                                    }
+                                    if ui.small_button("Refresh").clicked() {
+                                        reload = true;
+                                    }
+                                },
+                            );
                     });
                 let sep_y = ui.cursor().min.y;
                 ui.painter().line_segment(

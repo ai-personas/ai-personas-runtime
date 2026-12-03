@@ -10,6 +10,7 @@ fn event(reference: &Value) -> String {
 }
 
 pub(super) fn streams(ui: &mut Ui, result: &Value) {
+    let p = theme::palette(ui);
     for name in ["stdout", "stderr"] {
         let view = &result[name];
         let bytes = view["bytes"].as_u64();
@@ -20,42 +21,64 @@ pub(super) fn streams(ui: &mut Ui, result: &Value) {
                     && view["range"][0].as_u64() == Some(0)
                     && view["range"][1].as_u64() == bytes));
         let scope = match (body, bytes) {
-            (Some(_), Some(0)) if complete => "empty stream · 0 bytes".to_owned(),
-            (_, Some(n)) if complete => format!("complete text · {} bytes", number(n)),
+            (Some(_), Some(0)) if complete => "empty · 0 bytes".to_owned(),
+            (_, Some(n)) if complete => format!("complete · {} bytes", number(n)),
             (Some(s), Some(n)) => format!(
                 "excerpt · {} of {} bytes",
                 number(s.len() as u64),
                 number(n)
             ),
-            (Some(_), None) => "supplied text · total length unknown".into(),
-            (None, Some(n)) => format!("{} bytes · no text supplied", number(n)),
+            (Some(_), None) => "included · total size unknown".into(),
+            (None, Some(n)) => format!("{} bytes · output omitted", number(n)),
             (None, None) if view["object"].is_string() => "reference only".into(),
-            _ => "not supplied".into(),
+            _ => "not recorded".into(),
         };
         let heading = format!("{name} · {scope}");
         if let Some(text) = body.filter(|s| !s.is_empty()) {
             ui.collapsing(heading, |ui| {
-                ui.add(egui::Label::new(text).wrap().selectable(true));
+                egui::ScrollArea::vertical()
+                    .max_height(220.0_f32)
+                    .id_salt(("feedback-stream", name, bytes.unwrap_or(0), text.len()))
+                    .show(ui, |ui| {
+                        design::code_block(ui, Some(name), text, true);
+                    });
                 if let Some(r) = view["object"].as_str() {
-                    ui.add(egui::Label::new(RichText::new(r).small().weak()).wrap());
+                    ui.add_space(3.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Object · {r}"))
+                                .monospace()
+                                .size(11.0_f32)
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
                 }
             });
         } else {
-            let response = ui.small(heading);
+            let response = ui.label(
+                RichText::new(heading)
+                    .monospace()
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
             if let Some(r) = view["object"].as_str() {
                 response.on_hover_text(r);
             }
             if let Some(reason) = view["text_unavailable"].as_str() {
-                ui.small(reason);
+                ui.add(
+                    egui::Label::new(RichText::new(reason).size(11.5_f32).color(p.muted)).wrap(),
+                );
             }
         }
     }
 }
 
 fn run(ui: &mut Ui, subject: &Value, status: &Value, program: &str) {
+    let p = theme::palette(ui);
     let scope = match subject.get("dispatch") {
-        Some(n) if n.is_number() => format!("Dispatch slip {}", n),
-        _ => "Whole edition".to_owned(),
+        Some(n) if n.is_number() => format!("Delivery item {n}"),
+        _ => "Full edition".to_owned(),
     };
     let mut details = vec![scope];
     if let Some(n) = status["files_staged"].as_u64() {
@@ -76,25 +99,67 @@ fn run(ui: &mut Ui, subject: &Value, status: &Value, program: &str) {
         }
     }
     if status["success"] == false {
-        details.push("Run unsuccessful".into());
+        details.push("Command failed".into());
     }
-    ui.small(details.join(" · "));
+    ui.label(
+        RichText::new(details.join(" · "))
+            .monospace()
+            .size(11.5_f32)
+            .color(p.muted),
+    );
     if let Some(error) = status["error"].as_str() {
-        ui.label(error);
+        ui.add(
+            egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color)).wrap(),
+        );
     }
     if let Some(purpose) = subject["purpose"].as_str() {
-        ui.label(format!("Purpose: {purpose}"));
+        ui.add(egui::Label::new(format!("Purpose: {purpose}")).wrap());
     }
-    ui.collapsing("Edition & run details", |ui| {
+    ui.collapsing("Run details", |ui| {
         for (label, value) in [
-            ("Edition", &subject["delivery"]), ("Checking activity", &status["checking_work"]),
-            ("Environment", &status["receiving_environment"]), ("Receipt", &status["receipt"]),
+            ("Edition", &subject["delivery"]),
+            ("Activity", &status["checking_work"]),
+            ("Environment", &status["receiving_environment"]),
+            ("Receipt", &status["receipt"]),
         ] {
             if let Some(text) = value.as_str() {
-                ui.add(egui::Label::new(format!("{label}: {text}")).wrap().selectable(true));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{label}: {text}"))
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
             }
         }
     });
+}
+
+fn item_card(ui: &Ui) -> egui::Frame {
+    let p = theme::palette(ui);
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .shadow(p.shadow())
+}
+
+fn verdict_tone(verdict: &str, muted: Color32) -> Color32 {
+    let lower = verdict.to_ascii_lowercase();
+    if lower.contains("pass") || lower.contains("accept") || lower.contains("meet") || lower == "ok"
+    {
+        theme::GREEN
+    } else if lower.contains("fail") || lower.contains("reject") || lower.contains("block") {
+        theme::CORAL
+    } else if lower.contains("warn") || lower.contains("partial") || lower.contains("revision") {
+        theme::ACCENT
+    } else {
+        muted
+    }
 }
 
 pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
@@ -109,8 +174,19 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
     if notices.is_empty() && !commands.iter().any(|r| r["receiving"].is_object()) {
         return;
     }
-    eyebrow(ui, "Package checks and findings");
-    ui.weak("A run reports what the process did. A finding is a separate judgment about a stated criterion.");
+    let p = theme::palette(ui);
+    eyebrow(ui, "Checks & review findings");
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Command runs record process output; review findings record judgments against stated criteria.",
+            )
+            .size(theme::SMALL_TEXT)
+            .color(p.muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(6.0_f32);
     for result in commands.iter().filter(|r| {
         r["receiving"].is_object()
             && !notices
@@ -118,14 +194,19 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
                 .any(|n| n["same_run_as"].is_string() && n["same_run_as"] == r["experience"])
     }) {
         ui.push_id(&result["experience"].as_str(), |ui| {
-            ui.strong(format!(
-                "{} · {}’s command return",
-                event(&result["experience"]),
-                persona_label(status, s(result, "actor"))
-            ));
-            run(ui, &result["receiving"], result, s(result, "argv0"));
-            streams(ui, result);
-            ui.separator();
+            item_card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong(format!(
+                    "{} · {}’s command run",
+                    event(&result["experience"]),
+                    persona_label(status, s(result, "actor"))
+                ));
+                ui.add_space(2.0_f32);
+                run(ui, &result["receiving"], result, s(result, "argv0"));
+                ui.add_space(3.0_f32);
+                streams(ui, result);
+            });
+            ui.add_space(6.0_f32);
         });
     }
     for item in notices {
@@ -133,45 +214,99 @@ pub(super) fn show(ui: &mut Ui, status: &Value, situation: &Value) {
             let notice = &item["notice"];
             let author = persona_label(status, s(item, "from"));
             let destination = participant_label(status, s(item, "to"));
-            if item["kind"] == "delivery_check" {
-                ui.strong(format!(
-                    "{} · Receiving check · {author} → {destination}",
-                    event(&item["experience"])
-                ));
-                run(ui, notice, notice, s(notice, "program"));
-                if let Some(own) = commands.iter().find(|c| {
-                    item["same_run_as"].is_string() && c["experience"] == item["same_run_as"]
-                }) {
-                    ui.label(format!(
-                        "One run, two observations. Command return {}:",
-                        event(&own["experience"])
+            item_card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if item["kind"] == "delivery_check" {
+                    ui.strong(format!(
+                        "{} · Package check · {author} → {destination}",
+                        event(&item["experience"])
                     ));
-                    ui.push_id("own", |ui| streams(ui, own));
-                }
-                ui.small(format!("Output supplied with the notice to {destination}"));
-                streams(ui, &item["streams"]);
-            } else {
-                ui.strong(format!(
-                    "{} · Finding · {author} → {destination}",
-                    event(&item["experience"])
-                ));
-                ui.label(s(notice, "criterion"));
-                ui.small(format!("Verdict: {}", s(notice, "verdict")));
-                if let Some(edition) = notice["delivery"].as_str() {
-                    ui.label(format!("Edition named in the notice: {edition}"));
-                }
-                let subject = &item["reviewed_subject"];
-                if let Some(edition) = subject["delivery"].as_str() {
-                    ui.label(edition);
-                } else if subject["kind"] == "proposed_files" {
-                    ui.small("Subject: proposed files");
-                } else if subject["status"] == "unavailable" {
-                    ui.weak("The subject was marked unavailable in this input.");
+                    ui.add_space(2.0_f32);
+                    run(ui, notice, notice, s(notice, "program"));
+                    if let Some(own) = commands.iter().find(|c| {
+                        item["same_run_as"].is_string() && c["experience"] == item["same_run_as"]
+                    }) {
+                        ui.add_space(4.0_f32);
+                        ui.label(
+                            RichText::new(format!(
+                                "Also recorded as command run {}:",
+                                event(&own["experience"])
+                            ))
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                        );
+                        ui.push_id("own", |ui| streams(ui, own));
+                    }
+                    ui.add_space(4.0_f32);
+                    ui.label(
+                        RichText::new(format!("Output shared with {destination}"))
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    streams(ui, &item["streams"]);
                 } else {
-                    ui.weak("Subject details were not supplied with this notice.");
+                    let verdict = s(notice, "verdict");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "{} · Review finding · {author} → {destination}",
+                            event(&item["experience"])
+                        ));
+                        if !verdict.is_empty() {
+                            design::pill_tag(
+                                ui,
+                                &title(verdict),
+                                verdict_tone(verdict, p.muted),
+                                false,
+                                true,
+                            );
+                        }
+                    });
+                    ui.add_space(3.0_f32);
+                    ui.add(egui::Label::new(s(notice, "criterion")).wrap());
+                    if let Some(edition) = notice["delivery"].as_str() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Edition: {edition}"))
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    let subject = &item["reviewed_subject"];
+                    if let Some(edition) = subject["delivery"].as_str() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Reviewed edition: {edition}"))
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    } else if subject["kind"] == "proposed_files" {
+                        ui.label(
+                            RichText::new("Reviewed item: proposed files")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    } else if subject["status"] == "unavailable" {
+                        ui.label(
+                            RichText::new("Reviewed item unavailable in this snapshot.")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Reviewed item details not included.")
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    }
                 }
-            }
-            ui.separator();
+            });
+            ui.add_space(6.0_f32);
         });
     }
 }

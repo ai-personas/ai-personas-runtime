@@ -84,27 +84,33 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Follow-up after adoption");
                 if rows.len() > 1 {
-                    if ui
-                        .add_enabled(index > 0, egui::Button::new("Earlier"))
-                        .clicked()
-                    {
+                    let range = format!("{} of {}", index + 1, rows.len());
+                    let (prev, next) = design::editorial_pager(
+                        ui,
+                        &range,
+                        index > 0,
+                        index + 1 < rows.len(),
+                    );
+                    if prev {
                         index -= 1;
                     }
-                    ui.small(format!("{} of {}", index + 1, rows.len()));
-                    if ui
-                        .add_enabled(index + 1 < rows.len(), egui::Button::new("Later"))
-                        .clicked()
-                    {
+                    if next {
                         index += 1;
                     }
                 }
             });
             ui.data_mut(|d| d.insert_temp(selection, index));
+            let p = theme::palette(ui);
             ui.push_id((question, index), |ui| {
-                card(ui).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    self.development_follow_up(ui, question, body, index, &rows[index]);
-                });
+                egui::Frame::new()
+                    .fill(p.field)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(6)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.development_follow_up(ui, question, body, index, &rows[index]);
+                    });
             });
         }
         for rollback in body["rollbacks"].as_array().into_iter().flatten() {
@@ -149,7 +155,8 @@ impl App {
                 }
             }
             if let Some(finding) = row["disposition"].as_str() {
-                theme::badge(ui, &title(finding), PURPLE);
+                let p = theme::palette(ui);
+                theme::badge(ui, &title(finding), disposition_color(finding, p));
             }
         });
         if let Some(text) = note["observed_behavior"].as_str() {
@@ -164,11 +171,23 @@ impl App {
                 });
             }
             Some(Err(error)) => {
-                ui.weak("The link between this judgment, its numerical input and its outcome could not be verified.");
+                let mut retry = false;
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "Verification link could not be confirmed",
+                    "The link between this judgment, its numerical input and its outcome could not be verified.",
+                    |ui| {
+                        if ui.small_button("Retry verification").clicked() {
+                            retry = true;
+                        }
+                    },
+                );
+                ui.add_space(4.0_f32);
                 ui.collapsing("Verification details", |ui| {
-                    ui.label(error);
+                    ui.add(egui::Label::new(error).wrap());
                 });
-                if ui.small_button("Retry verification").clicked() {
+                if retry {
                     ui.data_mut(|d| d.remove::<Read>(id));
                     ui.ctx().request_repaint();
                 }
@@ -198,8 +217,9 @@ impl App {
 
     fn follow_up_evidence(&mut self, ui: &mut Ui, body: &Value, row: &Value, report: &Value) {
         let o = &row["observation"];
-        let choice = format!("experience:{}@1", s(o, "decision"));
-        let outcome = s(o, "outcome");
+        let decision_id = s(o, "decision").trim();
+        let choice = (!decision_id.is_empty()).then(|| format!("experience:{decision_id}@1"));
+        let outcome = s(o, "outcome").trim();
         let sequence = outcome
             .strip_prefix("experience:event-")
             .and_then(|r| r.strip_suffix("@1"))
@@ -210,7 +230,9 @@ impl App {
                 Some(n) => format!("{origin} #{n}"),
                 None => origin,
             };
-            if ui.link(caption).on_hover_text(outcome).clicked() {
+            if outcome.is_empty() {
+                ui.small(caption);
+            } else if ui.link(caption).on_hover_text(outcome).clicked() {
                 if let (Some(n), Some(work)) = (sequence, o["outcome_work"].as_str()) {
                     self.open_home_event(work, n);
                 } else {
@@ -226,7 +248,10 @@ impl App {
             } else {
                 ui.small(relation(s(report, "outcome_relation")));
             }
-            if let Some(target) = report["linked_target"].as_str() {
+            if let Some(target) = report["linked_target"]
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+            {
                 if ui.link("Linked record").on_hover_text(target).clicked() {
                     self.open_resource(ui.ctx(), target.to_owned());
                 }
@@ -245,7 +270,9 @@ impl App {
             }
             ui.add(egui::Label::new(RichText::new(summary).small()).wrap());
             if report["changed_outputs"].is_array() {
-                if let Some(before) = report["before"].as_str() {
+                if let (Some(before), Some(choice_ref)) =
+                    (report["before"].as_str(), choice.as_deref())
+                {
                     if ui.link("Inspect comparison")
                         .on_hover_text("Compare both character packages on the input supplied to this decision")
                         .clicked() {
@@ -259,7 +286,7 @@ impl App {
                             s(body, "owner"),
                             accepted,
                             Query {
-                                decision: choice.clone(),
+                                decision: choice_ref.to_owned(),
                                 axis: None,
                                 hidden_unit: None,
                                 compare: Some(format!("object:{before}")),
@@ -269,19 +296,34 @@ impl App {
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let judgment = format!("experience:{}@1", s(row, "decision"));
-            for (label, reference) in [
-                ("Adoption", s(report, "transition")),
-                ("Later decision", choice.as_str()),
-                ("Character use", s(o, "character_use")),
-                ("Judgment decision", judgment.as_str()),
-                ("Question at judgment", s(report, "question_revision")),
-            ] {
-                if ui.small_button(label).on_hover_text(reference).clicked() {
-                    self.open_resource(ui.ctx(), reference.to_owned());
+        let judgment_id = s(row, "decision").trim();
+        let judgment = (!judgment_id.is_empty()).then(|| format!("experience:{judgment_id}@1"));
+        let refs: [(&str, Option<&str>); 5] = [
+            (
+                "Adoption",
+                Some(s(report, "transition")).filter(|r| !r.trim().is_empty()),
+            ),
+            ("Later decision", choice.as_deref()),
+            (
+                "Character use",
+                Some(s(o, "character_use")).filter(|r| !r.trim().is_empty()),
+            ),
+            ("Judgment decision", judgment.as_deref()),
+            (
+                "Question at judgment",
+                Some(s(report, "question_revision")).filter(|r| !r.trim().is_empty()),
+            ),
+        ];
+        if refs.iter().any(|(_, r)| r.is_some()) {
+            ui.horizontal_wrapped(|ui| {
+                for (label, reference) in refs {
+                    if let Some(reference) = reference {
+                        if ui.small_button(label).on_hover_text(reference).clicked() {
+                            self.open_resource(ui.ctx(), reference.to_owned());
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 }

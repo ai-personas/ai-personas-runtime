@@ -53,51 +53,58 @@ impl Panel {
     ) -> Option<String> {
         eyebrow(ui, "Telemetry & storage");
         ui.label(design::display("Usage", 26.0_f32).color(theme::palette(ui).text));
+        ui.add_space(4.0_f32);
         let row_w = ui.available_width();
-        let refresh = ui
-            .horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.storage, false, "Selected activity");
-                ui.selectable_value(&mut self.storage, true, "Workspace storage");
-                if !self.storage && activities.len() > 1 {
-                    ui.add_space(8.0_f32);
-                    let max_w = if ui.available_width() >= 180.0_f32 {
-                        ui.available_width()
-                    } else {
-                        row_w.max(120.0_f32)
-                    };
-                    let wide = row_w >= 680.0_f32 && max_w >= 350.0_f32;
-                    let picker_w = (if wide { 350.0_f32 } else { 260.0_f32 }).min(max_w);
-                    let text_limit = if wide { 54 } else { 36 };
-                    let dropdown_limit = if wide { 64 } else { 48 };
-                    let full_title = activities
-                        .iter()
-                        .find(|(id, _)| id == work)
-                        .map(|(_, t)| t.as_str());
-                    let current = full_title
-                        .map(|t| widgets::short_text(t, text_limit))
-                        .unwrap_or_else(|| "Choose activity…".into());
-                    let combo = egui::ComboBox::from_id_salt("usage-activity-picker")
-                        .selected_text(current)
-                        .width(picker_w)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for (id, title) in activities {
-                                ui.selectable_value(
-                                    work,
-                                    id.clone(),
-                                    widgets::short_text(title, dropdown_limit),
-                                )
-                                .on_hover_text(title);
-                            }
-                        });
-                    if let Some(title) = full_title {
-                        combo.response.on_hover_text(title);
-                    }
+        let mode_tabs = [
+            (false, "Selected activity", None),
+            (true, "Workspace storage", None),
+        ];
+        let mut refresh = false;
+        let show_inline_picker = !self.storage && activities.len() > 1 && row_w >= 680.0_f32;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let p = theme::palette(ui);
+                let refresh_btn = egui::Button::new(
+                    RichText::new("Refresh")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.text),
+                )
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(6)
+                .wrap_mode(egui::TextWrapMode::Extend);
+                if ui
+                    .add(refresh_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Reload usage measurements")
+                    .clicked()
+                {
+                    refresh = true;
                 }
-                ui.add_space(8.0_f32);
-                ui.small_button("Refresh").clicked()
-            })
-            .inner;
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    design::segmented_tabs(
+                        ui,
+                        "usage-mode-tabs",
+                        &mut self.storage,
+                        &mode_tabs,
+                        None,
+                    );
+                    if show_inline_picker {
+                        ui.add_space(6.0_f32);
+                        let picker_w =
+                            (ui.available_width() - 8.0_f32).clamp(160.0_f32, 340.0_f32);
+                        draw_activity_picker(ui, work, activities, picker_w, true);
+                    }
+                });
+            });
+        });
+        if !self.storage && activities.len() > 1 && !show_inline_picker {
+            ui.add_space(4.0_f32);
+            let picker_w = row_w.clamp(160.0_f32, 360.0_f32);
+            draw_activity_picker(ui, work, activities, picker_w, false);
+        }
+        ui.add_space(6.0_f32);
+        design::divider_h(ui);
         if !self.storage && work.is_empty() {
             self.scope = None;
             self.pending = None;
@@ -178,7 +185,22 @@ impl Panel {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => {
-                    ui.spinner();
+                    ui.add_space(10.0_f32);
+                    design::state_card(
+                        ui,
+                        design::StateKind::Loading,
+                        if self.storage {
+                            "Measuring workspace storage…"
+                        } else {
+                            "Computing usage telemetry…"
+                        },
+                        if self.storage {
+                            "Scanning database size, artifact files, and retained workspace bytes."
+                        } else {
+                            "Aggregating verified provider calls, token counts, and prompt cache hits."
+                        },
+                        |_| {},
+                    );
                     return None;
                 }
                 Err(TryRecvError::Disconnected) => Err("Measurement worker closed".to_owned()),
@@ -239,13 +261,60 @@ fn reasoning_note(v: &Value) -> Option<String> {
         .map(|n| format!("incl. {} reasoning", number(n)))
 }
 
+fn draw_activity_picker(
+    ui: &mut Ui,
+    work: &mut String,
+    activities: &[(String, String)],
+    picker_w: f32,
+    wide: bool,
+) {
+    let p = theme::palette(ui);
+    let text_limit = if wide { 52 } else { 36 };
+    let dropdown_limit = if wide { 64 } else { 48 };
+    let full_title = activities
+        .iter()
+        .find(|(id, _)| id == work)
+        .map(|(_, t)| t.as_str());
+    let current = full_title
+        .map(|t| widgets::short_text(t, text_limit))
+        .unwrap_or_else(|| "Choose activity…".into());
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = p.panel;
+        w.inactive.bg_fill = p.panel;
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+        let combo = egui::ComboBox::from_id_salt("usage-activity-picker")
+            .selected_text(current)
+            .width(picker_w)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (id, title) in activities {
+                    ui.selectable_value(
+                        work,
+                        id.clone(),
+                        widgets::short_text(title, dropdown_limit),
+                    )
+                    .on_hover_text(title);
+                }
+            });
+        let resp = combo
+            .response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(title) = full_title {
+            resp.on_hover_text(title);
+        }
+    });
+}
+
 fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&str>) {
     let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let ink = p.ink(color);
     let resp = card(ui)
         .corner_radius(8)
         .stroke(Stroke::new(1.0_f32, p.border))
         .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
         .show(ui, |ui| {
             let inner_w = (ui.available_width() - 2.0_f32).max(0.0_f32);
             ui.set_min_width(inner_w);
@@ -276,24 +345,22 @@ fn fact(ui: &mut Ui, label: &str, detail: String, color: Color32, sub: Option<&s
                 detail.as_str()
             });
             if let Some(sub) = sub {
-                let text = if sub.is_empty() { " " } else { sub };
-                let sub_resp = ui.add(
-                    egui::Label::new(RichText::new(text).size(11.5_f32).color(p.muted)).truncate(),
-                );
-                if !sub.trim().is_empty() {
-                    sub_resp.on_hover_text(sub);
+                if sub.trim().is_empty() {
+                    let row_h = ui
+                        .ctx()
+                        .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)));
+                    ui.allocate_space(egui::vec2(0.0_f32, row_h));
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(11.5_f32).color(p.muted))
+                            .truncate(),
+                    )
+                    .on_hover_text(sub);
                 }
             }
         })
         .response;
-    let r = resp.rect;
-    ui.painter().line_segment(
-        [
-            egui::pos2(r.left() + 8.0_f32, r.top() + 1.25_f32),
-            egui::pos2(r.right() - 8.0_f32, r.top() + 1.25_f32),
-        ],
-        Stroke::new(2.5_f32, ink),
-    );
+    design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(color), p, dark);
 }
 
 fn connection(call: &Value) -> &str {
@@ -1428,38 +1495,38 @@ fn activity_view(
                     let gap = 12.0_f32;
                     let left_w = ((avail_w - gap) * 0.54_f32).max(160.0_f32);
                     let right_w = (avail_w - gap - left_w).max(140.0_f32);
+                    let prev_x = ui.spacing().item_spacing.x;
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(left_w, 40.0_f32),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                ui.label(
-                                    RichText::new("TOKEN FLOW COMPOSITION")
-                                        .monospace()
-                                        .size(9.5_f32)
-                                        .color(p.muted)
-                                        .extra_letter_spacing(0.7_f32),
-                                );
-                                paint_token_flow_strip(
-                                    ui,
-                                    cached_sum,
-                                    fresh_input,
-                                    direct_output,
-                                    reasoning_sum,
-                                    cache_writes,
-                                );
-                            },
-                        );
+                        ui.spacing_mut().item_spacing.x = 0.0_f32;
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = prev_x;
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                            ui.set_width(left_w);
+                            ui.set_max_width(left_w);
+                            ui.label(
+                                RichText::new("TOKEN FLOW COMPOSITION")
+                                    .monospace()
+                                    .size(9.5_f32)
+                                    .color(p.muted)
+                                    .extra_letter_spacing(0.7_f32),
+                            );
+                            paint_token_flow_strip(
+                                ui,
+                                cached_sum,
+                                fresh_input,
+                                direct_output,
+                                reasoning_sum,
+                                cache_writes,
+                            );
+                        });
                         ui.add_space(gap);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(right_w, 40.0_f32),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0_f32;
-                                paint_cache_trajectory_sparkline(ui, &cache_samples, tone);
-                            },
-                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = prev_x;
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+                            ui.set_width(right_w);
+                            ui.set_max_width(right_w);
+                            paint_cache_trajectory_sparkline(ui, &cache_samples, tone);
+                        });
                     });
                 } else {
                     paint_token_flow_strip(
@@ -1860,7 +1927,7 @@ fn activity_view(
                         let detail = if !active_row {
                             if idx == 2 && workspace_assessments > 0 {
                                 format!(
-                                    "None in this task · {} workspace-wide (see Character Lab)",
+                                    "None in this activity · {} workspace-wide (see Character Lab)",
                                     counted(
                                         workspace_assessments as u64,
                                         "assessment",
@@ -1868,7 +1935,7 @@ fn activity_view(
                                     ),
                                 )
                             } else {
-                                "No calls recorded in this task".to_owned()
+                                "No calls recorded in this activity".to_owned()
                             }
                         } else {
                             let tok_note = if stats.reported_tokens > 0 {
@@ -1895,9 +1962,15 @@ fn activity_view(
                 })
                 .inner
         };
-        if ui.available_width() >= 680.0_f32 {
+        let split_avail_w = ui.available_width();
+        if split_avail_w >= 680.0_f32 {
             let split_h_id = ui.id().with(("usage-split-h", work));
-            let prev_h = ui.ctx().data(|d| d.get_temp::<f32>(split_h_id));
+            let width_bucket = split_avail_w.round() as i32;
+            let prev_h = ui
+                .ctx()
+                .data(|d| d.get_temp::<(i32, f32)>(split_h_id))
+                .filter(|&(w, _)| (w - width_bucket).abs() <= 2)
+                .map(|(_, h)| h);
             let (mut left_h, mut right_h) = (0.0_f32, 0.0_f32);
             ui.columns(2, |cols| {
                 left_h = draw_personas(&mut cols[0], prev_h);
@@ -1908,7 +1981,8 @@ fn activity_view(
                 && max_h > 0.0_f32
                 && prev_h.is_none_or(|prev| (prev - max_h).abs() > 0.5_f32)
             {
-                ui.ctx().data_mut(|d| d.insert_temp(split_h_id, max_h));
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(split_h_id, (width_bucket, max_h)));
                 ui.ctx().request_repaint();
             }
         } else {
@@ -1967,100 +2041,217 @@ fn activity_view(
             };
         }
     }
-    ui.separator();
+    ui.add_space(6.0_f32);
+    design::divider_h(ui);
+    ui.add_space(8.0_f32);
     if *gaps_only {
         ui.strong("Reporting gaps");
         ui.small("Calls missing token counts or verified inputs. The figures above still cover the whole activity.");
-        return call_list(ui, calls, status, selected_call, true);
+        ui.add_space(6.0_f32);
+        return call_list(ui, calls, status, sigils, selected_call, true);
     }
     let mut open = reasoning_receipts(ui, report, status, sigils);
-    ui.add_space(6.0_f32);
+    ui.add_space(10.0_f32);
     let sources = report["text_sources"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    section(
-        ui,
-        "Text supplied to verified calls",
-        &counted(sources.len() as u64, "exact source", "exact sources"),
-    );
-    for source in sources {
-        let reference = s(source, "reference");
-        ui.horizontal(|ui| {
-            if ui.small_button("Open ↗").on_hover_text(reference).clicked() {
-                open = Some(reference.into());
-            }
-            if let Some(path) = source["path"].as_str() {
-                let hover = if reference.is_empty() || reference == path {
-                    path.to_owned()
-                } else {
-                    format!("{path}\n{reference}")
-                };
-                ui.add(egui::Label::new(RichText::new(path).strong()).truncate())
-                    .on_hover_text(hover);
-            } else {
-                ui.add(
-                    egui::Label::new(RichText::new(excerpt(reference, 44)).monospace()).truncate(),
-                )
-                .on_hover_text(reference);
-            }
-        });
-        ui.small(format!(
-            "{}  ·  {}  ·  {}",
-            counted_value(&source["appearances"], "appearance", "appearances"),
-            counted_value(
-                &source["text_bytes_with_repeats"],
-                "byte supplied",
-                "bytes supplied",
-            ),
-            counted_value(
-                &source["unique_covered_bytes"],
-                "distinct byte covered",
-                "distinct bytes covered",
-            ),
-        ));
-    }
-    if sources.is_empty() {
-        ui.weak("No text resource bodies in the verified inputs.");
-    }
     let images = report["verified_image_bytes_with_repeats"]
         .as_u64()
         .unwrap_or_default();
-    if images > 0 {
-        ui.label(counted(images, "image byte supplied", "image bytes supplied"));
-    }
-    if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
-        ui.collapsing("Local tool results and scans", |ui| {
-            for (tool, result) in tools {
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(tool);
-                    ui.label(counted_value(&result["results"], "result", "results"));
-                    for (key, singular, plural) in [
-                        (
-                            "scanned_text_bytes",
-                            "text byte scanned",
-                            "text bytes scanned",
-                        ),
-                        (
-                            "scanned_revisions",
-                            "revision examined",
-                            "revisions examined",
-                        ),
-                    ] {
-                        if let Some(measure) = result.get(key) {
-                            ui.weak(counted_value(&measure["sum"], singular, plural));
-                            if let Some(missing) =
-                                measure["missing"].as_u64().filter(|&n| n > 0)
-                            {
-                                ui.weak(counted(missing, "missing count", "missing counts"));
-                            }
-                        }
+    let sources_card = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            section(
+                ui,
+                "Text supplied to verified calls",
+                &counted(sources.len() as u64, "exact source", "exact sources"),
+            );
+            if sources.is_empty() {
+                ui.label(
+                    RichText::new("No text resource bodies in the verified inputs.")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                );
+            } else {
+                for (idx, source) in sources.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(5.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(5.0_f32);
                     }
-                });
+                    let reference = s(source, "reference");
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if quiet_chip(ui, "Open ↗", reference) {
+                                open = Some(reference.into());
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    if let Some(path) = source["path"].as_str() {
+                                        let hover = if reference.is_empty() || reference == path {
+                                            path.to_owned()
+                                        } else {
+                                            format!("{path}\n{reference}")
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(path).strong().color(p.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(hover);
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(excerpt(reference, 44))
+                                                    .monospace()
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(reference);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}  ·  {}",
+                            counted_value(&source["appearances"], "appearance", "appearances"),
+                            counted_value(
+                                &source["text_bytes_with_repeats"],
+                                "byte supplied",
+                                "bytes supplied",
+                            ),
+                            counted_value(
+                                &source["unique_covered_bytes"],
+                                "distinct byte covered",
+                                "distinct bytes covered",
+                            ),
+                        ))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                    );
+                }
+            }
+            if images > 0 {
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
+                ui.label(
+                    RichText::new(counted(
+                        images,
+                        "image byte supplied",
+                        "image bytes supplied",
+                    ))
+                    .size(12.0_f32)
+                    .color(p.muted),
+                );
             }
         });
+    design::specimen_card_chrome(
+        ui.painter(),
+        sources_card.response.rect,
+        8.0_f32,
+        None,
+        p,
+        dark,
+    );
+    if let Some(tools) = report["tool_results"].as_object().filter(|o| !o.is_empty()) {
+        ui.add_space(10.0_f32);
+        let tools_card = card(ui)
+            .corner_radius(8)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "Local tool results and scans ({})",
+                        tools.len()
+                    ))
+                    .strong(),
+                )
+                .id_salt(("usage-local-tools", work))
+                .show(ui, |ui| {
+                    for (idx, (tool, result)) in tools.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(5.0_f32);
+                            design::divider_h(ui);
+                            ui.add_space(5.0_f32);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            design::pill_tag(ui, tool, theme::BLUE, true, false);
+                            ui.label(
+                                RichText::new(counted_value(
+                                    &result["results"],
+                                    "result",
+                                    "results",
+                                ))
+                                .size(theme::SMALL_TEXT)
+                                .color(p.text),
+                            );
+                            for (key, singular, plural) in [
+                                (
+                                    "scanned_text_bytes",
+                                    "text byte scanned",
+                                    "text bytes scanned",
+                                ),
+                                (
+                                    "scanned_revisions",
+                                    "revision examined",
+                                    "revisions examined",
+                                ),
+                            ] {
+                                if let Some(measure) = result.get(key) {
+                                    ui.label(
+                                        RichText::new(counted_value(
+                                            &measure["sum"],
+                                            singular,
+                                            plural,
+                                        ))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    );
+                                    if let Some(missing) =
+                                        measure["missing"].as_u64().filter(|&n| n > 0)
+                                    {
+                                        ui.label(
+                                            RichText::new(counted(
+                                                missing,
+                                                "missing count",
+                                                "missing counts",
+                                            ))
+                                            .size(11.5_f32)
+                                            .color(p.ink(theme::ACCENT)),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        design::specimen_card_chrome(
+            ui.painter(),
+            tools_card.response.rect,
+            8.0_f32,
+            None,
+            p,
+            dark,
+        );
     }
-    ui.separator();
+    ui.add_space(10.0_f32);
+    design::divider_h(ui);
+    ui.add_space(8.0_f32);
     section(
         ui,
         "Call receipts",
@@ -2071,6 +2262,7 @@ fn activity_view(
             .corner_radius(8)
             .stroke(Stroke::new(1.0_f32, p.border))
             .inner_margin(egui::Margin::symmetric(12, 10))
+            .shadow(p.shadow())
             .show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
                 ui.add(
@@ -2085,7 +2277,7 @@ fn activity_view(
             });
         open
     } else {
-        call_list(ui, calls, status, selected_call, false).or(open)
+        call_list(ui, calls, status, sigils, selected_call, false).or(open)
     }
 }
 
@@ -2094,9 +2286,60 @@ fn reporting_gap(c: &Value) -> bool {
         ["total_tokens", "input_tokens", "output_tokens", "cached_input_tokens"].iter().any(|k| !c["usage"][*k].is_u64())
 }
 
-fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut Option<String>, gaps_only: bool) -> Option<String> {
+fn quiet_chip(ui: &mut Ui, label: &str, hover: &str) -> bool {
+    let p = theme::palette(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+        let btn = egui::Button::new(RichText::new(label).size(11.0_f32).color(p.muted))
+            .fill(p.field)
+            .stroke(Stroke::new(0.8_f32, p.hairline))
+            .corner_radius(5)
+            .min_size(egui::vec2(0.0_f32, 20.0_f32))
+            .wrap_mode(egui::TextWrapMode::Extend);
+        ui.add(btn)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hover)
+            .clicked()
+    })
+    .inner
+}
+
+fn call_state_tone(state: &str, muted: Color32) -> Color32 {
+    match state {
+        "completed" | "accepted" | "recorded" | "probe_completed" => theme::GREEN,
+        "failed" | "rejected" | "error" | "probe_failed" => theme::CORAL,
+        "dispatched" | "pending" | "running" | "prepared" => theme::ACCENT,
+        _ => muted,
+    }
+}
+
+fn call_row_tooltip(id: &str, usage: &Value, chartable: bool) -> String {
+    if chartable {
+        let reasoning = reasoning_note(&usage["reasoning_tokens"])
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        format!(
+            "{id}\n{}, including {} cached · {}{reasoning}\nClick to inspect details",
+            counted_value(&usage["input_tokens"], "input token", "input tokens"),
+            value(&usage["cached_input_tokens"]),
+            counted_value(&usage["output_tokens"], "output token", "output tokens"),
+        )
+    } else {
+        format!("{id}\nToken breakdown unreported\nClick to inspect details")
+    }
+}
+
+fn call_list(
+    ui: &mut Ui,
+    calls: &[Value],
+    status: &Value,
+    sigils: &BTreeMap<String, design::PersonaSigilSpec>,
+    selected_call: &mut Option<String>,
+    gaps_only: bool,
+) -> Option<String> {
     let mut open = None;
     let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let max = calls
         .iter()
         .filter_map(|c| {
@@ -2108,149 +2351,675 @@ fn call_list(ui: &mut Ui, calls: &[Value], status: &Value, selected_call: &mut O
         .unwrap_or(1)
         .max(1);
     let chartable = |c: &Value| c["usage"]["input_tokens"].is_u64() && c["usage"]["output_tokens"].is_u64();
-    if calls.iter().any(|c| chartable(c) && (!gaps_only || reporting_gap(c))) {
-        ui.horizontal_wrapped(|ui| {
-            for (label, color) in [
-                ("Input", TEAL),
-                ("Cached input", CACHED),
-                ("Output", PURPLE),
-            ] {
-                ui.colored_label(p.ink(color), "■");
-                ui.small(label);
-            }
-        });
-    }
-    for (i, call) in calls.iter().enumerate().rev() {
-        if gaps_only && !reporting_gap(call) { continue; }
-        let id = s(call, "id");
-        ui.push_id(id, |ui| {
-            let expanded = selected_call.as_deref() == Some(id);
-            ui.horizontal_wrapped(|ui| {
-                let choose = ui
-                    .selectable_label(expanded, format!("{}   {}", i + 1, persona_label(status, s(call, "actor"))))
-                    .on_hover_text(id)
-                    .clicked();
-                let bar = chartable(call) && token_bar(ui, &call["usage"], max);
-                if choose || bar {
-                    *selected_call = if expanded { None } else { Some(id.to_owned()) };
-                }
-                ui.label(
-                    call["usage"]["total_tokens"]
-                        .as_u64()
-                        .map_or_else(|| "No token total".into(), |n| counted(n, "token", "tokens")),
-                );
-                theme::badge(ui, &title(s(call, "state")), p.muted);
-                if call["mode"].is_string() && ui.small_button("Local input ↗").clicked() {
-                    open = Some(s(call, "snapshot").into());
-                }
-                if let Some(receipt) = call["receipt"].as_str() {
-                    if ui.small_button("Receipt ↗").clicked() {
-                        open = Some(receipt.into());
-                    }
-                }
-            });
-            if selected_call.as_deref() == Some(id) {
-                ui.indent("call-details", |ui| {
-                    ui.small(format!(
-                        "{}  ·  {}  ·  {}",
-                        call_mode_label(call),
-                        time_label(call["created"].as_i64().unwrap_or_default()),
-                        connection(call)
-                    ));
-                    if call["receipt_problem"].is_string() {
-                        ui.small("No provider measurements attributed to this call.");
-                        return;
-                    }
-                    ui.small(format!("Provider report: {} · {}",
-                        call["reported_model"].as_str().unwrap_or("model unreported"),
-                        call["reported_effort"].as_str().unwrap_or("effort unreported")));
-                    let reasoning = reasoning_note(&call["usage"]["reasoning_tokens"])
-                        .map(|n| format!(" ({n})"))
-                        .unwrap_or_default();
-                    ui.label(format!(
-                        "{} input  ·  {} cached  ·  {}{reasoning}",
-                        value(&call["usage"]["input_tokens"]),
-                        value(&call["usage"]["cached_input_tokens"]),
-                        counted_value(
-                            &call["usage"]["output_tokens"],
-                            "output token",
-                            "output tokens",
-                        ),
-                    ));
-                    for source in call["sources"].as_array().into_iter().flatten() {
-                        let reference = s(source, "reference");
-                        let range = if let Some(range) = source["range"].as_array() {
-                            format!("  ·  bytes {}–{}", range[0], range[1])
-                        } else {
-                            String::new()
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.monospace(s(source, "via"));
-                            ui.small(format!("{}{range}", excerpt(reference, 37)))
-                                .on_hover_text(reference);
+
+    let list_card = card(ui)
+        .corner_radius(8)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 2.0_f32).max(0.0_f32));
+            if calls.iter().any(|c| chartable(c) && (!gaps_only || reporting_gap(c))) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0_f32;
+                    for (label, color) in [
+                        ("Fresh input", TEAL),
+                        ("Cached input", CACHED),
+                        ("Output", PURPLE),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            let (dot_r, _) = ui.allocate_exact_size(
+                                egui::vec2(7.0_f32, 13.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(dot_r.center(), 3.0_f32, p.ink(color));
+                            ui.label(
+                                RichText::new(label)
+                                    .monospace()
+                                    .size(10.5_f32)
+                                    .color(p.muted),
+                            );
                         });
                     }
                 });
+                ui.add_space(6.0_f32);
             }
-            if call["input_evidence"] != "verified_completed_input" {
-                ui.weak(title(s(call, "input_evidence")));
+
+            let inner_w = ui.available_width();
+            let wide_table = inner_w >= 620.0_f32;
+            let col_gap = 8.0_f32;
+            let num_w = 38.0_f32;
+            let persona_w = (inner_w * 0.22_f32).clamp(116.0_f32, 172.0_f32);
+            let total_w = 72.0_f32;
+            let status_w = 96.0_f32;
+            let actions_w = 114.0_f32;
+            let bar_w = (inner_w - num_w - persona_w - total_w - status_w - actions_w - col_gap * 5.0_f32 - 8.0_f32)
+                .max(80.0_f32);
+
+            if wide_table {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(num_w, 16.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("#", p.muted));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(persona_w, 16.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Persona", p.muted));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(bar_w, 16.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Token mix", p.muted));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(total_w, 16.0_f32),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Total", p.muted));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(status_w, 16.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Status", p.muted));
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(actions_w, 16.0_f32),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(design::caption("Records", p.muted));
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(2.0_f32);
+                design::divider_h(ui);
+                ui.add_space(2.0_f32);
             }
-            for key in ["receipt_problem", "input_problem"] {
-                if let Some(reason) = call[key].as_str() { ui.label(reason); }
+
+            let mut shown_rows = 0usize;
+            for (i, call) in calls.iter().enumerate().rev() {
+                if gaps_only && !reporting_gap(call) {
+                    continue;
+                }
+                if shown_rows > 0 {
+                    ui.add_space(2.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(2.0_f32);
+                }
+                shown_rows += 1;
+                let id = s(call, "id");
+                let actor = s(call, "actor");
+                let actor_name = persona_label(status, actor);
+                let state_raw = s(call, "state");
+                let state_label = title(state_raw);
+                let state_tone = call_state_tone(state_raw, p.muted);
+                let is_chartable = chartable(call);
+                let total_str = call["usage"]["total_tokens"]
+                    .as_u64()
+                    .map(number)
+                    .unwrap_or_else(|| "—".into());
+                let total_col = if call["usage"]["total_tokens"].is_u64() {
+                    p.text
+                } else {
+                    p.muted
+                };
+                let tip = call_row_tooltip(id, &call["usage"], is_chartable);
+                let fallback_spec = design::PersonaSigilSpec::seeded(actor);
+                let spec = sigils.get(actor).unwrap_or(&fallback_spec);
+
+                ui.push_id(id, |ui| {
+                    let expanded = selected_call.as_deref() == Some(id);
+                    let hov_id = ui.id().with("call-row-hov");
+                    let was_hovered = ui.data(|d| d.get_temp::<bool>(hov_id).unwrap_or(false));
+                    let row_fill = if expanded {
+                        p.selection
+                            .gamma_multiply(if dark { 0.50_f32 } else { 0.40_f32 })
+                    } else if was_hovered {
+                        p.hover.gamma_multiply(0.70_f32)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let mut toggled = false;
+                    let mut hovered_now = false;
+
+                    egui::Frame::new()
+                        .fill(row_fill)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if wide_table {
+                                let row_h = 24.0_f32;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = col_gap;
+                                    let click_group = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = col_gap;
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(num_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{} {}",
+                                                                if expanded { "▾" } else { "▸" },
+                                                                i + 1
+                                                            ))
+                                                            .monospace()
+                                                            .size(11.0_f32)
+                                                            .color(if expanded {
+                                                                p.accent
+                                                            } else {
+                                                                p.muted
+                                                            }),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(persona_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                    let (sig_rect, _) = ui.allocate_exact_size(
+                                                        egui::Vec2::splat(20.0_f32),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    design::persona_sigil(
+                                                        ui,
+                                                        sig_rect,
+                                                        actor_name,
+                                                        persona_color(actor),
+                                                        spec,
+                                                    );
+                                                    let mut name_rich =
+                                                        RichText::new(actor_name).size(13.0_f32);
+                                                    name_rich = if expanded {
+                                                        name_rich.strong().color(p.text)
+                                                    } else {
+                                                        name_rich.color(p.text)
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(name_rich)
+                                                            .truncate()
+                                                            .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(bar_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    paint_token_bar_aligned(
+                                                        ui,
+                                                        &call["usage"],
+                                                        max,
+                                                        bar_w,
+                                                        is_chartable,
+                                                    );
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(total_w, row_h),
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&total_str)
+                                                                .monospace()
+                                                                .size(11.5_f32)
+                                                                .color(total_col),
+                                                        )
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(status_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    design::pill_tag(
+                                                        ui,
+                                                        &state_label,
+                                                        state_tone,
+                                                        false,
+                                                        true,
+                                                    );
+                                                },
+                                            );
+                                        })
+                                        .response;
+                                    let interact = ui
+                                        .interact(
+                                            click_group.rect,
+                                            ui.id().with("call-row-click"),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(&tip);
+                                    hovered_now = interact.hovered() || interact.has_focus();
+                                    if interact.clicked() {
+                                        toggled = true;
+                                    }
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(actions_w, row_h),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                            if let Some(receipt) = call["receipt"].as_str() {
+                                                if quiet_chip(
+                                                    ui,
+                                                    "Receipt",
+                                                    &format!("Open provider receipt\n{receipt}"),
+                                                ) {
+                                                    open = Some(receipt.into());
+                                                }
+                                            }
+                                            if call["mode"].is_string() {
+                                                let snap = s(call, "snapshot");
+                                                if quiet_chip(
+                                                    ui,
+                                                    "Input",
+                                                    &format!("Open local input\n{snap}"),
+                                                ) {
+                                                    open = Some(snap.into());
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            } else {
+                                let head_resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} #{}",
+                                                    if expanded { "▾" } else { "▸" },
+                                                    i + 1
+                                                ))
+                                                .monospace()
+                                                .size(11.0_f32)
+                                                .color(if expanded { p.accent } else { p.muted }),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        let (sig_rect, _) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(20.0_f32),
+                                            egui::Sense::hover(),
+                                        );
+                                        design::persona_sigil(
+                                            ui,
+                                            sig_rect,
+                                            actor_name,
+                                            persona_color(actor),
+                                            spec,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(actor_name)
+                                                    .strong()
+                                                    .size(13.0_f32)
+                                                    .color(p.text),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                        design::pill_tag(ui, &state_label, state_tone, false, true);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&total_str)
+                                                            .monospace()
+                                                            .size(11.5_f32)
+                                                            .color(total_col),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response;
+                                let interact = ui
+                                    .interact(
+                                        head_resp.rect,
+                                        ui.id().with("call-row-click-narrow"),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(&tip);
+                                hovered_now = interact.hovered() || interact.has_focus();
+                                if interact.clicked() {
+                                    toggled = true;
+                                }
+                                ui.add_space(4.0_f32);
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                            if let Some(receipt) = call["receipt"].as_str() {
+                                                if quiet_chip(
+                                                    ui,
+                                                    "Receipt",
+                                                    &format!("Open provider receipt\n{receipt}"),
+                                                ) {
+                                                    open = Some(receipt.into());
+                                                }
+                                            }
+                                            if call["mode"].is_string() {
+                                                let snap = s(call, "snapshot");
+                                                if quiet_chip(
+                                                    ui,
+                                                    "Input",
+                                                    &format!("Open local input\n{snap}"),
+                                                ) {
+                                                    open = Some(snap.into());
+                                                }
+                                            }
+                                            let narrow_bar_w =
+                                                (ui.available_width() - 6.0_f32).max(64.0_f32);
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if token_bar(
+                                                        ui,
+                                                        &call["usage"],
+                                                        max,
+                                                        narrow_bar_w,
+                                                        is_chartable,
+                                                        &tip,
+                                                    ) {
+                                                        toggled = true;
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
+
+                    if hovered_now != was_hovered {
+                        ui.data_mut(|d| d.insert_temp(hov_id, hovered_now));
+                        ui.ctx().request_repaint();
+                    }
+                    if toggled {
+                        *selected_call = if expanded { None } else { Some(id.to_owned()) };
+                    }
+
+                    if selected_call.as_deref() == Some(id) {
+                        ui.add_space(4.0_f32);
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(0.9_f32, p.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  ·  {}  ·  {}",
+                                            call_mode_label(call),
+                                            time_label(call["created"].as_i64().unwrap_or_default()),
+                                            connection(call)
+                                        ))
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                    );
+                                });
+                                if call["receipt_problem"].is_string() {
+                                    ui.add_space(2.0_f32);
+                                    ui.label(
+                                        RichText::new(
+                                            "No provider measurements attributed to this call.",
+                                        )
+                                        .size(12.0_f32)
+                                        .color(p.muted),
+                                    );
+                                } else {
+                                    ui.add_space(3.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Provider report: {}",
+                                                call["reported_model"]
+                                                    .as_str()
+                                                    .unwrap_or("model unreported")
+                                            ))
+                                            .size(12.0_f32)
+                                            .color(p.muted),
+                                        );
+                                        design::pill_tag(
+                                            ui,
+                                            call["reported_effort"]
+                                                .as_str()
+                                                .unwrap_or("effort unreported"),
+                                            p.muted,
+                                            true,
+                                            false,
+                                        );
+                                    });
+                                    let reasoning =
+                                        reasoning_note(&call["usage"]["reasoning_tokens"])
+                                            .map(|n| format!(" ({n})"))
+                                            .unwrap_or_default();
+                                    ui.add_space(2.0_f32);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} input  ·  {} cached  ·  {}{reasoning}",
+                                            value(&call["usage"]["input_tokens"]),
+                                            value(&call["usage"]["cached_input_tokens"]),
+                                            counted_value(
+                                                &call["usage"]["output_tokens"],
+                                                "output token",
+                                                "output tokens",
+                                            ),
+                                        ))
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.text),
+                                    );
+                                    let call_sources = call["sources"]
+                                        .as_array()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default();
+                                    if !call_sources.is_empty() {
+                                        ui.add_space(5.0_f32);
+                                        design::divider_h(ui);
+                                        ui.add_space(4.0_f32);
+                                        for source in call_sources {
+                                            let reference = s(source, "reference");
+                                            let range =
+                                                if let Some(range) = source["range"].as_array() {
+                                                    format!("  ·  bytes {}–{}", range[0], range[1])
+                                                } else {
+                                                    String::new()
+                                                };
+                                            ui.horizontal_wrapped(|ui| {
+                                                design::pill_tag(
+                                                    ui,
+                                                    s(source, "via"),
+                                                    theme::BLUE,
+                                                    true,
+                                                    false,
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}{range}",
+                                                        excerpt(reference, 42)
+                                                    ))
+                                                    .size(11.5_f32)
+                                                    .color(p.muted),
+                                                )
+                                                .on_hover_text(reference);
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                    }
+
+                    if call["input_evidence"] != "verified_completed_input" {
+                        ui.add_space(3.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            design::pill_tag(
+                                ui,
+                                &title(s(call, "input_evidence")),
+                                theme::ACCENT,
+                                false,
+                                true,
+                            );
+                        });
+                    }
+                    for key in ["receipt_problem", "input_problem"] {
+                        if let Some(reason) = call[key].as_str() {
+                            ui.add_space(4.0_f32);
+                            let wash = p.wash(theme::ACCENT);
+                            let ink = p.ink_on(theme::ACCENT, wash);
+                            egui::Frame::new()
+                                .fill(wash)
+                                .stroke(Stroke::new(0.9_f32, p.border_for(theme::ACCENT)))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_top(|ui| {
+                                        theme::glyph(ui, Icon::Alert, ink);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(reason)
+                                                    .size(theme::SMALL_TEXT)
+                                                    .color(ink),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
+                        }
+                    }
+                });
             }
         });
-    }
+    design::specimen_card_chrome(ui.painter(), list_card.response.rect, 8.0_f32, None, p, dark);
     open
 }
 
 const CACHED: Color32 = Color32::from_rgb(102, 154, 208);
 
-fn token_bar(ui: &mut Ui, usage: &Value, max: u64) -> bool {
+fn paint_token_bar_aligned(
+    ui: &mut Ui,
+    usage: &Value,
+    max: u64,
+    width: f32,
+    is_chartable: bool,
+) -> egui::Response {
     let p = theme::palette(ui);
-    let width = (ui.available_width() * 0.29_f32).clamp(64.0_f32, 190.0_f32);
+    let bar_w = width.max(24.0_f32);
     let (bounds, response) =
-        ui.allocate_exact_size(egui::vec2(width, 12.0_f32), egui::Sense::click());
-    let track = bounds.shrink2(egui::vec2(0.0_f32, 2.0_f32));
-    ui.painter().rect_filled(track, 2.0_f32, p.field);
-    if let (Some(input), Some(output)) = (
-        usage["input_tokens"].as_u64(),
-        usage["output_tokens"].as_u64(),
-    ) {
-        let cached = usage["cached_input_tokens"]
-            .as_u64()
-            .filter(|n| *n <= input);
-        let mut x = track.left();
-        for (tokens, color) in [
-            (input - cached.unwrap_or(0), TEAL),
-            (cached.unwrap_or(0), CACHED),
-            (output, PURPLE),
-        ] {
-            if tokens == 0 {
-                continue;
+        ui.allocate_exact_size(egui::vec2(bar_w, 16.0_f32), egui::Sense::hover());
+    let track = egui::Rect::from_center_size(bounds.center(), egui::vec2(bar_w, 9.0_f32));
+    let radius = 4_u8;
+    let painter = ui.painter();
+    painter.rect_filled(track, radius, p.field);
+    if is_chartable {
+        if let (Some(input), Some(output)) = (
+            usage["input_tokens"].as_u64(),
+            usage["output_tokens"].as_u64(),
+        ) {
+            let cached = usage["cached_input_tokens"]
+                .as_u64()
+                .filter(|n| *n <= input)
+                .unwrap_or(0);
+            let fresh = input.saturating_sub(cached);
+            let segments: Vec<(u64, Color32)> = [(fresh, TEAL), (cached, CACHED), (output, PURPLE)]
+                .into_iter()
+                .filter(|&(tokens, _)| tokens > 0)
+                .collect();
+            if !segments.is_empty() && max > 0 {
+                let clip = painter.clip_rect().intersect(track);
+                if clip.width() > 0.0_f32 && clip.height() > 0.0_f32 {
+                    let clipped = painter.with_clip_rect(clip);
+                    let mut x = track.left();
+                    let last_idx = segments.len() - 1;
+                    for (idx, &(tokens, color)) in segments.iter().enumerate() {
+                        let seg_w = (bar_w * (tokens as f64 / max as f64) as f32).max(1.5_f32);
+                        let right = (x + seg_w).min(track.right());
+                        if right > x {
+                            let lr = if idx == 0 { radius } else { 0_u8 };
+                            let rr = if idx == last_idx { radius } else { 0_u8 };
+                            clipped.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x, track.top()),
+                                    egui::pos2(right, track.bottom()),
+                                ),
+                                egui::CornerRadius {
+                                    nw: lr,
+                                    sw: lr,
+                                    ne: rr,
+                                    se: rr,
+                                },
+                                p.ink(color).gamma_multiply(0.88_f32),
+                            );
+                        }
+                        x = right;
+                        if x >= track.right() {
+                            break;
+                        }
+                    }
+                }
             }
-            let right = x + width * (tokens as f64 / max as f64) as f32;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x, track.top()),
-                    egui::pos2(right, track.bottom()),
-                ),
-                0.0_f32,
-                p.ink(color),
-            );
-            x = right;
         }
     }
-    let reasoning = reasoning_note(&usage["reasoning_tokens"])
-        .map(|n| format!(" ({n})"))
-        .unwrap_or_default();
+    painter.rect_stroke(
+        track,
+        radius,
+        Stroke::new(0.6_f32, p.border.gamma_multiply(0.65_f32)),
+        egui::StrokeKind::Inside,
+    );
     response
-        .on_hover_text(format!(
-            "{}, including {} cached. {}{reasoning}. Select to inspect this call.",
-            counted_value(&usage["input_tokens"], "input token", "input tokens"),
-            value(&usage["cached_input_tokens"]),
-            counted_value(&usage["output_tokens"], "output token", "output tokens"),
-        ))
-        .clicked()
+}
+
+fn token_bar(
+    ui: &mut Ui,
+    usage: &Value,
+    max: u64,
+    width: f32,
+    is_chartable: bool,
+    tip: &str,
+) -> bool {
+    let resp = paint_token_bar_aligned(ui, usage, max, width, is_chartable);
+    ui.interact(
+        resp.rect,
+        ui.id().with("token-bar-click"),
+        egui::Sense::click(),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(tip)
+    .clicked()
 }
 
 fn human_bytes(bytes: u64) -> String {

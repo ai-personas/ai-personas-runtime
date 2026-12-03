@@ -31,11 +31,12 @@ fn paint_human_crest(ui: &Ui, rect: egui::Rect, accent: Color32, active: bool) {
     }
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(accent);
+    let fill = widgets::dual_wash(p, dark, accent);
+    let ink = p.ink_on(accent, fill);
     let center = rect.center();
     let r = size * 0.5_f32;
     let painter = ui.painter();
-    painter.circle_filled(center, r, widgets::dual_wash(p, dark, accent));
+    painter.circle_filled(center, r, fill);
     let ring_alpha = if active { 0.72_f32 } else { 0.44_f32 };
     painter.circle_stroke(
         center,
@@ -110,129 +111,6 @@ fn paint_overview_spectrum(ui: &mut Ui, segments: &[(usize, Color32, &str)], hei
         .collect::<Vec<_>>()
         .join("\n");
     resp.on_hover_text(tip);
-}
-
-fn command_jump_button(
-    ui: &mut Ui,
-    icon: Icon,
-    label: &str,
-    badge: Option<&str>,
-    accent: Color32,
-    hint: &str,
-) -> bool {
-    let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let base_fill = widgets::dual_wash(p, dark, accent);
-    let pill_fill = p
-        .plinth
-        .lerp_to_gamma(accent, if dark { 0.18_f32 } else { 0.12_f32 });
-    let ink = p.ink_on(accent, base_fill);
-    let pill_ink = p.ink_on(accent, pill_fill);
-    let pad = egui::vec2(8.0_f32, 4.0_f32);
-    let icon_sz = 13.0_f32;
-    let gap = 5.0_f32;
-    let lbl_galley = egui::WidgetText::from(
-        RichText::new(label)
-            .size(12.5_f32)
-            .strong()
-            .color(p.text),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
-    let badge_galley = badge.filter(|b| !b.is_empty()).map(|b| {
-        egui::WidgetText::from(
-            RichText::new(b)
-                .monospace()
-                .size(10.5_f32)
-                .strong()
-                .color(pill_ink),
-        )
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        )
-    });
-    let badge_w = badge_galley
-        .as_ref()
-        .map_or(0.0_f32, |g| gap + g.size().x + 8.0_f32);
-    let total_w = pad.x * 2.0_f32 + icon_sz + gap + lbl_galley.size().x + badge_w;
-    let total_h = (lbl_galley.size().y.max(icon_sz) + pad.y * 2.0_f32).max(26.0_f32);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    let hovered = resp.hovered() || resp.has_focus();
-    let fill = if hovered {
-        p.hover
-            .lerp_to_gamma(accent, if dark { 0.16_f32 } else { 0.10_f32 })
-    } else {
-        base_fill
-    };
-    let active_ink = p.ink_on(accent, fill);
-    let (border_w, border) = if resp.has_focus() {
-        (1.5_f32, active_ink)
-    } else if resp.hovered() {
-        (0.95_f32, active_ink.gamma_multiply(0.75_f32))
-    } else {
-        (0.85_f32, widgets::dual_border(p, dark, accent))
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, 6, fill);
-    painter.rect_stroke(
-        rect,
-        6,
-        Stroke::new(border_w, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let mut x = rect.left() + pad.x;
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(x + icon_sz * 0.5_f32, rect.center().y),
-        egui::Vec2::splat(icon_sz),
-    );
-    theme::paint_icon(painter, icon_rect, icon, active_ink);
-    x += icon_sz + gap;
-
-    let lbl_y = rect.center().y - lbl_galley.size().y * 0.5_f32;
-    let lbl_w = lbl_galley.size().x;
-    painter.galley(egui::pos2(x, lbl_y), lbl_galley, p.text);
-    x += lbl_w;
-
-    if let Some(bg) = badge_galley {
-        x += gap;
-        let bg_size = bg.size();
-        let pill_w = bg_size.x + 8.0_f32;
-        let pill_h = (bg_size.y + 2.0_f32).max(16.0_f32);
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(x, rect.center().y - pill_h * 0.5_f32),
-            egui::vec2(pill_w, pill_h),
-        );
-        painter.rect_filled(pill_rect, 4, pill_fill);
-        painter.rect_stroke(
-            pill_rect,
-            4,
-            Stroke::new(0.65_f32, ink.gamma_multiply(0.35_f32)),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(
-            egui::pos2(
-                pill_rect.center().x - bg_size.x * 0.5_f32,
-                pill_rect.center().y - bg_size.y * 0.5_f32,
-            ),
-            bg,
-            pill_ink,
-        );
-    }
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hint)
-        .clicked()
 }
 
 pub(super) fn repeated_file_names(files: &[Value]) -> BTreeSet<&str> {
@@ -470,10 +348,6 @@ impl App {
             }
         }
 
-        let mut jump_live = false;
-        let mut jump_responsibilities = false;
-        let mut jump_agreements = false;
-        let mut jump_deliveries = false;
         let mut open_first_unreviewed = false;
         let mut open_first_request = false;
         let mut jump_inbox = false;
@@ -489,12 +363,7 @@ impl App {
             .fill(p.header)
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(10)
-            .inner_margin(egui::Margin {
-                left: 16,
-                right: 14,
-                top: 10,
-                bottom: 10,
-            })
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .shadow(widgets::folio_shadow(dark))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -529,6 +398,8 @@ impl App {
                         ui.allocate_exact_size(egui::Vec2::splat(17.0_f32), egui::Sense::hover());
                     if urgent_human > 0 {
                         paint_human_crest(ui, crest_r, theme::ACCENT, true);
+                        let req_fill = widgets::dual_wash(p, dark, theme::ACCENT);
+                        let req_ink = p.ink_on(theme::ACCENT, req_fill);
                         let req_btn = egui::Button::new(
                             RichText::new(counted(
                                 urgent_human as u64,
@@ -537,10 +408,10 @@ impl App {
                             ))
                             .size(11.5_f32)
                             .strong()
-                            .color(p.ink(theme::ACCENT)),
+                            .color(req_ink),
                         )
                         .small()
-                        .fill(widgets::dual_wash(p, dark, theme::ACCENT))
+                        .fill(req_fill)
                         .stroke(Stroke::new(
                             0.75_f32,
                             widgets::dual_border(p, dark, theme::ACCENT),
@@ -551,7 +422,12 @@ impl App {
                             counted(open_requests_count as u64, "open request", "open requests"),
                             counted(paused_count as u64, "paused hold", "paused holds"),
                         );
-                        if ui.add(req_btn).on_hover_text(tip).clicked() {
+                        if ui
+                            .add(req_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
                             if open_requests_count > 0 {
                                 open_first_request = true;
                             } else {
@@ -560,6 +436,8 @@ impl App {
                         }
                     } else if unreviewed_deliveries > 0 {
                         paint_human_crest(ui, crest_r, theme::BLUE, true);
+                        let rev_fill = widgets::dual_wash(p, dark, theme::BLUE);
+                        let rev_ink = p.ink_on(theme::BLUE, rev_fill);
                         let rev_btn = egui::Button::new(
                             RichText::new(format!(
                                 "{} awaiting review",
@@ -567,10 +445,10 @@ impl App {
                             ))
                             .size(11.5_f32)
                             .strong()
-                            .color(p.ink(theme::BLUE)),
+                            .color(rev_ink),
                         )
                         .small()
-                        .fill(widgets::dual_wash(p, dark, theme::BLUE))
+                        .fill(rev_fill)
                         .stroke(Stroke::new(
                             0.75_f32,
                             widgets::dual_border(p, dark, theme::BLUE),
@@ -578,6 +456,7 @@ impl App {
                         .corner_radius(5);
                         if ui
                             .add(rev_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("No urgent blockers · Review unreviewed delivery")
                             .clicked()
                         {
@@ -642,76 +521,9 @@ impl App {
                 }
 
                 ui.add_space(7.0_f32);
-                ui.painter().hline(
-                    ui.available_rect_before_wrap().x_range(),
-                    ui.cursor().min.y,
-                    Stroke::new(0.75_f32, p.hairline),
-                );
+                design::divider_h(ui);
                 ui.add_space(6.0_f32);
 
-                // Instant 4-destination Studio command links
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 5.0_f32);
-                    let live_badge = (active > 0).then(|| format!("{active} live"));
-                    if command_jump_button(
-                        ui,
-                        Icon::Activity,
-                        "Live stream",
-                        live_badge.as_deref(),
-                        TEAL,
-                        "Jump to the live activity stream and causal turn timeline",
-                    ) {
-                        jump_live = true;
-                    }
-                    let resp_badge = (outcomes_total > 0).then(|| {
-                        if outcomes_gap > 0 {
-                            format!("{outcomes_gap} gap")
-                        } else {
-                            format!("{outcomes_complete}/{outcomes_total}")
-                        }
-                    });
-                    if command_jump_button(
-                        ui,
-                        Icon::Task,
-                        "Responsibilities",
-                        resp_badge.as_deref(),
-                        if outcomes_gap > 0 {
-                            theme::ACCENT
-                        } else {
-                            theme::BLUE
-                        },
-                        "Open the Responsibility Board: outcomes, human roles, and outside steps",
-                    ) {
-                        jump_responsibilities = true;
-                    }
-                    if command_jump_button(
-                        ui,
-                        Icon::Conversation,
-                        "Agreements",
-                        None,
-                        PURPLE,
-                        "Open the Agreement book for this activity",
-                    ) {
-                        jump_agreements = true;
-                    }
-                    let deliv_badge = (!deliveries.is_empty()).then(|| deliveries.len().to_string());
-                    if command_jump_button(
-                        ui,
-                        Icon::Files,
-                        "Deliveries",
-                        deliv_badge.as_deref(),
-                        if deliveries.is_empty() {
-                            p.muted
-                        } else {
-                            theme::GREEN
-                        },
-                        "Browse issued editions and verification seals",
-                    ) {
-                        jump_deliveries = true;
-                    }
-                });
-
-                ui.add_space(5.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
                     if self.running
@@ -729,7 +541,7 @@ impl App {
                     {
                         self.follow_activity(ui.ctx());
                     }
-                    if self.resume_all_button(ui) {
+                    if self.has_resumable_participants() && self.resume_all_button(ui) {
                         self.review_resume_all();
                     }
                     if ui
@@ -757,31 +569,7 @@ impl App {
             p,
             dark,
         );
-        let rect = hero.response.rect.shrink(1.0_f32);
-        ui.painter().line_segment(
-            [
-                rect.left_top() + egui::vec2(1.0_f32, 10.0_f32),
-                rect.left_bottom() + egui::vec2(1.0_f32, -10.0_f32),
-            ],
-            Stroke::new(3.0_f32, p.ink(hero_accent)),
-        );
 
-        if jump_live {
-            self.live_board.show_activity(&self.work);
-            return;
-        }
-        if jump_responsibilities {
-            self.tool = Some(Tool::Responsibilities);
-            return;
-        }
-        if jump_agreements {
-            self.show_agreements(None);
-            return;
-        }
-        if jump_deliveries {
-            self.browse_editions();
-            return;
-        }
         if open_first_unreviewed {
             if let Some(reference) = first_unreviewed_delivery {
                 let work = self.work.clone();
@@ -824,12 +612,7 @@ impl App {
                             p.border.lerp_to_gamma(p.ink(theme::ACCENT), 0.32_f32),
                         ))
                         .corner_radius(8)
-                        .inner_margin(egui::Margin {
-                            left: 15,
-                            right: 13,
-                            top: 10,
-                            bottom: 10,
-                        })
+                        .inner_margin(egui::Margin::symmetric(14, 10))
                         .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -921,15 +704,6 @@ impl App {
                         p,
                         dark,
                     );
-                    let nr = needs_card.response.rect;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(nr.left() + 1.0_f32, nr.top() + 6.0_f32),
-                            egui::pos2(nr.left() + 3.5_f32, nr.bottom() - 6.0_f32),
-                        ),
-                        1.5_f32,
-                        p.ink(theme::ACCENT),
-                    );
                 }
             }
             if let Some(id) = open_request {
@@ -960,16 +734,18 @@ impl App {
             if members.is_empty() {
                 ui.weak("No persona has been invited to this activity.");
             }
-            let columns = if ui.available_width() >= 880.0_f32 {
-                3
-            } else if ui.available_width() >= 560.0_f32 {
+            let columns = if ui.available_width() >= 600.0_f32 {
                 2
             } else {
                 1
             };
             let columns = columns.min(members.len().max(1));
             let base_spacing_x = ui.spacing().item_spacing.x;
-            let drive_limit = if columns >= 3 { 2 } else { 3 };
+            let drive_limit = if columns >= 2 && ui.available_width() < 740.0_f32 {
+                2
+            } else {
+                3
+            };
             for row in members.chunks(columns) {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0_f32;
@@ -1387,7 +1163,7 @@ impl App {
             .as_ref()
             .is_some_and(widgets::DeliveryCheckSummary::has_issues);
         let operator_accepted = self.snapshot.status["delivery_reviews"][&handle]["accepted"].as_bool();
-        let seal_via_operator = check_summary.is_none() && operator_accepted == Some(true);
+        let accepted_without_checks = check_summary.is_none() && operator_accepted == Some(true);
         let issue_col = check_summary
             .as_ref()
             .filter(|sum| sum.has_issues())
@@ -1398,11 +1174,14 @@ impl App {
                     widgets::PEER_CONCERN_COLOR
                 }
             });
-        let seal_accent = if check_all_passed || seal_via_operator {
+        let seal_accent = if check_all_passed {
             Some(theme::GREEN)
+        } else if accepted_without_checks {
+            Some(theme::BLUE)
         } else {
             issue_col
         };
+        let mut open_delivery = false;
         let gaps = b["remaining"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let mut format_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
         for f in &files {
@@ -1427,12 +1206,11 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0_f32;
-                    if check_all_passed || seal_via_operator {
-                        let hover = if let Some(ref sum) = check_summary {
-                            sum.hover_text()
-                        } else {
-                            "Operator accepted this edition".to_owned()
-                        };
+                    if check_all_passed {
+                        let hover = check_summary
+                            .as_ref()
+                            .map(widgets::DeliveryCheckSummary::hover_text)
+                            .unwrap_or_else(|| "All recorded receiving checks passed".to_owned());
                         let (med_rect, med_resp) = ui.allocate_exact_size(
                             egui::vec2(16.0_f32, 22.0_f32),
                             egui::Sense::hover(),
@@ -1480,7 +1258,11 @@ impl App {
                                 egui::vec2(16.0_f32, 16.0_f32),
                             ),
                             Icon::Files,
-                            p.ink(TEAL),
+                            p.ink(if accepted_without_checks {
+                                theme::BLUE
+                            } else {
+                                TEAL
+                            }),
                         );
                     }
                     ui.add(
@@ -1536,13 +1318,16 @@ impl App {
                                 &sum.hover_text(),
                             );
                         }
-                    } else if seal_via_operator {
-                        widgets::micro_badge(
+                    } else if accepted_without_checks {
+                        if widgets::operator_accepted_stamp(
                             ui,
-                            "✓ Verified · Accepted",
-                            theme::GREEN,
-                            "Operator accepted this edition",
-                        );
+                            "ACCEPTED · NO CHECKS",
+                            theme::BLUE,
+                            true,
+                            "Operator accepted this edition.\n0 receiving checks recorded — operator acceptance is distinct from verified receiving checks.\nClick to inspect delivery checks & reviews.",
+                        ) {
+                            open_delivery = true;
+                        }
                     }
                     let owner = s(b, "owner");
                     if !owner.is_empty() {
@@ -1656,6 +1441,9 @@ impl App {
             p,
             dark,
         );
+        if open_delivery {
+            self.open_home_delivery(&handle, s(b, "work"));
+        }
         if from_profile && self.tool == Some(Tool::Artifacts) {
             self.work = s(b, "work").into();
         }
@@ -1726,10 +1514,11 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
         f32::INFINITY,
         egui::TextStyle::Small,
     );
-    let avail_w = ui.max_rect().width().max(72.0_f32);
+    let avail_w = ui.max_rect().width().max(120.0_f32);
     let fixed_w = pad.x * 2.0_f32 + gap * 2.0_f32 + track_w + val_galley.size().x;
-    let max_axis_w = (avail_w - fixed_w).max(24.0_f32);
-    let axis_galley = egui::WidgetText::from(RichText::new(axis).size(10.5_f32).color(p.text))
+    let max_axis_w = (avail_w - fixed_w).max(72.0_f32);
+    let axis_ink = p.ink_on(p.text, chip_bg);
+    let axis_galley = egui::WidgetText::from(RichText::new(axis).size(10.5_f32).color(axis_ink))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
@@ -1742,13 +1531,13 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
         .y
         .max(val_galley.size().y)
         .max(track_h + 2.0_f32);
-    let total_w = (pad.x * 2.0_f32
+    let ideal_w = pad.x * 2.0_f32
         + axis_galley.size().x
         + gap
         + track_w
         + gap
-        + val_galley.size().x)
-        .min(avail_w);
+        + val_galley.size().x;
+    let total_w = ideal_w.min(avail_w.max(fixed_w + 72.0_f32));
     let total_h = content_h + pad.y * 2.0_f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
 
@@ -1769,7 +1558,7 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
         painter.galley(
             egui::pos2(axis_x, rect.center().y - axis_h * 0.5_f32),
             axis_galley,
-            p.text,
+            axis_ink,
         );
 
         let track_x = axis_x + axis_w + gap;

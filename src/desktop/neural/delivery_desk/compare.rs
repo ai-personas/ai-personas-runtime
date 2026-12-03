@@ -295,17 +295,100 @@ impl Window {
             }
         });
     }
-    fn result(&mut self, app: &App, ui: &mut Ui, r: &Comparison) {
-        for (label, source) in [("Baseline", &r.baseline), ("Selected", &r.selected)] {
-            ui.push_id(label, |ui| {
-                eyebrow(ui, label);
-                ui.add(egui::Label::new(RichText::new(&source.title).strong()).wrap())
+    fn side_card(app: &App, ui: &mut Ui, label: &str, accent: Color32, source: &Source) {
+        let p = theme::palette(ui);
+        let stripe_col = p.ink(accent);
+        ui.push_id(label, |ui| {
+            let card_resp = egui::Frame::new()
+                .fill(p.field)
+                .stroke(Stroke::new(0.85_f32, p.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin {
+                    left: 11,
+                    right: 9,
+                    top: 7,
+                    bottom: 7,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    eyebrow(ui, label);
+                    ui.add(
+                        egui::Label::new(RichText::new(&source.title).strong().color(p.text))
+                            .wrap(),
+                    )
                     .on_hover_text(&source.edition);
-                ui.add(egui::Label::new(&source.path).wrap())
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&source.path)
+                                .monospace()
+                                .small()
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    )
                     .on_hover_text(&source.file);
-                Self::terms(app, ui, source);
+                    ui.add_space(3.0_f32);
+                    let short_sha: String = source.sha256.chars().take(12).collect();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 2.0_f32);
+                        ui.label(
+                            RichText::new(size(source.bytes))
+                                .monospace()
+                                .small()
+                                .color(p.muted),
+                        )
+                        .on_hover_text(counted(source.bytes, "byte", "bytes"));
+                        ui.label(RichText::new("·").small().color(p.muted));
+                        ui.label(
+                            RichText::new(format!("sha256:{short_sha}…"))
+                                .monospace()
+                                .small()
+                                .color(p.text),
+                        )
+                        .on_hover_text(&source.sha256);
+                        if ui
+                            .small_button("Copy")
+                            .on_hover_text(format!("Copy full SHA-256:\n{}", source.sha256))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(source.sha256.clone());
+                        }
+                    });
+                    ui.add_space(2.0_f32);
+                    Self::terms(app, ui, source);
+                })
+                .response;
+            paint_left_stripe(ui, card_resp.rect, 2.5_f32, 3.0_f32, 5.0_f32, stripe_col);
+        });
+    }
+
+    fn result(&mut self, app: &App, ui: &mut Ui, r: &Comparison) {
+        let avail_w = ui.available_width();
+        if avail_w >= 480.0_f32 {
+            let gap = 10.0_f32;
+            let col_w = ((avail_w - gap) * 0.5_f32).max(200.0_f32);
+            let spacing_x = ui.spacing().item_spacing.x;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing_x;
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    Self::side_card(app, ui, "Baseline", PURPLE, &r.baseline);
+                });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing_x;
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    Self::side_card(app, ui, "Selected", TEAL, &r.selected);
+                });
             });
+        } else {
+            Self::side_card(app, ui, "Baseline", PURPLE, &r.baseline);
+            ui.add_space(6.0_f32);
+            Self::side_card(app, ui, "Selected", TEAL, &r.selected);
         }
+        ui.add_space(4.0_f32);
         ui.weak(if r.baseline.sha256 == r.selected.sha256 {
             "The ZIP files themselves are byte-identical."
         } else {
@@ -322,9 +405,11 @@ impl Window {
                     ("ZIP SHA-256", &s.sha256),
                 ] {
                     ui.add(
-                        egui::Label::new(format!("{what}: {id}"))
-                            .wrap()
-                            .selectable(true),
+                        egui::Label::new(
+                            RichText::new(format!("{what}: {id}")).monospace().small(),
+                        )
+                        .wrap()
+                        .selectable(true),
                     );
                 }
             }
@@ -438,8 +523,21 @@ impl Window {
                                         .selectable(true),
                                 );
                             }
-                            ui.small(format!("{label} · {bytes} bytes · SHA-256"));
-                            ui.add(egui::Label::new(sha256).wrap().selectable(true));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(format!("{label} · {bytes} bytes · SHA-256"));
+                                if ui
+                                    .small_button("Copy hash")
+                                    .on_hover_text("Copy full SHA-256 digest")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(sha256.clone());
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(RichText::new(sha256).monospace().small())
+                                    .wrap()
+                                    .selectable(true),
+                            );
                             let other = if side == Side::Baseline { "selected" } else { "baseline" };
                             if ui.link(format!("Locate these bytes in {other} ZIP →")).clicked() {
                                 let anchor = MemberAddress { side, path: format!("{root}{}", m.path) };
@@ -547,15 +645,36 @@ impl App {
         if self.root != w.root {
             return;
         }
-        let rect = ctx.content_rect().shrink(6.);
-        let bounds = (rect.size() - egui::vec2(32., 76.)).max(egui::vec2(1., 1.));
-        let initial = egui::vec2(620., 560.).min(bounds);
+        let rect = ctx.content_rect().shrink(12.0_f32);
+        let bounds = (rect.size() - egui::vec2(24.0_f32, 48.0_f32)).max(egui::vec2(1.0_f32, 1.0_f32));
+        let initial = egui::vec2(720.0_f32, 600.0_f32).min(bounds);
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let modal_frame = egui::Frame::new()
+            .fill(pal.panel)
+            .stroke(Stroke::new(
+                1.0_f32,
+                pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
+            ))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(12))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
+                    140
+                } else {
+                    48
+                }),
+            });
         let mut open = true;
         let popup_open_before = egui::Popup::is_any_open(ctx);
-        egui::Window::new("Compare issued ZIPs")
+        let win_resp = egui::Window::new("Compare issued ZIPs")
             .id(egui::Id::new(("issued-zip-comparison", &p.reference)))
             .open(&mut open)
-            .min_size(egui::vec2(180., 120.).min(bounds))
+            .collapsible(false)
+            .frame(modal_frame)
+            .min_size(egui::vec2(240.0_f32, 180.0_f32).min(bounds))
             .max_size(bounds)
             .default_size(initial)
             .constrain_to(rect)
@@ -567,6 +686,10 @@ impl App {
             });
         if !popup_open_before
             && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && win_resp
+                .as_ref()
+                .is_some_and(|r| ctx.top_layer_id() == Some(r.response.layer_id))
             && self.dialog.is_none()
             && !self.workspace_find.open
             && ctx.memory(|m| m.top_modal_layer().is_none())

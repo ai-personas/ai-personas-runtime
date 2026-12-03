@@ -7,9 +7,11 @@ use super::super::{widgets, TEAL};
 use super::{
     clock,
     model::{clip, DeliveryNode, EdgeKind, Node, NowState, OutcomeNode, PersonaNow, WorkNode},
-    state_color, Action, Actions, Focus, View,
+    state_color,
+    stream::{self, StreamMonitorState},
+    Action, Actions, Focus, View,
 };
-use crate::desktop::theme;
+use crate::desktop::{design, theme};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
@@ -31,6 +33,40 @@ const PEER_PILL_MIN_DY: f32 = 19.0_f32;
 const MAX_OUTCOME_ROWS: usize = 6;
 const MAX_PEER_PILLS: usize = 6;
 const MAX_FORMAT_PILLS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct DeliveryCardMetrics {
+    card_h: f32,
+    header_h: f32,
+    title_h: f32,
+    footer_h: f32,
+}
+
+impl DeliveryCardMetrics {
+    fn compute(ui: &Ui) -> Self {
+        let body_line = ui
+            .ctx()
+            .fonts_mut(|f| f.row_height(&FontId::proportional(12.5_f32)))
+            .max(15.0_f32);
+        let small_line = ui
+            .ctx()
+            .fonts_mut(|f| f.row_height(&FontId::proportional(11.5_f32)))
+            .max(14.0_f32);
+        let header_h = (small_line + 7.0_f32).max(22.0_f32);
+        let title_h = (body_line * 2.0_f32 + 4.0_f32).max(36.0_f32);
+        let footer_h = (small_line + 6.0_f32).max(22.0_f32);
+        // 7px top + 7px bottom padding + inter-row breathing room
+        let card_h = (14.0_f32 + header_h + 3.0_f32 + title_h + 4.0_f32 + footer_h)
+            .ceil()
+            .max(DELIVERY_CARD_H);
+        Self {
+            card_h,
+            header_h,
+            title_h,
+            footer_h,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DeliveryFilter {
@@ -106,6 +142,7 @@ pub(super) fn show(
     ui: &mut Ui,
     view: &View,
     state: &mut State,
+    stream: &StreamMonitorState,
     focus: &mut Focus,
     actions: &mut Actions,
 ) {
@@ -163,11 +200,13 @@ pub(super) fn show(
         None => model.personas.iter().collect(),
     };
 
-    // Only animate when at least one visible persona is live (0.0 Hz when idle).
+    // Only animate when at least one persona is live or settling (strict 0.0 Hz when idle).
+    let ui_now = ui.ctx().input(|i| i.time);
     let any_live = scoped_personas.iter().any(|person| person.state.is_live());
-    let time = if any_live {
-        ui.ctx().request_repaint_after(Duration::from_millis(75));
-        ui.ctx().input(|i| i.time)
+    let animating = any_live || stream.is_animating(model, ui_now);
+    let time = if animating {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        ui_now
     } else {
         0.0_f64
     };
@@ -194,6 +233,7 @@ pub(super) fn show(
             paint_personas_column(
                 ui,
                 view,
+                stream,
                 &scoped_personas,
                 layout.col1,
                 &active_lit,
@@ -271,6 +311,8 @@ pub(super) fn show(
         &layout,
         &persona_order,
         &active_lit,
+        time,
+        animating,
         focus,
         p,
         dark,
@@ -380,9 +422,24 @@ fn paint_empty_workspace(
     actions: &mut Actions,
 ) {
     let card_w = stage_rect.width().min(420.0_f32).max(240.0_f32);
-    let card_h = 164.0_f32;
-    let card_rect = Rect::from_center_size(stage_rect.center(), vec2(card_w, card_h));
-    ui.scope_builder(
+    let height_id = ui.id().with(("stage-empty-workspace-h", card_w as i32));
+    let prev_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(height_id))
+        .unwrap_or(176.0_f32);
+    let top_pad = ((stage_rect.height() - prev_h) * 0.5_f32).max(0.0_f32);
+    let left_pad = ((stage_rect.width() - card_w) * 0.5_f32).max(0.0_f32);
+    let card_rect = Rect::from_min_max(
+        pos2(stage_rect.left() + left_pad, stage_rect.top() + top_pad),
+        pos2(
+            stage_rect.left() + left_pad + card_w,
+            stage_rect
+                .bottom()
+                .max(stage_rect.top() + top_pad + 1.0_f32),
+        ),
+    );
+    let inner_w = (card_w - 48.0_f32).max(160.0_f32);
+    let card = ui.scope_builder(
         UiBuilder::new()
             .id_salt("stage-empty-workspace")
             .max_rect(card_rect)
@@ -395,7 +452,7 @@ fn paint_empty_workspace(
                 .shadow(widgets::folio_shadow(dark))
                 .inner_margin(Margin::symmetric(24, 20))
                 .show(ui, |ui| {
-                    ui.set_min_width((card_w - 48.0_f32).max(160.0_f32));
+                    ui.set_width(inner_w);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("LIVING STAGE")
@@ -412,10 +469,13 @@ fn paint_empty_workspace(
                                 .color(p.text),
                         );
                         ui.add_space(4.0_f32);
-                        ui.label(
-                            RichText::new("Create a persona, then give it a brief to see work and deliverables flow here.")
-                                .size(12.5_f32)
-                                .color(p.muted),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Create a persona, then give it a brief to see work and deliverables flow here.")
+                                    .size(12.5_f32)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
                         );
                         ui.add_space(12.0_f32);
                         let btn_pad_x = ui.spacing().button_padding.x * 2.0_f32 + 2.0_f32;
@@ -445,7 +505,7 @@ fn paint_empty_workspace(
                         let row_w = persona_w + btn_gap + brief_w;
                         let row_h = ui.spacing().interact_size.y;
                         ui.allocate_ui_with_layout(
-                            vec2(row_w, row_h),
+                            vec2(row_w.min(inner_w), row_h),
                             egui::Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = btn_gap;
@@ -470,9 +530,14 @@ fn paint_empty_workspace(
                             },
                         );
                     });
-                });
+                })
         },
     );
+    let actual_h = card.inner.response.rect.height();
+    if actual_h.is_finite() && (actual_h - prev_h).abs() > 1.0_f32 {
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, actual_h));
+        ui.ctx().request_repaint();
+    }
 }
 
 fn paint_micro_header(
@@ -486,14 +551,21 @@ fn paint_micro_header(
 ) {
     let cy = layout.header.center().y;
 
-    // Right-aligned calm control pills first so Col 3 eyebrow never overlaps them
+    // Right-aligned calm control pills first, adapting label length so "03 DELIVERABLES" stays visible.
     let mut right_x = layout.header.right();
+    let narrow_col3 = layout.col3.width() < 260.0_f32;
+    let very_narrow_col3 = layout.col3.width() < 195.0_f32;
     if *focus != Focus::None {
+        let esc_label = if very_narrow_col3 || (narrow_col3 && view.scope_work.is_some()) {
+            "Esc ×"
+        } else {
+            "Esc · show all"
+        };
         if let Some(res) = paint_header_pill(
             ui,
             right_x,
             cy,
-            "Esc · show all",
+            esc_label,
             p.accent,
             "Clear focus and reveal the full Stage (Esc)",
             "stage-clear-focus",
@@ -507,7 +579,13 @@ fn paint_micro_header(
         }
     }
     if let Some(wid) = view.scope_work {
-        let label = format!("Scope: {} ×", clip(view.model.work_title(wid), 20));
+        let label = if very_narrow_col3 {
+            "Scope ×".to_owned()
+        } else if narrow_col3 {
+            format!("{} ×", clip(view.model.work_title(wid), 10))
+        } else {
+            format!("Scope: {} ×", clip(view.model.work_title(wid), 20))
+        };
         if let Some(res) = paint_header_pill(
             ui,
             right_x,
@@ -528,17 +606,21 @@ fn paint_micro_header(
 
     let painter = ui.painter().with_clip_rect(layout.header);
     let eyebrow_font = FontId::monospace(10.0_f32);
-    let col3_avail = right_x - layout.col3.left() - 6.0_f32;
-    let col3_label_max = col3_avail.min(layout.col3.width() - 8.0_f32).max(24.0_f32);
+    let col3_avail = (right_x - layout.col3.left() - 6.0_f32).max(28.0_f32);
+    let col3_label_max = col3_avail.min((layout.col3.width() - 4.0_f32).max(28.0_f32));
+    let col3_text = if col3_label_max >= 104.0_f32 {
+        "03 DELIVERABLES"
+    } else if col3_label_max >= 56.0_f32 {
+        "03 DELIV"
+    } else {
+        "03"
+    };
     let eyebrows = [
         (layout.col1.left(), (layout.col1.width() - 8.0_f32).max(40.0_f32), "01 PERSONAS · DOING NOW"),
         (layout.col2.left(), (layout.col2.width() - 8.0_f32).max(40.0_f32), "02 WORK & OUTCOMES"),
-        (layout.col3.left(), col3_label_max, "03 DELIVERABLES"),
+        (layout.col3.left(), col3_label_max, col3_text),
     ];
-    for (idx, (x, max_w, text)) in eyebrows.into_iter().enumerate() {
-        if idx == 2 && col3_avail < 40.0_f32 {
-            continue;
-        }
+    for (x, max_w, text) in eyebrows {
         let rich = RichText::new(text)
             .font(eyebrow_font.clone())
             .color(p.muted)
@@ -622,6 +704,7 @@ fn paint_header_pill(
 fn paint_personas_column(
     ui: &mut Ui,
     view: &View,
+    stream: &StreamMonitorState,
     personas: &[&PersonaNow],
     col_rect: Rect,
     active_lit: &BTreeSet<Node>,
@@ -661,6 +744,7 @@ fn paint_personas_column(
                 let card_rect = paint_persona_card(
                     ui,
                     view,
+                    stream,
                     person,
                     card_w,
                     active_lit,
@@ -687,6 +771,7 @@ fn paint_personas_column(
 fn paint_persona_card(
     ui: &mut Ui,
     view: &View,
+    stream: &StreamMonitorState,
     person: &PersonaNow,
     card_w: f32,
     active_lit: &BTreeSet<Node>,
@@ -758,27 +843,11 @@ fn paint_persona_card(
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0_f32;
 
-                    // Astrolabe Sigil (48px) with soft pulsing outer halo when live
+                    // Astrolabe Sigil (48px) — persona_sigil renders its own calm breathing halo when live.
                     ui.vertical(|ui| {
                         ui.add_space(4.0_f32);
                         let (sigil_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(SIGIL_SIZE), Sense::hover());
-                        if person.state.is_live() {
-                            let phase = phase_for(&person.id) * std::f64::consts::TAU;
-                            let wave = ((time * 2.8_f64 + phase).sin() * 0.5_f64 + 0.5_f64) as f32;
-                            let halo_r = SIGIL_SIZE * 0.5_f32 + 2.5_f32 + wave * 3.0_f32;
-                            let teal_ink = p.ink(TEAL);
-                            ui.painter().circle_filled(
-                                sigil_rect.center(),
-                                halo_r,
-                                teal_ink.gamma_multiply(0.06_f32 + wave * 0.07_f32),
-                            );
-                            ui.painter().circle_stroke(
-                                sigil_rect.center(),
-                                halo_r,
-                                Stroke::new(1.35_f32, teal_ink.gamma_multiply(0.30_f32 + wave * 0.34_f32)),
-                            );
-                        }
                         view.paint_sigil(ui, sigil_rect, &person.id);
                     });
 
@@ -793,38 +862,95 @@ fn paint_persona_card(
                             // Row 1: Name · Epoch · Unified Status Pill · subtle turn/folio counter
                             paint_persona_header(ui, person, content_w, state_tone, p, dark);
 
-                            // Row 2: Hero "Doing Now" body (cleanly wrapped up to 2 lines)
-                            let doing_src = if !person.doing.trim().is_empty() {
-                                person.doing.as_str()
-                            } else {
-                                person.last_line.as_deref().unwrap_or("Quiet on the Stage")
-                            };
-                            let char_budget = (((content_w / 7.4_f32).floor() as usize).clamp(24, 68)) * 2;
-                            let doing_text = clip(doing_src, char_budget);
-                            let doing_col = match person.state {
-                                NowState::Thinking | NowState::Acting | NowState::Ready => p.text,
-                                NowState::Waiting | NowState::Invited | NowState::Paused => {
-                                    p.text.lerp_to_gamma(p.muted, 0.24_f32)
-                                }
-                                NowState::Stopped | NowState::Idle => p.muted,
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(doing_text).size(12.5_f32).color(doing_col))
-                                    .wrap_mode(TextWrapMode::Wrap)
-                                    .selectable(false),
-                            );
-
-                            // Inline live tool tag when a tool is running
-                            if let Some(tool) = person.tool.as_deref().filter(|t| !t.trim().is_empty()) {
-                                paint_micro_pill(
+                            // Row 2: Live streaming snippet (with phosphor caret) OR Hero "Doing Now" body
+                            let live_draft = person
+                                .state
+                                .is_live()
+                                .then(|| person.live_draft.as_deref())
+                                .flatten()
+                                .filter(|t| !t.trim().is_empty());
+                            if let Some(draft_text) = live_draft {
+                                stream::paint_live_snippet_line(
                                     ui,
-                                    &format!("⚙ {}", clip(tool, 34)),
-                                    TEAL,
-                                    10.0_f32,
-                                    true,
+                                    draft_text,
+                                    persona_col,
+                                    time,
+                                    content_w,
                                     p,
                                     dark,
                                 );
+                            } else {
+                                let doing_src = if !person.doing.trim().is_empty() {
+                                    person.doing.as_str()
+                                } else {
+                                    person.last_line.as_deref().unwrap_or("Quiet on the Stage")
+                                };
+                                let char_budget = (((content_w / 7.4_f32).floor() as usize).clamp(24, 68)) * 2;
+                                let doing_text = clip(doing_src, char_budget);
+                                let doing_col = match person.state {
+                                    NowState::Thinking | NowState::Acting | NowState::Ready => p.text,
+                                    NowState::Waiting | NowState::Invited | NowState::Paused => {
+                                        p.text.lerp_to_gamma(p.muted, 0.24_f32)
+                                    }
+                                    NowState::Stopped | NowState::Idle => p.muted,
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(doing_text).size(12.5_f32).color(doing_col))
+                                        .wrap_mode(TextWrapMode::Wrap)
+                                        .selectable(false),
+                                );
+                            }
+
+                            // Inline live telemetry micro-bar: active tool/phase pill + 7-bar cadence sparkline + bytes/elapsed chip
+                            if person.state.is_live() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    if let Some(tool) =
+                                        person.tool.as_deref().filter(|t| !t.trim().is_empty())
+                                    {
+                                        paint_tool_pill(ui, &clip(tool, 24), TEAL, p, dark);
+                                    } else if let Some(phase) = stream::MindPhase::from_persona(person)
+                                    {
+                                        paint_phase_micro_chip(ui, phase.label(), persona_col, p, dark);
+                                    }
+                                    stream::paint_micro_cadence_spark(
+                                        ui,
+                                        stream.trace(&person.id),
+                                        person,
+                                        persona_col,
+                                        time,
+                                        p,
+                                        dark,
+                                    );
+                                    let elapsed = stream::format_elapsed(person.call_started_at);
+                                    let telemetry = match (person.stream_bytes > 0, elapsed) {
+                                        (true, Some(el)) => Some(format!(
+                                            "{} · {el}",
+                                            stream::format_bytes(person.stream_bytes)
+                                        )),
+                                        (true, None) => {
+                                            Some(stream::format_bytes(person.stream_bytes))
+                                        }
+                                        (false, Some(el)) => Some(el),
+                                        (false, None) => None,
+                                    };
+                                    if let Some(chip_text) = telemetry {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(chip_text)
+                                                    .monospace()
+                                                    .size(9.5_f32)
+                                                    .color(p.ink_on(persona_col, fill)),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    }
+                                });
+                            } else if let Some(tool) =
+                                person.tool.as_deref().filter(|t| !t.trim().is_empty())
+                            {
+                                paint_tool_pill(ui, &clip(tool, 34), TEAL, p, dark);
                             }
 
                             // Row 3: Connected footer line (Next · ... / last_line | counts)
@@ -893,11 +1019,10 @@ fn paint_persona_header(
     p: theme::Palette,
     dark: bool,
 ) {
-    let (status_glyph, status_word) = status_badge_parts(person.state);
-    let status_text = format!("{status_glyph} {status_word}");
+    let status_word = person.state.label();
     let epoch_text = format!("E{}", person.epoch);
 
-    let status_w = measure_pill_width(ui, &status_text, 10.5_f32, false);
+    let status_w = measure_status_pill_width(ui, status_word);
     let epoch_w = measure_pill_width(ui, &epoch_text, 9.5_f32, true);
 
     let counter = if person.turn > 0 {
@@ -941,8 +1066,8 @@ fn paint_persona_header(
         // Epoch mono badge
         paint_epoch_badge(ui, &epoch_text, p);
 
-        // Unified Live Status Pill
-        paint_micro_pill(ui, &status_text, state_tone, 10.5_f32, false, p, dark);
+        // Unified Live Status Pill with crisp vector state mark
+        paint_status_pill(ui, person.state, state_tone, p, dark);
 
         if let Some(galley) = counter_galley {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1014,17 +1139,13 @@ fn paint_persona_footer(ui: &mut Ui, person: &PersonaNow, content_w: f32, p: the
     });
 }
 
-fn status_badge_parts(state: NowState) -> (&'static str, &'static str) {
-    match state {
-        NowState::Thinking => ("●", "Thinking"),
-        NowState::Acting => ("●", "Acting"),
-        NowState::Ready => ("●", "Ready"),
-        NowState::Waiting => ("◐", "Waiting"),
-        NowState::Invited => ("◐", "Invited"),
-        NowState::Paused => ("⏸", "Paused"),
-        NowState::Stopped => ("○", "Stopped"),
-        NowState::Idle => ("○", "Idle"),
-    }
+fn measure_status_pill_width(ui: &Ui, label: &str) -> f32 {
+    WidgetText::from(RichText::new(label).size(10.5_f32).strong())
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small)
+        .size()
+        .x
+        .ceil()
+        + 23.0_f32
 }
 
 fn measure_name_width(ui: &Ui, label: &str) -> f32 {
@@ -1064,12 +1185,10 @@ fn paint_epoch_badge(ui: &mut Ui, label: &str, p: theme::Palette) {
     );
 }
 
-fn paint_micro_pill(
+fn paint_status_pill(
     ui: &mut Ui,
-    label: &str,
+    state: NowState,
     tone: Color32,
-    font_size: f32,
-    mono: bool,
     p: theme::Palette,
     dark: bool,
 ) {
@@ -1079,20 +1198,17 @@ fn paint_micro_pill(
         widgets::dual_wash(p, dark, tone)
     };
     let ink = p.ink_on(tone, fill);
-    let rt = if mono {
-        RichText::new(label).monospace().size(font_size).color(ink)
-    } else {
-        RichText::new(label).size(font_size).strong().color(ink)
-    };
-    let galley = WidgetText::from(rt).into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        (ui.available_width() - 8.0_f32).max(40.0_f32),
-        TextStyle::Small,
-    );
+    let galley = WidgetText::from(RichText::new(state.label()).size(10.5_f32).strong().color(ink))
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (ui.available_width() - 20.0_f32).max(32.0_f32),
+            TextStyle::Small,
+        );
     let sz = galley.size();
+    let mark_zone = 12.0_f32;
     let (rect, _) = ui.allocate_exact_size(
-        vec2(sz.x + 11.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
+        vec2(sz.x + mark_zone + 11.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
         Sense::hover(),
     );
     let painter = ui.painter();
@@ -1100,7 +1216,103 @@ fn paint_micro_pill(
     painter.rect_stroke(
         rect,
         CornerRadius::same(9),
-        Stroke::new(0.75_f32, ink.gamma_multiply(if tone == p.muted { 0.25_f32 } else { 0.36_f32 })),
+        Stroke::new(
+            0.75_f32,
+            ink.gamma_multiply(if tone == p.muted { 0.25_f32 } else { 0.36_f32 }),
+        ),
+        StrokeKind::Inside,
+    );
+    let c = pos2(rect.left() + 9.0_f32, rect.center().y);
+    match state {
+        NowState::Thinking | NowState::Acting | NowState::Ready => {
+            painter.circle_filled(c, 2.8_f32, ink);
+        }
+        NowState::Waiting | NowState::Invited => {
+            painter.circle_stroke(c, 2.8_f32, Stroke::new(1.0_f32, ink));
+            painter.circle_filled(c, 1.3_f32, ink);
+        }
+        NowState::Paused => {
+            let bw = 1.7_f32;
+            let bh = 6.2_f32;
+            let gap = 1.5_f32;
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x - (bw + gap) * 0.5_f32, c.y), vec2(bw, bh)),
+                CornerRadius::same(1),
+                ink,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(pos2(c.x + (bw + gap) * 0.5_f32, c.y), vec2(bw, bh)),
+                CornerRadius::same(1),
+                ink,
+            );
+        }
+        NowState::Stopped | NowState::Idle => {
+            painter.circle_stroke(c, 2.8_f32, Stroke::new(1.0_f32, ink));
+        }
+    }
+    painter.galley(
+        pos2(rect.left() + mark_zone + 4.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+}
+
+fn paint_tool_pill(ui: &mut Ui, label: &str, tone: Color32, p: theme::Palette, dark: bool) {
+    let fill = widgets::dual_wash(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let galley = WidgetText::from(RichText::new(label).monospace().size(10.0_f32).color(ink))
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (ui.available_width() - 22.0_f32).max(40.0_f32),
+            TextStyle::Small,
+        );
+    let sz = galley.size();
+    let icon_zone = 13.0_f32;
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(sz.x + icon_zone + 11.0_f32, (sz.y + 4.0_f32).max(17.0_f32)),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.36_f32)),
+        StrokeKind::Inside,
+    );
+    // Crisp vector gear/sprocket mark (no Unicode ⚙ emoji).
+    let c = pos2(rect.left() + 9.5_f32, rect.center().y);
+    painter.circle_stroke(c, 2.4_f32, Stroke::new(1.1_f32, ink));
+    for (dx, dy) in [(0.0_f32, -1.0_f32), (1.0_f32, 0.0_f32), (0.0_f32, 1.0_f32), (-1.0_f32, 0.0_f32)] {
+        painter.line_segment(
+            [pos2(c.x + dx * 2.5_f32, c.y + dy * 2.5_f32), pos2(c.x + dx * 4.0_f32, c.y + dy * 4.0_f32)],
+            Stroke::new(1.1_f32, ink),
+        );
+    }
+    painter.galley(
+        pos2(rect.left() + icon_zone + 4.5_f32, rect.center().y - sz.y * 0.5_f32),
+        galley,
+        ink,
+    );
+}
+
+fn paint_phase_micro_chip(ui: &mut Ui, label: &str, tone: Color32, p: theme::Palette, dark: bool) {
+    let fill = widgets::dual_wash(p, dark, tone);
+    let ink = p.ink_on(tone, fill);
+    let galley = WidgetText::from(RichText::new(label).monospace().size(9.5_f32).strong().color(ink))
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Small);
+    let sz = galley.size();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(sz.x + 12.0_f32, (sz.y + 4.0_f32).max(16.0_f32)),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(0.75_f32, ink.gamma_multiply(0.38_f32)),
         StrokeKind::Inside,
     );
     painter.galley(
@@ -1439,6 +1651,7 @@ fn paint_work_card(
                             outcome,
                             inner_w,
                             active_lit,
+                            time,
                             focus,
                             next_hovered,
                             p,
@@ -1494,7 +1707,21 @@ fn paint_work_card(
 
         card_rect = frame_resp.response.rect;
 
-        if dark {
+        if work_live {
+            let breath = 0.55_f32 + 0.45_f32 * (((time * 2.5_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+            let live_accent = p.border.lerp_to_gamma(TEAL, 0.55_f32 + 0.45_f32 * breath);
+            design::specimen_card_chrome(ui.painter(), card_rect, 12.0_f32, Some(live_accent), p, dark);
+            let spine_inset = 14.0_f32.min(card_rect.height() * 0.22_f32);
+            let recv_spine = Rect::from_min_max(
+                pos2(card_rect.left() + 2.5_f32, card_rect.top() + spine_inset),
+                pos2(card_rect.left() + 5.0_f32, card_rect.bottom() - spine_inset),
+            );
+            ui.painter().rect_filled(
+                recv_spine,
+                CornerRadius::same(2),
+                p.ink(TEAL).gamma_multiply(0.32_f32 + 0.48_f32 * breath),
+            );
+        } else if dark {
             ui.painter().line_segment(
                 [
                     pos2(card_rect.left() + 14.0_f32, card_rect.top() + 1.0_f32),
@@ -1505,7 +1732,13 @@ fn paint_work_card(
         }
 
         if let Some(ring) = elevated_ring {
-            ui.painter().rect_stroke(card_rect, corner, ring, StrokeKind::Inside);
+            let draw_ring = if work_live && !selected && !hovered {
+                let breath = 0.55_f32 + 0.45_f32 * (((time * 2.5_f64).sin() as f32) * 0.5_f32 + 0.5_f32);
+                Stroke::new(ring.width, ring.color.gamma_multiply(0.68_f32 + 0.32_f32 * breath))
+            } else {
+                ring
+            };
+            ui.painter().rect_stroke(card_rect, corner, draw_ring, StrokeKind::Inside);
         }
 
         if (work_hovered || frame_resp.response.hovered()) && !any_outcome_hovered {
@@ -1581,6 +1814,7 @@ fn paint_outcome_row(
     outcome: &OutcomeNode,
     width: f32,
     active_lit: &BTreeSet<Node>,
+    time: f64,
     focus: &mut Focus,
     next_hovered: &mut Option<Node>,
     p: theme::Palette,
@@ -1597,10 +1831,26 @@ fn paint_outcome_row(
     } else {
         view.color(&outcome.owner)
     };
+    let owner_persona = (!outcome.owner.is_empty()).then(|| view.model.persona(&outcome.owner)).flatten();
+    let owner_live = owner_persona.is_some_and(|person| person.state.is_live());
+    let actively_advancing = owner_live
+        && owner_persona
+            .is_some_and(|person| person.active_outcome_id.as_deref() == Some(outcome.reference.as_str()));
+    let breath = if actively_advancing {
+        0.50_f32 + 0.50_f32 * (((time * 2.8_f64).sin() as f32) * 0.5_f32 + 0.5_f32)
+    } else {
+        0.0_f32
+    };
+
     let row_bg = if selected {
         widgets::dual_wash(p, dark, owner_col)
     } else if hovered {
         p.hover.gamma_multiply(if dark { 0.72_f32 } else { 0.80_f32 })
+    } else if actively_advancing {
+        p.panel.lerp_to_gamma(
+            owner_col,
+            (if dark { 0.08_f32 } else { 0.05_f32 }) + 0.045_f32 * breath,
+        )
     } else if outcome_lit {
         p.panel.lerp_to_gamma(owner_col, if dark { 0.09_f32 } else { 0.06_f32 })
     } else {
@@ -1620,20 +1870,32 @@ fn paint_outcome_row(
         }
     }
 
-    let owner_live = !outcome.owner.is_empty()
-        && view
-            .model
-            .persona(&outcome.owner)
-            .is_some_and(|person| person.state.is_live());
     let (glyph, glyph_tone) = outcome_state_visual(outcome, owner_live, p);
     let bg_for_contrast = if row_bg == Color32::TRANSPARENT { p.panel } else { row_bg };
+    let owner_ink = p.ink_on(owner_col, bg_for_contrast);
 
-    // Tiny colored owner dot
-    painter.circle_filled(
-        pos2(rect.left() + 7.5_f32, rect.center().y),
-        3.0_f32,
-        p.ink_on(owner_col, bg_for_contrast),
-    );
+    if actively_advancing {
+        let edge_rect = Rect::from_min_max(
+            pos2(rect.left() + 1.0_f32, rect.top() + 3.0_f32),
+            pos2(rect.left() + 3.2_f32, rect.bottom() - 3.0_f32),
+        );
+        painter.rect_filled(
+            edge_rect,
+            CornerRadius::same(1),
+            owner_ink.gamma_multiply(0.50_f32 + 0.45_f32 * breath),
+        );
+    }
+
+    // Tiny colored owner dot (with subtle breathing halo when owner is actively advancing this outcome)
+    let dot_c = pos2(rect.left() + 7.5_f32, rect.center().y);
+    if actively_advancing {
+        painter.circle_filled(
+            dot_c,
+            4.5_f32 + 1.1_f32 * breath,
+            owner_ink.gamma_multiply(0.22_f32 * breath),
+        );
+    }
+    painter.circle_filled(dot_c, 3.0_f32, owner_ink);
 
     // State glyph
     painter.text(
@@ -2003,6 +2265,7 @@ fn paint_deliveries_column(
     }
 
     let hovered_node = state.hovered.clone();
+    let card_metrics = DeliveryCardMetrics::compute(ui);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0_f32;
         let mut scroll = egui::ScrollArea::vertical()
@@ -2011,7 +2274,7 @@ fn paint_deliveries_column(
         if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.0_f32);
         }
-        scroll.show_rows(ui, DELIVERY_CARD_H, ordered.len(), |ui, row_range| {
+        scroll.show_rows(ui, card_metrics.card_h, ordered.len(), |ui, row_range| {
             ui.set_min_width(card_w);
             let start = row_range.start.min(ordered.len());
             let end = row_range.end.min(ordered.len()).max(start);
@@ -2021,6 +2284,7 @@ fn paint_deliveries_column(
                     view,
                     d,
                     card_w,
+                    card_metrics,
                     active_lit,
                     has_focus,
                     hovered_node.as_ref(),
@@ -2142,6 +2406,7 @@ fn paint_delivery_card(
     view: &View,
     d: &DeliveryNode,
     card_w: f32,
+    metrics: DeliveryCardMetrics,
     active_lit: &BTreeSet<Node>,
     has_focus: bool,
     hovered_node: Option<&Node>,
@@ -2190,7 +2455,7 @@ fn paint_delivery_card(
         if alpha < 0.99_f32 {
             ui.multiply_opacity(alpha);
         }
-        let (_, rect) = ui.allocate_space(vec2(card_w, DELIVERY_CARD_H));
+        let (_, rect) = ui.allocate_space(vec2(card_w, metrics.card_h));
         card_rect = rect;
         if !ui.is_rect_visible(rect) {
             return;
@@ -2223,14 +2488,14 @@ fn paint_delivery_card(
         );
         let inner_w = inner_rect.width().max(56.0_f32);
 
-        // Row 1 (top 22px): Owner dot + owner name · check/scope badge | right review stamp / time
-        let header_rect = Rect::from_min_size(inner_rect.min, vec2(inner_w, 22.0_f32));
+        // Row 1: Owner dot + owner name · check/scope badge | right review stamp / time
+        let header_rect = Rect::from_min_size(inner_rect.min, vec2(inner_w, metrics.header_h));
         paint_delivery_header(ui, view, d, header_rect, owner_col, fill, p, dark);
 
-        // Row 2 (middle 36px): Crisp 2-line wrapped Delivery Title
+        // Row 2: Crisp 2-line wrapped Delivery Title (height scaled to active text line height)
         let title_rect = Rect::from_min_size(
-            pos2(inner_rect.left(), inner_rect.top() + 24.0_f32),
-            vec2(inner_w, 36.0_f32),
+            pos2(inner_rect.left(), inner_rect.top() + metrics.header_h + 2.0_f32),
+            vec2(inner_w, metrics.title_h),
         );
         let title_clip = title_rect.intersect(ui.clip_rect());
         if title_clip.is_positive() {
@@ -2246,10 +2511,10 @@ fn paint_delivery_card(
                 .galley(title_rect.min, title_galley, p.text);
         }
 
-        // Row 3 (bottom-pinned 22px): Artifact format pills (up to 4 unique) + right-aligned file count
+        // Row 3: Bottom-pinned artifact format pills (up to 4 unique) + right-aligned file count
         let footer_rect = Rect::from_min_size(
-            pos2(inner_rect.left(), inner_rect.bottom() - 22.0_f32),
-            vec2(inner_w, 22.0_f32),
+            pos2(inner_rect.left(), inner_rect.bottom() - metrics.footer_h),
+            vec2(inner_w, metrics.footer_h),
         );
         paint_delivery_artifacts_row(ui, d, footer_rect, p, dark);
 
@@ -2516,6 +2781,8 @@ fn paint_peer_arcs(
     layout: &LayoutMetrics,
     persona_order: &[(String, Rect)],
     active_lit: &BTreeSet<Node>,
+    time: f64,
+    animating: bool,
     focus: &mut Focus,
     p: theme::Palette,
     dark: bool,
@@ -2573,6 +2840,7 @@ fn paint_peer_arcs(
     let gutter_depth = (layout.col1.left() - layout.gutter_x0 - 4.0_f32).max(12.0_f32);
     let mut placed_pills: Vec<Rect> = Vec::new();
     let mut pill_specs: Vec<(usize, [Pos2; 4], Color32, bool)> = Vec::new();
+    let mut hottest_spark: Option<([Pos2; 4], Color32, bool)> = None;
 
     for idx in draw_order {
         let arc = &arcs[idx];
@@ -2592,6 +2860,16 @@ fn paint_peer_arcs(
         let col_b = p.ink(view.color(arc.id_b));
         let blended = col_a.lerp_to_gamma(col_b, 0.5_f32);
 
+        let hottest_dir = model.hottest_peer_edge.as_ref().and_then(|(from, to, _ts)| {
+            if from.as_str() == arc.id_a && to.as_str() == arc.id_b {
+                Some(true)
+            } else if from.as_str() == arc.id_b && to.as_str() == arc.id_a {
+                Some(false)
+            } else {
+                None
+            }
+        });
+
         let a_lit = active_lit.contains(&Node::Persona(arc.id_a.to_owned()));
         let b_lit = active_lit.contains(&Node::Persona(arc.id_b.to_owned()));
         let endpoint_lit = !active_lit.is_empty() && (a_lit || b_lit);
@@ -2601,6 +2879,8 @@ fn paint_peer_arcs(
             0.85_f32
         } else if dimmed {
             if dark { 0.10_f32 } else { 0.18_f32 }
+        } else if hottest_dir.is_some() {
+            if dark { 0.52_f32 } else { 0.60_f32 }
         } else if dark {
             0.28_f32
         } else {
@@ -2613,8 +2893,52 @@ fn paint_peer_arcs(
         painter.circle_filled(p0, 2.3_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
         painter.circle_filled(p3, 2.3_f32, blended.gamma_multiply(alpha.max(0.25_f32)));
 
+        if let Some(forward) = hottest_dir {
+            if !dimmed {
+                let spark_col = if forward { col_a } else { col_b }.lerp_to_gamma(p.ink(TEAL), 0.35_f32);
+                hottest_spark = Some((ctrl, spark_col, forward));
+            }
+        }
+
         if top_pill_indices.contains(&idx) {
             pill_specs.push((idx, ctrl, blended, endpoint_lit));
+        }
+    }
+
+    // Live directional conversation spark along the hottest peer arc (`Forge ↔ Orion`)
+    if let Some((ctrl, spark_col, forward)) = hottest_spark {
+        if animating {
+            let u = ((time * 0.36_f64) % 1.0_f64) as f32;
+            let t = if forward { u } else { 1.0_f32 - u };
+            let env = (u / 0.10_f32).min(1.0_f32) * ((1.0_f32 - u) / 0.10_f32).min(1.0_f32);
+            let trail_u = (u - 0.055_f32).rem_euclid(1.0_f32);
+            let trail_t = if forward { trail_u } else { 1.0_f32 - trail_u };
+            let trail_env =
+                (trail_u / 0.10_f32).min(1.0_f32) * ((1.0_f32 - trail_u) / 0.10_f32).min(1.0_f32);
+            let trail_pt = bezier_point(ctrl, trail_t);
+            painter.circle_filled(
+                trail_pt,
+                3.6_f32,
+                spark_col.gamma_multiply(0.14_f32 * trail_env),
+            );
+            painter.circle_filled(
+                trail_pt,
+                1.8_f32,
+                spark_col.gamma_multiply(0.55_f32 * trail_env),
+            );
+            let pt = bezier_point(ctrl, t);
+            painter.circle_filled(pt, 5.8_f32, spark_col.gamma_multiply(0.22_f32 * env));
+            painter.circle_filled(pt, 2.9_f32, spark_col.gamma_multiply(0.95_f32 * env));
+            painter.circle_filled(
+                pt,
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (215.0_f32 * env) as u8),
+            );
+        } else {
+            // Calm static marker when workspace is completely idle (0.0 Hz)
+            let pt = bezier_point(ctrl, if forward { 0.56_f32 } else { 0.44_f32 });
+            painter.circle_filled(pt, 4.2_f32, spark_col.gamma_multiply(0.18_f32));
+            painter.circle_filled(pt, 2.1_f32, spark_col.gamma_multiply(0.75_f32));
         }
     }
 
@@ -2828,14 +3152,59 @@ fn paint_persona_work_strands(
             paint_bezier_solid(painter, ctrl, stroke, 22);
         }
 
-        // Animated traveling live pulse bead
+        // Multi-packet kinetic energy trails (3 staggered luminous pulse packets along the Bézier strand)
         if is_live && layer != 0 {
+            let streaming = person.is_some_and(|pr| pr.stream_bytes > 0 || pr.live_draft.is_some());
+            let speed = if streaming { 0.50_f64 } else { 0.38_f64 };
             let phase = phase_for(&pid);
-            let t = ((time * 0.45_f64 + phase) % 1.0_f64) as f32;
-            let bead = bezier_point(ctrl, t);
-            painter.circle_filled(bead, 6.5_f32, strand_col.gamma_multiply(0.24_f32));
-            painter.circle_filled(bead, 3.2_f32, strand_col);
-            painter.circle_filled(bead, 1.3_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 215));
+            let lead_t = ((time * speed + phase) % 1.0_f64) as f32;
+            paint_strand_pulse_train(painter, ctrl, strand_col, lead_t, 1.0_f32);
+            if streaming {
+                let echo_t = (lead_t + 0.5_f32) % 1.0_f32;
+                paint_strand_pulse_train(painter, ctrl, strand_col, echo_t, 0.72_f32);
+            }
+        }
+    }
+}
+
+fn paint_strand_pulse_train(
+    painter: &egui::Painter,
+    ctrl: [Pos2; 4],
+    strand_col: Color32,
+    lead_t: f32,
+    intensity: f32,
+) {
+    // 3 staggered packets: leading crisp orb + 2 soft trailing glow halos
+    const PACKETS: [(f32, f32, f32, bool); 3] = [
+        (-0.125_f32, 0.54_f32, 0.42_f32, false),
+        (-0.062_f32, 0.76_f32, 0.72_f32, false),
+        (0.000_f32, 1.00_f32, 1.00_f32, true),
+    ];
+    for (offset, r_scale, a_scale, has_core) in PACKETS {
+        let t = (lead_t + offset).rem_euclid(1.0_f32);
+        let env = ((t / 0.085_f32).min(1.0_f32) * ((1.0_f32 - t) / 0.085_f32).min(1.0_f32))
+            .clamp(0.0_f32, 1.0_f32);
+        if env <= 0.02_f32 {
+            continue;
+        }
+        let pt = bezier_point(ctrl, t);
+        let alpha = a_scale * intensity * env;
+        painter.circle_filled(
+            pt,
+            7.4_f32 * r_scale,
+            strand_col.gamma_multiply(0.18_f32 * alpha),
+        );
+        painter.circle_filled(
+            pt,
+            3.5_f32 * r_scale,
+            strand_col.gamma_multiply(alpha),
+        );
+        if has_core {
+            painter.circle_filled(
+                pt,
+                1.45_f32 * intensity.max(0.75_f32),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (225.0_f32 * env * intensity) as u8),
+            );
         }
     }
 }

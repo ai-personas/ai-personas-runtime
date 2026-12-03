@@ -95,7 +95,7 @@ impl StatusTone {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
     Persona,
     Work,
@@ -131,6 +131,7 @@ impl Category {
 
 struct Row {
     category: Category,
+    persona_id: Option<String>,
     dot: Option<Color32>,
     title: String,
     status: Option<(String, StatusTone)>,
@@ -336,6 +337,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     };
                     rows.push(Row {
                         category: Category::Need,
+                        persona_id: None,
                         dot: persona_id.map(|id| view.color(id)),
                         title,
                         status: Some((kind_label.to_owned(), status_tone)),
@@ -369,6 +371,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 if rows.len() < MAX_RESULTS {
                     rows.push(Row {
                         category: Category::Persona,
+                        persona_id: Some(person.id.clone()),
                         dot: Some(view.color(&person.id)),
                         title: clip(&person.label, 32),
                         status: Some((state_label.to_owned(), StatusTone::State(person.state))),
@@ -419,6 +422,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     let status = (!w.is_open()).then(|| (w.phase.replace('_', " "), StatusTone::Muted));
                     rows.push(Row {
                         category: Category::Work,
+                        persona_id: None,
                         dot: None,
                         title: clip(&w.title, 54),
                         status,
@@ -487,6 +491,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     };
                     rows.push(Row {
                         category: Category::Delivery,
+                        persona_id: None,
                         dot: owner_id.map(|id| view.color(id)),
                         title: clip(&d.title, 50),
                         status: Some((status_text.into_owned(), status_tone)),
@@ -544,6 +549,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                     };
                     rows.push(Row {
                         category: Category::Outcome,
+                        persona_id: None,
                         dot: owner_id.map(|id| view.color(id)),
                         title: clip(title_src, 52),
                         status: (!state_label.is_empty()).then_some((state_label, state_tone)),
@@ -573,6 +579,7 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
                 if rows.len() < MAX_RESULTS {
                     rows.push(Row {
                         category: Category::Command,
+                        persona_id: None,
                         dot: None,
                         title: (*label).to_owned(),
                         status: None,
@@ -587,20 +594,21 @@ fn build_results(view: &View, query: &str) -> (Vec<Row>, usize) {
     (rows, total_matches)
 }
 
-/// Paint the palette overlay when open.
+/// Paint the palette overlay when open. Returns `true` when the operator
+/// picked a focus jump (so any open deep-tool sheet can close to reveal Stage).
 pub(super) fn show(
     ctx: &egui::Context,
     view: &View,
     state: &mut State,
     focus: &mut Focus,
     actions: &mut Actions,
-) {
+) -> bool {
     let input_id = egui::Id::new(INPUT);
     if !state.open {
         if ctx.memory(|m| m.has_focus(input_id)) {
             ctx.memory_mut(|m| m.surrender_focus(input_id));
         }
-        return;
+        return false;
     }
 
     let (enter, up, down, escape) = ctx.input_mut(|i| {
@@ -615,7 +623,7 @@ pub(super) fn show(
         state.open = false;
         ctx.memory_mut(|m| m.surrender_focus(input_id));
         ctx.request_repaint();
-        return;
+        return false;
     }
 
     let dark = ctx.style().visuals.dark_mode;
@@ -625,6 +633,7 @@ pub(super) fn show(
     let row_count = state.cache.as_ref().map_or(0, |c| c.rows.len());
 
     let moved = up || down;
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.25_f32);
     if down && row_count > 0 {
         state.cursor = (state.cursor + 1).min(row_count - 1);
     }
@@ -633,6 +642,7 @@ pub(super) fn show(
     }
     state.cursor = state.cursor.min(row_count.saturating_sub(1));
     let mut chosen: Option<usize> = enter.then_some(state.cursor).filter(|_| row_count > 0);
+    let mut hovered_cursor: Option<usize> = None;
 
     let screen = ctx.content_rect();
     let modal = egui::Modal::new(egui::Id::new("stage-palette"))
@@ -653,18 +663,40 @@ pub(super) fn show(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 theme::glyph(ui, theme::Icon::Search, p.muted);
+                let has_query = !state.query.is_empty();
+                let clear_reserve = if has_query { 28.0_f32 } else { 4.0_f32 };
+                let input_w = (ui.available_width() - clear_reserve).max(100.0_f32);
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut state.query)
                         .id(input_id)
-                        .font(FontId::proportional(14.5_f32))
+                        .frame(false)
+                        .font(FontId::proportional(15.0_f32))
                         .hint_text("Jump to persona, work, outcome, delivery — or run a command…")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(input_w),
                 );
                 if input.changed() {
                     query_changed = true;
                 }
                 if chosen.is_none() {
                     input.request_focus();
+                }
+                if has_query {
+                    let clear_btn = egui::Button::new(
+                        RichText::new("×").size(14.0_f32).strong().color(p.muted),
+                    )
+                    .fill(p.field)
+                    .stroke(Stroke::new(0.75_f32, p.hairline))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(egui::vec2(22.0_f32, 22.0_f32));
+                    if ui
+                        .add(clear_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Clear search")
+                        .clicked()
+                    {
+                        state.query.clear();
+                        query_changed = true;
+                    }
                 }
             });
             if query_changed {
@@ -700,11 +732,29 @@ pub(super) fn show(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0_f32;
                     ui.style_mut().interaction.selectable_labels = false;
+                    let mut prev_category: Option<Category> = None;
                     for (i, row) in rows.iter().enumerate() {
+                        if prev_category.is_some_and(|prev| prev != row.category) {
+                            let (sep_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 7.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(sep_rect.left() + 6.0_f32, sep_rect.center().y),
+                                    Pos2::new(sep_rect.right() - 6.0_f32, sep_rect.center().y),
+                                ],
+                                Stroke::new(0.75_f32, p.hairline.gamma_multiply(0.85_f32)),
+                            );
+                        }
+                        prev_category = Some(row.category);
                         let selected = i == state.cursor;
-                        let resp = paint_row(ui, row, selected, p, dark);
+                        let resp = paint_row(ui, view, row, selected, p, dark);
                         if selected && moved {
                             resp.scroll_to_me(None);
+                        }
+                        if !moved && pointer_moved && resp.hovered() {
+                            hovered_cursor = Some(i);
                         }
                         if resp.clicked() {
                             chosen = Some(i);
@@ -762,17 +812,29 @@ pub(super) fn show(
             });
         });
 
+    if let Some(idx) = hovered_cursor {
+        if state.cursor != idx {
+            state.cursor = idx;
+            ctx.request_repaint();
+        }
+    }
+
     let mut should_close = modal.backdrop_response.clicked() || modal.should_close();
+    let mut picked_focus = false;
     let picked = chosen
         .and_then(|i| state.cache.as_ref().and_then(|c| c.rows.get(i)))
         .map(|row| row.pick.clone());
     if let Some(pick) = picked {
         match pick {
-            Pick::Focus(f) => *focus = f,
+            Pick::Focus(f) => {
+                *focus = f;
+                picked_focus = true;
+            }
             Pick::Act(a) => actions.push(a),
             Pick::FocusAndAct(f, a) => {
                 *focus = f;
                 actions.push(a);
+                picked_focus = true;
             }
         }
         should_close = true;
@@ -782,10 +844,12 @@ pub(super) fn show(
         ctx.memory_mut(|m| m.surrender_focus(input_id));
         ctx.request_repaint();
     }
+    picked_focus
 }
 
 fn paint_row(
     ui: &mut egui::Ui,
+    view: &View,
     row: &Row,
     selected: bool,
     p: theme::Palette,
@@ -803,8 +867,12 @@ fn paint_row(
             // Fixed-width category pill column for clean vertical alignment.
             category_pill(ui, row.category, base_bg, p, dark);
 
-            // Optional colored dot (persona color).
-            if let Some(dot_color) = row.dot {
+            // 18px micro persona_sigil on persona rows, or colored dot for linked owners.
+            if let Some(pid) = row.persona_id.as_deref() {
+                let (sig_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0_f32), egui::Sense::hover());
+                view.paint_sigil(ui, sig_rect, pid);
+            } else if let Some(dot_color) = row.dot {
                 let (dot_rect, _) =
                     ui.allocate_exact_size(egui::vec2(7.0_f32, 7.0_f32), egui::Sense::hover());
                 ui.painter().circle_filled(
@@ -814,12 +882,52 @@ fn paint_row(
                 );
             }
 
-            // Primary title.
+            // Primary title with responsive max width so status badge & detail never clip.
             let mut title = RichText::new(&row.title).size(13.0_f32).color(p.text);
             if selected {
                 title = title.strong();
             }
-            ui.add(egui::Label::new(title).wrap_mode(egui::TextWrapMode::Extend).selectable(false));
+            let status_reserve = row.status.as_ref().map_or(0.0_f32, |(status_label, _)| {
+                egui::WidgetText::from(
+                    RichText::new(status_label).size(10.5_f32).strong(),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Small,
+                )
+                .size()
+                .x
+                .ceil()
+                    + 20.0_f32
+            });
+            let remaining = ui.available_width().max(80.0_f32);
+            let detail_reserve = if row.detail.is_empty() {
+                0.0_f32
+            } else {
+                (remaining * 0.32_f32).clamp(72.0_f32, 185.0_f32)
+            };
+            let title_max_w = (remaining - status_reserve - detail_reserve - 8.0_f32).max(96.0_f32);
+            let natural_title_w = egui::WidgetText::from(title.clone())
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                )
+                .size()
+                .x
+                .ceil()
+                + 2.0_f32;
+            let title_w = natural_title_w.min(title_max_w);
+            ui.add_sized(
+                [title_w, 18.0_f32],
+                egui::Label::new(title)
+                    .truncate()
+                    .selectable(false)
+                    .halign(egui::Align::Min),
+            );
 
             // Optional live state / check status badge.
             if let Some((status_label, tone)) = &row.status {

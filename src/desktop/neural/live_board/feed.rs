@@ -48,12 +48,13 @@ impl Board {
         } else {
             "Pause feed"
         };
-        let toggle = ui.add_sized(
-            [116.0_f32, ui.spacing().interact_size.y],
-            egui::Button::new(RichText::new(label).small())
-                .truncate()
-                .selected(paused),
-        );
+        let toggle = ui
+            .add(
+                egui::Button::new(RichText::new(label).small())
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selected(paused),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let toggle = if paused {
             toggle.on_hover_text(format!("Follow the latest again. In this filter: {later} later events were already recorded; {new} arrived since you held the feed."))
         } else {
@@ -78,6 +79,7 @@ impl Board {
         if let (Some(hold), Some(&i)) = (self.hold, self.matches.get(end)) {
             if ui
                 .small_button("Next event →")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Read the next event in this filter. Keep the feed held.")
                 .clicked()
             {

@@ -98,219 +98,578 @@ impl App {
         let title = if resume { "Decision request receipt" } else if peer { "Peer exchange" } else if report.is_some_and(|r| r["delivery"].is_string()) { "Feedback receipt" }
             else if report.is_some_and(|r| r["kind"] == "user_message" && r["request"].is_string()) { "Outside report" }
             else { "Delivery status" };
-        let viewport = ctx.content_rect().shrink(6.0_f32);
-        let chrome = theme::titled_window_chrome(ctx);
-        let available = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
-        let initial = egui::vec2(520.0_f32, 620.0_f32).min(available);
-        let id = if resume { egui::Id::new(("decision-request", event)) } else if peer { egui::Id::new(("peer-exchange", event)) } else { egui::Id::new("human-message-receipt") };
-        egui::Window::new(title).id(id).open(&mut visible)
-            .default_size(initial).default_pos(viewport.center() - (initial + chrome) / 2.0_f32)
-            .min_size(egui::vec2(220.0_f32, 110.0_f32).min(available)).max_size(available)
-            .constrain_to(viewport).resizable(true).vscroll(true).show(ctx, |ui| {
+        let dark = ctx.style().visuals.dark_mode;
+        let pal = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let available = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
+        let initial = egui::vec2(560.0_f32, 640.0_f32).min(available);
+        let id = if resume {
+            egui::Id::new(("decision-request", event))
+        } else if peer {
+            egui::Id::new(("peer-exchange", event))
+        } else {
+            egui::Id::new("human-message-receipt")
+        };
+        let scrim_id = id.with("scrim");
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, id),
+        );
+        let window_frame = egui::Frame::new()
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(pal.elevated_shadow());
+        let subtitle = format!("Event #{event}");
+        let win = egui::Window::new(title)
+            .id(id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(window_frame)
+            .default_size(initial)
+            .default_pos(viewport.center() - initial * 0.5_f32)
+            .min_size(egui::vec2(260.0_f32, 180.0_f32).min(available))
+            .max_size(available)
+            .constrain_to(viewport)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if design::sheet_header_bar(ui, title, Some(&subtitle), true) {
+                    visible = false;
+                }
                 if let Some(previous) = self.message_receipt.trail.last() {
-                    back = ui.small_button(format!("← Exchange #{previous}")).clicked();
+                    back = theme::ghost_btn(ui, &format!("← Exchange #{previous}")).clicked();
+                    ui.add_space(4.0_f32);
                 }
-                let report = match &self.message_receipt.report {
-                    Some(Ok(report)) => report,
-                    Some(Err(error)) => {
-                        if resume {ui.strong("Decision request unavailable");}
-                        ui.label(error); refresh = ui.button("Retry").clicked(); return;
-                    }
-                    None => {ui.spinner(); return;}
-                };
-                if let Some(request) = &mut self.message_receipt.resume {
-                    refresh = request.show(ui, report, recipient.as_deref().unwrap_or("Participant"), self.message_receipt.reader.is_some());
-                    return;
-                }
-                if report["kind"] == "peer_exchange" {
-                    match peer::show(ui, self, event, report) {
-                        Some(peer::Action::Inspect(r)) => inspect = Some(r),
-                        Some(peer::Action::Follow(seq)) => follow = Some(seq),
-                        Some(peer::Action::Refresh) => refresh = true,
-                        None => (),
-                    }
-                    return;
-                }
-                let recipient = self.label(s(report, "recipient")).to_owned();
-                let delivery = report["delivery"].as_str();
-                let (heading, noun) = if delivery.is_some() {
-                    ("Package feedback", "feedback")
-                } else if report["kind"] == "human_request_progress" {
-                    if report["state"] == "in_progress" {("Request claim","claim")} else {("Request release","release")}
-                } else if report["request"].is_string() {("Human report","report")} else {("Message","message")};
-                ui.label(RichText::new(format!("{heading} to {recipient}")).strong().size(19.0_f32));
-                let action = if delivery.is_some() { "Recorded" } else { "Sent" };
-                ui.weak(format!("{action} by {} · {}", s(report,"sender"), time_label(report["sent_at"].as_i64().unwrap_or(0))));
-                if let Some(reference) = delivery {
-                    if live_composer::feedback_link(ui, s(report, "delivery_title"), reference, usize::MAX).clicked() {
-                        open_package = Some((reference.to_owned(), s(report, "work").to_owned()));
-                    }
-                }
-                ui.add_space(6.0_f32);
-                if let Some(text) = report["text"].as_str().filter(|text| !text.trim().is_empty()) {
-                    let preview = excerpt(text, 600);
-                    if preview != text {
-                        let full = egui::CollapsingHeader::new("Full message").id_salt((event,"original-text"))
-                            .show(ui, |ui| document::message_edition(ui, ui.id().with("original"), text, false));
-                        if full.body_returned.is_none() { ui.label(preview); }
-                    } else { ui.label(text); }
-                }
-                ui.add_space(8.0_f32);
-                ui.separator();
-                if let Some(call) = report["received"]["decision"].as_str() {
-                    theme::badge(ui, "Received in a decision", TEAL);
-                    let when = time_label(report["received"]["accepted_at"].as_i64().unwrap_or(0));
-                    ui.label(format!("{recipient} received this {noun} in a decision accepted at {when}."));
-                    let label = if report["request"].is_string() {"Inspect receiving decision"} else {"Inspect decision"};
-                    if ui.button(label).clicked() {inspect=Some(call.to_owned());}
-                } else {
-                    theme::badge(ui, &format!("{heading} recorded"), PURPLE);
-                    ui.label(format!("No verified receipt in {recipient}’s decisions in the original activity."));
-                    let work = s(report, "work");
-                    let open = self.records("work").iter().any(|r| r["body"]["id"] == work && r["body"]["phase"] == "open");
-                    if let Some(state) = self.records("participation").iter()
-                        .find(|r| r["body"]["work"] == work && r["body"]["persona"] == report["recipient"])
-                        .and_then(|r| dialogs::RecipientState::read(r, open))
-                    {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong("Participation now");
-                            review_choice = state.show(ui, self.dialog.is_none() && !self.busy);
-                        });
-                    }
-                    if !self.running && !self.snapshot.status.is_null() && matches!(self.runner_observation, RunnerObservation::Unobserved) {
-                        ui.weak("No activity runner is currently observed in this workspace.");
-                    }
-                }
-                self.message_receipt.asking.show(ui, report, &recipient, self.message_receipt.reader.is_some(), &mut refresh);
-                if let Some(answers) = report["replies"].as_array() {
-                    ui.add_space(8.0_f32);
-                    ui.separator();
-                    ui.strong("Replies to this message");
-                    let gaps = report["unverified_replies"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    if answers.is_empty() && gaps.is_empty() {
-                        ui.weak("No explicitly addressed reply recorded.");
-                    }
-                    for answer in answers {
-                        ui.push_id(answer["event"].as_i64(), |ui| {
-                            let stamp = time_label(answer["sent_at"].as_i64().unwrap_or_default());
-                            egui::CollapsingHeader::new(format!("{recipient} · {stamp}"))
-                                .default_open(answers.len() == 1).show(ui, |ui| {
-                                    document::message_edition(ui, ui.id().with("answer"), s(answer,"text"), false);
-                                    ui.small(if answer["parent_via"] == "reply_address" {
-                                        "Reply address verified. This does not establish a full read in the answering decision."
-                                    } else { "The answering decision also received the original message text." });
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui.small_button("Published reply").clicked() { inspect = Some(s(answer,"message").to_owned()); }
-                                        if ui.small_button("Answering decision").clicked() { inspect = Some(s(&answer["sent"],"decision").to_owned()); }
-                                    });
-                                });
-                        });
-                    }
-                    for gap in gaps { ui.weak(format!("Reply evidence unavailable: {}",s(gap,"reason"))); }
-                    if !gaps.is_empty() && ui.small_button("Check again").clicked() { refresh = true; }
-                }
-                let elsewhere = &report["read_elsewhere"];
-                if let Some(call) = elsewhere["decision"].as_str() {
-                    ui.add_space(6.0_f32);
-                    theme::badge(ui, "Read in another activity", TEAL);
-                    let work = s(elsewhere, "work");
-                    let title = self.home_index.activity(work).map_or(work, |a| a.title.as_str());
-                    let when = time_label(elsewhere["accepted_at"].as_i64().unwrap_or_default());
-                    ui.label(format!("{recipient} received the complete {noun} in a later decision · {when}"));
-                    ui.label(excerpt(title, 120)).on_hover_text(title);
-                    if ui.small_button("Inspect later decision").clicked() { inspect = Some(call.into()); }
-                }
-                let files=report["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
-                let source = format!("experience:event-{event}@1");
-                let repeated = overview::repeated_file_names(files);
-                if !files.is_empty() {
-                    ui.add_space(8.0_f32);
-                    ui.separator();
-                    ui.strong(if report["request"].is_string() { "Returned files" } else { "Attached files" });
-                    if elsewhere.is_object() { ui.weak("File and page receipts below refer to the original activity."); }
-                }
-                for (index,file) in files.iter().enumerate() {
-                    ui.push_id(index, |ui| {
-                        let size=file["bytes"].as_u64().unwrap_or(0);
-                        if let Some(selected) = overview::source_file_link(ui, file, &source, &repeated) {
-                            open_file = Some(selected);
-                        }
-                        let supplied=&file["supplied"];
-                        if let Some(call)=supplied["decision"].as_str() {
-                            let start=supplied["range"][0].as_u64().unwrap_or(0);
-                            let end=supplied["range"][1].as_u64().unwrap_or(0);
-                            let label=if file["pdf_pages"].is_array() && supplied["kind"]=="text" {
-                                    format!("Source bytes supplied as text · {start}..{end}")
-                                } else if supplied["kind"]=="image" {"Image supplied".to_owned()}
-                                else if start==0 && end==size {"Whole text supplied".into()}
-                                else {format!("Text supplied · bytes {start}..{end}")};
-                            ui.horizontal_wrapped(|ui| {
-                                theme::badge(ui,&label,TEAL);
-                                if ui.small_button("Inspect file receipt").clicked() {inspect=Some(call.to_owned());}
-                            });
-                            if let Some(later)=file["whole"]["decision"].as_str().filter(|_|end-start<size) {
-                                let label = if file["pdf_pages"].is_array() {"Inspect source-byte receipt"} else {"Inspect whole-file receipt"};
-                                if ui.small_button(label).clicked() {inspect=Some(later.to_owned());}
-                            }
-                        } else if report["received"].is_object() {ui.weak("File reference received");}
-                          else {ui.weak("Attachment recorded");}
-                        if let Some(runs) = file["local_command_inputs"].as_array() {
-                            egui::CollapsingHeader::new(format!("Local command inputs · {}", runs.len()))
-                                .id_salt(("attachment-mounts", event, index)).default_open(true).show(ui, |ui| {
-                                ui.small("These exact bytes were staged after the message arrived.");
-                                for run in runs {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.strong(s(run, "program"));
-                                        ui.monospace(s(run, "path"));
-                                        if run["process_started"] == false { ui.weak("Did not start"); }
-                                        else if let Some(code) = run["exit_code"].as_i64() { ui.weak(format!("Exit {code}")); }
-                                        else { ui.weak("No exit code"); }
-                                        if ui.add_enabled(!self.busy, egui::Button::new("Inspect run").small()).clicked() {
-                                            inspect_run = Some(s(run,"receipt").to_owned());
-                                        }
-                                    });
-                                    let output = &run["stdout_supplied"];
-                                    if let (Some(call), Some(a), Some(b)) = (output["decision"].as_str(),
-                                        output["range"][0].as_u64(), output["range"][1].as_u64()) {
-                                        ui.horizontal_wrapped(|ui| {
-                                            let size = if a == 0 && output["bytes"].as_u64() == Some(b) {
-                                                format!("{b} bytes")
-                                            } else { format!("bytes {a}..{b}") };
-                                            ui.small(format!("Standard output supplied · {size}"));
-                                            if ui.small_button("Receiving decision").clicked() { inspect = Some(call.to_owned()); }
-                                        });
+                egui::ScrollArea::vertical()
+                    .id_salt(("message-receipt-body", event, peer, resume))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let report = match &self.message_receipt.report {
+                            Some(Ok(report)) => report,
+                            Some(Err(error)) => {
+                                card(ui).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if resume {
+                                        ui.strong("Decision request unavailable");
                                     }
+                                    ui.colored_label(ui.visuals().error_fg_color, error);
+                                    ui.add_space(4.0_f32);
+                                    refresh = theme::tinted_btn(ui, "Retry", theme::ACCENT).clicked();
+                                });
+                                return;
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.weak("Verifying receipt…");
+                                });
+                                return;
+                            }
+                        };
+                        if let Some(request) = &mut self.message_receipt.resume {
+                            refresh = request.show(
+                                ui,
+                                report,
+                                recipient.as_deref().unwrap_or("Participant"),
+                                self.message_receipt.reader.is_some(),
+                            );
+                            return;
+                        }
+                        if report["kind"] == "peer_exchange" {
+                            match peer::show(ui, self, event, report) {
+                                Some(peer::Action::Inspect(r)) => inspect = Some(r),
+                                Some(peer::Action::Follow(seq)) => follow = Some(seq),
+                                Some(peer::Action::Refresh) => refresh = true,
+                                None => (),
+                            }
+                            return;
+                        }
+                        let recipient = self.label(s(report, "recipient")).to_owned();
+                        let delivery = report["delivery"].as_str();
+                        let (heading, noun) = if delivery.is_some() {
+                            ("Package feedback", "feedback")
+                        } else if report["kind"] == "human_request_progress" {
+                            if report["state"] == "in_progress" {
+                                ("Request claim", "claim")
+                            } else {
+                                ("Request release", "release")
+                            }
+                        } else if report["request"].is_string() {
+                            ("Human report", "report")
+                        } else {
+                            ("Message", "message")
+                        };
+
+                        // Card 1: Message header and body preview (with Full message toggle below preview)
+                        card(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{heading} to {recipient}"))
+                                        .strong()
+                                        .size(18.5_f32),
+                                )
+                                .wrap(),
+                            );
+                            let action = if delivery.is_some() { "Recorded" } else { "Sent" };
+                            ui.weak(format!(
+                                "{action} by {} · {}",
+                                s(report, "sender"),
+                                time_label(report["sent_at"].as_i64().unwrap_or(0))
+                            ));
+                            if let Some(reference) = delivery {
+                                if live_composer::feedback_link(
+                                    ui,
+                                    s(report, "delivery_title"),
+                                    reference,
+                                    usize::MAX,
+                                )
+                                .clicked()
+                                {
+                                    open_package =
+                                        Some((reference.to_owned(), s(report, "work").to_owned()));
+                                }
+                            }
+                            if let Some(text) =
+                                report["text"].as_str().filter(|text| !text.trim().is_empty())
+                            {
+                                ui.add_space(6.0_f32);
+                                let preview = excerpt(text, 600);
+                                if preview != text {
+                                    let expand_id = ui.id().with((event, "original-text-expanded"));
+                                    let expanded = ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<bool>(expand_id).unwrap_or(false));
+                                    if expanded {
+                                        document::message_edition(
+                                            ui,
+                                            ui.id().with("original"),
+                                            text,
+                                            false,
+                                        );
+                                    } else {
+                                        ui.add(egui::Label::new(preview).wrap().selectable(true));
+                                    }
+                                    ui.add_space(3.0_f32);
+                                    if ui
+                                        .link(if expanded { "Show less" } else { "Full message" })
+                                        .clicked()
+                                    {
+                                        ui.ctx().data_mut(|d| d.insert_temp(expand_id, !expanded));
+                                    }
+                                } else {
+                                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                                }
+                            }
+                        });
+
+                        // Card 2: Receipt verification status & asking trace
+                        let elsewhere = &report["read_elsewhere"];
+                        let recipient_state = if report["received"]["decision"].is_null() {
+                            let work = s(report, "work");
+                            let open = self
+                                .records("work")
+                                .iter()
+                                .any(|r| r["body"]["id"] == work && r["body"]["phase"] == "open");
+                            self.records("participation")
+                                .iter()
+                                .find(|r| {
+                                    r["body"]["work"] == work
+                                        && r["body"]["persona"] == report["recipient"]
+                                })
+                                .and_then(|r| dialogs::RecipientState::read(r, open))
+                        } else {
+                            None
+                        };
+                        let can_review = self.dialog.is_none() && !self.busy;
+                        let no_runner = !self.running
+                            && !self.snapshot.status.is_null()
+                            && matches!(self.runner_observation, RunnerObservation::Unobserved);
+                        let elsewhere_title = elsewhere["decision"].as_str().map(|_| {
+                            let work = s(elsewhere, "work");
+                            self.home_index
+                                .activity(work)
+                                .map_or(work, |a| a.title.as_str())
+                                .to_owned()
+                        });
+                        let loading_receipt = self.message_receipt.reader.is_some();
+                        let asking = &mut self.message_receipt.asking;
+                        ui.add_space(8.0_f32);
+                        card(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(call) = report["received"]["decision"].as_str() {
+                                theme::badge(ui, "Received in a decision", TEAL);
+                                let when =
+                                    time_label(report["received"]["accepted_at"].as_i64().unwrap_or(0));
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{recipient} received this {noun} in a decision accepted at {when}."
+                                    ))
+                                    .wrap(),
+                                );
+                                let label = if report["request"].is_string() {
+                                    "Inspect receiving decision"
+                                } else {
+                                    "Inspect decision"
+                                };
+                                ui.add_space(3.0_f32);
+                                if ui.button(label).clicked() {
+                                    inspect = Some(call.to_owned());
+                                }
+                            } else {
+                                theme::badge(ui, &format!("{heading} recorded"), PURPLE);
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "No verified receipt in {recipient}’s decisions in the original activity."
+                                    ))
+                                    .wrap(),
+                                );
+                                if let Some(state) = recipient_state {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong("Participation now");
+                                        review_choice = state.show(ui, can_review);
+                                    });
+                                }
+                                if no_runner {
+                                    ui.weak(
+                                        "No activity runner is currently observed in this workspace.",
+                                    );
+                                }
+                            }
+                            asking.show(
+                                ui,
+                                report,
+                                &recipient,
+                                loading_receipt,
+                                &mut refresh,
+                            );
+                            if let Some(call) = elsewhere["decision"].as_str() {
+                                ui.add_space(6.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(6.0_f32);
+                                theme::badge(ui, "Read in another activity", TEAL);
+                                let title_txt = elsewhere_title.as_deref().unwrap_or("");
+                                let when = time_label(
+                                    elsewhere["accepted_at"].as_i64().unwrap_or_default(),
+                                );
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{recipient} received the complete {noun} in a later decision · {when}"
+                                    ))
+                                    .wrap(),
+                                );
+                                ui.label(excerpt(title_txt, 120)).on_hover_text(title_txt);
+                                if ui.small_button("Inspect later decision").clicked() {
+                                    inspect = Some(call.into());
+                                }
+                            }
+                        });
+
+                        // Card 3: Replies to this message
+                        if let Some(answers) = report["replies"].as_array() {
+                            ui.add_space(8.0_f32);
+                            card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.strong("Replies to this message");
+                                let gaps = report["unverified_replies"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                if answers.is_empty() && gaps.is_empty() {
+                                    ui.weak("No explicitly addressed reply recorded.");
+                                }
+                                for answer in answers {
+                                    ui.push_id(answer["event"].as_i64(), |ui| {
+                                        let stamp = time_label(
+                                            answer["sent_at"].as_i64().unwrap_or_default(),
+                                        );
+                                        egui::CollapsingHeader::new(format!(
+                                            "{recipient} · {stamp}"
+                                        ))
+                                        .default_open(answers.len() == 1)
+                                        .show(ui, |ui| {
+                                            document::message_edition(
+                                                ui,
+                                                ui.id().with("answer"),
+                                                s(answer, "text"),
+                                                false,
+                                            );
+                                            ui.small(if answer["parent_via"] == "reply_address" {
+                                                "Reply address verified. This does not establish a full read in the answering decision."
+                                            } else {
+                                                "The answering decision also received the original message text."
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui.small_button("Published reply").clicked() {
+                                                    inspect =
+                                                        Some(s(answer, "message").to_owned());
+                                                }
+                                                if ui.small_button("Answering decision").clicked() {
+                                                    inspect = Some(
+                                                        s(&answer["sent"], "decision").to_owned(),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                                for gap in gaps {
+                                    ui.weak(format!(
+                                        "Reply evidence unavailable: {}",
+                                        s(gap, "reason")
+                                    ));
+                                }
+                                if !gaps.is_empty() && ui.small_button("Check again").clicked() {
+                                    refresh = true;
                                 }
                             });
                         }
-                        if let Some(pages) = file["pdf_pages"].as_array() {
-                            if let Some(reference) = page_receipts(ui, file, pages, &recipient) {
-                                inspect = Some(reference);
-                            }
+
+                        // Card 4: Attached / Returned files
+                        let files = report["attachments"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        let source = format!("experience:event-{event}@1");
+                        let repeated = overview::repeated_file_names(files);
+                        let busy = self.busy;
+                        if !files.is_empty() {
+                            ui.add_space(8.0_f32);
+                            card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.strong(if report["request"].is_string() {
+                                    "Returned files"
+                                } else {
+                                    "Attached files"
+                                });
+                                if elsewhere.is_object() {
+                                    ui.weak(
+                                        "File and page receipts below refer to the original activity.",
+                                    );
+                                }
+                                for (index, file) in files.iter().enumerate() {
+                                    if index > 0 {
+                                        ui.add_space(4.0_f32);
+                                        design::divider_h(ui);
+                                        ui.add_space(4.0_f32);
+                                    }
+                                    ui.push_id(index, |ui| {
+                                        let file_size = file["bytes"].as_u64().unwrap_or(0);
+                                        if let Some(selected) =
+                                            overview::source_file_link(ui, file, &source, &repeated)
+                                        {
+                                            open_file = Some(selected);
+                                        }
+                                        let supplied = &file["supplied"];
+                                        if let Some(call) = supplied["decision"].as_str() {
+                                            let start = supplied["range"][0].as_u64().unwrap_or(0);
+                                            let end = supplied["range"][1].as_u64().unwrap_or(0);
+                                            let label = if file["pdf_pages"].is_array()
+                                                && supplied["kind"] == "text"
+                                            {
+                                                format!("Source bytes supplied as text · {start}..{end}")
+                                            } else if supplied["kind"] == "image" {
+                                                "Image supplied".to_owned()
+                                            } else if start == 0 && end == file_size {
+                                                "Whole text supplied".into()
+                                            } else {
+                                                format!("Text supplied · bytes {start}..{end}")
+                                            };
+                                            ui.horizontal_wrapped(|ui| {
+                                                theme::badge(ui, &label, TEAL);
+                                                if ui
+                                                    .small_button("Inspect file receipt")
+                                                    .clicked()
+                                                {
+                                                    inspect = Some(call.to_owned());
+                                                }
+                                            });
+                                            if let Some(later) = file["whole"]["decision"]
+                                                .as_str()
+                                                .filter(|_| end - start < file_size)
+                                            {
+                                                let label = if file["pdf_pages"].is_array() {
+                                                    "Inspect source-byte receipt"
+                                                } else {
+                                                    "Inspect whole-file receipt"
+                                                };
+                                                if ui.small_button(label).clicked() {
+                                                    inspect = Some(later.to_owned());
+                                                }
+                                            }
+                                        } else if report["received"].is_object() {
+                                            ui.weak("File reference received");
+                                        } else {
+                                            ui.weak("Attachment recorded");
+                                        }
+                                        if let Some(runs) = file["local_command_inputs"].as_array()
+                                        {
+                                            egui::CollapsingHeader::new(format!(
+                                                "Local command inputs · {}",
+                                                runs.len()
+                                            ))
+                                            .id_salt(("attachment-mounts", event, index))
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                ui.small("These exact bytes were staged after the message arrived.");
+                                                for run in runs {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.strong(s(run, "program"));
+                                                        ui.monospace(s(run, "path"));
+                                                        if run["process_started"] == false {
+                                                            ui.weak("Did not start");
+                                                        } else if let Some(code) =
+                                                            run["exit_code"].as_i64()
+                                                        {
+                                                            ui.weak(format!("Exit {code}"));
+                                                        } else {
+                                                            ui.weak("No exit code");
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                !busy,
+                                                                egui::Button::new("Inspect run")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            inspect_run =
+                                                                Some(s(run, "receipt").to_owned());
+                                                        }
+                                                    });
+                                                    let output = &run["stdout_supplied"];
+                                                    if let (Some(call), Some(a), Some(b)) = (
+                                                        output["decision"].as_str(),
+                                                        output["range"][0].as_u64(),
+                                                        output["range"][1].as_u64(),
+                                                    ) {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            let span = if a == 0
+                                                                && output["bytes"].as_u64()
+                                                                    == Some(b)
+                                                            {
+                                                                size(b)
+                                                            } else {
+                                                                format!(
+                                                                    "bytes {a}..{b} ({})",
+                                                                    size(b.saturating_sub(a))
+                                                                )
+                                                            };
+                                                            ui.small(format!(
+                                                                "Standard output supplied · {span}"
+                                                            ));
+                                                            if ui
+                                                                .small_button("Receiving decision")
+                                                                .clicked()
+                                                            {
+                                                                inspect = Some(call.to_owned());
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if let Some(pages) = file["pdf_pages"].as_array() {
+                                            if let Some(reference) =
+                                                page_receipts(ui, file, pages, &recipient)
+                                            {
+                                                inspect = Some(reference);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                         }
+                        let pending = report["received"].is_null()
+                            || elsewhere.is_null()
+                            || files.iter().any(|f| {
+                                f["whole"].is_null()
+                                    || f["local_command_inputs"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .any(|run| {
+                                            run["stdout_bytes"]
+                                                .as_u64()
+                                                .is_some_and(|n| n > 0)
+                                                && run["stdout_supplied"].is_null()
+                                        })
+                            });
+                        let unverified = report["unverified_candidates"].as_u64().unwrap_or(0)
+                            + report["unverified_elsewhere"].as_u64().unwrap_or(0);
+                        if unverified > 0 {
+                            ui.add_space(4.0_f32);
+                            ui.weak(format!("Unverified candidate inputs · {unverified}"));
+                        }
+                        if let Some(n) =
+                            report["unverified_command_inputs"].as_u64().filter(|n| *n > 0)
+                        {
+                            ui.weak(format!("Unverified command inputs · {n}"));
+                        }
+                        let since = self.message_receipt.cursor;
+                        let new_command = !files.is_empty()
+                            && self.cursor != since
+                            && self
+                                .events
+                                .iter()
+                                .rev()
+                                .take_while(|e| {
+                                    e["event"].as_i64().is_some_and(|seq| seq > since)
+                                })
+                                .any(|e| {
+                                    e["work"] == report["work"]
+                                        && e["actor"] == report["recipient"]
+                                        && e["kind"] == "tool_result"
+                                        && e["body"]["tool"] == "command.local"
+                                });
+                        let new_answer = self.cursor != since
+                            && self
+                                .events
+                                .iter()
+                                .rev()
+                                .take_while(|e| {
+                                    e["event"].as_i64().is_some_and(|seq| seq > since)
+                                })
+                                .any(|e| {
+                                    e["work"] == report["work"]
+                                        && e["actor"] == report["recipient"]
+                                        && e["target"] == "user"
+                                        && e["body"]["reply_to"] == source
+                                });
+                        refresh |= (pending
+                            && self.message_receipt.decisions != self.known_decisions.len())
+                            || new_command
+                            || new_answer
+                            || (self.message_receipt.cursor != self.cursor
+                                && files.iter().any(|f| f["pdf_pages"].is_array()));
                     });
-                }
-                let pending=report["received"].is_null() || elsewhere.is_null() || files.iter().any(|f|
-                    f["whole"].is_null() || f["local_command_inputs"].as_array().into_iter().flatten().any(|run|
-                        run["stdout_bytes"].as_u64().is_some_and(|size| size > 0) && run["stdout_supplied"].is_null()));
-                let unverified=report["unverified_candidates"].as_u64().unwrap_or(0)
-                    + report["unverified_elsewhere"].as_u64().unwrap_or(0);
-                if unverified>0 {ui.weak(format!("Unverified candidate inputs · {unverified}"));}
-                if let Some(n) = report["unverified_command_inputs"].as_u64().filter(|n| *n > 0) {
-                    ui.weak(format!("Unverified command inputs · {n}"));
-                }
-                let since = self.message_receipt.cursor;
-                let new_command = !files.is_empty() && self.cursor != since && self.events.iter().rev()
-                    .take_while(|e| e["event"].as_i64().is_some_and(|seq| seq > since))
-                    .any(|e| e["work"] == report["work"] && e["actor"] == report["recipient"]
-                        && e["kind"] == "tool_result" && e["body"]["tool"] == "command.local");
-                let new_answer = self.cursor != since && self.events.iter().rev()
-                    .take_while(|e| e["event"].as_i64().is_some_and(|seq| seq > since))
-                    .any(|e| e["work"] == report["work"] && e["actor"] == report["recipient"]
-                        && e["target"] == "user" && e["body"]["reply_to"] == source);
-                refresh |= (pending && self.message_receipt.decisions != self.known_decisions.len()) || new_command || new_answer
-                    || (self.message_receipt.cursor != self.cursor && files.iter().any(|f|f["pdf_pages"].is_array()));
             });
+        if let Some(resp) = win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(if peer { TEAL } else if resume { PURPLE } else { theme::ACCENT }),
+                pal,
+                dark,
+            );
+        }
+        if visible
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !self.workspace_find.open
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && (scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
+        {
+            visible = false;
+        }
         if !visible {
             self.message_receipt = Default::default();
         } else if back || follow.is_some() {

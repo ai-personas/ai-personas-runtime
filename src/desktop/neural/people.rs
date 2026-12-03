@@ -34,12 +34,105 @@ pub(super) fn starting_description(ui: &mut Ui, person: &Value) {
         let mut job = egui::WidgetText::from(copy).into_layout_job(
             ui.style(),
             egui::FontSelection::Default,
-            egui::Align::Center,
+            egui::Align::Min,
         );
         Arc::make_mut(&mut job).wrap.max_rows = 2;
         ui.add(egui::Label::new(job).wrap()).on_hover_ui(|ui| {
             ui.label(seed);
         });
+    }
+}
+
+/// Bounded Studio search field returning `(changed, submitted_on_enter)`.
+fn search_field_sized(
+    ui: &mut Ui,
+    query: &mut String,
+    hint: &str,
+    id_salt: impl std::hash::Hash + Copy,
+    width: f32,
+) -> (bool, bool) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0_f32),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            let edit_id = ui.id().with(("studio-search-field", id_salt));
+            let was_focused = ui.memory(|m| m.has_focus(edit_id));
+            let changed = design::search_field(ui, query, hint, id_salt);
+            let submitted = was_focused && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            (changed, submitted)
+        },
+    )
+    .inner
+}
+
+/// Compact Studio pill toggle for Regex search mode.
+fn regex_pill_toggle(ui: &mut Ui, enabled: &mut bool) -> bool {
+    let p = theme::palette(ui);
+    let active = *enabled;
+    let rich = if active {
+        RichText::new(".* Regex").monospace().size(11.5_f32).strong()
+    } else {
+        RichText::new(".* Regex").monospace().size(11.5_f32)
+    };
+    let galley = egui::WidgetText::from(rich).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    let pad = egui::vec2(9.0_f32, 4.5_f32);
+    let desired = egui::vec2(
+        (galley.size().x + pad.x * 2.0_f32).ceil(),
+        (galley.size().y + pad.y * 2.0_f32).max(26.0_f32).ceil(),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let (fill, border, fg) = if active {
+        let f = p.wash(theme::ACCENT);
+        let ink = p.ink_on(theme::ACCENT, f);
+        (
+            f,
+            if hovered { ink } else { p.border_for(theme::ACCENT) },
+            ink,
+        )
+    } else if hovered {
+        (p.hover, p.border.lerp_to_gamma(p.muted, 0.45_f32), p.text)
+    } else {
+        (p.field, p.border, p.muted)
+    };
+    ui.painter().rect(
+        rect,
+        6.0_f32,
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x * 0.5_f32,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        fg,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            active,
+            "Regex",
+        )
+    });
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Interpret search query as a regular expression");
+    if resp.clicked() {
+        *enabled = !*enabled;
+        true
+    } else {
+        false
     }
 }
 
@@ -679,9 +772,9 @@ fn load_persona_intel(
 /// Atomic self-measured pill badge so `horizontal_wrapped` wraps intact pills cleanly.
 fn info_badge(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: Option<&str>) {
     let p = theme::palette(ui);
-    let tint = p.ink(color);
-    let fill = tint.gamma_multiply(0.10_f32);
+    let fill = p.wash(color);
     let ink = p.ink_on(color, fill);
+    let border = p.border_for(color);
     let make_rt = || {
         let rt = RichText::new(text).size(12.0_f32).color(ink);
         if mono {
@@ -723,7 +816,7 @@ fn info_badge(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: Option
         rect,
         6,
         fill,
-        Stroke::new(0.75_f32, tint.gamma_multiply(0.30_f32)),
+        Stroke::new(0.85_f32, border),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -801,8 +894,13 @@ impl App {
 
     pub(super) fn people(&mut self, ui: &mut Ui) {
         if self.selected_person().is_null() {
-            ui.heading("Personas");
-            ui.label("Create a persona to see their identity and work here.");
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No persona selected",
+                "Create a persona to see their identity, character trajectory, and work here.",
+                |_| {},
+            );
             return;
         }
         self.align_profile_activity();
@@ -912,52 +1010,47 @@ impl App {
             .iter()
             .filter(|r| r["body"]["owner"] == id)
             .count();
-        let files_label = self.profile_files.total().map_or_else(
-            || "Authored files".to_owned(),
-            |total| format!("Authored files  {total}"),
-        );
         let own_request = |r: &&Value| r["body"]["requester"] == id;
         let is_open = |r: &Value| matches!(s(&r["body"], "state"), "open" | "in_progress");
         let requests = self.records("human_requests").iter().filter(own_request);
         let open = requests.clone().filter(|r| is_open(r)).count();
+        let total_requests = requests.count();
         let request_label = if open > 0 {
-            format!("Human requests  ·  {open} active")
+            "Human requests · active"
         } else {
-            format!("Human requests  {}", requests.count())
+            "Human requests"
         };
-        ui.add_space(4.0_f32);
+        let request_count = Some(if open > 0 { open } else { total_requests });
+        let person_color = self.color(id);
         let tabs = [
-            (ProfileView::Overview, "Summary".to_owned()),
-            (ProfileView::Briefs, "Received briefs".to_owned()),
-            (ProfileView::Images, "Visual history".to_owned()),
+            (ProfileView::Overview, "Summary", None),
+            (ProfileView::Briefs, "Received briefs", None),
+            (ProfileView::Images, "Visual history", None),
+            (ProfileView::Packages, "Delivered packages", Some(packages)),
+            (ProfileView::Connections, "Correspondence", None),
             (
-                ProfileView::Packages,
-                format!("Delivered packages  {packages}"),
+                ProfileView::Files,
+                "Authored files",
+                self.profile_files.total(),
             ),
-            (ProfileView::Connections, "Correspondence".to_owned()),
-            (ProfileView::Files, files_label),
-            (ProfileView::Requests, request_label),
-            (ProfileView::Origin, "Origin".to_owned()),
+            (ProfileView::Requests, request_label, request_count),
+            (ProfileView::Origin, "Origin", None),
         ];
-        let current = tabs
-            .iter()
-            .find(|(view, _)| *view == self.profile_view)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_default();
-        let mut choose = |ui: &mut Ui| {
-            for (view, label) in &tabs {
-                ui.selectable_value(&mut self.profile_view, *view, label.as_str());
-            }
-        };
-        if Self::constrained_sheet_layout(ui) {
-            egui::ComboBox::from_id_salt("profile-section")
-                .selected_text(current)
-                .width(ui.available_width().min(230.0_f32))
-                .show_ui(ui, &mut choose);
-        } else {
-            ui.horizontal_wrapped(&mut choose);
-        }
-        ui.separator();
+        ui.add_space(4.0_f32);
+        egui::ScrollArea::horizontal()
+            .id_salt("profile-section-tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                design::segmented_tabs(
+                    ui,
+                    "profile-section-rail",
+                    &mut self.profile_view,
+                    &tabs,
+                    Some(person_color),
+                );
+            });
+        ui.add_space(3.0_f32);
+        design::divider_h(ui);
         let view = self.profile_view;
         let mut contents = |ui: &mut Ui| {
             ui.add_space(4.0_f32);
@@ -978,16 +1071,18 @@ impl App {
                     let color = self.color(id);
                     let dossier = self.resolve_dossier_eval(id);
 
+                    let view_w = (ui.available_width() - 4.0_f32).max(200.0_f32);
+
                     // Compact single-row inline telemetry ribbon (replaces 4-box SaaS KPI wall)
                     self.profile_telemetry_ribbon(ui, &person);
                     ui.add_space(5.0_f32);
 
-                    let avail = ui.available_width();
+                    let avail = view_w.min(ui.available_width());
                     let mut highlight_action = None;
                     if avail >= 840.0_f32 {
                         let gap = 12.0_f32;
-                        let left_w = ((avail - gap) * 0.54_f32).floor().max(380.0_f32);
-                        let right_w = (avail - gap - left_w).max(320.0_f32);
+                        let left_w = ((avail - gap) * 0.52_f32).floor().max(380.0_f32);
+                        let right_w = (avail - gap - left_w).floor().max(320.0_f32);
                         let prev_x = ui.spacing().item_spacing.x;
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -1024,7 +1119,13 @@ impl App {
                 ProfileView::Origin => self.profile_origin(ui, &person),
                 ProfileView::Packages => {
                     if packages == 0 {
-                        ui.weak("This persona has not issued a package yet.");
+                        design::state_card(
+                            ui,
+                            design::StateKind::Empty,
+                            "No delivered packages",
+                            "This persona has not issued a package yet.",
+                            |_| {},
+                        );
                     }
                     for delivery in self.delivered_packages(|body| body["owner"] == id) {
                         self.delivery_card(ui, &delivery);
@@ -1062,7 +1163,13 @@ impl App {
                         )
                     });
                     if sorted_requests.is_empty() {
-                        ui.weak("This persona has not requested human help.");
+                        design::state_card(
+                            ui,
+                            design::StateKind::Empty,
+                            "No human requests",
+                            "This persona has not requested human help.",
+                            |_| {},
+                        );
                     }
                     for request in &sorted_requests {
                         self.request_card(ui, request);
@@ -1082,29 +1189,6 @@ impl App {
         let current = self.label(&self.persona).to_owned();
         let color = self.color(&self.persona);
         let mut selected = None;
-        if Self::constrained_sheet_layout(ui) {
-            let width = ui.available_width().max(1.0_f32);
-            egui::ComboBox::from_id_salt("profile-persona")
-                .width(width.min(230.0_f32))
-                .selected_text(&current)
-                .show_ui(ui, |ui| {
-                    for record in self.records("personas") {
-                        let person = &record["body"];
-                        let id = s(person, "id");
-                        if ui
-                            .selectable_label(id == self.persona, s(person, "label"))
-                            .on_hover_text(id)
-                            .clicked()
-                        {
-                            selected = Some(id.to_owned());
-                        }
-                    }
-                });
-            if let Some(id) = selected {
-                self.show_person(&id);
-            }
-            return false;
-        }
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let person = self.selected_person();
@@ -1121,8 +1205,6 @@ impl App {
             .unwrap_or_default();
         let seed_text = s(&person, "seed").trim().to_owned();
         let mut show_origin = false;
-        let mut open_lab = false;
-        let mut open_atlas = false;
         let mut message_work: Option<String> = None;
         let mut chosen_work: Option<String> = None;
 
@@ -1168,170 +1250,277 @@ impl App {
                 .is_some_and(|a| a.members.iter().any(|m| m == &pid)))
         .then(|| self.work.clone());
 
-        // Top Bar: Ensemble Switcher with live Optical Astrolabe sigils + Activity Scope Selector
+        // Top Bar: Horizontally scrollable Ensemble Switcher + Styled Activity Scope Pill Menu
         if all_people.len() > 1 || person_works.len() > 1 {
-            let draw_ensemble_pills = |ui: &mut Ui, selected: &mut Option<String>| {
+            let draw_ensemble_strip = |ui: &mut Ui, selected: &mut Option<String>| {
                 if all_people.len() <= 1 {
                     return;
                 }
-                ui.label(design::caption("Ensemble", p.muted));
-                for (id, name, ep) in &all_people {
-                    let base_color = persona_color(id);
-                    let hue = p.ink(base_color);
-                    let is_cur = *id == self.persona;
-                    let text = if *ep > 0 {
-                        format!("{name} · E{ep}")
-                    } else {
-                        name.clone()
-                    };
-                    let cur_fill = p
-                        .panel
-                        .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.08_f32 });
-                    let cur_ink = p.ink_on(base_color, cur_fill);
-                    let idle_ink = p.ink_on(p.text, p.field);
-                    let make_galley = |ui: &Ui, col: Color32| {
-                        let rt = if is_cur {
-                            RichText::new(&text).size(12.5_f32).strong().color(col)
-                        } else {
-                            RichText::new(&text).size(12.5_f32).color(col)
-                        };
-                        egui::WidgetText::from(rt).into_galley(
-                            ui,
-                            Some(egui::TextWrapMode::Extend),
-                            f32::INFINITY,
-                            egui::FontSelection::Default,
-                        )
-                    };
-                    let initial_col = if is_cur { cur_ink } else { idle_ink };
-                    let mut galley = make_galley(ui, initial_col);
-                    let sigil_d = 18.0_f32;
-                    let pad_x = 7.0_f32;
-                    let gap_x = 5.0_f32;
-                    let pill_w = pad_x + sigil_d + gap_x + galley.size().x + pad_x;
-                    let pill_h = 25.0_f32;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(pill_w, pill_h),
-                        egui::Sense::click(),
-                    );
-                    let hovered = resp.hovered() || resp.has_focus();
-                    let fill = if is_cur {
-                        cur_fill
-                    } else if hovered {
-                        p.panel
-                            .lerp_to_gamma(hue, if dark { 0.08_f32 } else { 0.05_f32 })
-                    } else {
-                        p.field
-                    };
-                    let text_col = if is_cur {
-                        cur_ink
-                    } else if hovered {
-                        p.ink_on(p.text, fill)
-                    } else {
-                        idle_ink
-                    };
-                    if text_col != initial_col {
-                        galley = make_galley(ui, text_col);
-                    }
-                    let stroke = Stroke::new(
-                        if is_cur { 1.25_f32 } else { 0.9_f32 },
-                        if is_cur || hovered { hue } else { p.border },
-                    );
-                    ui.painter()
-                        .rect(rect, 7.0_f32, fill, stroke, egui::StrokeKind::Inside);
-                    let sigil_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + pad_x + sigil_d * 0.5_f32, rect.center().y),
-                        egui::vec2(sigil_d, sigil_d),
-                    );
-                    self.paint_persona_sigil(ui, sigil_rect, id, None);
-                    ui.painter().galley(
-                        egui::pos2(
-                            rect.left() + pad_x + sigil_d + gap_x,
-                            rect.center().y - galley.size().y * 0.5_f32,
-                        ),
-                        galley,
-                        text_col,
-                    );
-                    let resp = resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("Switch to {name} ({id})"));
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            true,
-                            is_cur,
-                            name.as_str(),
-                        )
+                egui::ScrollArea::horizontal()
+                    .id_salt("profile-ensemble-pills")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.label(design::caption("Ensemble", p.muted));
+                            for (id, name, ep) in &all_people {
+                                let base_color = persona_color(id);
+                                let hue = p.ink(base_color);
+                                let is_cur = *id == self.persona;
+                                let text = if *ep > 0 {
+                                    format!("{name} · E{ep}")
+                                } else {
+                                    name.clone()
+                                };
+                                let cur_fill = p
+                                    .panel
+                                    .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.08_f32 });
+                                let cur_ink = p.ink_on(base_color, cur_fill);
+                                let idle_ink = p.ink_on(p.text, p.field);
+                                let make_galley = |ui: &Ui, col: Color32| {
+                                    let rt = if is_cur {
+                                        RichText::new(&text).size(12.5_f32).strong().color(col)
+                                    } else {
+                                        RichText::new(&text).size(12.5_f32).color(col)
+                                    };
+                                    egui::WidgetText::from(rt).into_galley(
+                                        ui,
+                                        Some(egui::TextWrapMode::Extend),
+                                        f32::INFINITY,
+                                        egui::FontSelection::Default,
+                                    )
+                                };
+                                let initial_col = if is_cur { cur_ink } else { idle_ink };
+                                let mut galley = make_galley(ui, initial_col);
+                                let sigil_d = 18.0_f32;
+                                let pad_x = 7.0_f32;
+                                let gap_x = 5.0_f32;
+                                let pill_w = pad_x + sigil_d + gap_x + galley.size().x + pad_x;
+                                let pill_h = 25.0_f32;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(pill_w, pill_h),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = resp.hovered() || resp.has_focus();
+                                let fill = if is_cur {
+                                    cur_fill
+                                } else if hovered {
+                                    p.panel.lerp_to_gamma(
+                                        hue,
+                                        if dark { 0.08_f32 } else { 0.05_f32 },
+                                    )
+                                } else {
+                                    p.field
+                                };
+                                let text_col = if is_cur {
+                                    cur_ink
+                                } else if hovered {
+                                    p.ink_on(p.text, fill)
+                                } else {
+                                    idle_ink
+                                };
+                                if text_col != initial_col {
+                                    galley = make_galley(ui, text_col);
+                                }
+                                let stroke = Stroke::new(
+                                    if is_cur { 1.25_f32 } else { 0.9_f32 },
+                                    if is_cur || hovered { hue } else { p.border },
+                                );
+                                ui.painter().rect(
+                                    rect,
+                                    7.0_f32,
+                                    fill,
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                                let sigil_rect = egui::Rect::from_center_size(
+                                    egui::pos2(
+                                        rect.left() + pad_x + sigil_d * 0.5_f32,
+                                        rect.center().y,
+                                    ),
+                                    egui::vec2(sigil_d, sigil_d),
+                                );
+                                self.paint_persona_sigil(ui, sigil_rect, id, None);
+                                ui.painter().galley(
+                                    egui::pos2(
+                                        rect.left() + pad_x + sigil_d + gap_x,
+                                        rect.center().y - galley.size().y * 0.5_f32,
+                                    ),
+                                    galley,
+                                    text_col,
+                                );
+                                let resp = resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Switch to {name} ({id})"));
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        is_cur,
+                                        name.as_str(),
+                                    )
+                                });
+                                if resp.clicked() {
+                                    *selected = Some(id.clone());
+                                }
+                            }
+                        });
                     });
-                    if resp.clicked() {
-                        *selected = Some(id.clone());
-                    }
-                }
             };
-            let draw_scope_combo = |ui: &mut Ui, chosen_work: &mut Option<String>| {
+            let draw_scope_menu = |ui: &mut Ui, chosen_work: &mut Option<String>| {
                 let current_work_title = person_works
                     .iter()
                     .find(|(w, _)| *w == self.work)
-                    .map(|(_, t)| widgets::short_text(t, 34))
+                    .map(|(_, t)| widgets::short_text(t, 30))
                     .unwrap_or_else(|| "Select activity".to_owned());
-                egui::ComboBox::from_id_salt(("profile-activity-scope", &pid))
-                    .width(220.0_f32)
-                    .selected_text(current_work_title)
-                    .show_ui(ui, |ui| {
-                        for (w_id, w_title) in &person_works {
-                            if ui
-                                .selectable_label(
-                                    *w_id == self.work,
-                                    widgets::short_text(w_title, 48),
-                                )
-                                .on_hover_text(w_title)
-                                .clicked()
-                            {
-                                *chosen_work = Some(w_id.clone());
-                            }
-                        }
-                    })
-                    .response
+                let max_text_w = (ui.available_width() - 48.0_f32).clamp(90.0_f32, 200.0_f32);
+                let galley = egui::WidgetText::from(
+                    RichText::new(&current_work_title).size(12.5_f32),
+                )
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    max_text_w,
+                    egui::FontSelection::Default,
+                );
+                let dot_space = 11.0_f32;
+                let chev_w = 12.0_f32;
+                let pad_x = 9.0_f32;
+                let pill_w = (pad_x + dot_space + galley.size().x + 6.0_f32 + chev_w + pad_x).ceil();
+                let pill_h = 25.0_f32;
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(pill_w, pill_h),
+                    egui::Sense::click(),
+                );
+                let hovered = resp.hovered() || resp.has_focus();
+                let fill = if hovered { p.hover } else { p.field };
+                let border = if resp.has_focus() {
+                    p.accent
+                } else if hovered {
+                    p.border.lerp_to_gamma(p.muted, 0.45_f32)
+                } else {
+                    p.border
+                };
+                let text_col = p.ink_on(p.text, fill);
+                let dot_col = if dossier.basis_code == "contextual" {
+                    p.ink_on(TEAL, fill)
+                } else {
+                    p.muted
+                };
+                ui.painter().rect(
+                    rect,
+                    7.0_f32,
+                    fill,
+                    Stroke::new(1.0_f32, border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().circle_filled(
+                    egui::pos2(rect.left() + pad_x + 3.0_f32, rect.center().y),
+                    2.6_f32,
+                    dot_col,
+                );
+                let gh = galley.size().y;
+                ui.painter().galley(
+                    egui::pos2(rect.left() + pad_x + dot_space, rect.center().y - gh * 0.5_f32),
+                    galley,
+                    text_col,
+                );
+                let chev_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - pad_x - chev_w * 0.5_f32, rect.center().y),
+                    egui::vec2(chev_w, chev_w),
+                );
+                theme::paint_icon(
+                    ui.painter(),
+                    chev_rect,
+                    Icon::ChevronDown,
+                    if hovered { p.text } else { p.muted },
+                );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        &current_work_title,
+                    )
+                });
+                let btn = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(
                         "Scope this Persona Dossier's radar, contextual shifts, and stance to a specific activity",
                     );
+                let popup_w =
+                    260.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(160.0_f32));
+                egui::Popup::from_toggle_button_response(&btn)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .width(popup_w)
+                    .show(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        ui.label(design::caption("Activity scope", p.muted));
+                        design::divider_h(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("profile-activity-scope-menu", &pid))
+                            .max_height(240.0_f32)
+                            .show(ui, |ui| {
+                                for (w_id, w_title) in &person_works {
+                                    if ui
+                                        .selectable_label(
+                                            *w_id == self.work,
+                                            widgets::short_text(w_title, 44),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(w_title)
+                                        .clicked()
+                                    {
+                                        *chosen_work = Some(w_id.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
             };
 
-            if person_works.len() > 1 && ui.available_width() >= 860.0_f32 && all_people.len() <= 5
-            {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    draw_ensemble_pills(ui, &mut selected);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                        draw_scope_combo(ui, &mut chosen_work);
-                        ui.label(design::caption("Scope", p.muted));
-                    });
-                });
+            if all_people.len() > 1 && person_works.len() > 1 && ui.available_width() >= 760.0_f32 {
+                egui::Sides::new()
+                    .height(28.0_f32)
+                    .shrink_left()
+                    .spacing(8.0_f32)
+                    .show(
+                        ui,
+                        |ui| draw_ensemble_strip(ui, &mut selected),
+                        |ui| {
+                            draw_scope_menu(ui, &mut chosen_work);
+                            ui.label(design::caption("Scope", p.muted));
+                        },
+                    );
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    draw_ensemble_pills(ui, &mut selected);
-                    if person_works.len() > 1 {
-                        ui.label(design::caption("Scope", p.muted));
-                        draw_scope_combo(ui, &mut chosen_work);
+                if all_people.len() > 1 {
+                    draw_ensemble_strip(ui, &mut selected);
+                }
+                if person_works.len() > 1 {
+                    if all_people.len() > 1 {
+                        ui.add_space(3.0_f32);
                     }
-                });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        ui.label(design::caption("Scope", p.muted));
+                        draw_scope_menu(ui, &mut chosen_work);
+                    });
+                }
             }
-            ui.add_space(3.0_f32);
+            ui.add_space(4.0_f32);
         }
 
         let hero_fill = p
             .panel
             .lerp_to_gamma(color, if dark { 0.08_f32 } else { 0.045_f32 });
         let ink = p.ink_on(color, hero_fill);
-        let wide_hero = ui.available_width() >= 760.0_f32 && dossier.live_eval.is_some();
+        let avail_hero = ui.available_width();
+        let compact_hero = avail_hero < 560.0_f32;
+        let wide_hero = avail_hero >= 760.0_f32 && dossier.live_eval.is_some();
         let hero_resp = egui::Frame::new()
             .fill(hero_fill)
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                p.border.lerp_to_gamma(color, 0.36_f32),
-            ))
-            .inner_margin(egui::Margin::symmetric(14, 9))
+            .stroke(egui::Stroke::new(1.0_f32, p.border_for(color)))
+            .shadow(p.shadow())
+            .inner_margin(egui::Margin::symmetric(if compact_hero { 10 } else { 14 }, 9))
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1345,9 +1534,9 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
                         ui.set_max_width(left_w);
-                        let sigil_size = 62.0_f32;
-                        let sigil_gap = 12.0_f32;
-                        let text_w = (left_w - sigil_size - sigil_gap).max(180.0_f32);
+                        let sigil_size = if compact_hero { 46.0_f32 } else { 62.0_f32 };
+                        let sigil_gap = if compact_hero { 9.0_f32 } else { 12.0_f32 };
+                        let text_w = (left_w - sigil_size - sigil_gap).max(140.0_f32);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = sigil_gap;
                             self.persona_avatar(ui, &pid, sigil_size);
@@ -1399,7 +1588,11 @@ impl App {
                                 });
                                 ui.add(
                                     egui::Label::new(
-                                        design::display(&current, 34.0_f32).color(p.text),
+                                        design::display(
+                                            &current,
+                                            if compact_hero { 26.0_f32 } else { 34.0_f32 },
+                                        )
+                                        .color(p.text),
                                     )
                                     .truncate(),
                                 )
@@ -1425,37 +1618,33 @@ impl App {
                                     ui.add(egui::Label::new(job).wrap())
                                         .on_hover_text(bio_prose);
                                 }
-                                ui.add_space(3.0_f32);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                    if ui.small_button("Character Lab →").clicked() {
-                                        open_lab = true;
-                                    }
-                                    if ui.small_button("Compare in Atlas →").clicked() {
-                                        open_atlas = true;
-                                    }
-                                    if let Some(work_id) = active_member_work.as_ref() {
-                                        if ui
-                                            .small_button("Message")
-                                            .on_hover_text(format!(
-                                                "Send a direct message to {current}"
-                                            ))
-                                            .clicked()
-                                        {
-                                            message_work = Some(work_id.clone());
+                                if active_member_work.is_some() || !seed_text.is_empty() {
+                                    ui.add_space(3.0_f32);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                        if let Some(work_id) = active_member_work.as_ref() {
+                                            if theme::tinted_btn(ui, "Message", color)
+                                                .on_hover_text(format!(
+                                                    "Send a direct message to {current}"
+                                                ))
+                                                .clicked()
+                                            {
+                                                message_work = Some(work_id.clone());
+                                            }
                                         }
-                                    }
-                                    if !seed_text.is_empty()
-                                        && ui
-                                            .link(
-                                                RichText::new(starting_profile_credit(&person))
-                                                    .small(),
-                                            )
-                                            .clicked()
-                                    {
-                                        show_origin = true;
-                                    }
-                                });
+                                        if !seed_text.is_empty()
+                                            && ui
+                                                .link(
+                                                    RichText::new(starting_profile_credit(&person))
+                                                        .small(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                        {
+                                            show_origin = true;
+                                        }
+                                    });
+                                }
                             });
                         });
                     });
@@ -1551,12 +1740,6 @@ impl App {
 
         if show_origin {
             self.profile_view = ProfileView::Origin;
-        }
-        if open_lab {
-            self.tool = Some(Tool::Character);
-        }
-        if open_atlas {
-            self.tool = Some(Tool::Atlas);
         }
         if let Some(work_id) = message_work {
             self.open_home_message(&work_id, &pid);
@@ -1760,10 +1943,8 @@ impl App {
 
         let resp = egui::Frame::new()
             .fill(card_fill)
-            .stroke(Stroke::new(
-                1.0_f32,
-                p.border.lerp_to_gamma(accent, 0.34_f32),
-            ))
+            .stroke(Stroke::new(1.0_f32, p.border_for(accent)))
+            .shadow(p.shadow())
             .corner_radius(8)
             .inner_margin(egui::Margin {
                 left: 15,
@@ -1874,7 +2055,6 @@ impl App {
                                 sh.live,
                                 tone_ink,
                                 p,
-                                dark,
                             );
                             ui.allocate_ui_with_layout(
                                 egui::vec2(vals_w, 18.0_f32),
@@ -1976,10 +2156,8 @@ impl App {
 
         let resp = egui::Frame::new()
             .fill(card_fill)
-            .stroke(Stroke::new(
-                1.0_f32,
-                p.border.lerp_to_gamma(accent, 0.30_f32),
-            ))
+            .stroke(Stroke::new(1.0_f32, p.border_for(accent)))
+            .shadow(p.shadow())
             .corner_radius(8)
             .inner_margin(egui::Margin {
                 left: 16,
@@ -2088,133 +2266,200 @@ impl App {
                         .on_hover_text(&st.discretionary_effect);
                 }
 
-                // Stance leading drives & restrained axes
-                if let Some(st) = stance.filter(|st| {
-                    !st.leading_drives.is_empty() || !st.restrained_axes.is_empty()
-                }) {
-                    ui.add_space(4.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        if !st.leading_drives.is_empty() {
-                            ui.add(
-                                egui::Label::new(RichText::new("Leading").small().color(p.muted))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                // Clean 2-column labeled grid: Leading / Restrained (max 3 per column)
+                let mut leading_items: Vec<(String, Option<f64>, String)> = Vec::new();
+                if let Some(st) = stance {
+                    for drive in st.leading_drives.iter().take(3) {
+                        let val = state.and_then(|cs| {
+                            cs.dominant_poles
+                                .iter()
+                                .find(|(ax, _)| ax.eq_ignore_ascii_case(drive))
+                                .map(|(_, v)| *v)
+                        });
+                        let nice = title(drive);
+                        let tip = match val {
+                            Some(v) => format!("Leading drive: {nice} ({v:+.3})"),
+                            None => format!("Leading drive: {nice}"),
+                        };
+                        leading_items.push((nice, val, tip));
+                    }
+                }
+                if leading_items.is_empty() {
+                    if let Some(cs) = state {
+                        for (ax, val) in cs.dominant_poles.iter().take(3) {
+                            let nice = title(ax);
+                            let tip = format!(
+                                "Dominant pole in latest character_state: {nice} ({val:+.3})"
                             );
-                            for drive in st.leading_drives.iter().take(4) {
-                                let nice = title(drive);
-                                let shown = format!("↑ {}", widgets::short_text(&nice, 28));
-                                info_badge(ui, &shown, TEAL, false, Some(&nice));
-                            }
+                            leading_items.push((nice, Some(*val), tip));
                         }
-                        if !st.restrained_axes.is_empty() {
-                            if !st.leading_drives.is_empty() {
-                                ui.label(RichText::new("·").small().color(p.muted));
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Restrained").small().color(p.muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            for axis in st.restrained_axes.iter().take(4) {
-                                let nice = title(axis);
-                                let shown = format!("↓ {}", widgets::short_text(&nice, 28));
-                                info_badge(ui, &shown, theme::ACCENT, false, Some(&nice));
-                            }
-                        }
-                    });
+                    }
                 }
 
-                // Latest character_state dominant poles, restrained poles, profile tensions, shifts
-                if let Some(st) = state.filter(|st| st.has_poles_or_tensions()) {
-                    ui.add_space(3.0_f32);
-                    ui.horizontal_wrapped(|ui| {
-                        if !st.dominant_poles.is_empty() {
-                            ui.add(
-                                egui::Label::new(RichText::new("Dominant").small().color(p.muted))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                let mut restrained_items: Vec<(String, Option<f64>, String)> = Vec::new();
+                if let Some(st) = stance {
+                    for axis in st.restrained_axes.iter().take(3) {
+                        let val = state.and_then(|cs| {
+                            cs.restrained_poles
+                                .iter()
+                                .find(|(ax, _)| ax.eq_ignore_ascii_case(axis))
+                                .map(|(_, v)| *v)
+                        });
+                        let nice = title(axis);
+                        let tip = match val {
+                            Some(v) => format!("Restrained axis: {nice} ({v:+.3})"),
+                            None => format!("Restrained axis: {nice}"),
+                        };
+                        restrained_items.push((nice, val, tip));
+                    }
+                }
+                if restrained_items.is_empty() {
+                    if let Some(cs) = state {
+                        for (ax, val) in cs.restrained_poles.iter().take(3) {
+                            let nice = title(ax);
+                            let tip = format!(
+                                "Restrained pole in latest character_state: {nice} ({val:+.3})"
                             );
-                            for (ax, val) in st.dominant_poles.iter().take(3) {
-                                let tip = format!(
-                                    "Dominant pole in latest character_state: {} ({val:+.3})",
-                                    title(ax)
-                                );
-                                info_badge(
-                                    ui,
-                                    &format!("{} {val:+.2}", title(ax)),
-                                    TEAL,
-                                    true,
-                                    Some(&tip),
-                                );
+                            restrained_items.push((nice, Some(*val), tip));
+                        }
+                    }
+                }
+
+                if !leading_items.is_empty() || !restrained_items.is_empty() {
+                    ui.add_space(5.0_f32);
+                    let teal_ink = p.ink_on(TEAL, card_fill);
+                    let coral_ink = p.ink_on(theme::ACCENT, card_fill);
+                    let draw_col = |ui: &mut Ui,
+                                    heading: &str,
+                                    arrow: &str,
+                                    col_ink: Color32,
+                                    items: &[(String, Option<f64>, String)]| {
+                        ui.spacing_mut().item_spacing.y = 3.0_f32;
+                        ui.label(design::caption(heading, col_ink));
+                        if items.is_empty() {
+                            ui.label(RichText::new("—").size(12.0_f32).color(p.muted));
+                        } else {
+                            for (name, val, tip) in items {
+                                let row = ui.scope(|ui| {
+                                    egui::Sides::new()
+                                        .height(20.0_f32)
+                                        .shrink_left()
+                                        .spacing(6.0_f32)
+                                        .show(
+                                            ui,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                                ui.label(
+                                                    RichText::new(arrow)
+                                                        .monospace()
+                                                        .size(11.5_f32)
+                                                        .strong()
+                                                        .color(col_ink),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(name)
+                                                            .size(12.5_f32)
+                                                            .color(p.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                            |ui| {
+                                                if let Some(v) = val {
+                                                    ui.label(
+                                                        RichText::new(format!("{v:+.2}"))
+                                                            .monospace()
+                                                            .size(11.0_f32)
+                                                            .color(col_ink),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                });
+                                row.response.on_hover_text(tip.as_str());
                             }
                         }
-                        if !st.restrained_poles.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Restrained poles").small().color(p.muted),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            for (ax, val) in st.restrained_poles.iter().take(3) {
-                                let tip = format!(
-                                    "Restrained pole in latest character_state: {} ({val:+.3})",
-                                    title(ax)
-                                );
-                                info_badge(
-                                    ui,
-                                    &format!("{} {val:+.2}", title(ax)),
-                                    theme::ACCENT,
-                                    true,
-                                    Some(&tip),
-                                );
+                    };
+
+                    let grid_avail = ui.available_width();
+                    if grid_avail >= 300.0_f32 {
+                        let col_gap = 12.0_f32;
+                        let col_w = ((grid_avail - col_gap - 1.0_f32) * 0.5_f32)
+                            .floor()
+                            .max(120.0_f32);
+                        let prev_x = ui.spacing().item_spacing.x;
+                        let row_count = leading_items.len().max(restrained_items.len()).max(1);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0_f32;
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.set_max_width(col_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                draw_col(ui, "Leading", "↑", teal_ink, &leading_items);
+                            });
+                            design::divider_v(ui, 16.0_f32 + row_count as f32 * 20.0_f32);
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                ui.set_max_width(col_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                draw_col(ui, "Restrained", "↓", coral_ink, &restrained_items);
+                            });
+                        });
+                    } else {
+                        draw_col(ui, "Leading", "↑", teal_ink, &leading_items);
+                        ui.add_space(4.0_f32);
+                        draw_col(ui, "Restrained", "↓", coral_ink, &restrained_items);
+                    }
+                }
+
+                // Quiet single-line tension & shift summary (no pill soup)
+                if let Some(cs) = state
+                    .filter(|cs| !cs.profile_tensions.is_empty() || !cs.recent_shifts.is_empty())
+                {
+                    let mut bits: Vec<String> = Vec::new();
+                    let mut tips: Vec<String> = Vec::new();
+                    if let Some(tension) = cs.profile_tensions.first() {
+                        let top = title(&tension.top_axis);
+                        let bottom = title(&tension.bottom_axis);
+                        bits.push(format!(
+                            "Tension: {top} vs {bottom} (Δ{:.2})",
+                            tension.spread
+                        ));
+                        tips.push(format!(
+                            "Profile tension: {top} {:+.3} vs {bottom} {:+.3} (spread {:.3})",
+                            tension.top_value, tension.bottom_value, tension.spread
+                        ));
+                    }
+                    if let Some(shift) = cs.recent_shifts.first() {
+                        let name = title(&shift.axis);
+                        let mark = if shift.reversed { " ↔" } else { "" };
+                        bits.push(format!("Shift: {name} {:+.2}{mark}", shift.delta));
+                        tips.push(format!(
+                            "Recent shift: {name} now {:+.3} (delta {:+.3}){}",
+                            shift.current,
+                            shift.delta,
+                            if shift.reversed {
+                                " — sign reversed from previous decision"
+                            } else {
+                                ""
                             }
-                        }
-                        if !st.profile_tensions.is_empty() {
-                            ui.add(
-                                egui::Label::new(RichText::new("Tension").small().color(p.muted))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            for tension in st.profile_tensions.iter().take(2) {
-                                let top = title(&tension.top_axis);
-                                let bottom = title(&tension.bottom_axis);
-                                let label = format!("{top} vs {bottom} (Δ{:.2})", tension.spread);
-                                let tip = format!(
-                                    "Profile tension in latest character_state:\n\
-                                     {top} {:+.3}  vs  {bottom} {:+.3}\n\
-                                     Spread: {:.3}",
-                                    tension.top_value, tension.bottom_value, tension.spread
-                                );
-                                info_badge(ui, &label, PURPLE, false, Some(&tip));
-                            }
-                        }
-                        if !st.recent_shifts.is_empty() {
-                            ui.add(
-                                egui::Label::new(RichText::new("Shift").small().color(p.muted))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            for shift in st.recent_shifts.iter().take(2) {
-                                let name = title(&shift.axis);
-                                let mark = if shift.reversed { " ↔" } else { "" };
-                                let label = format!("{name} {:+.2}{mark}", shift.delta);
-                                let tip = format!(
-                                    "Recent shift in latest character_state:\n\
-                                     {name} now {:+.3} (delta {:+.3}){}",
-                                    shift.current,
-                                    shift.delta,
-                                    if shift.reversed {
-                                        "\nSign reversed from previous decision"
-                                    } else {
-                                        ""
-                                    }
-                                );
-                                let col = if shift.delta >= 0.0_f64 {
-                                    theme::BLUE
-                                } else {
-                                    theme::ACCENT
-                                };
-                                info_badge(ui, &label, col, true, Some(&tip));
-                            }
-                        }
-                    });
+                        ));
+                    }
+                    if !bits.is_empty() {
+                        ui.add_space(5.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(bits.join("  ·  "))
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(tips.join("\n"));
+                    }
                 }
             })
             .response;
@@ -2500,7 +2745,7 @@ impl App {
                     }
                 });
 
-                // Row 2: Painted Persona Epoch & Polarity-Shift Timeline Ribbon
+                // Row 2: Painted Persona Epoch & Polarity-Shift Timeline Ribbon (interactive)
                 if !epochs.is_empty() || !timeline.is_empty() {
                     ui.add_space(4.0_f32);
                     paint_epoch_polarity_timeline_ribbon(
@@ -2512,150 +2757,6 @@ impl App {
                         color,
                         &mut action,
                     );
-                }
-
-                // Row 3: Clickable epoch evolution timeline pills (E1 -> E2 -> ... -> En)
-                if !epochs.is_empty() {
-                    ui.add_space(4.0_f32);
-                    let snippet_limit = if epochs.len() <= 2 {
-                        40
-                    } else if epochs.len() <= 4 {
-                        24
-                    } else {
-                        16
-                    };
-                    let mut draw_epoch_pill = |ui: &mut Ui, ep: &EpochEntry| {
-                        let is_current = ep.epoch.is_some_and(|n| n == epoch && n > 0);
-                        let is_rollback = ep.kind == "rollback";
-                        let pill_tint = if is_current {
-                            color
-                        } else if is_rollback {
-                            PURPLE
-                        } else {
-                            TEAL
-                        };
-                        let btn_fill = if is_current {
-                            pill_tint.gamma_multiply(0.14_f32)
-                        } else {
-                            p.panel
-                        };
-                        let pill_stroke = p.ink(pill_tint);
-                        let pill_ink = p.ink_on(pill_tint, btn_fill);
-                        let tag = match (ep.epoch, is_rollback) {
-                            (Some(n), true) => format!("E{n} ←"),
-                            (Some(n), false) => format!("E{n}"),
-                            (None, true) => "Change ←".to_owned(),
-                            (None, false) => "Change".to_owned(),
-                        };
-                        let snippet = if !ep.reason.is_empty() {
-                            widgets::short_text(&ep.reason, snippet_limit)
-                        } else if is_rollback {
-                            "Rollback".to_owned()
-                        } else if ep.epoch == Some(1) {
-                            "Initial".to_owned()
-                        } else {
-                            "Activated".to_owned()
-                        };
-                        let pill_label = format!("{tag} · {snippet}");
-                        let text = if is_current {
-                            RichText::new(pill_label)
-                                .size(11.5_f32)
-                                .strong()
-                                .color(pill_ink)
-                        } else {
-                            RichText::new(pill_label)
-                                .size(11.5_f32)
-                                .color(p.ink_on(p.text, btn_fill))
-                        };
-                        let ep_heading = match ep.epoch {
-                            Some(n) => format!("Epoch {n}"),
-                            None => "Model change".to_owned(),
-                        };
-                        let mut tip = format!(
-                            "{ep_heading} · {}\n{}",
-                            match ep.kind.as_str() {
-                                "rollback" => "Rollback",
-                                "initial_activation" => "Initial activation",
-                                _ => "Activation",
-                            },
-                            ep.created_utc
-                        );
-                        if let (Some(h), Some(params)) = (ep.hidden_units, ep.param_count) {
-                            tip.push_str(&format!(
-                                "\nArchitecture: H{h} · {}",
-                                counted(params as u64, "param", "params")
-                            ));
-                        }
-                        if !ep.reason.is_empty() {
-                            tip.push_str(&format!("\n\n{}", ep.reason));
-                        }
-                        tip.push_str("\n\nClick to inspect this generation in Character Lab");
-
-                        let btn = egui::Button::new(text)
-                            .selected(is_current)
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .fill(btn_fill)
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if is_current {
-                                    pill_stroke.gamma_multiply(0.75_f32)
-                                } else {
-                                    p.border
-                                },
-                            ));
-                        if ui
-                            .add(btn)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            action = Some(HighlightAction::OpenEpoch(ep.event_ref.clone()));
-                        }
-                    };
-
-                    ui.horizontal_wrapped(|ui| {
-                        if epochs.len() > 6 {
-                            draw_epoch_pill(ui, &epochs[0]);
-                            ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
-                            let skipped = &epochs[1..epochs.len() - 5];
-                            let skipped_tip = skipped
-                                .iter()
-                                .map(|ep| {
-                                    let prefix = match ep.epoch {
-                                        Some(n) => format!("E{n}"),
-                                        None => "Change".to_owned(),
-                                    };
-                                    format!(
-                                        "{prefix}: {}",
-                                        if ep.reason.is_empty() {
-                                            ep.kind.as_str()
-                                        } else {
-                                            ep.reason.as_str()
-                                        }
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            info_badge(
-                                ui,
-                                &format!("… +{} earlier", skipped.len()),
-                                p.muted,
-                                false,
-                                Some(&skipped_tip),
-                            );
-                            for ep in &epochs[epochs.len() - 5..] {
-                                ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
-                                draw_epoch_pill(ui, ep);
-                            }
-                        } else {
-                            for (idx, ep) in epochs.iter().enumerate() {
-                                if idx > 0 {
-                                    ui.label(RichText::new("→").size(12.0_f32).color(p.muted));
-                                }
-                                draw_epoch_pill(ui, ep);
-                            }
-                        }
-                    });
                 } else if epoch > 0 {
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
@@ -2674,40 +2775,121 @@ impl App {
     }
 
     fn profile_origin(&mut self, ui: &mut Ui, person: &Value) {
+        let p = theme::palette(ui);
         let id = s(person, "id");
         let color = self.color(id);
-        let model = self
+        let credit = starting_profile_credit(person);
+        let seed = s(person, "seed").trim();
+        let baseline_eval = self
             .snapshot
             .characters
             .get(id)
-            .map(|c| c.baseline.inclinations());
-        card(ui).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let mut identity = |ui: &mut Ui| {
-                ui.strong("Origin");
-                ui.small(starting_profile_credit(person));
-                ui.label(s(person, "seed"));
-                ui.add_space(8.0_f32);
-                if ui.button("Open Character Lab →").clicked() {
-                    self.tool = Some(Tool::Character);
-                }
-            };
-            if let Some(values) = model.filter(|v| v.len() >= 3) {
-                if ui.available_width() > 720.0_f32 {
-                    ui.columns(2, |cols| {
-                        cols[0]
-                            .with_layout(egui::Layout::top_down(egui::Align::Min), &mut identity);
-                        signature(&mut cols[1], &values, color);
-                    });
+            .map(|c| c.baseline.clone());
+        let mut open_lab = false;
+
+        let resp = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .shadow(p.shadow())
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut draw_identity = |ui: &mut Ui| {
+                    design::section_header(ui, "Origin", Some(&credit));
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if seed.is_empty() {
+                                ui.label(
+                                    RichText::new("No starting profile description recorded.")
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.muted),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(seed).size(14.0_f32).color(p.text),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            }
+                        });
+                    if let Some(ev) = baseline_eval.as_ref() {
+                        let drives = widgets::top_drives(ev, 3);
+                        if !drives.is_empty() {
+                            ui.add_space(8.0_f32);
+                            ui.label(design::caption("Top baseline drives", p.muted));
+                            ui.add_space(2.0_f32);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
+                                for (ax, val) in drives {
+                                    let axis_title = title(&ax);
+                                    let tone = if val >= 0.0_f64 { TEAL } else { theme::ACCENT };
+                                    design::pill_tag(
+                                        ui,
+                                        &format!("{axis_title} {val:+.2}"),
+                                        tone,
+                                        true,
+                                        false,
+                                    )
+                                    .on_hover_text(format!(
+                                        "Baseline inclination: {axis_title} ({val:+.3})"
+                                    ));
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(10.0_f32);
+                    if theme::tinted_btn(ui, "Open Character Lab →", color).clicked() {
+                        open_lab = true;
+                    }
+                };
+
+                if let Some(eval) = baseline_eval
+                    .as_ref()
+                    .filter(|ev| ev.outputs.len() >= 3)
+                {
+                    let avail = ui.available_width();
+                    if avail > 720.0_f32 {
+                        let gap = 16.0_f32;
+                        let right_w = (avail * 0.44_f32).floor().clamp(280.0_f32, 400.0_f32);
+                        let left_w = (avail - gap - right_w).max(260.0_f32);
+                        let prev_x = ui.spacing().item_spacing.x;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                draw_identity(ui);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(right_w);
+                                ui.set_max_width(right_w);
+                                ui.spacing_mut().item_spacing.x = prev_x;
+                                signature(ui, eval, color);
+                            });
+                        });
+                    } else {
+                        draw_identity(ui);
+                        ui.add_space(12.0_f32);
+                        signature(ui, eval, color);
+                    }
                 } else {
-                    identity(ui);
-                    ui.add_space(8.0_f32);
-                    signature(ui, &values, color);
+                    draw_identity(ui);
                 }
-            } else {
-                identity(ui);
-            }
-        });
+            })
+            .response;
+        design::specimen_card_chrome(ui.painter(), resp.rect, 8.0_f32, Some(color), p, p.dark);
+        if open_lab {
+            self.tool = Some(Tool::Character);
+        }
     }
 }
 
@@ -2740,45 +2922,7 @@ fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
     } else {
         (p.muted, false)
     };
-    let tint_base = p.ink(tint);
-    let fill = tint_base.gamma_multiply(0.10_f32);
-    let ink = p.ink_on(tint, fill);
-    let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32).color(ink))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            egui::TextStyle::Small,
-        );
-    let pad = egui::vec2(6.5_f32, 2.0_f32);
-    let dot_w = if with_dot { 8.5_f32 } else { 0.0_f32 };
-    let size = egui::vec2(
-        galley.size().x.ceil() + dot_w + pad.x * 2.0_f32,
-        galley.size().y.ceil() + pad.y * 2.0_f32,
-    );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        6.0_f32,
-        fill,
-        Stroke::new(0.75_f32, tint_base.gamma_multiply(0.32_f32)),
-        egui::StrokeKind::Inside,
-    );
-    let text_x = if with_dot {
-        ui.painter().circle_filled(
-            egui::pos2(rect.left() + pad.x + 2.8_f32, rect.center().y),
-            2.6_f32,
-            ink,
-        );
-        rect.left() + pad.x + dot_w
-    } else {
-        rect.left() + pad.x
-    };
-    ui.painter().galley(
-        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5_f32),
-        galley,
-        ink,
-    );
+    design::pill_tag(ui, text, tint, false, with_dot);
 }
 
 /// Painted Persona Epoch & Polarity-Shift Timeline Ribbon showing chronological
@@ -2796,16 +2940,8 @@ fn paint_epoch_polarity_timeline_ribbon(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
 
-    let plate_fill = if dark {
-        Color32::from_rgb(20, 23, 27)
-    } else {
-        Color32::from_rgb(244, 239, 229)
-    };
-    let dial_well = if dark {
-        Color32::from_rgb(16, 19, 23)
-    } else {
-        Color32::from_rgb(236, 231, 219)
-    };
+    let plate_fill = p.plinth;
+    let dial_well = p.field;
     let person_ink = p.ink_on(color, plate_fill);
     let teal_ink = p.ink_on(TEAL, plate_fill);
     let gold_ink = p.ink_on(SHIFT_REVERSAL_GOLD, plate_fill);
@@ -2834,32 +2970,32 @@ fn paint_epoch_polarity_timeline_ribbon(
         .show(ui, |ui| {
             let inner_w = (ui.available_width() - 2.0_f32).max(160.0_f32);
             let (rect, resp) =
-                ui.allocate_exact_size(egui::vec2(inner_w, 46.0_f32), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(inner_w, 50.0_f32), egui::Sense::click());
             let painter = ui.painter_at(rect);
 
-            let x_start = rect.left() + 44.0_f32;
+            let x_start = rect.left() + 50.0_f32;
             let x_end = (rect.right() - 8.0_f32).max(x_start + 36.0_f32);
-            let y_ep = rect.top() + 11.5_f32;
-            let y_base = rect.bottom() - 8.0_f32;
+            let y_ep = rect.top() + 12.5_f32;
+            let y_base = rect.bottom() - 8.5_f32;
 
             // Left track captions
             painter.text(
                 egui::pos2(rect.left() + 2.0_f32, y_ep),
                 egui::Align2::LEFT_CENTER,
                 "EPOCH",
-                FontId::monospace(8.0_f32),
+                FontId::monospace(10.0_f32),
                 p.muted,
             );
             painter.text(
-                egui::pos2(rect.left() + 2.0_f32, y_base - 3.0_f32),
+                egui::pos2(rect.left() + 2.0_f32, y_base - 3.5_f32),
                 egui::Align2::LEFT_CENTER,
                 "SHIFTS",
-                FontId::monospace(8.0_f32),
+                FontId::monospace(10.0_f32),
                 p.muted,
             );
 
             // Subtle divider between Epoch track and Decision Shift track
-            let y_mid = rect.top() + 21.5_f32;
+            let y_mid = rect.top() + 23.5_f32;
             painter.line_segment(
                 [egui::pos2(x_start, y_mid), egui::pos2(x_end, y_mid)],
                 Stroke::new(0.6_f32, p.border.gamma_multiply(0.45_f32)),
@@ -3024,7 +3160,7 @@ fn paint_epoch_polarity_timeline_ribbon(
                             egui::pos2(x + 7.0_f32, y_ep),
                             egui::Align2::LEFT_CENTER,
                             tag,
-                            FontId::monospace(9.5_f32),
+                            FontId::monospace(10.0_f32),
                             if is_hov { accent_ink } else { node_ink },
                         )
                         .right()
@@ -3079,7 +3215,7 @@ fn paint_epoch_polarity_timeline_ribbon(
                     egui::pos2(x_start + 4.0_f32, y_ep),
                     egui::Align2::LEFT_CENTER,
                     format!("E{active_epoch} active"),
-                    FontId::monospace(9.5_f32),
+                    FontId::monospace(10.0_f32),
                     person_ink,
                 );
                 let seg_start = lbl_rect.right() + 6.0_f32;
@@ -3102,7 +3238,7 @@ fn paint_epoch_polarity_timeline_ribbon(
                     egui::pos2((x_start + x_end) * 0.5_f32, y_base - 4.0_f32),
                     egui::Align2::CENTER_CENTER,
                     "No recorded active decisions yet",
-                    FontId::proportional(9.5_f32),
+                    FontId::proportional(10.0_f32),
                     p.muted,
                 );
             } else {
@@ -3278,11 +3414,11 @@ fn paint_epoch_polarity_timeline_ribbon(
             }
         });
 
-    // Crisp 13px painted legend & peak polarity-shift summary right beneath the plate
+    // Crisp painted legend & peak polarity-shift summary right beneath the plate
     ui.add_space(2.0_f32);
     let legend_w = ui.available_width().max(160.0_f32);
     let (leg_rect, _) =
-        ui.allocate_exact_size(egui::vec2(legend_w, 13.0_f32), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(legend_w, 15.0_f32), egui::Sense::hover());
     let lp = ui.painter_at(leg_rect);
     let ly = leg_rect.center().y;
     let mut lx = leg_rect.left() + 2.0_f32;
@@ -3299,7 +3435,7 @@ fn paint_epoch_polarity_timeline_ribbon(
         egui::pos2(lx, ly),
         egui::Align2::LEFT_CENTER,
         "Baseline",
-        FontId::proportional(9.5_f32),
+        FontId::proportional(10.0_f32),
         p.muted,
     );
     lx = r1.right() + 9.0_f32;
@@ -3311,7 +3447,7 @@ fn paint_epoch_polarity_timeline_ribbon(
         egui::pos2(lx, ly),
         egui::Align2::LEFT_CENTER,
         "Contextual",
-        FontId::proportional(9.5_f32),
+        FontId::proportional(10.0_f32),
         p.muted,
     );
     lx = r2.right() + 9.0_f32;
@@ -3334,7 +3470,7 @@ fn paint_epoch_polarity_timeline_ribbon(
         egui::pos2(lx, ly),
         egui::Align2::LEFT_CENTER,
         "Polarity reversal",
-        FontId::proportional(9.5_f32),
+        FontId::proportional(10.0_f32),
         p.muted,
     );
 
@@ -3427,7 +3563,7 @@ fn paint_epoch_polarity_timeline_ribbon(
                 egui::pos2(leg_rect.right() - 2.0_f32, ly),
                 egui::Align2::RIGHT_CENTER,
                 summary_text,
-                FontId::monospace(9.5_f32),
+                FontId::monospace(10.0_f32),
                 summary_col,
             );
         }
@@ -3441,7 +3577,6 @@ fn paint_shift_track(
     live: f64,
     tone_ink: Color32,
     p: theme::Palette,
-    dark: bool,
 ) {
     if rect.width() <= 14.0_f32 || rect.height() <= 6.0_f32 {
         return;
@@ -3463,15 +3598,7 @@ fn paint_shift_track(
         egui::pos2(x0, cy - 2.0_f32),
         egui::pos2(x1, cy + 2.0_f32),
     );
-    painter.rect_filled(
-        trough,
-        2.0_f32,
-        if dark {
-            Color32::from_rgb(20, 23, 27)
-        } else {
-            Color32::from_rgb(232, 227, 216)
-        },
-    );
+    painter.rect_filled(trough, 2.0_f32, p.plinth);
     painter.line_segment(
         [egui::pos2(x_zero, cy - 5.0_f32), egui::pos2(x_zero, cy + 5.0_f32)],
         Stroke::new(0.9_f32, p.muted.gamma_multiply(0.65_f32)),
@@ -3494,210 +3621,74 @@ fn paint_shift_track(
     painter.circle_filled(egui::pos2(xl, cy), 3.1_f32, tone_ink);
 }
 
-fn origin_axis_label(id: &str, compact: bool) -> &str {
-    if compact {
-        match id {
-            "exploration" => "Expl",
-            "verification" => "Verif",
-            "clarification" => "Clar",
-            "collaboration" => "Coll",
-            "challenge" => "Chal",
-            "revision" => "Rev",
-            "integration" => "Intg",
-            "persistence" => "Pers",
-            "initiative" => "Init",
-            "warmth" => "Warm",
-            "assertiveness" => "Asst",
-            "detail" => "Det",
-            other => other,
-        }
-    } else {
-        match id {
-            "exploration" => "Explore",
-            "verification" => "Verify",
-            "clarification" => "Clarify",
-            "collaboration" => "Collab",
-            "challenge" => "Challenge",
-            "revision" => "Revise",
-            "integration" => "Integrate",
-            "persistence" => "Persist",
-            "initiative" => "Initiative",
-            "warmth" => "Warmth",
-            "assertiveness" => "Assert",
-            "detail" => "Detail",
-            other => other,
-        }
-    }
-}
-
-fn origin_label_align(dir: egui::Vec2) -> egui::Align2 {
-    if dir.x.abs() < 0.22_f32 {
-        if dir.y < 0.0_f32 {
-            egui::Align2::CENTER_BOTTOM
-        } else {
-            egui::Align2::CENTER_TOP
-        }
-    } else if dir.x > 0.0_f32 {
-        if dir.y < -0.72_f32 {
-            egui::Align2::LEFT_BOTTOM
-        } else if dir.y > 0.72_f32 {
-            egui::Align2::LEFT_TOP
-        } else {
-            egui::Align2::LEFT_CENTER
-        }
-    } else if dir.y < -0.72_f32 {
-        egui::Align2::RIGHT_BOTTOM
-    } else if dir.y > 0.72_f32 {
-        egui::Align2::RIGHT_TOP
-    } else {
-        egui::Align2::RIGHT_CENTER
-    }
-}
-
-fn signature(ui: &mut Ui, values: &BTreeMap<String, f64>, color: Color32) {
-    ui.strong("Character at baseline");
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 224.0_f32),
-        egui::Sense::hover(),
-    );
+fn signature(
+    ui: &mut Ui,
+    baseline: &ai_personas::persona_model::Evaluation,
+    color: Color32,
+) {
     let p = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
-    let painter = ui.painter_at(rect);
-
-    // Build ordered axis list in canonical contract order so this compass aligns
-    // with the Hero Radar, Character Lab, and Character Atlas.
     let contract = FeatureContract::standard();
-    let mut ordered: Vec<(String, f64)> = contract
-        .outputs
-        .iter()
-        .filter_map(|ax| values.get(&ax.id).copied().map(|v| (ax.id.clone(), v)))
-        .collect();
-    if ordered.len() < 3 {
-        ordered = values.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    }
-    let count = ordered.len();
-    if count < 3 {
-        return;
-    }
-
-    let center = rect.center();
-    let compact = rect.width() < 340.0_f32;
-    let side_pad = if compact { 46.0_f32 } else { 78.0_f32 };
-    let radius = ((rect.width() * 0.5_f32 - side_pad).min(rect.height() * 0.5_f32 - 30.0_f32))
-        .clamp(38.0_f32, 70.0_f32);
-
-    // Calibrated concentric rings: -1 inner floor (0.14r), 0.0 dashed equilibrium (0.57r), +1 rim (1.0r)
-    let rim_stroke = Stroke::new(
-        1.0_f32,
-        if dark {
-            p.border
-        } else {
-            p.border.lerp_to_gamma(p.muted, 0.30_f32)
-        },
+    let axis_count = contract.outputs.len();
+    design::section_header(
+        ui,
+        "Character at baseline",
+        Some(&counted(axis_count as u64, "axis", "axes")),
     );
-    painter.circle_stroke(center, radius, rim_stroke);
-    painter.circle_stroke(
-        center,
-        radius * 0.14_f32,
-        Stroke::new(0.7_f32, p.border.gamma_multiply(0.55_f32)),
-    );
-    let zero_r = radius * 0.57_f32;
-    let zero_stroke = Stroke::new(
-        0.95_f32,
-        p.muted.gamma_multiply(if dark { 0.52_f32 } else { 0.66_f32 }),
-    );
-    let dashes = 28usize;
-    let step = std::f32::consts::TAU / dashes as f32;
-    for d in 0..dashes {
-        let a0 = step * d as f32 - std::f32::consts::FRAC_PI_2;
-        let a1 = a0 + step * 0.54_f32;
-        painter.line_segment(
-            [
-                center + egui::vec2(a0.cos() * zero_r, a0.sin() * zero_r),
-                center + egui::vec2(a1.cos() * zero_r, a1.sin() * zero_r),
-            ],
-            zero_stroke,
-        );
-    }
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            let well_w = ui.available_width().max(180.0_f32);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(well_w, 224.0_f32), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            let center = rect.center();
+            let side_pad = if rect.width() < 320.0_f32 {
+                54.0_f32
+            } else {
+                72.0_f32
+            };
+            let radius =
+                ((rect.width() * 0.5_f32 - side_pad).min(rect.height() * 0.5_f32 - 30.0_f32))
+                    .clamp(38.0_f32, 70.0_f32);
 
-    let mut points = Vec::with_capacity(count);
-    let mut hovered = None;
-    let spoke_stroke = Stroke::new(
-        0.7_f32,
-        if dark {
-            p.border.gamma_multiply(0.55_f32)
-        } else {
-            p.muted.gamma_multiply(0.24_f32)
-        },
+            widgets::paint_radar(
+                &painter,
+                center,
+                radius,
+                &contract,
+                Some(baseline),
+                None,
+                color,
+                p,
+                true,
+            );
+
+            if let Some(hover_pos) = response.hover_pos() {
+                let n = axis_count.max(1);
+                let hovered = contract.outputs.iter().enumerate().find_map(|(i, axis)| {
+                    let val = baseline.outputs.get(&axis.id).map_or(0.0_f64, |o| o.value);
+                    let angle = std::f32::consts::TAU * i as f32 / n as f32
+                        - std::f32::consts::FRAC_PI_2;
+                    let norm = ((val as f32).clamp(-1.0_f32, 1.0_f32) + 1.0_f32) * 0.5_f32;
+                    let r = radius * (0.14_f32 + 0.86_f32 * norm);
+                    let endpoint = center + egui::vec2(angle.cos() * r, angle.sin() * r);
+                    (hover_pos.distance(endpoint) < 15.0_f32)
+                        .then(|| format!("{}  {val:+.3}", title(&axis.id)))
+                });
+                if let Some(tip) = hovered {
+                    response.on_hover_text(tip);
+                }
+            }
+        });
+    ui.add_space(4.0_f32);
+    ui.label(
+        RichText::new(
+            "Each inclination runs from −1 near the centre across the dashed 0.0 ring to +1 at the rim.",
+        )
+        .size(11.5_f32)
+        .color(p.muted),
     );
-    for (i, (name, value)) in ordered.iter().enumerate() {
-        let angle =
-            std::f32::consts::TAU * i as f32 / count as f32 - std::f32::consts::FRAC_PI_2;
-        let direction = egui::vec2(angle.cos(), angle.sin());
-        let edge = center + direction * radius;
-        painter.line_segment([center + direction * (radius * 0.14_f32), edge], spoke_stroke);
-        let clamped = if value.is_finite() {
-            (*value as f32).clamp(-1.0_f32, 1.0_f32)
-        } else {
-            0.0_f32
-        };
-        let norm = (clamped + 1.0_f32) * 0.5_f32;
-        let endpoint = center + direction * (radius * (0.14_f32 + 0.86_f32 * norm));
-        points.push(endpoint);
-
-        let align = origin_label_align(direction);
-        let label_pad = if direction.x.abs() < 0.22_f32 {
-            9.5_f32
-        } else {
-            11.0_f32
-        };
-        let short = origin_axis_label(name, compact);
-        let label_text = if short == name.as_str() {
-            title(name)
-        } else {
-            short.to_owned()
-        };
-        painter.text(
-            center + direction * (radius + label_pad),
-            align,
-            label_text,
-            FontId::monospace(9.5_f32),
-            p.muted,
-        );
-        if response
-            .hover_pos()
-            .is_some_and(|pos| pos.distance(endpoint) < 14.0_f32)
-        {
-            hovered = Some(format!("{}  {value:+.3}", title(name)));
-        }
-    }
-
-    // Radial translucent GPU mesh fill + crisp contour + vertex beads
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, ink.gamma_multiply(0.04_f32));
-    for &pt in &points {
-        mesh.colored_vertex(
-            pt,
-            ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 }),
-        );
-    }
-    for i in 0..points.len() {
-        let a = (i + 1) as u32;
-        let b = ((i + 1) % points.len() + 1) as u32;
-        mesh.add_triangle(0, a, b);
-    }
-    painter.add(mesh);
-    painter.add(egui::Shape::closed_line(
-        points.clone(),
-        Stroke::new(1.8_f32, ink),
-    ));
-    for &pt in &points {
-        painter.circle_filled(pt, 3.6_f32, ink.gamma_multiply(0.22_f32));
-        painter.circle_filled(pt, 2.3_f32, ink);
-    }
-    if let Some(text) = hovered {
-        response.on_hover_text(text);
-    }
-    ui.small("Each inclination runs from −1 near the centre across the dashed 0.0 ring to +1 at the rim.");
 }

@@ -1,5 +1,6 @@
 //! Read resolved stroke centerlines in the same page space as the SVG renderer.
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Ui};
+use crate::desktop::theme;
+use eframe::egui::{self, Pos2, Rect, RichText, Stroke, Ui};
 use resvg::{tiny_skia::PathSegment, usvg};
 use sha2::{Digest, Sha256};
 
@@ -109,41 +110,72 @@ impl Drawing {
         )
     }
 
-    pub fn controls(&self, ui: &mut Ui, selected: &mut bool, name: &str) {
-        let (span, page) = self.dimensions();
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(selected, false, "As drawn");
-            ui.selectable_value(selected, true, "Centerlines");
-            if ui.small_button("Copy dimensions").clicked() {
-                ui.ctx().copy_text(format!("{name}\nSHA-256: {}\nSVG centerline bounds: {span}\nSVG page: {page}\nPaths: {} closed, {} open\nSVG page units at 96 px/in; no stroke width or tool offset included.\n",
-                    self.digest, self.closed, self.paths.len()-self.closed));
-            }
-        });
-        ui.small(format!(
-            "Centerline bounds: {span} · {} closed · {} open",
-            self.closed,
-            self.paths.len() - self.closed
-        ));
+    pub fn page_size(&self) -> egui::Vec2 {
+        self.page
     }
 
-    pub fn paint(&self, ui: &Ui, rect: Rect) {
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, 5.0_f32, Color32::from_rgb(32, 43, 51));
-        let space = rect.shrink(15.).size();
-        let scale = (space.x / self.page.x).min(space.y / self.page.y).max(0.);
-        if scale == 0. {
+    pub fn info_bar(&self, ui: &mut Ui, name: &str) {
+        let p = theme::palette(ui);
+        let (span, page) = self.dimensions();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(
+                RichText::new(format!(
+                    "Centerline bounds: {span} · {} closed · {} open",
+                    self.closed,
+                    self.paths.len() - self.closed
+                ))
+                .monospace()
+                .small()
+                .color(p.muted),
+            );
+            if ui
+                .small_button("Copy dimensions")
+                .on_hover_text("Copy SVG centerline bounds, page dimensions, and SHA-256")
+                .clicked()
+            {
+                ui.ctx().copy_text(format!(
+                    "{name}\nSHA-256: {}\nSVG centerline bounds: {span}\nSVG page: {page}\nPaths: {} closed, {} open\nSVG page units at 96 px/in; no stroke width or tool offset included.\n",
+                    self.digest,
+                    self.closed,
+                    self.paths.len() - self.closed
+                ));
+            }
+        });
+    }
+
+    pub fn paint(&self, ui: &Ui, rect: Rect, scale: f32, pan: egui::Vec2) {
+        let pal = theme::palette(ui);
+        let bg = pal.plinth;
+        let line_color = pal.ink_on(crate::desktop::neural::TEAL, bg);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 5.0_f32, bg);
+        if !(scale.is_finite() && scale > 0.0_f32 && self.page.x > 0.0_f32 && self.page.y > 0.0_f32)
+        {
             return;
         }
-        let origin = rect.center() - self.page * scale * 0.5;
-        // Clip to the SVG page, including drawings with paths extending beyond it.
-        let ink = p.with_clip_rect(Rect::from_min_size(origin, self.page * scale).expand(1.));
+        let origin = rect.center() + pan - self.page * scale * 0.5_f32;
+        let page_rect = Rect::from_min_size(origin, self.page * scale);
+        painter.rect_stroke(
+            page_rect,
+            0.0_f32,
+            Stroke::new(0.85_f32, pal.hairline),
+            egui::StrokeKind::Outside,
+        );
+        // Clip to the SVG page intersected with the viewport, including drawings extending past it.
+        let clip = rect.intersect(page_rect.expand(1.5_f32));
+        if !(clip.width() > 0.0_f32 && clip.height() > 0.0_f32) {
+            return;
+        }
+        let ink = painter.with_clip_rect(clip);
+        let stroke = Stroke::new(1.6_f32, line_color);
         for contour in &self.paths {
             ink.add(egui::Shape::line(
                 contour
                     .iter()
-                    .map(|p| origin + p.to_vec2() * scale)
+                    .map(|pt| origin + pt.to_vec2() * scale)
                     .collect(),
-                Stroke::new(1.8_f32, Color32::from_rgb(118, 221, 205)),
+                stroke,
             ));
         }
     }

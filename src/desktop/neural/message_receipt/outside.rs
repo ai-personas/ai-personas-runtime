@@ -19,10 +19,14 @@ impl Asking {
 
     pub(super) fn show(&mut self, ui: &mut Ui, report: &Value, recipient: &str, loading: bool, refresh: &mut bool) {
         if self.changed {
-            ui.label("The requesting choice could not be verified again. Nothing was opened.");
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "The requesting choice could not be verified again. Nothing was opened.",
+            );
         }
         if let Some(reason) = report["requesting_action_error"].as_str() {
-            ui.weak("Requesting choice unavailable").on_hover_text(reason);
+            ui.colored_label(ui.visuals().error_fg_color, "Requesting choice unavailable")
+                .on_hover_text(reason);
             if ui.small_button("Check requesting choice again").clicked() {
                 self.changed = false;
                 *refresh = true;
@@ -58,7 +62,8 @@ impl Asking {
                     _ => "No verified receiving input to compare with this link.",
                 });
                 if let Some(reason) = trace["character_error"].as_str() {
-                    ui.weak("Character at request unavailable").on_hover_text(reason);
+                    ui.colored_label(ui.visuals().error_fg_color, "Character at request unavailable")
+                        .on_hover_text(reason);
                     *refresh |= ui.small_button("Recheck character").clicked();
                 } else if trace["character_at_request"].is_object() {
                     ui.collapsing("Character when asking", |ui| numbers(ui, &trace["character_at_request"]));

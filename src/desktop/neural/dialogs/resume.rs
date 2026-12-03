@@ -158,6 +158,12 @@ pub(in crate::desktop::neural) struct Form {
     selected: usize,
 }
 
+pub(super) struct BodyState {
+    pub has_target: bool,
+    pub can_submit: bool,
+    pub shortcut_submit: bool,
+}
+
 impl Form {
     pub(super) fn new(app: &App) -> Self {
         let targets: Vec<_> = app
@@ -186,7 +192,7 @@ impl Form {
         })
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, app: &App) -> Option<Command> {
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &App) -> BodyState {
         let p = theme::palette(ui);
         ui.add(
             egui::Label::new(RichText::new(&self.title).small().color(p.muted)).truncate(),
@@ -197,7 +203,11 @@ impl Form {
             modal_plate(ui, None, |ui| {
                 ui.label("No participant has a wait or stop available to resume.");
             });
-            return None;
+            return BodyState {
+                has_target: false,
+                can_submit: false,
+                shortcut_submit: false,
+            };
         }
         ui.add_space(4.0_f32);
         if self.targets.len() > 1 {
@@ -205,7 +215,7 @@ impl Form {
             let current_work = self.targets[self.selected].choice.work.clone();
             let current_label = self.targets[self.selected].label.clone();
             let current_stop = self.targets[self.selected].choice.stop;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
                 let (sig_rect, _) = ui.allocate_exact_size(
                     egui::Vec2::splat(24.0_f32),
@@ -217,7 +227,7 @@ impl Form {
                     &current_person,
                     Some(current_work.as_str()),
                 );
-                let combo_w = ui.available_width().min(250.0_f32);
+                let combo_w = (ui.available_width() - 96.0_f32).clamp(140.0_f32, 260.0_f32);
                 egui::ComboBox::from_id_salt("resume-target")
                     .width(combo_w)
                     .selected_text(current_label)
@@ -387,22 +397,28 @@ impl Form {
             );
         }
         ui.add_space(4.0_f32);
+        let can_submit_before = current && !deciding && !target.draft.trim().is_empty();
+        let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
         multiline(
             ui,
             &mut target.draft,
             "Your reason for requesting another decision…",
         );
-        ui.add_space(6.0_f32);
-        ui.add_enabled(
-            current && !deciding && !target.draft.trim().is_empty(),
-            theme::primary("Request decision"),
-        )
-        .clicked()
-        .then(|| Command::Resume {
-            work: choice.work.clone(),
-            persona: choice.person.clone(),
+        let can_submit = current && !deciding && !target.draft.trim().is_empty();
+        BodyState {
+            has_target: true,
+            can_submit,
+            shortcut_submit,
+        }
+    }
+
+    pub(super) fn build_command(&self) -> Option<Command> {
+        let target = self.targets.get(self.selected)?;
+        Some(Command::Resume {
+            work: target.choice.work.clone(),
+            persona: target.choice.person.clone(),
             reason: target.draft.clone(),
-            expected: choice.participation.clone(),
+            expected: target.choice.participation.clone(),
         })
     }
 }

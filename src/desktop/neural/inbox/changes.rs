@@ -87,10 +87,31 @@ fn group(ui: &mut Ui, label: &str, count: usize, expanded: bool, draw: impl FnOn
     }
 }
 
+fn format_badge(ui: &mut Ui, path: &str) {
+    let pres = crate::desktop::renderers::probe_path(path, None);
+    design::pill_tag(ui, pres.tag, pres.color, true, false)
+        .on_hover_text(format!("{} · {}", pres.display_name, pres.discipline));
+}
+
+fn file_row(
+    ui: &mut Ui,
+    label: &str,
+    path: &str,
+    edition: &str,
+    file: &str,
+    open: &mut Option<Open>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+        format_badge(ui, path);
+        file_link(ui, label, path, edition, file, open);
+    });
+}
+
 fn files(ui: &mut Ui, r: &PacketChanges, open: &mut Option<Open>) {
     group(ui, "Added", r.added.len(), true, |ui| {
         for (path, file) in &r.added {
-            file_link(ui, path, path, &r.edition, file, open);
+            file_row(ui, path, path, &r.edition, file, open);
         }
     });
     group(
@@ -101,7 +122,11 @@ fn files(ui: &mut Ui, r: &PacketChanges, open: &mut Option<Open>) {
         |ui| {
             for (path, pair) in &r.replaced {
                 ui.push_id(path, |ui| {
-                    ui.add(egui::Label::new(path).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                        format_badge(ui, path);
+                        ui.add(egui::Label::new(RichText::new(path).strong()).wrap());
+                    });
                     ui.horizontal_wrapped(|ui| {
                         file_link(
                             ui,
@@ -130,7 +155,7 @@ fn files(ui: &mut Ui, r: &PacketChanges, open: &mut Option<Open>) {
     ] {
         group(ui, label, rows.len(), false, |ui| {
             for (path, file) in rows {
-                file_link(ui, path, path, edition, file, open);
+                file_row(ui, path, path, edition, file, open);
             }
         });
     }
@@ -169,11 +194,19 @@ fn contents(ui: &mut Ui, r: &PacketChanges, issuer: &str, instructions: &mut boo
         }
     });
     ui.add_space(6.0_f32);
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(instructions, false, "File changes");
-        ui.selectable_value(instructions, true, "Instructions at issue");
-    });
-    ui.separator();
+    design::segmented_tabs(
+        ui,
+        ("packet-changes-tabs", r.event),
+        instructions,
+        &[
+            (false, "File changes", Some(r.added.len() + r.replaced.len() + r.removed.len())),
+            (true, "Instructions at issue", None),
+        ],
+        None,
+    );
+    ui.add_space(6.0_f32);
+    design::divider_h(ui);
+    ui.add_space(6.0_f32);
     if *instructions {
         ui.label(design::caption("With this packet", p.muted));
         ui.add(egui::Label::new(&r.instructions).wrap().selectable(true));
@@ -253,45 +286,92 @@ impl App {
         let mut visible = true;
         let mut retry = false;
         let mut open = None;
-        let viewport = ctx.content_rect().shrink(6.0_f32);
-        let chrome = theme::titled_window_chrome(ctx);
-        let available = (viewport.size() - chrome).max(egui::vec2(1.0_f32, 1.0_f32));
-        let size = egui::vec2(570.0_f32, 495.0_f32).min(available);
+        let dark = ctx.style().visuals.dark_mode;
+        let p = theme::Palette::new(dark);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let available = viewport.size().max(egui::vec2(260.0_f32, 180.0_f32));
+        let size = egui::vec2(610.0_f32, 520.0_f32).min(available);
         let popup_open_before = egui::Popup::is_any_open(ctx);
-        egui::Window::new("Field packet changes")
-            .id(egui::Id::new(("field-packet-changes", r.event)))
-            .open(&mut visible)
+        let scrim_id = egui::Id::new(("field-packet-changes-scrim", r.event));
+        let win_id = egui::Id::new(("field-packet-changes", r.event));
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let window_frame = egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(p.elevated_shadow());
+        let subtitle = format!("Issue #{}", r.event);
+        let win = egui::Window::new("Field packet changes")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .frame(window_frame)
             .default_size(size)
-            .default_pos(viewport.center() - (size + chrome) / 2.0_f32)
-            .min_size(egui::vec2(200.0_f32, 100.0_f32).min(available))
+            .default_pos(viewport.center() - size * 0.5_f32)
+            .min_size(egui::vec2(260.0_f32, 160.0_f32).min(available))
             .max_size(available)
             .constrain_to(viewport)
-            .vscroll(true)
-            .show(ctx, |ui| match &r.report {
-                Some(Ok(report)) => {
-                    open = contents(
-                        ui,
-                        report,
-                        self.label(&report.requester),
-                        &mut r.instructions,
-                    );
+            .resizable(true)
+            .show(ctx, |ui| {
+                if design::sheet_header_bar(ui, "Field packet changes", Some(&subtitle), true) {
+                    visible = false;
                 }
-                Some(Err(e)) => {
-                    ui.strong("Packet comparison unavailable");
-                    ui.add(egui::Label::new(e).wrap());
-                    retry = ui.button("Check again").clicked();
-                }
-                None => {
-                    ui.spinner();
-                    ui.label("Checking the two request editions…");
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("field-packet-changes-scroll", r.event))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match &r.report {
+                        Some(Ok(report)) => {
+                            open = contents(
+                                ui,
+                                report,
+                                self.label(&report.requester),
+                                &mut r.instructions,
+                            );
+                        }
+                        Some(Err(e)) => {
+                            ui.strong("Packet comparison unavailable");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(e).color(ui.visuals().error_fg_color),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0_f32);
+                            retry = theme::tinted_btn(ui, "Check again", theme::ACCENT).clicked();
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.weak("Checking the two request editions…");
+                            });
+                        }
+                    });
             });
+        if let Some(resp) = win {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(theme::ACCENT),
+                p,
+                dark,
+            );
+        }
         if visible
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
             && !self.workspace_find.open
             && ctx.memory(|m| m.top_modal_layer().is_none())
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && (scrim_resp.clicked()
+                || (!ctx.wants_keyboard_input()
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
             visible = false;
         }

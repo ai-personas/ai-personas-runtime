@@ -126,8 +126,6 @@ enum Action {
     ResponsePage(usize),
     History(bool),
     Compose(Form),
-    Activity,
-    Responsibilities,
     Index,
     Inspect(String),
 }
@@ -235,65 +233,82 @@ impl Book {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let palette = theme::palette(ui);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    if ui.small_button("Activity board").clicked() {
-                        action = Some(Action::Activity);
-                    }
-                    if ui.small_button("Responsibilities").clicked() {
-                        action = Some(Action::Responsibilities);
-                    }
-                    if self.reading && !wide && ui.link("All editions").clicked() {
+                if self.reading && !wide {
+                    if theme::ghost_btn(ui, "← All editions").clicked() {
                         action = Some(Action::Index);
                     }
-                });
-                ui.add_space(4.0_f32);
+                    ui.add_space(6.0_f32);
+                }
                 if let Some(error) = &self.error {
+                    let mut retry = false;
+                    design::state_card(
+                        ui,
+                        design::StateKind::Error,
+                        "Could not load agreement book",
+                        error.as_str(),
+                        |ui| {
+                            if theme::tinted_btn(ui, "Retry", theme::ACCENT).clicked() {
+                                retry = true;
+                            }
+                        },
+                    );
+                    if retry {
+                        self.requested = None;
+                    }
+                    ui.add_space(10.0_f32);
+                }
+                let Some(report) = &self.report else {
+                    ui.label(design::caption("Activity  /  Agreement book", palette.muted));
                     ui.add(
                         egui::Label::new(
-                            RichText::new(error.as_str()).color(ui.visuals().error_fg_color),
+                            design::display("Agreement book", 26.0_f32).color(palette.text),
                         )
                         .wrap(),
                     );
-                    if ui.button("Retry").clicked() {
-                        self.requested = None;
-                    }
-                }
-                let Some(report) = &self.report else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::Label::new(design::display("Agreement book", 24.0_f32))
-                                .wrap(),
+                    ui.add_space(8.0_f32);
+                    if self.pending.is_some() {
+                        design::state_card(
+                            ui,
+                            design::StateKind::Loading,
+                            "Loading agreement editions…",
+                            "Reading recorded editions and signed responses for this activity.",
+                            |_| {},
                         );
-                        if self.pending.is_some() {
-                            ui.spinner();
-                        }
-                    });
+                    }
                     return;
                 };
                 let selected = report.detail.as_ref().and_then(|v| v["reference"].as_str());
                 let total = report.index["total"].as_u64().unwrap_or(0);
-                egui::Frame::new()
-                    .fill(palette.header)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(14, 9))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
-                            ui.add(
-                                egui::Label::new(design::display("Agreement book", 24.0_f32))
-                                    .wrap(),
-                            );
-                            theme::badge(
-                                ui,
-                                &counted(total, "edition", "editions"),
-                                if total > 0 { PURPLE } else { palette.muted },
-                            );
-                            if report.index["ended"] == true {
-                                theme::badge(ui, "Activity ended", theme::ACCENT);
-                            } else if total > 0 && ui.small_button("Propose terms…").clicked() {
+                let ended = report.index["ended"] == true;
+                ui.label(design::caption("Activity  /  Agreement book", palette.muted));
+                let paint_title_and_pills = |ui: &mut Ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0_f32, 4.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                design::display("Agreement book", 26.0_f32).color(palette.text),
+                            )
+                            .wrap(),
+                        );
+                        design::pill_tag(
+                            ui,
+                            &counted(total, "edition", "editions"),
+                            if total > 0 { PURPLE } else { palette.muted },
+                            true,
+                            total > 0,
+                        );
+                        if ended {
+                            design::pill_tag(ui, "Activity ended", theme::ACCENT, false, true);
+                        }
+                        if self.pending.is_some() {
+                            ui.spinner();
+                        }
+                    });
+                };
+                if !ended && ui.available_width() >= 480.0_f32 {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_btn(ui, "Propose terms…").clicked() {
                                 action = Some(Action::Compose(Form::proposal(
                                     &self.work,
                                     operator,
@@ -301,46 +316,49 @@ impl Book {
                                     None,
                                 )));
                             }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                paint_title_and_pills,
+                            );
                         });
                     });
+                } else {
+                    paint_title_and_pills(ui);
+                    if !ended {
+                        ui.add_space(6.0_f32);
+                        if theme::primary_btn(ui, "Propose terms…").clicked() {
+                            action = Some(Action::Compose(Form::proposal(
+                                &self.work,
+                                operator,
+                                &report.index,
+                                None,
+                            )));
+                        }
+                    }
+                }
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
                 ui.add_space(10.0_f32);
                 if total == 0 {
-                    egui::Frame::new()
-                        .fill(palette.panel)
-                        .stroke(Stroke::new(1.0_f32, palette.border))
-                        .corner_radius(8)
-                        .inner_margin(18)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            eyebrow(ui, "NO EDITIONS RECORDED");
-                            ui.add_space(3.0_f32);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("No agreement editions yet")
-                                        .size(18.0_f32)
-                                        .strong(),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(4.0_f32);
-                            ui.add(
-                                egui::Label::new(
-                                    "People in this activity can propose terms and record their own signed responses.",
-                                )
-                                .wrap(),
-                            );
-                            if report.index["ended"] != true {
-                                ui.add_space(10.0_f32);
-                                if ui.add(theme::primary("Propose terms…")).clicked() {
-                                    action = Some(Action::Compose(Form::proposal(
-                                        &self.work,
-                                        operator,
-                                        &report.index,
-                                        None,
-                                    )));
-                                }
+                    design::state_card(
+                        ui,
+                        design::StateKind::Empty,
+                        "No agreement editions yet",
+                        "People in this activity can propose terms and record their own signed responses.",
+                        |ui| {
+                            if !ended
+                                && theme::tinted_btn(ui, "Propose first edition…", theme::ACCENT)
+                                    .clicked()
+                            {
+                                action = Some(Action::Compose(Form::proposal(
+                                    &self.work,
+                                    operator,
+                                    &report.index,
+                                    None,
+                                )));
                             }
-                        });
+                        },
+                    );
                     return;
                 }
                 if wide {
@@ -423,14 +441,22 @@ impl App {
     }
     pub(super) fn agreements(&mut self, ui: &mut Ui) {
         if self.work.is_empty() {
-            eyebrow(ui, "ACTIVITY  /  AGREEMENT BOOK");
-            ui.add(egui::Label::new(design::display("Agreement book", 26.0_f32)).wrap());
-            ui.add_space(8.0_f32);
-            card(ui).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong("No activity selected");
-                ui.weak("Open an activity to see its agreements.");
-            });
+            let palette = theme::palette(ui);
+            ui.label(design::caption("Activity  /  Agreement book", palette.muted));
+            ui.add(
+                egui::Label::new(design::display("Agreement book", 26.0_f32).color(palette.text))
+                    .wrap(),
+            );
+            ui.add_space(6.0_f32);
+            design::divider_h(ui);
+            ui.add_space(10.0_f32);
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                "No activity selected",
+                "Open an activity to see its agreements.",
+                |_| {},
+            );
             return;
         }
         if self.agreement_book.work != self.work {
@@ -478,8 +504,6 @@ impl App {
             }
             Some(Action::ResponsePage(offset)) => self.agreement_book.response_offset = offset,
             Some(Action::Index) => self.agreement_book.reading = false,
-            Some(Action::Activity) => self.tool = Some(Tool::Activity),
-            Some(Action::Responsibilities) => self.tool = Some(Tool::Responsibilities),
             Some(Action::Inspect(reference)) => self.open_resource(ui.ctx(), reference),
             Some(Action::Compose(form)) => {
                 self.error = None;
@@ -852,27 +876,15 @@ fn pager(ui: &mut Ui, report: &Value) -> Option<usize> {
         return None;
     }
     let start = report["offset"].as_u64().unwrap_or(0) as usize;
-    let mut next = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(start > 0, egui::Button::new("Newer").small())
-            .clicked()
-        {
-            next = Some(start.saturating_sub(PAGE));
-        }
-        ui.small(format!(
-            "{}–{} of {total}",
-            start + 1,
-            (start + PAGE).min(total)
-        ));
-        if ui
-            .add_enabled(start + PAGE < total, egui::Button::new("Older").small())
-            .clicked()
-        {
-            next = Some(start + PAGE);
-        }
-    });
-    next
+    let range = format!("{}–{} of {total}", start + 1, (start + PAGE).min(total));
+    let (prev, next) = design::editorial_pager(ui, &range, start > 0, start + PAGE < total);
+    if prev {
+        Some(start.saturating_sub(PAGE))
+    } else if next {
+        Some(start + PAGE)
+    } else {
+        None
+    }
 }
 
 fn index(
@@ -885,9 +897,8 @@ fn index(
     participant_count: usize,
     action: &mut Option<Action>,
 ) {
-    eyebrow(ui, "Editions");
-    ui.add_space(4.0_f32);
     let palette = theme::palette(ui);
+    design::section_header(ui, "Editions", None);
     for row in report["items"].as_array().into_iter().flatten() {
         let reference = s(row, "reference");
         let selected = Some(reference) == selected;
@@ -897,106 +908,134 @@ fn index(
             .unwrap_or_else(|| PositionCounts::from_value(&row["positions"]));
         ui.push_id(reference, |ui| {
             let label = s(row, "title");
-            let id = ui.id().with(("agreement-edition-card", reference));
-            let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-            let frame = egui::Frame::new()
-                .fill(if selected {
-                    palette.selection
-                } else if hovered {
-                    palette.hover
-                } else {
-                    palette.panel
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if selected {
-                        palette.accent
-                    } else {
-                        palette.border
-                    },
-                ))
+            let id = ui.make_persistent_id(("agreement-edition-card", reference));
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let card_bg = if selected {
+                palette.selection
+            } else {
+                palette.panel
+            };
+            let rev_ink = if selected {
+                palette.ink_on(palette.accent, palette.selection)
+            } else {
+                palette.muted
+            };
+            let muted_ink = if selected {
+                palette.ink_on(palette.muted, palette.selection)
+            } else {
+                palette.muted
+            };
+            let inner = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE)
                 .corner_radius(7)
                 .inner_margin(egui::Margin {
                     left: 13,
                     right: 11,
                     top: 10,
                     bottom: 10,
-                });
-            let inner = frame.show(ui, |ui| {
-                let inner_w = ui.available_width().max(1.0_f32);
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 4.0_f32;
-                let revision = format!(
-                    "Edition {}{}",
-                    row["revision"],
-                    if row["latest"] == false {
-                        " · Earlier"
-                    } else {
-                        ""
-                    }
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(revision)
-                                .size(12.0_f32)
-                                .strong()
-                                .color(if selected {
-                                    palette.accent
-                                } else {
-                                    palette.muted
-                                }),
-                        )
-                        .wrap(),
+                })
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width().max(1.0_f32);
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 4.0_f32;
+                    let revision = format!(
+                        "Edition {}{}",
+                        row["revision"],
+                        if row["latest"] == false {
+                            " · Earlier"
+                        } else {
+                            ""
+                        }
                     );
-                    if let Some(ts) = row["at_unix"].as_i64() {
-                        ui.label(RichText::new("·").size(12.0_f32).color(palette.muted));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0_f32;
                         ui.add(
                             egui::Label::new(
-                                RichText::new(time_label(ts))
+                                RichText::new(revision)
                                     .size(12.0_f32)
-                                    .color(palette.muted),
+                                    .strong()
+                                    .color(rev_ink),
                             )
-                            .wrap(),
+                            .wrap()
+                            .selectable(false),
                         );
-                    }
+                        if let Some(ts) = row["at_unix"].as_i64() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("·").size(12.0_f32).color(muted_ink),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(time_label(ts))
+                                        .size(12.0_f32)
+                                        .color(muted_ink),
+                                )
+                                .wrap()
+                                .selectable(false),
+                            );
+                        }
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .strong()
+                                .size(15.5_f32)
+                                .color(palette.ink_on(palette.text, card_bg)),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                    author_chip(ui, &row["author"], people, sigils, 20.0_f32, true, false);
+                    ui.add_space(2.0_f32);
+                    consensus_meter_block(ui, counts, participant_count, 7.0_f32, true);
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(label)
-                            .strong()
-                            .size(15.5_f32)
-                            .color(palette.text),
-                    )
-                    .wrap(),
-                );
-                author_chip(ui, &row["author"], people, sigils, 20.0_f32, true, false);
-                ui.add_space(2.0_f32);
-                consensus_meter_block(ui, counts, participant_count, 7.0_f32, true);
-            });
+            let r = inner.response.rect;
+            let hover_tip = format!(
+                "{label}\n{}",
+                position_summary_text(counts, participant_count)
+            );
+            let response = ui
+                .interact(r, id, egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(hover_tip);
+            let hovered = response.hovered() || response.has_focus();
+            let fill = if selected {
+                palette.selection
+            } else if hovered {
+                palette.hover
+            } else {
+                palette.panel
+            };
+            let stroke = if selected {
+                Stroke::new(1.25_f32, palette.ink_on(palette.accent, palette.selection))
+            } else if hovered {
+                Stroke::new(1.0_f32, palette.border.lerp_to_gamma(palette.muted, 0.55_f32))
+            } else {
+                Stroke::new(1.0_f32, palette.border)
+            };
+            let corner = egui::CornerRadius::same(7);
+            ui.painter().set(
+                bg_slot,
+                egui::Shape::Vec(vec![
+                    egui::epaint::RectShape::filled(r, corner, fill).into(),
+                    egui::epaint::RectShape::stroke(r, corner, stroke, egui::StrokeKind::Inside)
+                        .into(),
+                ]),
+            );
             if selected {
-                let r = inner.response.rect;
                 ui.painter().rect_filled(
                     egui::Rect::from_min_max(
                         egui::pos2(r.left() + 1.0_f32, r.top() + 5.0_f32),
                         egui::pos2(r.left() + 3.5_f32, r.bottom() - 5.0_f32),
                     ),
                     1.5_f32,
-                    palette.accent,
+                    palette.ink_on(palette.accent, palette.selection),
                 );
             }
-            let hover_tip = format!(
-                "{label}\n{}",
-                position_summary_text(counts, participant_count)
-            );
-            let response = inner
-                .response
-                .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(hover_tip);
-            ui.ctx().data_mut(|d| d.insert_temp(id, response.hovered()));
             if response.clicked() {
                 *action = Some(Action::Edition(reference.into()));
             }
@@ -1065,7 +1104,6 @@ fn signatory_seal_strip(
     action: &mut Option<Action>,
 ) {
     let palette = theme::palette(ui);
-    let dark = ui.visuals().dark_mode;
     let items: Vec<&Value> = detail["items"]
         .as_array()
         .into_iter()
@@ -1073,8 +1111,8 @@ fn signatory_seal_strip(
         .filter(|item| item["latest"] != false)
         .collect();
     egui::Frame::new()
-        .fill(palette.panel)
-        .stroke(Stroke::new(1.0_f32, palette.border))
+        .fill(palette.field)
+        .stroke(Stroke::new(0.85_f32, palette.hairline))
         .corner_radius(7)
         .inner_margin(egui::Margin::symmetric(11, 8))
         .show(ui, |ui| {
@@ -1083,16 +1121,9 @@ fn signatory_seal_strip(
             ui.set_max_width(w);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(7.0_f32, 4.0_f32);
-                ui.label(
-                    RichText::new("SIGNATORIES")
-                        .monospace()
-                        .strong()
-                        .size(10.0_f32)
-                        .extra_letter_spacing(1.0_f32)
-                        .color(palette.muted),
-                );
+                ui.label(design::caption("Signatories", palette.muted));
                 let endorse_ink = if counts.endorse > 0 {
-                    palette.ink(theme::GREEN)
+                    palette.ink_on(theme::GREEN, palette.field)
                 } else {
                     palette.muted
                 };
@@ -1104,7 +1135,7 @@ fn signatory_seal_strip(
                 );
                 ui.label(RichText::new("·").size(12.0_f32).color(palette.muted));
                 let dissent_ink = if counts.dissent > 0 {
-                    palette.ink(PURPLE)
+                    palette.ink_on(PURPLE, palette.field)
                 } else {
                     palette.muted
                 };
@@ -1123,7 +1154,7 @@ fn signatory_seal_strip(
                     );
                 }
                 if let Some((tag, tint)) = consensus_readout(counts, participant_count) {
-                    let ink = tint.map_or(palette.muted, |c| palette.ink(c));
+                    let ink = tint.map_or(palette.muted, |c| palette.ink_on(c, palette.field));
                     ui.label(RichText::new("·").size(12.0_f32).color(palette.muted));
                     ui.label(
                         RichText::new(tag)
@@ -1170,9 +1201,20 @@ fn signatory_seal_strip(
                             "dissent" => ("× Dissented", PURPLE),
                             _ => ("− Withdrew", palette.muted),
                         };
-                        let seal_ink = palette.ink(seal_col);
+                        let rest_fill = if matches!(pos, "endorse" | "dissent") {
+                            palette.wash(seal_col)
+                        } else {
+                            palette.panel
+                        };
+                        let seal_ink = palette.ink_on(seal_col, rest_fill);
                         let author = &item["author"];
                         let who = name(author, people);
+                        let author_hue = if author["kind"] == "operator" {
+                            theme::ACCENT
+                        } else {
+                            persona_color(s(author, "id"))
+                        };
+                        let who_col = palette.ink_on(author_hue, rest_fill);
                         let reason = s(item, "reason");
                         let cue = item["decision"]
                             .as_str()
@@ -1190,53 +1232,81 @@ fn signatory_seal_strip(
                                 tip.push_str(&format!("\nStance: ↑ {}", c.leading.join(" · ↑ ")));
                             }
                         }
-                        let fill = palette
-                            .field
-                            .lerp_to_gamma(seal_col, if dark { 0.08_f32 } else { 0.055_f32 });
-                        let border = seal_ink.gamma_multiply(if dark { 0.42_f32 } else { 0.36_f32 });
-                        let pill = egui::Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(0.9_f32, border))
-                            .corner_radius(7)
-                            .inner_margin(egui::Margin::symmetric(7, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                    let who_col = paint_sigil_for_author(
-                                        ui,
-                                        author,
-                                        &who,
-                                        22.0_f32,
-                                        sigils,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&who)
-                                                .size(12.5_f32)
-                                                .strong()
-                                                .color(who_col),
-                                        )
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(seal_tag)
-                                                .size(11.5_f32)
-                                                .strong()
-                                                .color(seal_ink),
-                                        )
-                                        .selectable(false),
-                                    );
+                        let pill_ref = s(item, "reference");
+                        ui.push_id(("signatory-pill", pill_ref), |ui| {
+                            let bg_slot = ui.painter().add(egui::Shape::Noop);
+                            let pill = egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin::symmetric(7, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                        let _ = paint_sigil_for_author(
+                                            ui,
+                                            author,
+                                            &who,
+                                            22.0_f32,
+                                            sigils,
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&who)
+                                                    .size(12.5_f32)
+                                                    .strong()
+                                                    .color(who_col),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(seal_tag)
+                                                    .size(11.5_f32)
+                                                    .strong()
+                                                    .color(seal_ink),
+                                            )
+                                            .selectable(false),
+                                        );
+                                    });
                                 });
-                            });
-                        let resp = pill
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tip);
-                        if resp.clicked() {
-                            *action = Some(Action::Inspect(s(item, "reference").into()));
-                        }
+                            let rect = pill.response.rect;
+                            let id = ui.make_persistent_id(("signatory-pill-hit", pill_ref));
+                            let resp = ui
+                                .interact(rect, id, egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            let hovered = resp.hovered() || resp.has_focus();
+                            let fill = if hovered {
+                                rest_fill.lerp_to_gamma(palette.hover, 0.45_f32)
+                            } else {
+                                rest_fill
+                            };
+                            let border = if resp.has_focus() {
+                                Stroke::new(1.25_f32, seal_ink)
+                            } else if hovered {
+                                Stroke::new(1.0_f32, seal_ink.gamma_multiply(0.75_f32))
+                            } else {
+                                Stroke::new(0.9_f32, palette.border_for(seal_col))
+                            };
+                            let corner = egui::CornerRadius::same(7);
+                            ui.painter().set(
+                                bg_slot,
+                                egui::Shape::Vec(vec![
+                                    egui::epaint::RectShape::filled(rect, corner, fill).into(),
+                                    egui::epaint::RectShape::stroke(
+                                        rect,
+                                        corner,
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    )
+                                    .into(),
+                                ]),
+                            );
+                            if resp.clicked() {
+                                *action = Some(Action::Inspect(pill_ref.into()));
+                            }
+                        });
                     }
                 });
             }
@@ -1265,51 +1335,63 @@ fn reader(
         .is_some_and(|v| v != "withdraw");
     let counts = PositionCounts::from_value(&detail["positions"]);
     let palette = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
     let sheet = egui::Frame::new()
-        .fill(palette.header)
+        .fill(palette.panel)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(8)
         .inner_margin(egui::Margin {
             left: 16,
-            right: 14,
-            top: 12,
-            bottom: 12,
-        });
+            right: 16,
+            top: 14,
+            bottom: 14,
+        })
+        .shadow(palette.shadow());
     let surface = sheet
         .show(ui, |ui| {
             let inner_w = ui.available_width().max(1.0_f32);
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                theme::badge(
-                    ui,
-                    &format!("Edition {}", version(reference)),
-                    theme::ACCENT,
-                );
-                if !current && ui.link("Read latest edition").clicked() {
-                    *action = Some(Action::Edition(s(detail, "latest").into()));
-                }
-                if !current_brief {
-                    ui.weak("Earlier activity brief");
-                }
-                if let Some(pos) = detail["your_position"]["body"]["position"].as_str() {
-                    let (pos_label, pos_color) = match pos {
-                        "endorse" => ("Your position · Endorsed", theme::GREEN),
-                        "dissent" => ("Your position · Dissented", PURPLE),
-                        _ => ("Your position · Withdrew", palette.muted),
-                    };
-                    theme::badge(ui, pos_label, pos_color);
-                }
-                if open && ((current && current_brief) || standing) {
-                    let has_pos = detail["your_position"].is_object();
-                    let btn = if has_pos {
-                        egui::Button::new("Change my position…").small()
+
+            let can_respond = open && ((current && current_brief) || standing);
+            let has_pos = detail["your_position"].is_object();
+            let can_revise = open && current;
+            let prior_ref = record["previous"].as_str();
+            let has_actions = can_respond || can_revise || prior_ref.is_some() || !current;
+
+            let paint_meta_pills = |ui: &mut Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                    design::pill_tag(
+                        ui,
+                        &format!("Edition {}", version(reference)),
+                        theme::ACCENT,
+                        true,
+                        false,
+                    );
+                    if !current_brief {
+                        design::pill_tag(ui, "Earlier activity brief", palette.muted, false, false);
+                    }
+                    if let Some(pos) = detail["your_position"]["body"]["position"].as_str() {
+                        let (pos_label, pos_color) = match pos {
+                            "endorse" => ("Your position · Endorsed", theme::GREEN),
+                            "dissent" => ("Your position · Dissented", PURPLE),
+                            _ => ("Your position · Withdrew", palette.muted),
+                        };
+                        design::pill_tag(ui, pos_label, pos_color, false, true);
+                    }
+                });
+            };
+
+            let paint_actions_rtl = |ui: &mut Ui, act: &mut Option<Action>| {
+                if can_respond {
+                    let clicked = if has_pos {
+                        theme::tinted_btn(ui, "Change my position…", theme::ACCENT).clicked()
                     } else {
-                        theme::primary("Record my position…")
+                        theme::primary_btn(ui, "Record my position…").clicked()
                     };
-                    if ui.add(btn).clicked() {
-                        *action = Some(Action::Compose(Form::response(
+                    if clicked {
+                        *act = Some(Action::Compose(Form::response(
                             work,
                             operator,
                             detail,
@@ -1317,21 +1399,95 @@ fn reader(
                         )));
                     }
                 }
-                if open && current && ui.small_button("Revise terms…").clicked() {
-                    *action = Some(Action::Compose(Form::proposal(
+                if can_revise
+                    && ui
+                        .add(
+                            egui::Button::new("Revise terms…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    *act = Some(Action::Compose(Form::proposal(
                         work,
                         operator,
                         detail,
                         Some(record),
                     )));
                 }
-                if let Some(prior) = record["previous"].as_str() {
-                    if ui.small_button("Previous edition").clicked() {
-                        *action = Some(Action::Edition(prior.into()));
+                if !current
+                    && theme::tinted_btn(ui, "Read latest edition", theme::ACCENT).clicked()
+                {
+                    *act = Some(Action::Edition(s(detail, "latest").into()));
+                }
+                if let Some(prior) = prior_ref {
+                    if theme::ghost_btn(ui, "Previous edition").clicked() {
+                        *act = Some(Action::Edition(prior.into()));
                     }
                 }
-            });
-            ui.add_space(5.0_f32);
+            };
+
+            if has_actions && inner_w >= 540.0_f32 {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        paint_actions_rtl(ui, action);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), paint_meta_pills);
+                    });
+                });
+            } else {
+                paint_meta_pills(ui);
+                if has_actions {
+                    ui.add_space(6.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        if can_respond {
+                            let clicked = if has_pos {
+                                theme::tinted_btn(ui, "Change my position…", theme::ACCENT)
+                                    .clicked()
+                            } else {
+                                theme::primary_btn(ui, "Record my position…").clicked()
+                            };
+                            if clicked {
+                                *action = Some(Action::Compose(Form::response(
+                                    work,
+                                    operator,
+                                    detail,
+                                    !current || !current_brief,
+                                )));
+                            }
+                        }
+                        if can_revise
+                            && ui
+                                .add(
+                                    egui::Button::new("Revise terms…")
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            *action = Some(Action::Compose(Form::proposal(
+                                work,
+                                operator,
+                                detail,
+                                Some(record),
+                            )));
+                        }
+                        if !current
+                            && theme::tinted_btn(ui, "Read latest edition", theme::ACCENT).clicked()
+                        {
+                            *action = Some(Action::Edition(s(detail, "latest").into()));
+                        }
+                        if let Some(prior) = prior_ref {
+                            if theme::ghost_btn(ui, "Previous edition").clicked() {
+                                *action = Some(Action::Edition(prior.into()));
+                            }
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(8.0_f32);
             ui.add(
                 egui::Label::new(
                     RichText::new(s(record, "title"))
@@ -1347,7 +1503,7 @@ fn reader(
                 ui.label(RichText::new("Proposed by").small().color(palette.muted));
                 author_chip_inline(ui, &record["author"], people, sigils, 22.0_f32, true, true);
             });
-            ui.add_space(7.0_f32);
+            ui.add_space(9.0_f32);
             signatory_seal_strip(
                 ui,
                 detail,
@@ -1358,16 +1514,16 @@ fn reader(
                 participant_count,
                 action,
             );
-            ui.add_space(8.0_f32);
-            eyebrow(ui, "Scope");
+            ui.add_space(10.0_f32);
+            ui.label(design::caption("Scope", palette.muted));
             ui.add_space(2.0_f32);
             ui.add(egui::Label::new(s(record, "scope")).wrap());
-            ui.add_space(7.0_f32);
+            ui.add_space(9.0_f32);
             let terms_text = s(record, "terms");
             let clauses = split_agreement_clauses(terms_text);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
-                eyebrow(ui, "Terms");
+                ui.label(design::caption("Terms", palette.muted));
                 if clauses.len() > 1 {
                     ui.label(
                         RichText::new(format!(
@@ -1381,39 +1537,22 @@ fn reader(
                 }
             });
             ui.add_space(3.0_f32);
-            let clause_rail = if counts.dissent > 0 {
-                palette.ink(PURPLE)
-            } else if counts.endorse > 0 {
-                palette.ink(theme::GREEN)
-            } else {
-                palette.border
-            };
-            let terms_rect = egui::Frame::new()
+            egui::Frame::new()
                 .fill(palette.field)
-                .stroke(Stroke::new(0.85_f32, palette.border))
+                .stroke(Stroke::new(0.85_f32, palette.hairline))
                 .corner_radius(6)
-                .inner_margin(egui::Margin {
-                    left: 12,
-                    right: 10,
-                    top: 7,
-                    bottom: 7,
-                })
+                .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width().max(1.0_f32));
                     if clauses.len() > 1 {
                         for (idx, clause) in clauses.iter().enumerate() {
                             if idx > 0 {
-                                ui.add_space(4.0_f32);
-                                let div = ui.available_rect_before_wrap();
-                                ui.painter().hline(
-                                    div.left()..=div.right(),
-                                    div.top(),
-                                    Stroke::new(0.6_f32, palette.hairline),
-                                );
-                                ui.add_space(4.0_f32);
+                                ui.add_space(5.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(5.0_f32);
                             }
                             ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0_f32;
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
                                 ui.label(
                                     RichText::new(format!("{:02}", idx + 1))
                                         .monospace()
@@ -1441,53 +1580,70 @@ fn reader(
                             .wrap(),
                         );
                     }
-                })
-                .response
-                .rect;
-            if terms_rect.height() > 10.0_f32 {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(terms_rect.left() + 1.0_f32, terms_rect.top() + 5.0_f32),
-                        egui::pos2(terms_rect.left() + 3.0_f32, terms_rect.bottom() - 5.0_f32),
-                    ),
-                    1.0_f32,
-                    clause_rail,
-                );
-            }
+                });
         })
         .response
         .rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(surface.left() + 1.0_f32, surface.top() + 7.0_f32),
-            egui::pos2(surface.left() + 3.5_f32, surface.bottom() - 7.0_f32),
-        ),
-        1.5_f32,
-        palette.ink(theme::ACCENT),
+    design::specimen_card_chrome(
+        ui.painter(),
+        surface,
+        8.0_f32,
+        Some(theme::ACCENT),
+        palette,
+        dark,
     );
-    ui.add_space(8.0_f32);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0_f32;
-        ui.heading("Signed responses");
-        if counts.total() > 0 {
-            if ui.selectable_label(!history, "Current positions").clicked() && history {
-                *action = Some(Action::History(false));
-            }
-            if ui.selectable_label(history, "Response history").clicked() && !history {
-                *action = Some(Action::History(true));
+    ui.add_space(14.0_f32);
+    if counts.total() > 0 {
+        let mut view_history = history;
+        if ui.available_width() >= 420.0_f32 {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if design::segmented_tabs(
+                        ui,
+                        ("agreement-responses-mode", reference),
+                        &mut view_history,
+                        &[
+                            (false, "Current", Some(counts.total() as usize)),
+                            (true, "History", None),
+                        ],
+                        Some(theme::ACCENT),
+                    ) {
+                        *action = Some(Action::History(view_history));
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(design::caption("Signed responses", palette.muted));
+                    });
+                });
+            });
+        } else {
+            ui.label(design::caption("Signed responses", palette.muted));
+            ui.add_space(4.0_f32);
+            if design::segmented_tabs(
+                ui,
+                ("agreement-responses-mode", reference),
+                &mut view_history,
+                &[
+                    (false, "Current", Some(counts.total() as usize)),
+                    (true, "History", None),
+                ],
+                Some(theme::ACCENT),
+            ) {
+                *action = Some(Action::History(view_history));
             }
         }
-    });
-    ui.add_space(3.0_f32);
-    consensus_meter_block(ui, counts, participant_count, 7.0_f32, false);
-    ui.add_space(5.0_f32);
+        ui.add_space(4.0_f32);
+        design::divider_h(ui);
+        ui.add_space(8.0_f32);
+    } else {
+        design::section_header(ui, "Signed responses", None);
+    }
     if detail["total"] == 0 {
-        ui.add(
-            egui::Label::new(
-                RichText::new("No one has recorded a position on this edition.")
-                    .color(palette.muted),
-            )
-            .wrap(),
+        design::state_card(
+            ui,
+            design::StateKind::Empty,
+            "No signed responses yet",
+            "No one has recorded a position on this edition.",
+            |_| {},
         );
         return;
     }
@@ -1512,6 +1668,7 @@ fn reader(
                     top: 10,
                     bottom: 10,
                 })
+                .shadow(palette.shadow())
                 .show(ui, |ui| {
                     let inner_w = ui.available_width().max(1.0_f32);
                     ui.set_width(inner_w);

@@ -1,20 +1,25 @@
 //! Solid geometry preview for produced models. No CAD scripts are executed.
-use super::theme;
+use super::{design, theme};
 use eframe::{
     egui,
     glow::{self, HasContext},
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::{
-    io::Cursor,
+    collections::HashMap,
+    io::{Cursor, Read},
     path::Path,
     sync::{Arc, Mutex},
 };
+
+const MAX_3MF_XML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_3MF_TRIANGLES: usize = 2_000_000;
 
 pub struct Mesh {
     vertices: Vec<f32>, // position, normal, material color
     pub triangles: usize,
     pub extent: [f32; 3],
+    min_z: f32,
     units: &'static str,
 }
 
@@ -47,6 +52,7 @@ impl Mesh {
         self.extent = extent.to_array();
         let scale = 2.0_f32 / extent.max_element().max(1e-9_f32);
         let center = min + extent * 0.5_f32;
+        self.min_z = (min.z - center.z) * scale;
         for v in self.vertices.chunks_exact_mut(9) {
             let p = (Vec3::new(v[0], v[1], v[2]) - center) * scale;
             v[..3].copy_from_slice(&p.to_array());
@@ -55,15 +61,338 @@ impl Mesh {
     }
 }
 
+fn parse_3mf_hex_color(value: &str) -> Option<[f32; 3]> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([
+        f32::from(r) / 255.0_f32,
+        f32::from(g) / 255.0_f32,
+        f32::from(b) / 255.0_f32,
+    ])
+}
+
+fn parse_3mf_transform(value: &str) -> Result<Mat4, String> {
+    let nums: Vec<f32> = value
+        .split_ascii_whitespace()
+        .map(|part| part.parse::<f32>().map_err(|_| "Invalid 3MF transform matrix.".to_owned()))
+        .collect::<Result<_, _>>()?;
+    if nums.len() != 12 || nums.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid 3MF 3×4 transform matrix.".into());
+    }
+    // 3MF row-vector affine transform: [x y z 1] * M
+    Ok(Mat4::from_cols(
+        Vec4::new(nums[0], nums[1], nums[2], 0.0_f32),
+        Vec4::new(nums[3], nums[4], nums[5], 0.0_f32),
+        Vec4::new(nums[6], nums[7], nums[8], 0.0_f32),
+        Vec4::new(nums[9], nums[10], nums[11], 1.0_f32),
+    ))
+}
+
+struct ThreeMfObject<'a> {
+    default_pid: Option<&'a str>,
+    default_pindex: Option<usize>,
+    vertices: Vec<Vec3>,
+    triangles: Vec<([usize; 3], Option<(&'a str, usize)>)>,
+    components: Vec<(&'a str, Mat4)>,
+}
+
+fn emit_3mf_object(
+    id: &str,
+    transform: Mat4,
+    objects: &HashMap<&str, ThreeMfObject<'_>>,
+    materials: &HashMap<&str, Vec<[f32; 3]>>,
+    solid: [f32; 3],
+    mesh: &mut Mesh,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("The 3MF component hierarchy is too deep to preview.".into());
+    }
+    let Some(obj) = objects.get(id) else {
+        return Ok(());
+    };
+    let resolve_color = |pid: Option<&str>, pindex: Option<usize>| -> [f32; 3] {
+        pid.and_then(|key| materials.get(key))
+            .and_then(|palette| palette.get(pindex.unwrap_or(0)).copied())
+            .unwrap_or(solid)
+    };
+    let obj_color = resolve_color(obj.default_pid, obj.default_pindex);
+    for &(ids, mat_override) in &obj.triangles {
+        if mesh.triangles >= MAX_3MF_TRIANGLES {
+            return Err("This 3MF model exceeds the 2,000,000-triangle preview limit.".into());
+        }
+        let mut p = [Vec3::ZERO; 3];
+        for (slot, index) in ids.iter().enumerate() {
+            let v = *obj
+                .vertices
+                .get(*index)
+                .ok_or("Invalid 3MF vertex index.")?;
+            p[slot] = transform.transform_point3(v);
+        }
+        let color = match mat_override {
+            Some((pid, pindex)) => resolve_color(Some(pid), Some(pindex)),
+            None => obj_color,
+        };
+        mesh.triangle(p, color)?;
+    }
+    for &(child_id, child_xform) in &obj.components {
+        emit_3mf_object(
+            child_id,
+            transform * child_xform,
+            objects,
+            materials,
+            solid,
+            mesh,
+            depth + 1,
+        )?;
+    }
+    Ok(())
+}
+
+fn load_3mf(bytes: &[u8], mesh: &mut Mesh, solid: [f32; 3]) -> Result<(), String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Invalid 3MF archive: {e}"))?;
+    let model_idx = archive
+        .index_for_name("3D/3dmodel.model")
+        .or_else(|| {
+            (0..archive.len()).find(|&i| {
+                archive
+                    .name_for_index(i)
+                    .map(|n| n.trim_start_matches('/').eq_ignore_ascii_case("3d/3dmodel.model"))
+                    .unwrap_or(false)
+            })
+        })
+        .or_else(|| {
+            (0..archive.len()).find(|&i| {
+                archive
+                    .name_for_index(i)
+                    .map(|n| n.to_ascii_lowercase().ends_with(".model"))
+                    .unwrap_or(false)
+            })
+        })
+        .ok_or("No 3D/3dmodel.model part was found in this 3MF archive.")?;
+
+    let mut entry = archive.by_index(model_idx).map_err(|e| e.to_string())?;
+    if entry.size() > MAX_3MF_XML_BYTES {
+        return Err("This 3MF model XML exceeds the 64 MiB preview limit.".into());
+    }
+    let mut raw = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_3MF_XML_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_3MF_XML_BYTES {
+        return Err("This 3MF model XML exceeds the 64 MiB preview limit.".into());
+    }
+    let xml = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+        .map_err(|_| "Could not decode 3MF model XML as UTF-8.".to_owned())?;
+    let doc = roxmltree::Document::parse(xml).map_err(|e| format!("Invalid 3MF XML: {e}"))?;
+    let root = doc.root_element();
+    mesh.units = match root
+        .attribute("unit")
+        .map(|u| u.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("micron") => "µm",
+        Some("millimeter") | None => "mm",
+        Some("centimeter") => "cm",
+        Some("meter") => "m",
+        Some("inch") => "in",
+        Some("foot") => "ft",
+        _ => "model units",
+    };
+
+    let mut materials: HashMap<&str, Vec<[f32; 3]>> = HashMap::new();
+    let mut objects: HashMap<&str, ThreeMfObject<'_>> = HashMap::new();
+    let mut object_order: Vec<&str> = Vec::new();
+
+    for resources in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "resources")
+    {
+        for child in resources.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "basematerials" => {
+                    if let Some(id) = child.attribute("id") {
+                        let colors = child
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "base")
+                            .map(|base| {
+                                base.attribute("displaycolor")
+                                    .and_then(parse_3mf_hex_color)
+                                    .unwrap_or(solid)
+                            })
+                            .collect();
+                        materials.insert(id, colors);
+                    }
+                }
+                "colorgroup" => {
+                    if let Some(id) = child.attribute("id") {
+                        let colors = child
+                            .children()
+                            .filter(|n| n.is_element() && n.tag_name().name() == "color")
+                            .map(|col| {
+                                col.attribute("color")
+                                    .and_then(parse_3mf_hex_color)
+                                    .unwrap_or(solid)
+                            })
+                            .collect();
+                        materials.insert(id, colors);
+                    }
+                }
+                "object" => {
+                    let Some(id) = child.attribute("id") else {
+                        continue;
+                    };
+                    let default_pid = child.attribute("pid");
+                    let default_pindex = child
+                        .attribute("pindex")
+                        .and_then(|v| v.parse::<usize>().ok());
+                    let mut vertices = Vec::new();
+                    let mut triangles = Vec::new();
+                    let mut components = Vec::new();
+                    for part in child.children().filter(|n| n.is_element()) {
+                        match part.tag_name().name() {
+                            "mesh" => {
+                                for section in part.children().filter(|n| n.is_element()) {
+                                    match section.tag_name().name() {
+                                        "vertices" => {
+                                            for v in section.children().filter(|n| {
+                                                n.is_element() && n.tag_name().name() == "vertex"
+                                            }) {
+                                                let coord = |attr: &str| -> Result<f32, String> {
+                                                    v.attribute(attr)
+                                                        .ok_or_else(|| {
+                                                            format!("Missing 3MF vertex {attr} coordinate.")
+                                                        })?
+                                                        .parse::<f32>()
+                                                        .map_err(|_| {
+                                                            format!("Invalid 3MF vertex {attr} coordinate.")
+                                                        })
+                                                };
+                                                vertices.push(Vec3::new(
+                                                    coord("x")?,
+                                                    coord("y")?,
+                                                    coord("z")?,
+                                                ));
+                                            }
+                                        }
+                                        "triangles" => {
+                                            for t in section.children().filter(|n| {
+                                                n.is_element() && n.tag_name().name() == "triangle"
+                                            }) {
+                                                let idx = |attr: &str| -> Result<usize, String> {
+                                                    t.attribute(attr)
+                                                        .ok_or_else(|| {
+                                                            format!("Missing 3MF triangle {attr} index.")
+                                                        })?
+                                                        .parse::<usize>()
+                                                        .map_err(|_| {
+                                                            format!("Invalid 3MF triangle {attr} index.")
+                                                        })
+                                                };
+                                                let pid = t.attribute("pid").or(default_pid);
+                                                let p1 = t
+                                                    .attribute("p1")
+                                                    .and_then(|v| v.parse::<usize>().ok())
+                                                    .or(default_pindex);
+                                                let mat_override =
+                                                    pid.and_then(|p| p1.map(|i| (p, i)));
+                                                triangles.push((
+                                                    [idx("v1")?, idx("v2")?, idx("v3")?],
+                                                    mat_override,
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            "components" => {
+                                for comp in part.children().filter(|n| {
+                                    n.is_element() && n.tag_name().name() == "component"
+                                }) {
+                                    if let Some(target) = comp.attribute("objectid") {
+                                        let xform = match comp.attribute("transform") {
+                                            Some(raw_xform) => parse_3mf_transform(raw_xform)?,
+                                            None => Mat4::IDENTITY,
+                                        };
+                                        components.push((target, xform));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    object_order.push(id);
+                    objects.insert(
+                        id,
+                        ThreeMfObject {
+                            default_pid,
+                            default_pindex,
+                            vertices,
+                            triangles,
+                            components,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut build_items: Vec<(&str, Mat4)> = Vec::new();
+    for build in root
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "build")
+    {
+        for item in build
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        {
+            if let Some(id) = item.attribute("objectid") {
+                let xform = match item.attribute("transform") {
+                    Some(raw_xform) => parse_3mf_transform(raw_xform)?,
+                    None => Mat4::IDENTITY,
+                };
+                build_items.push((id, xform));
+            }
+        }
+    }
+
+    if build_items.is_empty() {
+        for id in object_order {
+            emit_3mf_object(id, Mat4::IDENTITY, &objects, &materials, solid, mesh, 0)?;
+        }
+    } else {
+        for (id, xform) in build_items {
+            emit_3mf_object(id, xform, &objects, &materials, solid, mesh, 0)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Mesh>, String> {
+    let ext = extension.to_ascii_lowercase();
     let mut mesh = Mesh {
         vertices: Vec::new(),
         triangles: 0,
         extent: [0.0_f32; 3],
-        units: if matches!(extension, "glb" | "gltf") { "m" } else { "model units" },
+        min_z: -1.0_f32,
+        units: if matches!(ext.as_str(), "glb" | "gltf") {
+            "m"
+        } else {
+            "model units"
+        },
     };
-    let solid = [0.58_f32, 0.64_f32, 0.72_f32];
-    match extension {
+    let solid = [0.60_f32, 0.66_f32, 0.74_f32];
+    match ext.as_str() {
         "stl" => {
             let stl = stl_io::read_stl(&mut Cursor::new(bytes)).map_err(|e| e.to_string())?;
             for f in stl.faces {
@@ -98,6 +427,9 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                     mesh.triangle(p, solid)?;
                 }
             }
+        }
+        "3mf" => {
+            load_3mf(bytes, &mut mesh, solid)?;
         }
         "glb" | "gltf" => {
             use base64::Engine;
@@ -243,6 +575,151 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
     Ok(Arc::new(mesh))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    Shaded,
+    Edges,
+    Wire,
+}
+
+fn format_dim(value: f32) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let abs = value.abs();
+    if abs < 1e-6_f32 {
+        return "0".into();
+    }
+    let raw = if abs >= 1000.0_f32 {
+        format!("{value:.1}")
+    } else if abs >= 10.0_f32 {
+        format!("{value:.2}")
+    } else if abs >= 0.1_f32 {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.4}")
+    };
+    if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        raw
+    }
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn stat_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: egui::Color32,
+    p: theme::Palette,
+) -> egui::Response {
+    let fg = p.ink_on(color, p.plinth);
+    let font = egui::FontId::monospace(11.5_f32);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let size = galley.size() + egui::vec2(14.0_f32, 4.0_f32);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 5, p.plinth);
+        painter.rect_stroke(
+            rect,
+            5,
+            egui::Stroke::new(0.75_f32, p.hairline),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                rect.left() + 7.0_f32,
+                rect.center().y - galley.size().y * 0.5_f32,
+            ),
+            galley,
+            fg,
+        );
+    }
+    response
+}
+
+fn toolbar_divider(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0_f32, 16.0_f32), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.0_f32),
+                egui::pos2(x, rect.bottom() - 2.0_f32),
+            ],
+            egui::Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
+fn paint_hud_pill(
+    painter: &egui::Painter,
+    anchor: egui::Pos2,
+    align: egui::Align2,
+    text: &str,
+    dark_stage: bool,
+) {
+    let fg = if dark_stage {
+        egui::Color32::from_rgb(218, 220, 224)
+    } else {
+        egui::Color32::from_rgb(44, 46, 42)
+    };
+    let (bg, border) = if dark_stage {
+        (
+            egui::Color32::from_rgba_unmultiplied(20, 22, 26, 224),
+            egui::Color32::from_rgba_unmultiplied(82, 86, 94, 185),
+        )
+    } else {
+        (
+            egui::Color32::from_rgba_unmultiplied(249, 247, 241, 232),
+            egui::Color32::from_rgba_unmultiplied(156, 152, 142, 185),
+        )
+    };
+    let font = egui::FontId::monospace(11.0_f32);
+    let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
+    let size = galley.size() + egui::vec2(14.0_f32, 6.0_f32);
+    let min = egui::pos2(
+        match align.x() {
+            egui::Align::Min => anchor.x,
+            egui::Align::Center => anchor.x - size.x * 0.5_f32,
+            egui::Align::Max => anchor.x - size.x,
+        },
+        match align.y() {
+            egui::Align::Min => anchor.y,
+            egui::Align::Center => anchor.y - size.y * 0.5_f32,
+            egui::Align::Max => anchor.y - size.y,
+        },
+    );
+    let pill = egui::Rect::from_min_size(min, size);
+    painter.rect_filled(pill, 5, bg);
+    painter.rect_stroke(
+        pill,
+        5,
+        egui::Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            pill.left() + 7.0_f32,
+            pill.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        fg,
+    );
+}
+
 pub struct Viewport {
     gpu: Option<Arc<Mutex<Gpu>>>,
     pub error: Option<String>,
@@ -250,8 +727,10 @@ pub struct Viewport {
     pitch: f32,
     distance: f32,
     target: Vec3,
-    wire: bool,
+    mode: RenderMode,
+    ortho: bool,
     grid: bool,
+    stage_dark: Option<bool>,
 }
 impl Viewport {
     pub fn new(gl: Option<&Arc<glow::Context>>) -> Self {
@@ -272,8 +751,10 @@ impl Viewport {
             pitch: 0.55_f32,
             distance: 4.8_f32,
             target: Vec3::ZERO,
-            wire: false,
+            mode: RenderMode::Shaded,
+            ortho: false,
             grid: true,
+            stage_dark: None,
         }
     }
     pub fn reset(&mut self) {
@@ -291,51 +772,292 @@ impl Viewport {
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui, mesh: &Arc<Mesh>) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Fit model").clicked() {
-                self.reset();
-            }
-            ui.checkbox(&mut self.wire, "Wireframe");
-            ui.checkbox(&mut self.grid, "Grid").on_hover_text("View grid, fitted to the model");
-            ui.weak(format!("{} triangles", mesh.triangles));
-        });
-        ui.horizontal_wrapped(|ui| {
-            let p = theme::palette(ui);
-            ui.small("ENVELOPE");
-            for (name, span) in ["X", "Y", "Z"].into_iter().zip(mesh.extent) {
-                ui.label(egui::RichText::new(format!("{name}  {span}")).small().monospace().color(p.text));
-            }
-            ui.small(mesh.units).on_hover_text(if mesh.units == "m" {
-                "Scene bounds in Studio’s Z-up view"
-            } else {
-                "Dimensions in file coordinates. Use the issuer’s unit when importing."
+        let app_dark = ui.visuals().dark_mode;
+        let p = theme::palette(ui);
+        let dark_stage = self.stage_dark.unwrap_or(app_dark);
+
+        let dim_x = format_dim(mesh.extent[0]);
+        let dim_y = format_dim(mesh.extent[1]);
+        let dim_z = format_dim(mesh.extent[2]);
+        let dim_summary = format!("{dim_x} × {dim_y} × {dim_z} {}", mesh.units);
+        let tri_summary = format!("{} tri", format_count(mesh.triangles));
+
+        let selected_ink = p.ink_on(p.accent, p.selection);
+        let stage_label = if dark_stage { "Dark" } else { "Paper" };
+        let dim_hover = if mesh.units == "m" {
+            "Scene bounds in Studio’s Z-up view (X × Y × Z)"
+        } else {
+            "Bounding envelope X × Y × Z in file units"
+        };
+
+        let bar = egui::Frame::new()
+            .fill(p.header)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 3.0_f32);
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+                ui.spacing_mut().interact_size.y = 20.0_f32;
+
+                let btn_font = egui::FontId::proportional(theme::SMALL_TEXT);
+                let pill_font = egui::FontId::monospace(11.5_f32);
+                let measure_btn = |text: &str| -> f32 {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), btn_font.clone(), p.text)
+                        .size()
+                        .x
+                        + 16.0_f32
+                };
+                let measure_pill = |text: &str| -> f32 {
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), pill_font.clone(), p.text)
+                        .size()
+                        .x
+                        + 14.0_f32
+                };
+                let left_w: f32 = [
+                    "Iso",
+                    "Top",
+                    "Front",
+                    "Right",
+                    "Fit",
+                    "Persp",
+                    "Ortho",
+                    "Shaded",
+                    "Edges",
+                    "Wire",
+                    "Grid",
+                    stage_label,
+                ]
+                .iter()
+                .map(|label| measure_btn(label))
+                .sum::<f32>()
+                    + 3.0_f32 * 5.0_f32
+                    + 14.0_f32 * 4.0_f32;
+                let right_w: f32 = measure_pill(&dim_summary)
+                    + measure_pill(&tri_summary)
+                    + measure_btn("Copy dimensions")
+                    + 2.0_f32 * 4.0_f32;
+                let avail_w = ui.available_width();
+                let single_row = avail_w >= left_w + right_w + 20.0_f32;
+
+                let mut draw_controls = |ui: &mut egui::Ui| {
+                    let preset_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> bool {
+                        ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(if active { selected_ink } else { p.text }),
+                            )
+                            .small()
+                            .selected(active),
+                        )
+                        .clicked()
+                    };
+
+                    let is_iso = (self.yaw + 0.8_f32).abs() < 0.04_f32
+                        && (self.pitch - 0.55_f32).abs() < 0.04_f32;
+                    let is_top = (self.pitch - 1.565_f32).abs() < 0.04_f32;
+                    let is_front = (self.yaw + std::f32::consts::FRAC_PI_2).abs() < 0.04_f32
+                        && self.pitch.abs() < 0.04_f32;
+                    let is_right = self.yaw.abs() < 0.04_f32 && self.pitch.abs() < 0.04_f32;
+
+                    if preset_btn(ui, "Iso", is_iso) {
+                        self.yaw = -0.8_f32;
+                        self.pitch = 0.55_f32;
+                        self.target = Vec3::ZERO;
+                    }
+                    if preset_btn(ui, "Top", is_top) {
+                        self.yaw = -std::f32::consts::FRAC_PI_2;
+                        self.pitch = 1.565_f32;
+                        self.target = Vec3::ZERO;
+                    }
+                    if preset_btn(ui, "Front", is_front) {
+                        self.yaw = -std::f32::consts::FRAC_PI_2;
+                        self.pitch = 0.0_f32;
+                        self.target = Vec3::ZERO;
+                    }
+                    if preset_btn(ui, "Right", is_right) {
+                        self.yaw = 0.0_f32;
+                        self.pitch = 0.0_f32;
+                        self.target = Vec3::ZERO;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Fit")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.text),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("Reset camera and fit model to viewport")
+                        .clicked()
+                    {
+                        self.reset();
+                    }
+
+                    toolbar_divider(ui, p.hairline);
+
+                    if preset_btn(ui, "Persp", !self.ortho) {
+                        self.ortho = false;
+                    }
+                    if preset_btn(ui, "Ortho", self.ortho) {
+                        self.ortho = true;
+                    }
+
+                    toolbar_divider(ui, p.hairline);
+
+                    if preset_btn(ui, "Shaded", self.mode == RenderMode::Shaded) {
+                        self.mode = RenderMode::Shaded;
+                    }
+                    if preset_btn(ui, "Edges", self.mode == RenderMode::Edges) {
+                        self.mode = RenderMode::Edges;
+                    }
+                    if preset_btn(ui, "Wire", self.mode == RenderMode::Wire) {
+                        self.mode = RenderMode::Wire;
+                    }
+
+                    toolbar_divider(ui, p.hairline);
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Grid")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(if self.grid { selected_ink } else { p.text }),
+                            )
+                            .small()
+                            .selected(self.grid),
+                        )
+                        .on_hover_text("Toggle ground reference grid seated at mesh base")
+                        .clicked()
+                    {
+                        self.grid = !self.grid;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(stage_label)
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.text),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("Toggle 3D stage mat between Dark Studio and Light Paper")
+                        .clicked()
+                    {
+                        self.stage_dark = Some(!dark_stage);
+                    }
+                };
+
+                let copy_dimensions_btn = |ui: &mut egui::Ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Copy dimensions")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.text),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("Copy bounding envelope and triangle count")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(format!(
+                            "Envelope: X {dim_x} × Y {dim_y} × Z {dim_z} {}\nTriangles: {}",
+                            mesh.units,
+                            format_count(mesh.triangles),
+                        ));
+                    }
+                };
+
+                if single_row {
+                    egui::Sides::new().height(20.0_f32).spacing(10.0_f32).show(
+                        ui,
+                        |ui| draw_controls(ui),
+                        |ui| {
+                            copy_dimensions_btn(ui);
+                            stat_pill(ui, &tri_summary, p.muted, p);
+                            stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
+                        },
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| draw_controls(ui));
+                    let (sep_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().max(1.0_f32), 1.0_f32),
+                        egui::Sense::hover(),
+                    );
+                    if ui.is_rect_visible(sep_rect) {
+                        ui.painter().hline(
+                            sep_rect.x_range(),
+                            sep_rect.center().y,
+                            egui::Stroke::new(0.75_f32, p.hairline),
+                        );
+                    }
+                    if avail_w >= right_w + 8.0_f32 {
+                        egui::Sides::new().height(20.0_f32).spacing(8.0_f32).show(
+                            ui,
+                            |ui| {
+                                stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
+                                stat_pill(ui, &tri_summary, p.muted, p);
+                            },
+                            |ui| copy_dimensions_btn(ui),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            stat_pill(ui, &dim_summary, p.text, p).on_hover_text(dim_hover);
+                            stat_pill(ui, &tri_summary, p.muted, p);
+                            copy_dimensions_btn(ui);
+                        });
+                    }
+                }
             });
-        });
+        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, app_dark);
+        ui.add_space(6.0_f32);
+
         if let Some(e) = &self.error {
             ui.label(e);
             return;
         }
         let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(egui::vec2(80.0_f32, 80.0_f32)),
+            ui.available_size().max(egui::vec2(80.0_f32, 120.0_f32)),
             egui::Sense::click_and_drag(),
         );
-        ui.painter()
-            .rect_filled(rect, 0, egui::Color32::from_rgb(56, 57, 60));
+        let stage_bg = if dark_stage {
+            egui::Color32::from_rgb(28, 30, 34)
+        } else {
+            egui::Color32::from_rgb(236, 233, 226)
+        };
+        ui.painter().rect_filled(rect, 8, stage_bg);
+
         let delta = ui.input(|i| i.pointer.delta());
         let pan = response.dragged_by(egui::PointerButton::Secondary)
             || (response.dragged() && ui.input(|i| i.modifiers.shift));
-        let eye_dir = Vec3::new(
-            self.yaw.cos() * self.pitch.cos(),
-            self.yaw.sin() * self.pitch.cos(),
-            self.pitch.sin(),
-        );
-        let right = Vec3::Z.cross(eye_dir).normalize();
-        let up = eye_dir.cross(right).normalize();
+        let compute_basis = |yaw: f32, pitch: f32| -> (Vec3, Vec3, Vec3) {
+            let eye_dir = Vec3::new(
+                yaw.cos() * pitch.cos(),
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+            );
+            let raw_right = Vec3::Z.cross(eye_dir);
+            let right = if raw_right.length_squared() > 1e-6_f32 {
+                raw_right.normalize()
+            } else {
+                Vec3::new(-yaw.sin(), yaw.cos(), 0.0_f32).normalize_or_zero()
+            };
+            let up = eye_dir.cross(right).normalize();
+            (eye_dir, right, up)
+        };
+        let (_, right_pre, up_pre) = compute_basis(self.yaw, self.pitch);
         if pan {
-            self.target += (-right * delta.x + up * delta.y) * self.distance * 0.0015_f32;
+            self.target += (-right_pre * delta.x + up_pre * delta.y) * self.distance * 0.0015_f32;
         } else if response.dragged() {
             self.yaw -= delta.x * 0.009_f32;
-            self.pitch = (self.pitch + delta.y * 0.009_f32).clamp(-1.5_f32, 1.5_f32);
+            self.pitch = (self.pitch + delta.y * 0.009_f32).clamp(-1.565_f32, 1.565_f32);
         }
         if response.hovered() {
             self.distance = (self.distance
@@ -345,59 +1067,112 @@ impl Viewport {
         if response.double_clicked() {
             self.reset();
         }
-        let eye = self.target
-            + Vec3::new(
-                self.yaw.cos() * self.pitch.cos(),
-                self.yaw.sin() * self.pitch.cos(),
-                self.pitch.sin(),
-            ) * self.distance;
-        let vp = Mat4::perspective_rh_gl(
-            45.0_f32.to_radians(),
-            rect.aspect_ratio(),
-            0.01_f32,
-            300.0_f32,
-        )
-            * Mat4::look_at_rh(eye, self.target, Vec3::Z);
+        let (eye_dir, right, up) = compute_basis(self.yaw, self.pitch);
+        let eye = self.target + eye_dir * self.distance;
+        let aspect = (rect.width() / rect.height().max(1.0_f32)).max(0.01_f32);
+        let proj = if self.ortho {
+            let half_h = self.distance * (22.5_f32.to_radians()).tan();
+            let half_w = half_h * aspect;
+            Mat4::orthographic_rh_gl(-half_w, half_w, -half_h, half_h, -100.0_f32, 300.0_f32)
+        } else {
+            Mat4::perspective_rh_gl(45.0_f32.to_radians(), aspect, 0.01_f32, 300.0_f32)
+        };
+        let vp = proj * Mat4::look_at_rh(eye, self.target, up);
+
         if let Some(gpu) = &self.gpu {
             let gpu = gpu.clone();
             let mesh = mesh.clone();
-            let wire = self.wire;
+            let mode = self.mode;
             let grid = self.grid;
             ui.painter().add(egui::PaintCallback {
                 rect,
                 callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_, _| {
                     if let Ok(mut gpu) = gpu.lock() {
                         unsafe {
-                            gpu.paint(&mesh, &vp, wire, grid);
+                            gpu.paint(&mesh, &vp, eye, mode, grid, dark_stage);
                         }
                     }
                 })),
             });
         }
-        ui.painter().text(
+
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_stroke(
+            rect,
+            8,
+            egui::Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let proj_tag = if self.ortho { "Ortho" } else { "Persp" };
+        let hud_text = format!(
+            "{proj_tag}  ·  Drag: orbit  ·  Shift/Right-drag: pan  ·  Scroll: zoom  ·  Double-click: fit"
+        );
+        paint_hud_pill(
+            &painter,
             rect.left_bottom() + egui::vec2(10.0_f32, -10.0_f32),
             egui::Align2::LEFT_BOTTOM,
-            "Drag: orbit   Shift-drag / right-drag: pan   Scroll: zoom",
-            egui::FontId::proportional(theme::SMALL_TEXT),
-            egui::Color32::from_gray(200),
+            &hud_text,
+            dark_stage,
         );
-        let center = rect.right_top() + egui::vec2(-36.0_f32, 36.0_f32);
-        for (axis, label, color) in [
-            (Vec3::X, "X", egui::Color32::from_rgb(224, 112, 107)),
-            (Vec3::Y, "Y", egui::Color32::from_rgb(132, 191, 106)),
-            (Vec3::Z, "Z", egui::Color32::from_rgb(111, 157, 224)),
-        ] {
-            let end = center + egui::vec2(axis.dot(right), -axis.dot(up)) * 22.0_f32;
-            ui.painter()
-                .line_segment([center, end], egui::Stroke::new(1.5_f32, color));
-            ui.painter().text(
-                end,
+
+        // Crisp top-right orientation triad with circular backdrop and offset labels.
+        let center = rect.right_top() + egui::vec2(-44.0_f32, 44.0_f32);
+        let (triad_bg, triad_ring) = if dark_stage {
+            (
+                egui::Color32::from_rgba_unmultiplied(20, 22, 26, 210),
+                egui::Color32::from_rgba_unmultiplied(84, 88, 96, 160),
+            )
+        } else {
+            (
+                egui::Color32::from_rgba_unmultiplied(249, 247, 241, 224),
+                egui::Color32::from_rgba_unmultiplied(156, 152, 142, 165),
+            )
+        };
+        painter.circle_filled(center, 34.0_f32, triad_bg);
+        painter.circle_stroke(center, 34.0_f32, egui::Stroke::new(0.75_f32, triad_ring));
+        let mut axes = if dark_stage {
+            [
+                (Vec3::X, "X", egui::Color32::from_rgb(232, 118, 112)),
+                (Vec3::Y, "Y", egui::Color32::from_rgb(134, 202, 112)),
+                (Vec3::Z, "Z", egui::Color32::from_rgb(114, 168, 236)),
+            ]
+        } else {
+            [
+                (Vec3::X, "X", egui::Color32::from_rgb(186, 56, 50)),
+                (Vec3::Y, "Y", egui::Color32::from_rgb(56, 134, 52)),
+                (Vec3::Z, "Z", egui::Color32::from_rgb(44, 102, 184)),
+            ]
+        };
+        axes.sort_by(|a, b| a.0.dot(eye_dir).total_cmp(&b.0.dot(eye_dir)));
+        for (axis, label, color) in axes {
+            let proj_2d = egui::vec2(axis.dot(right), -axis.dot(up));
+            let tip = center + proj_2d * 20.0_f32;
+            let len = proj_2d.length();
+            let label_pos = if len > 0.12_f32 {
+                center + proj_2d * 20.0_f32 + (proj_2d / len) * 8.5_f32
+            } else {
+                tip + egui::vec2(0.0_f32, -8.5_f32)
+            };
+            painter.line_segment([center, tip], egui::Stroke::new(1.75_f32, color));
+            painter.circle_filled(tip, 2.0_f32, color);
+            painter.text(
+                label_pos,
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::proportional(theme::SMALL_TEXT),
+                egui::FontId::monospace(10.5_f32),
                 color,
             );
         }
+        painter.circle_filled(
+            center,
+            2.2_f32,
+            if dark_stage {
+                egui::Color32::from_rgb(200, 204, 212)
+            } else {
+                egui::Color32::from_rgb(80, 82, 78)
+            },
+        );
     }
 }
 
@@ -409,7 +1184,9 @@ struct Gpu {
     edges: glow::Buffer,
     grid_buffer: glow::Buffer,
     mesh: Option<Arc<Mesh>>,
+    edge_count: Option<i32>,
     grid_count: i32,
+    grid_state: Option<(u32, bool)>,
 }
 impl Gpu {
     unsafe fn new(gl: Arc<glow::Context>) -> Result<Self, String> {
@@ -419,9 +1196,67 @@ impl Gpu {
             "#version 150\n"
         };
         let program = gl.create_program()?;
-        let sources=[(glow::VERTEX_SHADER,"in vec3 position; in vec3 normal; in vec3 color; uniform mat4 matrix; out vec3 n; out vec3 c; void main(){gl_Position=matrix*vec4(position,1.0);n=normal;c=color;}"),
-            (glow::FRAGMENT_SHADER,"in vec3 n; in vec3 c; uniform bool lit; out vec4 frag; void main(){float light=lit ? 0.30+0.70*abs(dot(normalize(n),normalize(vec3(0.4,-0.6,0.8)))):1.0;frag=vec4(c*light,1.0);}")];
-        for (kind, source) in sources {
+        let vert_src = r#"
+in vec3 position;
+in vec3 normal;
+in vec3 color;
+uniform mat4 matrix;
+out vec3 v_pos;
+out vec3 v_n;
+out vec3 v_c;
+void main() {
+    gl_Position = matrix * vec4(position, 1.0);
+    v_pos = position;
+    v_n = normal;
+    v_c = color;
+}
+"#;
+        let frag_src = r#"
+in vec3 v_pos;
+in vec3 v_n;
+in vec3 v_c;
+uniform int mode;
+uniform vec3 eye_pos;
+uniform vec3 edge_color;
+out vec4 frag;
+void main() {
+    if (mode == 0) {
+        frag = vec4(v_c, 1.0);
+        return;
+    }
+    if (mode == 2) {
+        frag = vec4(edge_color, 1.0);
+        return;
+    }
+    float nlen = length(v_n);
+    vec3 N = nlen > 0.00001 ? (v_n / nlen) : vec3(0.0, 0.0, 1.0);
+    vec3 view_vec = eye_pos - v_pos;
+    float vlen = length(view_vec);
+    vec3 V = vlen > 0.00001 ? (view_vec / vlen) : vec3(0.0, 0.0, 1.0);
+    vec3 Nf = dot(N, V) < 0.0 ? -N : N;
+
+    vec3 L_key = normalize(vec3(0.55, -0.62, 0.78));
+    float key = max(dot(Nf, L_key), 0.0);
+
+    float hemi = 0.5 + 0.5 * Nf.z;
+    vec3 fill_col = mix(vec3(0.24, 0.23, 0.22), vec3(0.38, 0.41, 0.47), hemi);
+
+    vec3 L_rim = normalize(vec3(-0.68, 0.58, 0.44));
+    float rim_dir = max(dot(Nf, L_rim), 0.0);
+    float fresnel = pow(1.0 - clamp(dot(Nf, V), 0.0, 1.0), 2.5);
+    vec3 rim_col = vec3(0.20, 0.24, 0.32) * (0.35 * rim_dir + 0.65 * fresnel);
+
+    vec3 H = normalize(L_key + V);
+    float spec = pow(max(dot(Nf, H), 0.0), 36.0) * 0.14;
+
+    vec3 lit_col = v_c * (fill_col + vec3(0.76, 0.74, 0.71) * key) + rim_col + vec3(spec);
+    frag = vec4(clamp(lit_col, 0.0, 1.0), 1.0);
+}
+"#;
+        for (kind, source) in [
+            (glow::VERTEX_SHADER, vert_src),
+            (glow::FRAGMENT_SHADER, frag_src),
+        ] {
             let shader = gl.create_shader(kind)?;
             gl.shader_source(shader, &format!("{version}{source}"));
             gl.compile_shader(shader);
@@ -447,28 +1282,6 @@ impl Gpu {
         let buffer = gl.create_buffer()?;
         let edges = gl.create_buffer()?;
         let grid_buffer = gl.create_buffer()?;
-        gl.bind_vertex_array(Some(vao));
-        let mut grid = Vec::new();
-        for i in -12..=12 {
-            let f = i as f32 * 0.25_f32;
-            for p in [
-                [f, -3.0_f32, -1.02_f32],
-                [f, 3.0_f32, -1.02_f32],
-                [-3.0_f32, f, -1.02_f32],
-                [3.0_f32, f, -1.02_f32],
-            ] {
-                grid.extend_from_slice(&p);
-                grid.extend_from_slice(&[0.0_f32, 0.0_f32, 1.0_f32]);
-                grid.extend_from_slice(if i == 0 {
-                    &[0.42_f32, 0.43_f32, 0.46_f32]
-                } else {
-                    &[0.29_f32, 0.30_f32, 0.32_f32]
-                });
-            }
-        }
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(grid_buffer));
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &float_bytes(&grid), glow::STATIC_DRAW);
-        gl.bind_vertex_array(None);
         Ok(Self {
             gl,
             program,
@@ -477,8 +1290,67 @@ impl Gpu {
             edges,
             grid_buffer,
             mesh: None,
-            grid_count: (grid.len() / 9) as i32,
+            edge_count: None,
+            grid_count: 0,
+            grid_state: None,
         })
+    }
+    unsafe fn upload_grid(&mut self, z: f32, dark_stage: bool) {
+        let key = (z.to_bits(), dark_stage);
+        if self.grid_state == Some(key) {
+            return;
+        }
+        let (minor, major, x_axis, y_axis) = if dark_stage {
+            (
+                [0.19_f32, 0.21_f32, 0.24_f32],
+                [0.29_f32, 0.31_f32, 0.35_f32],
+                [0.58_f32, 0.30_f32, 0.29_f32],
+                [0.31_f32, 0.50_f32, 0.33_f32],
+            )
+        } else {
+            (
+                [0.80_f32, 0.78_f32, 0.74_f32],
+                [0.67_f32, 0.65_f32, 0.61_f32],
+                [0.74_f32, 0.34_f32, 0.32_f32],
+                [0.32_f32, 0.56_f32, 0.34_f32],
+            )
+        };
+        let mut grid = Vec::new();
+        let mut push_segment = |a: [f32; 3], b: [f32; 3], col: [f32; 3]| {
+            for p in [a, b] {
+                grid.extend_from_slice(&p);
+                grid.extend_from_slice(&[0.0_f32, 0.0_f32, 1.0_f32]);
+                grid.extend_from_slice(&col);
+            }
+        };
+        for i in -12..=12 {
+            let f = i as f32 * 0.25_f32;
+            let col_y = if i == 0 {
+                y_axis
+            } else if i % 4 == 0 {
+                major
+            } else {
+                minor
+            };
+            let col_x = if i == 0 {
+                x_axis
+            } else if i % 4 == 0 {
+                major
+            } else {
+                minor
+            };
+            push_segment([f, -3.0_f32, z], [f, 3.0_f32, z], col_y);
+            push_segment([-3.0_f32, f, z], [3.0_f32, f, z], col_x);
+        }
+        self.gl
+            .bind_buffer(glow::ARRAY_BUFFER, Some(self.grid_buffer));
+        self.gl.buffer_data_u8_slice(
+            glow::ARRAY_BUFFER,
+            &float_bytes(&grid),
+            glow::DYNAMIC_DRAW,
+        );
+        self.grid_count = (grid.len() / 9) as i32;
+        self.grid_state = Some(key);
     }
     unsafe fn attributes(&self, buffer: glow::Buffer) {
         let gl = &self.gl;
@@ -488,7 +1360,15 @@ impl Gpu {
             gl.vertex_attrib_pointer_f32(i, 3, glow::FLOAT, false, 36, (i * 12) as i32);
         }
     }
-    unsafe fn paint(&mut self, mesh: &Arc<Mesh>, matrix: &Mat4, wire: bool, grid: bool) {
+    unsafe fn paint(
+        &mut self,
+        mesh: &Arc<Mesh>,
+        matrix: &Mat4,
+        eye: Vec3,
+        mode: RenderMode,
+        grid: bool,
+        dark_stage: bool,
+    ) {
         let gl = &self.gl;
         gl.bind_vertex_array(Some(self.vao));
         if self.mesh.as_ref().is_none_or(|old| !Arc::ptr_eq(old, mesh)) {
@@ -498,16 +1378,27 @@ impl Gpu {
                 &float_bytes(&mesh.vertices),
                 glow::STATIC_DRAW,
             );
-            let mut edges = Vec::with_capacity(mesh.triangles * 6 * 4);
-            for i in 0..mesh.triangles as u32 {
-                for n in [i * 3, i * 3 + 1, i * 3 + 1, i * 3 + 2, i * 3 + 2, i * 3] {
-                    edges.extend_from_slice(&n.to_ne_bytes());
+            let edge_count = mesh
+                .triangles
+                .checked_mul(6)
+                .and_then(|c| i32::try_from(c).ok());
+            if let Some(count) = edge_count {
+                let mut edges = Vec::with_capacity(count as usize * 4);
+                for i in 0..mesh.triangles as u32 {
+                    for n in [i * 3, i * 3 + 1, i * 3 + 1, i * 3 + 2, i * 3 + 2, i * 3] {
+                        edges.extend_from_slice(&n.to_ne_bytes());
+                    }
                 }
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &edges, glow::STATIC_DRAW);
             }
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &edges, glow::STATIC_DRAW);
+            self.edge_count = edge_count;
             self.mesh = Some(mesh.clone());
         }
+        if grid {
+            self.upload_grid(mesh.min_z - 0.004_f32, dark_stage);
+        }
+        let gl = &self.gl;
         gl.enable(glow::DEPTH_TEST);
         gl.depth_func(glow::LEQUAL);
         gl.depth_mask(true);
@@ -521,24 +1412,56 @@ impl Gpu {
             false,
             &matrix.to_cols_array(),
         );
-        let lit = gl.get_uniform_location(self.program, "lit");
-        if grid {
-            gl.uniform_1_i32(lit.as_ref(), 0);
+        gl.uniform_3_f32(
+            gl.get_uniform_location(self.program, "eye_pos").as_ref(),
+            eye.x,
+            eye.y,
+            eye.z,
+        );
+        let u_mode = gl.get_uniform_location(self.program, "mode");
+        let u_edge = gl.get_uniform_location(self.program, "edge_color");
+        if grid && self.grid_count > 0 {
+            gl.uniform_1_i32(u_mode.as_ref(), 0);
             self.attributes(self.grid_buffer);
             gl.draw_arrays(glow::LINES, 0, self.grid_count);
         }
         self.attributes(self.buffer);
-        gl.uniform_1_i32(lit.as_ref(), if wire { 0 } else { 1 });
-        if wire {
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
-            gl.draw_elements(
-                glow::LINES,
-                (mesh.triangles * 6) as i32,
-                glow::UNSIGNED_INT,
-                0,
-            );
-        } else {
-            gl.draw_arrays(glow::TRIANGLES, 0, (mesh.triangles * 3) as i32);
+        match mode {
+            RenderMode::Shaded => {
+                gl.uniform_1_i32(u_mode.as_ref(), 1);
+                gl.draw_arrays(glow::TRIANGLES, 0, (mesh.triangles * 3) as i32);
+            }
+            RenderMode::Edges => {
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.0_f32, 1.0_f32);
+                gl.uniform_1_i32(u_mode.as_ref(), 1);
+                gl.draw_arrays(glow::TRIANGLES, 0, (mesh.triangles * 3) as i32);
+                gl.disable(glow::POLYGON_OFFSET_FILL);
+                if let Some(edge_count) = self.edge_count {
+                    let ec = if dark_stage {
+                        [0.14_f32, 0.16_f32, 0.19_f32]
+                    } else {
+                        [0.24_f32, 0.25_f32, 0.27_f32]
+                    };
+                    gl.uniform_3_f32(u_edge.as_ref(), ec[0], ec[1], ec[2]);
+                    gl.uniform_1_i32(u_mode.as_ref(), 2);
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
+                    gl.draw_elements(glow::LINES, edge_count, glow::UNSIGNED_INT, 0);
+                }
+            }
+            RenderMode::Wire => {
+                if let Some(edge_count) = self.edge_count {
+                    let wc = if dark_stage {
+                        [0.72_f32, 0.78_f32, 0.86_f32]
+                    } else {
+                        [0.22_f32, 0.28_f32, 0.36_f32]
+                    };
+                    gl.uniform_3_f32(u_edge.as_ref(), wc[0], wc[1], wc[2]);
+                    gl.uniform_1_i32(u_mode.as_ref(), 2);
+                    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.edges));
+                    gl.draw_elements(glow::LINES, edge_count, glow::UNSIGNED_INT, 0);
+                }
+            }
         }
         gl.disable(glow::DEPTH_TEST);
         gl.depth_mask(false);

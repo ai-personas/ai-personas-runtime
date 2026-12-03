@@ -1,4 +1,4 @@
-use super::{egui, theme, title, RichText, Ui, Value, TEAL};
+use super::{design, egui, theme, title, RichText, Ui, Value, TEAL};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Basis {
@@ -42,10 +42,12 @@ fn statement(ui: &mut Ui, label: &'static str, text: &str, compact: bool) {
     let id = ui.make_persistent_id(("authored-appraisal-text", label));
     let expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     let p = theme::palette(ui);
+    let font = egui::FontId::proportional(if compact { theme::SMALL_TEXT } else { 14.0_f32 });
     let mut line = egui::text::LayoutJob::default();
-    let caption = egui::TextFormat::simple(egui::TextStyle::Small.resolve(ui.style()), p.muted);
-    let body = egui::TextFormat::simple(egui::TextStyle::Body.resolve(ui.style()), p.text);
-    line.append(label, 0.0_f32, caption);
+    let caption = egui::TextFormat::simple(font.clone(), p.muted);
+    let body = egui::TextFormat::simple(font, p.text);
+    line.append(label, 0.0_f32, caption.clone());
+    line.append(" · ", 0.0_f32, caption);
     if let Some(end) = cut.filter(|_| !expanded) {
         let head = &text[..end];
         let truncated = crate::desktop::document::truncate_head(
@@ -53,9 +55,8 @@ fn statement(ui: &mut Ui, label: &'static str, text: &str, compact: bool) {
             text[end..].chars().next(),
             head.chars().count(),
         );
-        line.append(&format!("  {truncated}"), 0.0_f32, body);
+        line.append(&truncated, 0.0_f32, body);
     } else {
-        line.append("  ", 0.0_f32, body.clone());
         line.append(text, 0.0_f32, body);
     }
     ui.add(egui::Label::new(line).wrap());
@@ -110,12 +111,51 @@ fn boundaries(ui: &mut Ui, review: &Value) {
 }
 
 fn resource(ui: &mut Ui, name: &str, reference: &str, opened: &mut Option<String>) {
+    if reference.trim().is_empty() {
+        return;
+    }
     if ui
         .link(RichText::new(name).small())
         .on_hover_text(reference)
         .clicked()
     {
         *opened = Some(reference.to_owned());
+    }
+}
+
+fn format_dependency_ref(reference: &str) -> String {
+    let trimmed = reference.trim();
+    if let Some((kind, rest)) = trimmed.split_once(':') {
+        let (id, rev) = rest
+            .rsplit_once('@')
+            .map_or((rest, None), |(i, r)| (i, Some(r)));
+        if kind == "experience" {
+            if let Some(seq) = id.strip_prefix("event-") {
+                return match rev {
+                    Some(r) if r != "1" => format!("Event #{seq} (rev {r})"),
+                    _ => format!("Event #{seq}"),
+                };
+            }
+        }
+        if kind == "object" {
+            let short: String = id.chars().take(12).collect();
+            return format!("Object {short}");
+        }
+        let short_id = if id.chars().count() > 24 {
+            let head: String = id.chars().take(23).collect();
+            format!("{head}…")
+        } else {
+            id.to_owned()
+        };
+        match rev {
+            Some(r) => format!("{} · {short_id} (rev {r})", title(kind)),
+            None => format!("{} · {short_id}", title(kind)),
+        }
+    } else if trimmed.chars().count() > 36 {
+        let head: String = trimmed.chars().take(35).collect();
+        format!("{head}…")
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -139,7 +179,7 @@ pub(super) fn panel(
     let mut opened = None;
     let p = theme::palette(ui);
     egui::Frame::new()
-        .fill(if compact { p.canvas } else { p.panel })
+        .fill(if compact { p.field } else { p.panel })
         .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(6)
         .inner_margin(if compact { 9 } else { 12 })
@@ -149,37 +189,30 @@ pub(super) fn panel(
             let (text, color) = match basis {
                 Basis::Contextual if pre_decision => ("Pre-decision appraisal", TEAL),
                 Basis::Contextual => ("Selected appraisal", TEAL),
-                Basis::Baseline => ("Baseline", p.accent),
+                Basis::Baseline => ("Baseline", theme::ACCENT),
                 Basis::Pending => ("Model pending", p.muted),
                 Basis::NoParticipation => ("No participation", p.muted),
                 Basis::Unknown => ("Basis unavailable", p.muted),
             };
-            let narrow = ui.available_width() < 425.;
-            if narrow {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Next input · {text}"))
-                            .strong()
-                            .color(p.ink(color)),
-                    )
-                    .wrap(),
-                );
-                if reconsider["due"] == true {
-                    ui.label(
-                        RichText::new("Reconsideration due")
-                            .small()
-                            .color(p.ink(theme::ACCENT)),
-                    );
-                }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Next decision input");
+            let narrow = ui.available_width() < 425.0_f32;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if narrow {
+                    "Next input"
+                } else {
+                    "Next decision input"
+                });
+                if narrow {
+                    design::pill_tag(ui, text, color, false, false);
+                    if reconsider["due"] == true {
+                        design::pill_tag(ui, "Reconsideration due", theme::ACCENT, false, true);
+                    }
+                } else {
                     theme::badge(ui, text, color);
                     if reconsider["due"] == true {
                         theme::badge(ui, "Reconsideration due", theme::ACCENT);
                     }
-                });
-            }
+                }
+            });
             if basis == Basis::Baseline && reconsider["due"] != true {
                 ui.small("All appraisal inputs are unknown at baseline.");
             }
@@ -269,8 +302,13 @@ pub(super) fn panel(
                 egui::CollapsingHeader::new(format!("Changed dependencies ({})", changed.len()))
                     .id_salt("appraisal-changed")
                     .show(ui, |ui| {
-                        for reference in changed.iter().filter_map(Value::as_str) {
-                            resource(ui, reference, reference, &mut opened);
+                        for reference in changed
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|r| !r.trim().is_empty())
+                        {
+                            let label = format_dependency_ref(reference);
+                            resource(ui, &label, reference, &mut opened);
                         }
                     });
             }

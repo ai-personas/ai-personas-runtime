@@ -78,53 +78,144 @@ impl Encounter {
         let mut inspect = None;
         let mut refresh = false;
         let preview = matches!(basis, Basis::Preview { .. });
-        let viewport = ctx.content_rect().shrink(6.0_f32);
-        let room = (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1.0_f32, 1.0_f32));
-        egui::Window::new(if preview { "Comparison preview" } else { "Encounter record" }).open(&mut open)
-            .default_size(egui::vec2(650.0_f32, 450.0_f32).min(room)).min_size(egui::vec2(160.0_f32, 64.0_f32).min(room))
-            .max_size(room).constrain_to(viewport).collapsible(false)
-            .show(ctx, |ui| {
-                let Some(result) = &self.result else { ui.spinner(); return; };
-                let report = match result {
-                    Ok(report) => report,
-                    Err(error) => { ui.strong("Encounter unavailable"); ui.label(error); refresh = ui.button("Try again").clicked(); return; }
-                };
-                if let Basis::Preview { owner, accepted, .. } = basis {
-                    egui::ScrollArea::vertical().id_salt(("preview", decision)).show(ui, |ui| {
+        let scrim_id = egui::Id::new("comparison-encounter-scrim");
+        let win_id = egui::Id::new("comparison-encounter-window");
+        let scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        if scrim.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
+            open = false;
+        }
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let pal = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let viewport = ctx.content_rect().shrink(12.0_f32);
+        let room = (viewport.size() - theme::titled_window_chrome(ctx))
+            .max(egui::vec2(240.0_f32, 160.0_f32));
+        let win_frame = egui::Frame::window(&ctx.style())
+            .fill(pal.canvas)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(egui::CornerRadius::same(9))
+            .inner_margin(egui::Margin::same(14))
+            .shadow(pal.elevated_shadow());
+        egui::Window::new(if preview {
+            "Comparison preview"
+        } else {
+            "Encounter record"
+        })
+        .id(win_id)
+        .order(egui::Order::Foreground)
+        .frame(win_frame)
+        .open(&mut open)
+        .default_size(egui::vec2(660.0_f32, 480.0_f32).min(room))
+        .min_size(egui::vec2(240.0_f32, 160.0_f32).min(room))
+        .max_size(room)
+        .constrain_to(viewport)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            let Some(result) = &self.result else {
+                design::state_card(
+                    ui,
+                    design::StateKind::Loading,
+                    "Loading encounter…",
+                    "Reading the recorded situation and linked responses.",
+                    |_| {},
+                );
+                return;
+            };
+            let report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    ui.strong("Encounter unavailable");
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(error).color(ui.visuals().error_fg_color),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0_f32);
+                    refresh = ui
+                        .button("Try again")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                    return;
+                }
+            };
+            let p = theme::palette(ui);
+            if let Basis::Preview {
+                owner, accepted, ..
+            } = basis
+            {
+                egui::ScrollArea::vertical()
+                    .id_salt(("preview", decision))
+                    .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         eyebrow(ui, "Decision journal  /  Comparison preview");
-                        ui.horizontal_wrapped(|ui| {
-                            let who = persona_label(status, owner);
-                            let (sig_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(26.0_f32, 26.0_f32),
-                                egui::Sense::hover(),
-                            );
-                            let mut spec = design::PersonaSigilSpec::seeded(owner);
-                            spec.epoch = status["personas"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .find(|p| p["body"]["id"] == *owner)
-                                .and_then(|p| p["body"]["epoch"].as_u64())
-                                .unwrap_or(0);
-                            design::persona_sigil(ui, sig_rect, who, persona_color(owner), &spec);
-                            ui.heading(format!("{who}’s encounter"));
-                            ui.small(accepted);
-                            if let Some(proj) = replay_projection_of(report) {
-                                projection_badge(ui, proj, theme::palette(ui));
-                            }
-                        });
-                        ui.label("Default input for a new comparison of this decision. No model is called and no command is run.");
+                        ui.add_space(2.0_f32);
+                        let hdr_resp = ui
+                            .horizontal_wrapped(|ui| {
+                                let who = persona_label(status, owner);
+                                let (sig_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(26.0_f32, 26.0_f32),
+                                    egui::Sense::hover(),
+                                );
+                                let mut spec = design::PersonaSigilSpec::seeded(owner);
+                                spec.epoch = status["personas"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|p| p["body"]["id"] == *owner)
+                                    .and_then(|p| p["body"]["epoch"].as_u64())
+                                    .unwrap_or(0);
+                                design::persona_sigil(
+                                    ui,
+                                    sig_rect,
+                                    who,
+                                    persona_color(owner),
+                                    &spec,
+                                );
+                                ui.label(
+                                    RichText::new(format!("{who}’s encounter"))
+                                        .size(17.0_f32)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(accepted)
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                            })
+                            .response;
+                        if let Some(proj) = replay_projection_of(report) {
+                            hdr_resp.on_hover_text(format!("Replay projection v{proj}"));
+                        }
+                        ui.add_space(3.0_f32);
+                        ui.add(
+                            egui::Label::new(
+                                "Default input for a new comparison of this decision. No model is called and no command is run.",
+                            )
+                            .wrap(),
+                        );
                         let count = report["available_resources"].as_array().map_or(0, Vec::len);
                         let carried = report["resources"].as_array().map_or(0, Vec::len);
-                        ui.weak(format!(
-                            "Recorded appraisal · {} carried from the pause · {} in the selection index",
-                            counted(carried as u64, "resource view", "resource views"),
-                            counted(count as u64, "view", "views"),
-                        ));
-                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "Recorded appraisal · {} carried from the pause · {} in the selection index",
+                                counted(carried as u64, "resource view", "resource views"),
+                                counted(count as u64, "view", "views"),
+                            ))
+                            .size(theme::SMALL_TEXT)
+                            .color(p.muted),
+                        );
+                        ui.add_space(6.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(6.0_f32);
                         feedback::show(ui, status, &report["situation"]);
-                        egui::CollapsingHeader::new("Brief, exchanges and other inputs").id_salt(decision)
+                        egui::CollapsingHeader::new("Brief, exchanges and other inputs")
+                            .id_salt(decision)
                             .default_open(report["situation"].get("edition_feedback").is_none())
                             .show(ui, |ui| before_choice(ui, status, report, None, &mut inspect));
                         ui.collapsing("Input provenance", |ui| {
@@ -133,49 +224,108 @@ impl Encounter {
                             } else {
                                 decision.clone()
                             };
-                            ui.small(provenance);
-                            if count > 0 { ui.strong("Recorded views available for explicit selection"); }
-                            for r in report["available_resources"].as_array().into_iter().flatten() {
-                                let range = r.get("range").map(|v| format!(" · bytes {v}")).unwrap_or_default();
-                                let origin = if r["via"] == "peer_report_to_user" {
-                                    format!("{}’s report to the user", persona_label(status, s(r, "from")))
-                                } else { s(r, "via").to_owned() };
-                                ui.add(egui::Label::new(format!("{origin} · {}{range}", s(r, "reference"))).wrap());
+                            ui.label(
+                                RichText::new(provenance)
+                                    .monospace()
+                                    .size(11.5_f32)
+                                    .color(p.muted),
+                            );
+                            if count > 0 {
+                                ui.strong("Recorded views available for explicit selection");
                             }
-                            record_link(ui, "Inspect original input outside preview ↗", report["origin"]["original_input"].as_str(), &mut inspect);
+                            for r in report["available_resources"].as_array().into_iter().flatten() {
+                                let range = r
+                                    .get("range")
+                                    .map(|v| format!(" · bytes {v}"))
+                                    .unwrap_or_default();
+                                let origin = if r["via"] == "peer_report_to_user" {
+                                    format!(
+                                        "{}’s report to the user",
+                                        persona_label(status, s(r, "from"))
+                                    )
+                                } else {
+                                    s(r, "via").to_owned()
+                                };
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{origin} · {}{range}",
+                                        s(r, "reference")
+                                    ))
+                                    .wrap(),
+                                );
+                            }
+                            record_link(
+                                ui,
+                                "Inspect original input outside preview ↗",
+                                report["origin"]["original_input"].as_str(),
+                                &mut inspect,
+                            );
                         });
                     });
-                    return;
-                }
-                let Basis::Matched(matched) = basis else { return; };
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.tab, 0, "Before the choice");
-                    ui.selectable_value(&mut self.tab, 1, "Actual response");
-                    let count = report["feedback"].as_array().map_or(0, Vec::len);
-                    ui.selectable_value(&mut self.tab, 2, format!("Linked feedback · {count}"));
-                    if let Some(proj) = replay_projection_of(report) {
-                        projection_badge(ui, proj, theme::palette(ui));
+                return;
+            }
+            let Basis::Matched(matched) = basis else {
+                return;
+            };
+            let count = report["feedback"].as_array().map_or(0, Vec::len);
+            let tabs = [
+                (0usize, "Before the choice", None),
+                (1usize, "Actual response", None),
+                (2usize, "Linked feedback", Some(count)),
+            ];
+            let tab_bar = ui
+                .horizontal(|ui| {
+                    design::segmented_tabs(
+                        ui,
+                        ("encounter-tabs", decision),
+                        &mut self.tab,
+                        &tabs,
+                        None,
+                    );
+                })
+                .response;
+            if let Some(proj) = replay_projection_of(report) {
+                tab_bar.on_hover_text(format!("Replay projection v{proj}"));
+            }
+            ui.add_space(6.0_f32);
+            design::divider_h(ui);
+            ui.add_space(6.0_f32);
+            egui::ScrollArea::vertical()
+                .id_salt(("encounter", decision, self.tab))
+                .show(ui, |ui| match self.tab {
+                    0 if matched.is_some() => {
+                        ui.weak(
+                            "Shared input retained for this sampled comparison, not a new preview.",
+                        );
+                        ui.add_space(4.0_f32);
+                        feedback::show(ui, status, &report["situation"]);
+                        before_choice(ui, status, report, matched.as_deref(), &mut inspect);
+                    }
+                    0 => {
+                        ui.weak("This comparison has no retained shared-input object.");
+                    }
+                    1 => actual_response(ui, status, report, decision, &mut inspect),
+                    _ => {
+                        let responses = report["feedback"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        if responses.is_empty() {
+                            ui.weak(
+                                "No direct response or delivery review is linked to this decision.",
+                            );
+                        }
+                        for event in responses {
+                            exchange(ui, status, event, &mut inspect);
+                        }
+                        ui.add_space(6.0_f32);
+                        refresh = ui
+                            .small_button("Refresh linked feedback")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked();
                     }
                 });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt(("encounter",decision,self.tab)).show(ui, |ui| {
-                    match self.tab {
-                        0 if matched.is_some() => {
-                            ui.weak("Shared input retained for this sampled comparison, not a new preview.");
-                            feedback::show(ui, status, &report["situation"]);
-                            before_choice(ui, status, report, matched.as_deref(), &mut inspect);
-                        }
-                        0 => { ui.weak("This comparison has no retained shared-input object."); }
-                        1 => actual_response(ui, status, report, decision, &mut inspect),
-                        _ => {
-                            let responses = report["feedback"].as_array().map(Vec::as_slice).unwrap_or_default();
-                            if responses.is_empty() { ui.weak("No direct response or delivery review is linked to this decision."); }
-                            for event in responses { exchange(ui, status, event, &mut inspect); }
-                            refresh = ui.small_button("Refresh linked feedback").clicked();
-                        }
-                    }
-                });
-            });
+        });
         if open
             && !popup_open_before
             && !egui::Popup::is_any_open(ctx)
@@ -254,11 +404,6 @@ fn replay_projection_of(value: &Value) -> Option<u64> {
     value["replay_projection"]
         .as_u64()
         .or_else(|| value["origin"]["replay_projection"].as_u64())
-}
-
-fn projection_badge(ui: &mut Ui, version: u64, p: theme::Palette) {
-    let color = if version >= 11 { theme::BLUE } else { p.muted };
-    theme::badge(ui, &format!("Projection v{version}"), color);
 }
 
 #[derive(Clone, Copy)]
@@ -346,16 +491,17 @@ fn axis_shift_pill(ui: &mut Ui, shift: &AxisShift<'_>, meaning: Option<&str>, p:
     } else {
         theme::ACCENT
     };
-    let ink = p.ink(base);
+    let tint = p.ink(base);
     let fill = if reversed {
         // Opaque recessed rose fill avoids double-alpha muddying inside the spotlight strip
         // and keeps WCAG AA contrast (>= 5.4:1) in both Dark and Light modes.
         p.field
-            .lerp_to_gamma(ink, if dark { 0.14_f32 } else { 0.08_f32 })
+            .lerp_to_gamma(tint, if dark { 0.14_f32 } else { 0.08_f32 })
     } else {
-        ink.gamma_multiply(0.10_f32)
+        tint.gamma_multiply(0.10_f32)
     };
-    let stroke_color = ink.gamma_multiply(if reversed { 0.55_f32 } else { 0.30_f32 });
+    let ink = p.ink_on(base, fill);
+    let stroke_color = tint.gamma_multiply(if reversed { 0.55_f32 } else { 0.30_f32 });
     let stroke_width = if reversed { 1.0_f32 } else { 0.75_f32 };
     let name = title(shift.axis);
     let text = if reversed {
@@ -820,7 +966,10 @@ fn paint_compass_labels(
         } else {
             label_size
         };
-        let rich = RichText::new(abbr).monospace().size(font_size).color(color);
+        let mut rich = RichText::new(abbr).monospace().size(font_size).color(color);
+        if is_rev || is_hovered {
+            rich = rich.strong();
+        }
         let galley = egui::WidgetText::from(rich).into_galley(
             ui,
             Some(egui::TextWrapMode::Extend),
@@ -848,9 +997,13 @@ fn paint_compass_labels(
             } else {
                 p.hover
             };
+            let pill_ink = if is_rev {
+                p.ink_on(REVERSAL, pill_fill)
+            } else {
+                p.ink_on(p.text, pill_fill)
+            };
             painter.rect_filled(pill_rect, 3, pill_fill);
-            painter.galley(pos, Arc::clone(&galley), color);
-            painter.galley(pos + egui::vec2(0.35_f32, 0.0_f32), galley, color);
+            painter.galley(pos, galley, pill_ink);
         } else {
             painter.galley(pos, galley, color);
         }
@@ -1123,20 +1276,26 @@ fn paint_top_delta_strip(
         } else {
             theme::ACCENT
         };
-        let ink = p.ink(base_col);
+        let tint = p.ink(base_col);
         let fill = if is_active || is_hov {
             p.panel
-                .lerp_to_gamma(ink, if dark { 0.16_f32 } else { 0.11_f32 })
+                .lerp_to_gamma(tint, if dark { 0.16_f32 } else { 0.11_f32 })
         } else {
             p.panel
         };
+        let ink = p.ink_on(base_col, fill);
+        let title_col = if reversed || is_active {
+            ink
+        } else {
+            p.ink_on(p.text, fill)
+        };
         let border = if is_pinned || is_active {
-            Stroke::new(1.1_f32, ink.gamma_multiply(0.78_f32))
+            Stroke::new(1.1_f32, tint.gamma_multiply(0.78_f32))
         } else {
             Stroke::new(
                 0.85_f32,
                 if reversed {
-                    ink.gamma_multiply(0.42_f32)
+                    tint.gamma_multiply(0.42_f32)
                 } else {
                     p.border
                 },
@@ -1156,7 +1315,7 @@ fn paint_top_delta_strip(
             egui::Align2::LEFT_CENTER,
             title_txt,
             FontId::monospace(9.6_f32),
-            if reversed || is_active { ink } else { p.text },
+            title_col,
         );
         painter.text(
             egui::pos2(cr.right() - 7.0_f32, top_y),
@@ -1300,32 +1459,41 @@ fn arm_inclination_chip(
     axis: &str,
     value: f64,
     reversed: bool,
-    tint: Color32,
+    base_color: Color32,
     meaning: Option<&str>,
 ) {
     let p = theme::palette(ui);
     let dark = palette_is_dark(p);
     let (ink, fill, stroke_col, text) = if reversed {
-        let rev_ink = p.ink(REVERSAL);
+        let rev_tint = p.ink(REVERSAL);
+        let fill = p
+            .field
+            .lerp_to_gamma(rev_tint, if dark { 0.14_f32 } else { 0.08_f32 });
+        let ink = p.ink_on(REVERSAL, fill);
         (
-            rev_ink,
-            p.field
-                .lerp_to_gamma(rev_ink, if dark { 0.14_f32 } else { 0.08_f32 }),
-            rev_ink.gamma_multiply(0.50_f32),
+            ink,
+            fill,
+            rev_tint.gamma_multiply(0.50_f32),
             format!("{} {:+.2} ↔", compass_axis_abbr(axis), value),
         )
     } else if value >= 0.0_f64 {
+        let tint = p.ink(base_color);
+        let fill = p
+            .field
+            .lerp_to_gamma(tint, if dark { 0.12_f32 } else { 0.07_f32 });
+        let ink = p.ink_on(base_color, fill);
         (
-            tint,
-            p.field
-                .lerp_to_gamma(tint, if dark { 0.12_f32 } else { 0.07_f32 }),
+            ink,
+            fill,
             tint.gamma_multiply(0.32_f32),
             format!("{} {:+.2}", compass_axis_abbr(axis), value),
         )
     } else {
+        let fill = p.panel.lerp_to_gamma(p.field, 0.55_f32);
+        let ink = p.ink_on(p.muted, fill);
         (
-            p.muted,
-            p.panel.lerp_to_gamma(p.field, 0.55_f32),
+            ink,
+            fill,
             p.border,
             format!("{} {:+.2}", compass_axis_abbr(axis), value),
         )
@@ -1535,9 +1703,10 @@ fn adoption_badge(ui: &mut Ui, outcome: &ProposalAdoption, p: theme::Palette) {
         ),
         ProposalAdoption::Unknown => return,
     };
-    let ink = p.ink(base);
-    let fill = ink.gamma_multiply(if strong { 0.14_f32 } else { 0.10_f32 });
-    let stroke_color = ink.gamma_multiply(if strong { 0.45_f32 } else { 0.28_f32 });
+    let tint = p.ink(base);
+    let fill = tint.gamma_multiply(if strong { 0.14_f32 } else { 0.10_f32 });
+    let ink = p.ink_on(base, fill);
+    let stroke_color = tint.gamma_multiply(if strong { 0.45_f32 } else { 0.28_f32 });
     let stroke_width = if strong { 0.9_f32 } else { 0.75_f32 };
     let label = if strong {
         RichText::new(text).size(theme::SMALL_TEXT).strong().color(ink)
@@ -1719,48 +1888,124 @@ fn before_choice(
         record_link(ui, "Open resume request ↗", resume["experience"].as_str(), inspect);
     }
     let details = |ui: &mut Ui, label: &str, value: &Value| {
-        ui.collapsing(label, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt(("encounter-detail", label))
-                .show(ui, |ui| {
-                    ui.monospace(serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
-                });
-        });
+        let p = theme::palette(ui);
+        ui.add_space(4.0_f32);
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(RichText::new(label).strong().size(13.0_f32))
+                    .id_salt(("encounter-detail", label))
+                    .show(ui, |ui| {
+                        let pretty = serde_json::to_string_pretty(value)
+                            .unwrap_or_else(|_| value.to_string());
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0_f32)
+                            .id_salt(("encounter-detail-scroll", label))
+                            .show(ui, |ui| {
+                                design::code_block(ui, Some("Recorded data"), &pretty, true);
+                            });
+                    });
+            });
     };
-    for (name, label) in [("participants_at_decision", "Participants and recorded commitments"),
-        ("open_human_requests", "Owner’s open outside steps"), ("outside_step_status", "Outside-step register observations"),
-        ("followed_peer_choices", "Observed peer choices"), ("previous_comparison", "Earlier comparison as remembered then")] {
+    for (name, label) in [
+        ("participants_at_decision", "Participants and recorded commitments"),
+        ("open_human_requests", "Owner’s open outside steps"),
+        ("outside_step_status", "Outside-step register observations"),
+        ("followed_peer_choices", "Observed peer choices"),
+        ("previous_comparison", "Earlier comparison as remembered then"),
+    ] {
         if let Some(value) = scenario.get(name) {
             details(ui, label, value);
         }
     }
     if let Some(view) = scenario.get("personal_questions_then") {
-        ui.collapsing("Owner’s questions at this choice", |ui| {
-            if let Some(n) = view["open_count"].as_u64() { ui.label(format!("{n} open at the time of the decision")); }
-            for cue in view.get("recent_personal_reminder").filter(|v| v.is_object()).into_iter()
-                .chain(view["personal_reminders"].as_array().into_iter().flatten())
-                .chain(view["revisit_cues"].as_array().into_iter().flatten()) {
-                ui.push_id(cue["reference"].as_str(), |ui| {
-                    if let Some(text) = cue["question"].as_str() { ui.strong(text); }
-                    if let Some(condition) = cue["condition"].as_str().or(cue["revisit"]["condition"].as_str()) { ui.label(condition); }
-                    details(ui, "Cue as supplied", cue);
+        let p = theme::palette(ui);
+        ui.add_space(4.0_f32);
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(
+                    RichText::new("Owner’s questions at this choice")
+                        .strong()
+                        .size(13.0_f32),
+                )
+                .id_salt("owner-questions-then")
+                .show(ui, |ui| {
+                    if let Some(n) = view["open_count"].as_u64() {
+                        ui.label(format!("{n} open at the time of the decision"));
+                    }
+                    for cue in view
+                        .get("recent_personal_reminder")
+                        .filter(|v| v.is_object())
+                        .into_iter()
+                        .chain(view["personal_reminders"].as_array().into_iter().flatten())
+                        .chain(view["revisit_cues"].as_array().into_iter().flatten())
+                    {
+                        ui.push_id(cue["reference"].as_str(), |ui| {
+                            if let Some(text) = cue["question"].as_str() {
+                                ui.strong(text);
+                            }
+                            if let Some(condition) = cue["condition"]
+                                .as_str()
+                                .or(cue["revisit"]["condition"].as_str())
+                            {
+                                ui.add(egui::Label::new(condition).wrap());
+                            }
+                            details(ui, "Cue as supplied", cue);
+                        });
+                    }
+                    if view["later_feedback"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                    {
+                        details(ui, "Feedback addresses shown then", &view["later_feedback"]);
+                    }
+                    ui.add_space(3.0_f32);
+                    ui.weak("A reminder is not a full read, an instruction, or evidence that the person used it.");
                 });
-            }
-            if view["later_feedback"].as_array().is_some_and(|v| !v.is_empty()) { details(ui, "Feedback addresses shown then", &view["later_feedback"]); }
-            ui.weak("A reminder is not a full read, an instruction, or evidence that the person used it.");
-        });
+            });
     }
     if let Some(pause) = scenario.get("before_action") {
-        ui.strong(if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
-            "Appraisal before naming any options"
-        } else { "Options the participant had already considered" });
-        for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate() {
-            if let Some(text) = option.as_str() { ui.label(format!("{}. {text}", i + 1)); }
-        }
-        ui.weak("Not a ranking or a required choice. Conditional inclinations, if any, are calculated separately for each numerical arm.");
-        details(ui, "Appraisals and evidence from the pause", pause);
+        let p = theme::palette(ui);
+        ui.add_space(6.0_f32);
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .shadow(p.shadow())
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.strong(
+                    if pause["alternatives"].as_array().is_some_and(Vec::is_empty) {
+                        "Appraisal before naming any options"
+                    } else {
+                        "Options the participant had already considered"
+                    },
+                );
+                for (i, option) in pause["alternatives"].as_array().into_iter().flatten().enumerate()
+                {
+                    if let Some(text) = option.as_str() {
+                        ui.add(egui::Label::new(format!("{}. {text}", i + 1)).wrap());
+                    }
+                }
+                ui.weak("Not a ranking or a required choice. Conditional inclinations, if any, are calculated separately for each numerical arm.");
+                details(ui, "Appraisals and evidence from the pause", pause);
+            });
     }
-    if prior["kind"] == "wait" { details(ui, "Recorded wait conditions", prior); }
+    if prior["kind"] == "wait" {
+        details(ui, "Recorded wait conditions", prior);
+    }
     let previous = &scenario["previous_message_to_user"];
     attributed_text(
         ui,
@@ -1934,19 +2179,18 @@ impl App {
             .iter()
             .filter(|r| matches!(r["kind"].as_str(), Some("current_character" | "contextual_response")))
             .count();
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.comparison_filter, 0, "All");
-            ui.selectable_value(
-                &mut self.comparison_filter,
-                1,
-                format!("Current character · {current}"),
-            );
-            ui.selectable_value(
-                &mut self.comparison_filter,
-                2,
-                format!("Proposals · {}", records.len() - current),
-            );
-        });
+        let filter_tabs = [
+            (0usize, "All", Some(records.len())),
+            (1usize, "Current character", Some(current)),
+            (2usize, "Proposals", Some(records.len() - current)),
+        ];
+        design::segmented_tabs(
+            ui,
+            ("comparisons-filter", &self.persona),
+            &mut self.comparison_filter,
+            &filter_tabs,
+            None,
+        );
         ui.add_space(8.0_f32);
         egui::ScrollArea::vertical()
             .id_salt(("comparisons", &self.persona))
@@ -2085,13 +2329,11 @@ impl App {
                                 if !current {
                                     adoption_badge(ui, &adoption, p);
                                 }
-                                theme::badge(
-                                    ui,
-                                    &counted(cases.len() as u64, "case", "cases"),
-                                    p.muted,
-                                );
+                                let cases_text = counted(cases.len() as u64, "case", "cases");
+                                let cases_resp =
+                                    design::pill_tag(ui, &cases_text, p.muted, false, false);
                                 if let Some(proj) = record_projection {
-                                    projection_badge(ui, proj, p);
+                                    cases_resp.on_hover_text(format!("Replay projection v{proj}"));
                                 }
                                 if interrupted {
                                     theme::badge(ui, "Incomplete", theme::ACCENT);
@@ -2160,12 +2402,25 @@ impl App {
                                                     } else {
                                                         "Prior encounter"
                                                     };
-                                                    theme::badge(ui, label, theme::ACCENT);
-                                                    if let Some(proj) = case_projection {
-                                                        projection_badge(ui, proj, p);
+                                                    let tag_resp = design::pill_tag(
+                                                        ui,
+                                                        label,
+                                                        theme::ACCENT,
+                                                        false,
+                                                        false,
+                                                    );
+                                                    if let Some(proj) =
+                                                        case_projection.or(record_projection)
+                                                    {
+                                                        tag_resp.on_hover_text(format!(
+                                                            "Replay projection v{proj}"
+                                                        ));
                                                     }
                                                     if ui
                                                         .small_button("View encounter & feedback")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
                                                         .clicked()
                                                     {
                                                         self.encounter.load(
@@ -2180,13 +2435,19 @@ impl App {
                                                         );
                                                     }
                                                 } else {
-                                                    theme::badge(
+                                                    let tag_resp = design::pill_tag(
                                                         ui,
                                                         "Hypothetical situation",
                                                         PURPLE,
+                                                        false,
+                                                        false,
                                                     );
-                                                    if let Some(proj) = case_projection {
-                                                        projection_badge(ui, proj, p);
+                                                    if let Some(proj) =
+                                                        case_projection.or(record_projection)
+                                                    {
+                                                        tag_resp.on_hover_text(format!(
+                                                            "Replay projection v{proj}"
+                                                        ));
                                                     }
                                                 }
                                                 if let Some(n) =
@@ -2756,7 +3017,7 @@ impl App {
                                     axis,
                                     val,
                                     reversed_axes.contains(axis),
-                                    tint,
+                                    color,
                                     axis_meaning(axis),
                                 );
                             }
@@ -2795,6 +3056,8 @@ impl App {
                             let quote_fill = p
                                 .panel
                                 .lerp_to_gamma(tint, if dark { 0.11_f32 } else { 0.06_f32 });
+                            let quote_ink = p.ink_on(color, quote_fill);
+                            let quote_body_ink = p.ink_on(p.text, quote_fill);
                             let quote_frame = egui::Frame::new()
                                 .fill(quote_fill)
                                 .stroke(Stroke::new(
@@ -2815,7 +3078,7 @@ impl App {
                                             .monospace()
                                             .size(10.5_f32)
                                             .strong()
-                                            .color(tint)
+                                            .color(quote_ink)
                                             .extra_letter_spacing(1.0_f32),
                                     );
                                     ui.add_space(4.0_f32);
@@ -2824,7 +3087,7 @@ impl App {
                                             RichText::new(quoted)
                                                 .italics()
                                                 .size(theme::BODY_TEXT - 0.5_f32)
-                                                .color(p.text),
+                                                .color(quote_body_ink),
                                         )
                                         .wrap()
                                         .selectable(true),
@@ -2866,6 +3129,8 @@ impl App {
 
                         // Stage 3: Proposed action elevated card
                         if let Some(text) = proposed_action {
+                            let action_ink = p.ink_on(color, p.field);
+                            let action_body_ink = p.ink_on(p.text, p.field);
                             egui::Frame::new()
                                 .fill(p.field)
                                 .stroke(Stroke::new(1.0_f32, tint.gamma_multiply(0.32_f32)))
@@ -2878,14 +3143,16 @@ impl App {
                                             .monospace()
                                             .size(10.5_f32)
                                             .strong()
-                                            .color(tint)
+                                            .color(action_ink)
                                             .extra_letter_spacing(1.0_f32),
                                     );
                                     ui.add_space(3.0_f32);
                                     ui.add(
-                                        egui::Label::new(RichText::new(text).color(p.text))
-                                            .wrap()
-                                            .selectable(true),
+                                        egui::Label::new(
+                                            RichText::new(text).color(action_body_ink),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
                                     );
                                 });
                         }
@@ -2920,6 +3187,9 @@ impl App {
                                 .id_salt(("options", s(arm, "arm")))
                                 .show(ui, |ui| {
                                     for (index, option) in options.iter().enumerate() {
+                                        if index > 0 {
+                                            ui.add_space(6.0_f32);
+                                        }
                                         let option_label = if let Some(text) = option["option"]
                                             .as_str()
                                             .map(str::trim)
@@ -2933,16 +3203,119 @@ impl App {
                                         } else {
                                             format!("Option {}", index + 1)
                                         };
-                                        ui.strong(option_label);
-                                        for (name, value) in option["inclinations"]
+                                        let pairs: Vec<(&str, f64)> = option["inclinations"]
                                             .as_object()
                                             .into_iter()
                                             .flatten()
-                                        {
-                                            if let Some(n) = value.as_f64() {
-                                                ui.label(format!("{} {n:+.3}", title(name)));
-                                            }
-                                        }
+                                            .filter_map(|(name, value)| {
+                                                Some((name.as_str(), value.as_f64()?))
+                                            })
+                                            .collect();
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.85_f32, p.border))
+                                            .corner_radius(6)
+                                            .inner_margin(egui::Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.label(
+                                                    RichText::new(option_label)
+                                                        .size(12.5_f32)
+                                                        .strong()
+                                                        .color(p.text),
+                                                );
+                                                ui.add_space(4.0_f32);
+                                                egui::Grid::new((
+                                                    "option-inclinations-grid",
+                                                    s(arm, "arm"),
+                                                    index,
+                                                ))
+                                                .num_columns(3)
+                                                .spacing(egui::vec2(10.0_f32, 3.0_f32))
+                                                .show(ui, |ui| {
+                                                    for (axis_name, n) in pairs {
+                                                        ui.label(
+                                                            RichText::new(title(axis_name))
+                                                                .size(12.0_f32)
+                                                                .color(p.muted),
+                                                        );
+                                                        let val_col = if n > 0.05_f64 {
+                                                            p.ink_on(TEAL, p.field)
+                                                        } else if n < -0.05_f64 {
+                                                            p.ink_on(theme::ACCENT, p.field)
+                                                        } else {
+                                                            p.muted
+                                                        };
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(
+                                                                ui.available_width(),
+                                                                20.0_f32,
+                                                            ),
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{n:+.3}"
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(11.5_f32)
+                                                                    .color(val_col),
+                                                                );
+                                                            },
+                                                        );
+                                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(56.0_f32, 10.0_f32),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        let track = egui::Rect::from_center_size(
+                                                            bar_rect.center(),
+                                                            egui::vec2(56.0_f32, 5.0_f32),
+                                                        );
+                                                        let painter = ui.painter();
+                                                        painter.rect_filled(
+                                                            track, 2.5_f32, p.panel,
+                                                        );
+                                                        let mid_x = track.center().x;
+                                                        let clamped =
+                                                            (n as f32).clamp(-1.0_f32, 1.0_f32);
+                                                        let end_x = mid_x
+                                                            + clamped * (track.width() * 0.5_f32);
+                                                        if (end_x - mid_x).abs() >= 0.8_f32 {
+                                                            let seg = egui::Rect::from_min_max(
+                                                                egui::pos2(
+                                                                    mid_x.min(end_x),
+                                                                    track.top(),
+                                                                ),
+                                                                egui::pos2(
+                                                                    mid_x.max(end_x),
+                                                                    track.bottom(),
+                                                                ),
+                                                            );
+                                                            painter.rect_filled(
+                                                                seg,
+                                                                2.0_f32,
+                                                                val_col.gamma_multiply(0.82_f32),
+                                                            );
+                                                        }
+                                                        painter.line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    mid_x,
+                                                                    track.top() - 1.5_f32,
+                                                                ),
+                                                                egui::pos2(
+                                                                    mid_x,
+                                                                    track.bottom() + 1.5_f32,
+                                                                ),
+                                                            ],
+                                                            Stroke::new(0.85_f32, p.border),
+                                                        );
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                            });
                                     }
                                 });
                         }

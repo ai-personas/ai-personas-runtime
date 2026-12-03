@@ -105,10 +105,28 @@ pub(crate) struct PersonaNow {
     pub next_step: Option<String>,
     /// Full remaining list from its last self-judgment.
     pub remaining: Vec<String>,
-    /// Live reply draft from the in-flight call (tail, plain text).
+    /// Live reply draft from the in-flight call (clipped tail, plain text).
     pub draft: Option<String>,
+    /// Full live incoming reply draft text (preserving paragraph breaks).
+    pub live_draft: Option<String>,
+    /// Whether the live reply draft is a beginning-only excerpt.
+    pub draft_truncated: bool,
+    /// Active call or effect identifier (used to track real-time byte velocity).
+    pub call_id: Option<String>,
+    /// Active execution stage (`"appraisal"`, `"ordinary"`, `"tool"`, `"probe"`, or `""`).
+    pub call_stage: String,
+    /// Live cumulative bytes streamed for the active dispatched call.
+    pub stream_bytes: u64,
+    /// Unix timestamp of the last observed byte arrival for the active stream.
+    pub stream_observed_at: Option<i64>,
+    /// Unix timestamp when the active call or tool began (for live `mm:ss` timer).
+    pub call_started_at: Option<i64>,
     /// Tool or program in flight.
     pub tool: Option<String>,
+    /// Last 3 non-bookkeeping tool names executed by this persona (oldest → newest).
+    pub recent_tools: Vec<String>,
+    /// Owned open outcome reference this persona is most actively advancing.
+    pub active_outcome_id: Option<String>,
     /// Runner worker, active call or active tool right now.
     pub live: bool,
     /// Latest turn count on the active (or most recent) participation.
@@ -208,6 +226,9 @@ pub(crate) struct DeliveryArtifact {
     pub path: String,
     pub badge: &'static str,
     pub color: [u8; 3],
+    pub size: Option<u64>,
+    pub media: String,
+    pub revision: Option<u64>,
 }
 
 /// One receiving verification run recorded against a delivery edition.
@@ -394,6 +415,8 @@ pub(crate) struct StageModel {
     /// Whole workspace timeline, oldest first.
     pub timeline: Arc<Vec<Entry>>,
     pub pulse: Pulse,
+    /// Most recently exchanged peer-dialogue `(from_id, to_id, created_unix)`.
+    pub hottest_peer_edge: Option<(String, String, i64)>,
     persona_idx: BTreeMap<String, usize>,
     work_idx: BTreeMap<String, usize>,
     outcome_idx: BTreeMap<String, usize>,
@@ -1035,6 +1058,8 @@ pub(crate) struct Builder {
     issued: BTreeMap<String, (i64, i64)>,
     appraisal_reason_by_work: BTreeMap<(String, String), String>,
     appraisal_reason: BTreeMap<String, String>,
+    recent_tools: BTreeMap<String, Vec<String>>,
+    hottest_peer_edge: Option<(String, String, i64, i64)>,
     // Record-derived, refreshed with each snapshot.
     people: Vec<(String, String, u64, String)>,
     parts_by_persona: BTreeMap<String, Vec<Value>>,
@@ -1114,6 +1139,10 @@ impl Builder {
             needs: self.needs.clone(),
             timeline: self.timeline.clone(),
             pulse,
+            hottest_peer_edge: self
+                .hottest_peer_edge
+                .as_ref()
+                .map(|(from, to, created, _)| (from.clone(), to.clone(), *created)),
             persona_idx,
             work_idx: self.work_idx.clone(),
             outcome_idx: self.outcome_idx.clone(),
@@ -1174,6 +1203,18 @@ impl Builder {
                     }
                 }
             }
+            if kind == "tool_result" && !actor.is_empty() {
+                let tool_name = s(&event["body"], "tool");
+                if !tool_name.is_empty() && !tool_name.starts_with("persona.") {
+                    let trail = self.recent_tools.entry(actor.to_owned()).or_default();
+                    if trail.last().map(String::as_str) != Some(tool_name) {
+                        if trail.len() >= 3 {
+                            trail.remove(0);
+                        }
+                        trail.push(tool_name.to_owned());
+                    }
+                }
+            }
             let from = if actor.eq_ignore_ascii_case("user")
                 || (event["invocation"].is_null() && kind == "user_message")
             {
@@ -1194,6 +1235,19 @@ impl Builder {
                 "message" | "reply" | "user_message" | "invitation" | "delivery" | "asset_feedback"
             ) {
                 if let (Some(from), Some(to)) = (from, to) {
+                    if matches!(kind, "message" | "reply" | "invitation" | "asset_feedback") {
+                        if let (Node::Persona(a), Node::Persona(b)) = (&from, &to) {
+                            if a != b
+                                && self
+                                    .hottest_peer_edge
+                                    .as_ref()
+                                    .is_none_or(|(_, _, _, prev_seq)| seq >= *prev_seq)
+                            {
+                                self.hottest_peer_edge =
+                                    Some((a.clone(), b.clone(), created, seq));
+                            }
+                        }
+                    }
                     let key = (from, to);
                     let t = self.talk.entry(key.clone()).or_insert((0, seq));
                     *t = (t.0 + 1, seq);
@@ -1325,12 +1379,22 @@ impl Builder {
         });
 
         // Asset lookup for delivery artifact resolution.
-        let asset_paths: BTreeMap<&str, &str> = snap
+        let asset_meta: BTreeMap<&str, (&str, Option<u64>, &str, Option<u64>)> = snap
             .assets
             .iter()
             .filter_map(|a| {
                 let r = s(a, "reference");
-                (!r.is_empty()).then(|| (r, s(&a["body"], "path")))
+                (!r.is_empty()).then(|| {
+                    (
+                        r,
+                        (
+                            s(&a["body"], "path"),
+                            a["size"].as_u64(),
+                            s(a, "media"),
+                            a["revision"].as_u64(),
+                        ),
+                    )
+                })
             })
             .collect();
 
@@ -1367,19 +1431,43 @@ impl Builder {
                     .flatten()
                     .filter_map(Value::as_str)
                     .map(|href| {
-                        let resolved_path = asset_paths.get(href).copied().filter(|p| !p.is_empty());
+                        let (resolved_path, size, media, revision) =
+                            match asset_meta.get(href).copied() {
+                                Some((p, sz, m, rev)) => (
+                                    (!p.is_empty()).then_some(p),
+                                    sz,
+                                    m,
+                                    rev.or_else(|| {
+                                        href.rsplit_once('@')
+                                            .and_then(|(_, r)| r.parse::<u64>().ok())
+                                    }),
+                                ),
+                                None => (
+                                    None,
+                                    None,
+                                    "",
+                                    href.rsplit_once('@')
+                                        .and_then(|(_, r)| r.parse::<u64>().ok()),
+                                ),
+                            };
                         let path = resolved_path.unwrap_or(href);
                         let name = match resolved_path {
                             Some(p) => p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p),
                             None => href.strip_prefix("asset:").unwrap_or(href),
                         };
-                        let (badge, col) = widgets::format_pill(path);
+                        let fmt = crate::desktop::renderers::probe_path(
+                            path,
+                            (!media.is_empty()).then_some(media),
+                        );
                         DeliveryArtifact {
                             reference: href.to_owned(),
                             name: name.to_owned(),
                             path: path.to_owned(),
-                            badge,
-                            color: [col.r(), col.g(), col.b()],
+                            badge: fmt.tag,
+                            color: [fmt.color.r(), fmt.color.g(), fmt.color.b()],
+                            size,
+                            media: media.to_owned(),
+                            revision,
                         }
                     })
                     .collect();
@@ -1786,23 +1874,73 @@ impl Builder {
                     .and_then(|p| p["turn"].as_u64())
                     .or_else(|| mine.iter().filter_map(|p| p["turn"].as_u64()).max())
                     .unwrap_or(0);
+                let call_id = call
+                    .map(|c| s(c, "id"))
+                    .or_else(|| effect.map(|e| s(e, "id")))
+                    .filter(|cid| !cid.is_empty())
+                    .map(str::to_owned);
+                let call_stage = if let Some(c) = call {
+                    if s(c, "state").starts_with("probe_") || s(c, "stage") == "assessment" {
+                        "probe".to_owned()
+                    } else {
+                        match s(c, "stage") {
+                            "appraisal" => "appraisal".to_owned(),
+                            "ordinary" => "ordinary".to_owned(),
+                            other if !other.is_empty() && other != "unknown" => other.to_owned(),
+                            _ => "ordinary".to_owned(),
+                        }
+                    }
+                } else if effect.is_some() {
+                    "tool".to_owned()
+                } else {
+                    String::new()
+                };
+                let progress = call.and_then(|c| streams.get(s(c, "id")));
+                let stream_bytes = progress.map_or(0, |p| p.stream_bytes);
+                let stream_observed_at = progress.map(|p| p.observed_at).filter(|&ts| ts > 0);
+                let call_started_at = if let Some(c) = call {
+                    c["created"]
+                        .as_i64()
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| c["updated"].as_i64().filter(|&ts| ts > 0))
+                } else if let Some(e) = effect {
+                    e["started"]
+                        .as_i64()
+                        .filter(|&ts| ts > 0)
+                        .or_else(|| {
+                            e["foreground"]["accepted_at"]
+                                .as_i64()
+                                .filter(|&ts| ts > 0)
+                        })
+                } else {
+                    None
+                };
                 let mut waiting_on = None;
                 let mut draft = None;
+                let mut live_draft = None;
+                let mut draft_truncated = false;
                 let mut tool = None;
                 let (state, doing) = if let Some(c) = call {
-                    draft = streams
-                        .get(s(c, "id"))
-                        .and_then(|p| p.reply_draft.as_ref())
-                        .map(|d| tail(&d.text, 220))
-                        .filter(|t| !t.is_empty());
+                    if let Some(reply) = progress.and_then(|p| p.reply_draft.as_ref()) {
+                        let clean = reply
+                            .text
+                            .trim_matches('\u{feff}')
+                            .trim_start_matches(['\r', '\n']);
+                        if !clean.trim().is_empty() {
+                            live_draft = Some(clean.to_owned());
+                            draft_truncated = reply.truncated;
+                            let snippet = tail(clean, 220);
+                            if !snippet.is_empty() {
+                                draft = Some(snippet);
+                            }
+                        }
+                    }
                     let doing = draft.clone().unwrap_or_else(|| match s(c, "stage") {
                         "initialization" => "Initializing character".into(),
                         "assessment" => "Assessing a decision".into(),
                         "appraisal" => "Appraising the moment".into(),
                         "context_recovery" => "Recovering context".into(),
-                        _ if streams.get(s(c, "id")).is_some_and(|p| p.stream_bytes > 0) => {
-                            "Composing a decision…".into()
-                        }
+                        _ if stream_bytes > 0 => "Composing a decision…".into(),
                         _ => "Deciding what to do".into(),
                     });
                     (NowState::Thinking, doing)
@@ -1966,6 +2104,25 @@ impl Builder {
                     .map_or((0, None, None, None), |(n, q, c, l)| {
                         (*n, Some(*q), Some(*c), Some(l.clone()))
                     });
+                let owned_outcomes = self
+                    .outcomes_by_owner
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default();
+                let active_outcome_id = owned_outcomes
+                    .iter()
+                    .filter_map(|r| self.outcome_idx.get(r).and_then(|&i| self.outcomes.get(i)))
+                    .filter(|o| !outcome_is_complete(o))
+                    .min_by_key(|o| {
+                        let on_active_work = work.as_deref() == Some(o.work.as_str());
+                        let in_progress = matches!(
+                            o.state.as_str(),
+                            "in_progress" | "active" | "working" | "partial"
+                        );
+                        (!on_active_work, !in_progress)
+                    })
+                    .map(|o| o.reference.clone());
+                let recent_tools = self.recent_tools.get(id).cloned().unwrap_or_default();
                 PersonaNow {
                     id: id.clone(),
                     label: label.clone(),
@@ -1979,14 +2136,19 @@ impl Builder {
                     next_step,
                     remaining,
                     draft,
+                    live_draft,
+                    draft_truncated,
+                    call_id,
+                    call_stage,
+                    stream_bytes,
+                    stream_observed_at,
+                    call_started_at,
                     tool,
+                    recent_tools,
+                    active_outcome_id,
                     turn,
                     works: works.to_vec(),
-                    outcomes: self
-                        .outcomes_by_owner
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_default(),
+                    outcomes: owned_outcomes,
                     deliveries: self
                         .deliveries_by_owner
                         .get(id)

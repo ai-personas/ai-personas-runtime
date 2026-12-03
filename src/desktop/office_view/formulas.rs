@@ -14,6 +14,8 @@ const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/rela
 const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const ROWS: u32 = 1_048_576;
 const COLS: u32 = 16_384;
+const MAX_REFS_PER_CELL: usize = 64;
+const MAX_FUNCS_PER_CELL: usize = 32;
 
 pub(super) struct Source<'a> {
     zip: Zip<'a>,
@@ -206,10 +208,16 @@ impl<'a> Source<'a> {
                 }
                 next_col = pos.1 + 1;
                 let Some(f) = one(cell, "f")? else { continue };
+                let raw_type = f.attribute("t");
+                let kind_label = match raw_type {
+                    None | Some("normal") => "Normal",
+                    Some("shared") => "Shared",
+                    Some("array") => "Array",
+                    Some("dataTable") => "Data table",
+                    Some(_) => "Formula",
+                };
                 let metadata = [
-                    f.attribute("t")
-                        .filter(|&t| t != "normal")
-                        .map(str::to_owned),
+                    raw_type.filter(|&t| t != "normal").map(str::to_owned),
                     f.attribute("si").map(|s| format!("group {s}")),
                     f.attribute("ref").map(str::to_owned),
                 ]
@@ -217,25 +225,60 @@ impl<'a> Source<'a> {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
+                let expression = content(f)?;
+                let cached = one(cell, "v")?.map(content).transpose()?;
+                let value_kind = match cell.attribute("t") {
+                    None | Some("n") => "Number",
+                    Some("str") => "Text",
+                    Some("e") => "Error",
+                    Some("b") => "Boolean code",
+                    Some("s") => "Shared-string index",
+                    Some("d") => "Date",
+                    _ => "XML value",
+                };
+                let is_error = value_kind == "Error"
+                    || cached
+                        .as_deref()
+                        .is_some_and(is_formula_error_literal)
+                    || expression.contains("#REF!");
+                let (references, functions) = scan_formula(&expression);
                 cells.push(Cell {
                     pos,
+                    address: super::cell_name(pos),
+                    kind_label,
                     metadata,
-                    expression: content(f)?,
-                    cached: one(cell, "v")?.map(content).transpose()?,
-                    value_kind: match cell.attribute("t") {
-                        None | Some("n") => "Number",
-                        Some("str") => "Text",
-                        Some("e") => "Error",
-                        Some("b") => "Boolean code",
-                        Some("s") => "Shared-string index",
-                        Some("d") => "Date",
-                        _ => "XML value",
-                    },
+                    expression,
+                    cached,
+                    value_kind,
+                    is_error,
+                    references,
+                    functions,
                 });
             }
         }
         Ok(cells)
     }
+}
+
+fn is_formula_error_literal(value: &str) -> bool {
+    let trimmed = value.trim();
+    matches!(
+        trimmed,
+        "#NULL!"
+            | "#DIV/0!"
+            | "#VALUE!"
+            | "#REF!"
+            | "#NAME?"
+            | "#NUM!"
+            | "#N/A"
+            | "#GETTING_DATA"
+            | "#SPILL!"
+            | "#CALC!"
+            | "#FIELD!"
+            | "#CONNECT!"
+            | "#BLOCKED!"
+            | "#UNKNOWN!"
+    )
 }
 
 fn content(node: Node<'_, '_>) -> Result<String, String> {
@@ -248,6 +291,7 @@ fn content(node: Node<'_, '_>) -> Result<String, String> {
         .filter_map(|n| n.text())
         .collect())
 }
+
 fn index(s: &str, limit: u32) -> Option<u32> {
     if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -257,6 +301,7 @@ fn index(s: &str, limit: u32) -> Option<u32> {
         .filter(|n| (1..=limit).contains(n))
         .map(|n| n - 1)
 }
+
 /// Zero-based row/column, as in the values reader. Accept lowercase for desk entry.
 pub(super) fn position(address: &str) -> Option<(u32, u32)> {
     let (letters, digits) =
@@ -271,10 +316,217 @@ pub(super) fn position(address: &str) -> Option<(u32, u32)> {
     Some((index(digits, ROWS)?, col.checked_sub(1)?))
 }
 
+/// Resolve a local single-cell reference (like `$B$14` or `A1`) to its `(row, col)`.
+/// Cross-sheet references (`Sheet2!A1`) and multi-cell ranges (`A1:B4`) return `None`.
+pub(super) fn local_cell_pos(reference: &str) -> Option<(u32, u32)> {
+    if reference.contains('!') || reference.contains(':') {
+        return None;
+    }
+    let clean: String = reference.chars().filter(|&c| c != '$').collect();
+    position(&clean)
+}
+
+fn scan_cell_atom(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let alpha_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    let alpha_len = i - alpha_start;
+    if !(1..=3).contains(&alpha_len) {
+        return None;
+    }
+    if bytes.get(i) == Some(&b'$') {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let digit_len = i - digit_start;
+    if !(1..=7).contains(&digit_len) {
+        return None;
+    }
+    // Reject if followed immediately by identifier chars or `(` (e.g. `LOG10(` or `B2B`).
+    if let Some(&next) = bytes.get(i) {
+        if next.is_ascii_alphanumeric() || matches!(next, b'_' | b'(' | b'.') {
+            return None;
+        }
+    }
+    let slice = std::str::from_utf8(&bytes[start..i]).ok()?;
+    let clean: String = slice.chars().filter(|&c| c != '$').collect();
+    position(&clean)?;
+    Some(i)
+}
+
+fn scan_cell_or_range(bytes: &[u8], start: usize) -> Option<usize> {
+    let first_end = scan_cell_atom(bytes, start)?;
+    if bytes.get(first_end) == Some(&b':') {
+        if let Some(second_end) = scan_cell_atom(bytes, first_end + 1) {
+            return Some(second_end);
+        }
+    }
+    Some(first_end)
+}
+
+/// Passively extract unique cell/range references and function names from a literal
+/// spreadsheet formula expression without evaluating anything.
+fn scan_formula(expr: &str) -> (Vec<String>, Vec<String>) {
+    let mut refs: Vec<String> = Vec::new();
+    let mut funcs: Vec<String> = Vec::new();
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+
+    let mut push_ref = |s: &str| {
+        if refs.len() < MAX_REFS_PER_CELL && !refs.iter().any(|r| r.eq_ignore_ascii_case(s)) {
+            refs.push(s.to_owned());
+        }
+    };
+    let mut push_func = |raw: &str| {
+        let clean = raw
+            .strip_prefix("_xlfn.")
+            .or_else(|| raw.strip_prefix("_XLFN."))
+            .unwrap_or(raw)
+            .to_ascii_uppercase();
+        if !clean.is_empty()
+            && funcs.len() < MAX_FUNCS_PER_CELL
+            && !funcs.iter().any(|f| f == &clean)
+        {
+            funcs.push(clean);
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        // Skip non-ASCII UTF-8 characters safely.
+        if b >= 128 {
+            i += expr[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        // Skip quoted string literals `"..."` (Excel escapes quotes as `""`).
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += if bytes[i] < 128 {
+                    1
+                } else {
+                    expr[i..].chars().next().map_or(1, char::len_utf8)
+                };
+            }
+            continue;
+        }
+        // Quoted sheet prefix: `'Sheet Name'!A1:B10`
+        if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += if bytes[i] < 128 {
+                    1
+                } else {
+                    expr[i..].chars().next().map_or(1, char::len_utf8)
+                };
+            }
+            if bytes.get(i) == Some(&b'!') {
+                if let Some(ref_end) = scan_cell_or_range(bytes, i + 1) {
+                    push_ref(&expr[start..ref_end]);
+                    i = ref_end;
+                    continue;
+                }
+            }
+            continue;
+        }
+        // Skip error literals starting with `#`
+        if b == b'#' {
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'/' | b'!' | b'?' | b'_'))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        // Check direct cell / range reference (`$A$1`, `B2:C10`)
+        if b == b'$' || b.is_ascii_alphabetic() {
+            let prev_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.'));
+            if !prev_ident {
+                // First check unquoted sheet prefix `Sheet2!A1:B4` or function `SUM(`
+                let start = i;
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let mut j = i;
+                    while j < len
+                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.'))
+                    {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'(') {
+                        push_func(&expr[start..j]);
+                        i = j + 1;
+                        continue;
+                    }
+                    if bytes.get(j) == Some(&b'!') {
+                        if let Some(ref_end) = scan_cell_or_range(bytes, j + 1) {
+                            push_ref(&expr[start..ref_end]);
+                            i = ref_end;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ref_end) = scan_cell_or_range(bytes, start) {
+                    push_ref(&expr[start..ref_end]);
+                    i = ref_end;
+                    continue;
+                }
+            }
+        }
+        // `_xlfn.FUNC(` starting with underscore
+        if b == b'_' {
+            let start = i;
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.')) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'(') {
+                push_func(&expr[start..j]);
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    (refs, funcs)
+}
+
 pub(super) struct Cell {
     pub pos: (u32, u32),
+    pub address: String,
+    pub kind_label: &'static str,
     pub metadata: String,
     pub expression: String,
     pub cached: Option<String>,
     pub value_kind: &'static str,
+    pub is_error: bool,
+    pub references: Vec<String>,
+    pub functions: Vec<String>,
 }

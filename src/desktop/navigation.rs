@@ -81,11 +81,14 @@ impl App {
         let known = self.persona_catalog().contains_key(id)
             || self.view.conversation["persona_labels"].get(id).is_some();
         if known {
+            let p = theme::palette(ui);
+            let ink = p.ink(p.accent);
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Button::new(RichText::new(label).strong()).frame(false),
+                    egui::Button::new(RichText::new(label).strong().color(ink)).frame(false),
                 )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{id} · open persona profile"))
                 .clicked()
             {
@@ -97,20 +100,39 @@ impl App {
     }
 
     pub(super) fn workspace_navigation(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui);
+        let active_bar = p.ink_on(p.accent, p.header);
+        let nav_tab = |ui: &mut Ui, active: bool, label: &str| -> bool {
+            let text = if active {
+                RichText::new(label).strong().color(p.text)
+            } else {
+                RichText::new(label).color(p.muted)
+            };
+            let resp = ui
+                .selectable_label(active, text)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if active {
+                let r = resp.rect;
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 4.0_f32, r.bottom() - 2.0_f32),
+                    egui::pos2(r.right() - 4.0_f32, r.bottom()),
+                );
+                ui.painter().rect_filled(bar, 1.0_f32, active_bar);
+            }
+            resp.clicked()
+        };
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0_f32;
             for (tab, label) in [(5, "Overview"), (6, "Personas")] {
-                if ui.selectable_label(self.tab == tab, label).clicked() {
+                if nav_tab(ui, self.tab == tab, label) {
                     self.tab = tab;
                 }
             }
-            ui.separator();
+            design::divider_v(ui, 16.0_f32);
             let task_available = self.selected().is_some();
             ui.add_enabled_ui(task_available, |ui| {
                 for (mode, label) in [(0, "Conversation"), (1, "Collaboration")] {
-                    if ui
-                        .selectable_label(self.tab == 0 && self.conversation_mode == mode, label)
-                        .clicked()
-                    {
+                    if nav_tab(ui, self.tab == 0 && self.conversation_mode == mode, label) {
                         self.tab = 0;
                         self.conversation_mode = mode;
                     }
@@ -121,7 +143,9 @@ impl App {
                     (3, "Activity"),
                     (4, "Sessions"),
                 ] {
-                    ui.selectable_value(&mut self.tab, tab, label);
+                    if nav_tab(ui, self.tab == tab, label) {
+                        self.tab = tab;
+                    }
                 }
             });
         });

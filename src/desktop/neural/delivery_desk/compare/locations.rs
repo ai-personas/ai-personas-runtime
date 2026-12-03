@@ -39,8 +39,21 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
     );
     ui.horizontal_wrapped(|ui| {
         theme::badge(ui, &format!("{} bytes", found.fingerprint.bytes), TEAL);
-        ui.small(format!("SHA-256 {}…", &found.fingerprint.sha256[..12]))
-            .on_hover_text(&found.fingerprint.sha256);
+        let short_sha: String = found.fingerprint.sha256.chars().take(12).collect();
+        ui.label(
+            RichText::new(format!("SHA-256 {short_sha}…"))
+                .monospace()
+                .small()
+                .color(theme::palette(ui).muted),
+        )
+        .on_hover_text(&found.fingerprint.sha256);
+        if ui
+            .small_button("Copy hash")
+            .on_hover_text("Copy full SHA-256 digest")
+            .clicked()
+        {
+            ui.ctx().copy_text(found.fingerprint.sha256.clone());
+        }
         if ui.link("Inspect source ↗").clicked() {
             action = Some(Action::Open(found.source.side, found.source.path.clone()));
         }
@@ -105,28 +118,40 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
         for (label, s) in [("Source", a), ("Searched", b)] {
             ui.strong(label);
             ui.add(
-                egui::Label::new(format!(
-                    "{}\n{}\n{}\nZIP SHA-256 {}",
-                    s.edition, s.file, s.path, s.sha256
-                ))
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}\n{}\n{}\nZIP SHA-256 {}",
+                        s.edition, s.file, s.path, s.sha256
+                    ))
+                    .monospace()
+                    .small(),
+                )
                 .wrap()
                 .selectable(true),
             );
         }
         ui.add(
-            egui::Label::new(format!(
-                "Source member: {} bytes\nSHA-256 {}",
-                found.fingerprint.bytes, found.fingerprint.sha256
-            ))
+            egui::Label::new(
+                RichText::new(format!(
+                    "Source member: {} bytes\nSHA-256 {}",
+                    found.fingerprint.bytes, found.fingerprint.sha256
+                ))
+                .monospace()
+                .small(),
+            )
             .wrap()
             .selectable(true),
         );
         if let Some(other) = &found.at_original_path {
             ui.add(
-                egui::Label::new(format!(
-                    "Other ZIP at original path: {} bytes\nSHA-256 {}",
-                    other.bytes, other.sha256
-                ))
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Other ZIP at original path: {} bytes\nSHA-256 {}",
+                        other.bytes, other.sha256
+                    ))
+                    .monospace()
+                    .small(),
+                )
                 .wrap()
                 .selectable(true),
             );

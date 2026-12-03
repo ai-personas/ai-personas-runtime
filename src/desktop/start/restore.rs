@@ -67,7 +67,16 @@ impl App {
         let accent_ink = pal.ink(pal.accent);
         let teal = Color32::from_rgb(76, 174, 152);
         let teal_ink = pal.ink(teal);
-        let width = (ctx.content_rect().width() - 60.0_f32).clamp(260.0_f32, 550.0_f32);
+        let scrim_id = egui::Id::new("restore-workspace-scrim");
+        let win_id = egui::Id::new("restore-workspace");
+        let _scrim = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let width = (viewport.width() - 32.0_f32).clamp(260.0_f32, 550.0_f32);
         let modal_frame = egui::Frame::new()
             .fill(pal.panel)
             .stroke(egui::Stroke::new(
@@ -75,19 +84,16 @@ impl App {
                 pal.border.lerp_to_gamma(pal.muted, 0.25_f32),
             ))
             .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(12))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
-            });
+            .inner_margin(egui::Margin::same(14))
+            .shadow(pal.elevated_shadow());
 
-        egui::Window::new("Restore workspace")
-            .id(egui::Id::new("restore-workspace"))
+        let win_resp = egui::Window::new("Restore workspace")
+            .id(win_id)
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .frame(modal_frame)
             .collapsible(false)
+            .constrain_to(viewport)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .resizable(false)
             .min_width(1.0_f32)
@@ -97,113 +103,53 @@ impl App {
                 ui.set_width(width);
                 let p = theme::palette(ui);
 
-                // Header strip
-                let header_resp = egui::Frame::new()
-                    .fill(p.header)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .corner_radius(7)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×").size(15.0_f32).strong().color(p.text),
-                                        )
-                                        .small()
-                                        .min_size(egui::vec2(24.0_f32, 22.0_f32)),
+                // Single unified Studio modal header
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0_f32;
+                        if theme::icon_button(ui, theme::Icon::Close, "Close restore dialog")
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                        design::pill_tag(ui, "ARCHIVE RESTORE", p.accent, true, false);
+                        ui.with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                theme::glyph(ui, theme::Icon::Refresh, accent_ink);
+                                ui.add(
+                                    egui::Label::new(
+                                        design::display("Restore a workspace", 23.0_f32)
+                                            .color(p.text),
                                     )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Close restore dialog")
-                                    .clicked()
-                                {
-                                    open = false;
-                                }
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 7.0_f32;
-                                        theme::glyph(ui, theme::Icon::Refresh, accent_ink);
-                                        let badge_fill = p.panel.lerp_to_gamma(
-                                            p.accent,
-                                            if dark { 0.20_f32 } else { 0.12_f32 },
-                                        );
-                                        let badge_ink = p.ink_on(p.accent, badge_fill);
-                                        egui::Frame::new()
-                                            .fill(badge_fill)
-                                            .stroke(egui::Stroke::new(
-                                                0.85_f32,
-                                                badge_ink.gamma_multiply(if dark {
-                                                    0.45_f32
-                                                } else {
-                                                    0.30_f32
-                                                }),
-                                            ))
-                                            .corner_radius(4)
-                                            .inner_margin(egui::Margin::symmetric(6, 1))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new("ARCHIVE RESTORE")
-                                                        .monospace()
-                                                        .size(10.5_f32)
-                                                        .strong()
-                                                        .color(badge_ink),
-                                                );
-                                            });
-                                        ui.label(
-                                            RichText::new("Local Studio")
-                                                .size(12.0_f32)
-                                                .color(p.muted),
-                                        );
-                                    },
+                                    .truncate(),
                                 );
-                            });
-                        });
-                    })
-                    .response;
-
-                // Subtle copper-to-teal accent hairline along the top of the header strip
-                let hr = header_resp.rect;
-                if hr.width() > 36.0_f32 {
-                    let mid_x = hr.left() + hr.width() * 0.45_f32;
-                    let y = hr.top() + 1.0_f32;
-                    ui.painter().line_segment(
-                        [egui::pos2(hr.left() + 8.0_f32, y), egui::pos2(mid_x, y)],
-                        egui::Stroke::new(
-                            1.75_f32,
-                            accent_ink.gamma_multiply(if dark { 0.80_f32 } else { 0.68_f32 }),
-                        ),
-                    );
-                    ui.painter().line_segment(
-                        [egui::pos2(mid_x, y), egui::pos2(hr.right() - 8.0_f32, y)],
-                        egui::Stroke::new(
-                            1.75_f32,
-                            teal_ink.gamma_multiply(if dark { 0.68_f32 } else { 0.58_f32 }),
-                        ),
-                    );
-                }
-
+                            },
+                        );
+                    });
+                });
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Bring saved personas, decision records, and issued work into a fresh local workspace.",
+                        )
+                        .size(12.5_f32)
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
                 ui.add_space(8.0_f32);
+
+                let error_reserve = if self.error.is_some() { 54.0_f32 } else { 0.0_f32 };
                 egui::ScrollArea::vertical()
                     .id_salt("restore-locations")
-                    .max_height((ctx.content_rect().height() - 210.0_f32).max(120.0_f32))
+                    .max_height((viewport.height() - 188.0_f32 - error_reserve).max(120.0_f32))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(design::display("Restore a workspace", 26.0_f32).color(p.text));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "Bring saved personas, decision records, and issued work into a fresh local workspace.",
-                                )
-                                .size(13.0_f32)
-                                .color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(10.0_f32);
-
                         // Section 01: Archive & destination parent
                         let mut edited = false;
                         egui::Frame::new()
@@ -320,40 +266,50 @@ impl App {
                                     );
                                 });
                         }
-                        if let Some(error) = &self.error {
-                            ui.add_space(8.0_f32);
-                            let err_hue = Color32::from_rgb(237, 133, 130);
-                            let err_fill = p.panel.lerp_to_gamma(
-                                err_hue,
-                                if dark { 0.16_f32 } else { 0.10_f32 },
-                            );
-                            let err_ink = p.ink_on(err_hue, err_fill);
-                            egui::Frame::new()
-                                .fill(err_fill)
-                                .stroke(egui::Stroke::new(
-                                    0.85_f32,
-                                    err_ink.gamma_multiply(0.45_f32),
-                                ))
-                                .corner_radius(6)
-                                .inner_margin(egui::Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(error).size(12.0_f32).color(err_ink),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                        }
                         ui.add_space(4.0_f32);
                     });
 
                 ui.add_space(6.0_f32);
-                ui.separator();
+                design::divider_h(ui);
                 ui.add_space(6.0_f32);
-                let ready = form.destination().is_some()
-                    && (!form.select_project || !form.project.trim().is_empty());
+                if let Some(error) = &self.error {
+                    let err_fill = p.wash(theme::CORAL);
+                    let err_ink = p.ink_on(theme::CORAL, err_fill);
+                    egui::Frame::new()
+                        .fill(err_fill)
+                        .stroke(egui::Stroke::new(0.85_f32, p.border_for(theme::CORAL)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error).size(12.0_f32).color(err_ink),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(6.0_f32);
+                }
+
+                let mut missing: Vec<&str> = Vec::new();
+                if form.archive.trim().is_empty() {
+                    missing.push("workspace archive");
+                }
+                if form.destination.trim().is_empty() {
+                    missing.push("destination parent folder");
+                } else if form.destination().is_none() {
+                    missing.push("valid archive filename");
+                }
+                if form.select_project && form.project.trim().is_empty() {
+                    missing.push("project folder");
+                }
+                let ready = missing.is_empty();
+                let disabled_tip = if self.busy {
+                    "Restoring workspace archive…".to_owned()
+                } else {
+                    format!("Still needed: {}.", missing.join(", "))
+                };
                 let status_hue = if ready { theme::GREEN } else { p.accent };
                 let status_fill = p.panel.lerp_to_gamma(
                     status_hue,
@@ -363,15 +319,18 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
-                        if ui
-                            .add_enabled(!self.busy && ready, theme::primary("Restore and open"))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        let primary_resp = ui
+                            .add_enabled_ui(!self.busy && ready, |ui| {
+                                theme::primary_btn(ui, "Restore and open")
+                            })
+                            .inner
+                            .on_disabled_hover_text(disabled_tip);
+                        if primary_resp.clicked() {
                             submit = true;
                         }
                         if ui
-                            .add_enabled(!self.busy, egui::Button::new("Cancel"))
+                            .add_enabled_ui(!self.busy, |ui| theme::ghost_btn(ui, "Cancel"))
+                            .inner
                             .clicked()
                         {
                             open = false;
@@ -401,6 +360,17 @@ impl App {
                     });
                 });
             });
+        if let Some(resp) = win_resp {
+            let layer_painter = ctx.layer_painter(resp.response.layer_id);
+            design::specimen_card_chrome(
+                &layer_painter,
+                resp.response.rect,
+                10.0_f32,
+                Some(pal.accent),
+                pal,
+                dark,
+            );
+        }
         if !self.busy
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())

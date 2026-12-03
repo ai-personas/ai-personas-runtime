@@ -48,20 +48,25 @@ impl Address {
         let Self::Number(seq) = self else {
             notice_plate(
                 ui,
+                Some(theme::CORAL),
+                false,
                 "Invalid event address",
                 "Use a number like #123 (no leading zeros), or an exact handle like experience:event-123@1.",
             );
             return None;
         };
         if app.snapshot.status.is_null() {
+            let unavailable = app.error.is_some();
             notice_plate(
                 ui,
-                if app.error.is_some() {
+                unavailable.then_some(theme::CORAL),
+                !unavailable,
+                if unavailable {
                     "Workspace unavailable"
                 } else {
                     "Opening workspace…"
                 },
-                if app.error.is_some() {
+                if unavailable {
                     "Workspace data is unavailable."
                 } else {
                     "Timeline events will be searchable once the snapshot loads."
@@ -73,6 +78,8 @@ impl Address {
         let Some(i) = home_navigation::event_position(&app.events, &reference) else {
             notice_plate(
                 ui,
+                Some(theme::ACCENT),
+                false,
                 &format!("Event #{seq} not found"),
                 "No event with this sequence number exists in the loaded workspace timeline.",
             );
@@ -83,6 +90,8 @@ impl Address {
         let Some(activity) = app.home_index.activity(work) else {
             notice_plate(
                 ui,
+                Some(theme::CORAL),
+                false,
                 &format!("Activity unavailable for #{seq}"),
                 "The activity owning this event is not available in the current index.",
             );
@@ -93,7 +102,12 @@ impl Address {
             app.event_author(event),
             app.event_heading(event)
         );
-        let subtitle = format!("{}  ·  {}", s(event, "created_utc"), activity.title);
+        let when = calm_utc(s(event, "created_utc"));
+        let subtitle = if when.is_empty() {
+            activity.title.clone()
+        } else {
+            format!("{when}  ·  {}", activity.title)
+        };
         let badge = format!("#{seq}");
         let meta = RowMeta {
             actor: s(event, "actor"),
@@ -125,21 +139,78 @@ impl Address {
     }
 }
 
-fn notice_plate(ui: &mut Ui, heading: &str, detail: &str) {
+fn calm_utc(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((date, rest)) = trimmed.split_once('T') {
+        let time = rest
+            .trim_end_matches('Z')
+            .split('.')
+            .next()
+            .unwrap_or(rest);
+        let hm = if time.len() >= 5 && time.is_char_boundary(5) {
+            &time[..5]
+        } else {
+            time
+        };
+        return format!("{date} {hm} UTC");
+    }
+    trimmed.to_owned()
+}
+
+fn notice_plate(
+    ui: &mut Ui,
+    tone: Option<Color32>,
+    loading: bool,
+    heading: &str,
+    detail: &str,
+) {
     let p = theme::palette(ui);
-    egui::Frame::new()
-        .fill(p.field)
-        .stroke(Stroke::new(0.85_f32, p.hairline))
+    let dark = ui.visuals().dark_mode;
+    let (fill, border, heading_col, detail_col) = if let Some(col) = tone {
+        let wash = p.wash(col);
+        (
+            wash,
+            p.border_for(col),
+            p.ink_on(col, wash),
+            p.ink_on(p.text, wash),
+        )
+    } else {
+        (p.field, p.hairline, p.text, p.muted)
+    };
+    let resp = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.9_f32, border))
         .corner_radius(7)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 3.0_f32;
-            ui.label(RichText::new(heading).strong().size(13.0_f32).color(p.text));
-            ui.add(
-                egui::Label::new(RichText::new(detail).size(12.0_f32).color(p.muted)).wrap(),
-            );
-        });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                if loading {
+                    ui.spinner();
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0_f32;
+                    ui.label(
+                        RichText::new(heading)
+                            .strong()
+                            .size(13.0_f32)
+                            .color(heading_col),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail).size(12.0_f32).color(detail_col),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        })
+        .response;
+    design::specimen_card_chrome(ui.painter(), resp.rect, 7.0_f32, tone, p, dark);
 }
 
 pub(super) fn open(app: &mut App, reference: &str, work: &str) {

@@ -26,14 +26,28 @@ impl<'a> Draft<'a> {
 
     fn heading(&self, ui: &mut Ui) {
         let p = theme::palette(ui);
-        theme::glyph(ui, Icon::Conversation, p.accent);
+        let bg = draft_fill(p);
+        let ink = p.ink_on(p.accent, bg);
+        theme::glyph(ui, Icon::Conversation, ink);
         ui.label(
             RichText::new("Draft reply")
                 .size(13.0_f32)
                 .strong()
-                .color(p.accent),
+                .color(ink),
         )
         .on_hover_text("Reply text received during this call.");
+        if self.truncated {
+            let caret_col = phosphor_caret_color(ui, p, bg);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("▍")
+                        .monospace()
+                        .size(12.5_f32)
+                        .color(caret_col),
+                )
+                .selectable(false),
+            );
+        }
     }
 
     fn excerpt_label(&self, ui: &mut Ui, truncate: bool) {
@@ -72,15 +86,31 @@ impl<'a> Draft<'a> {
             .auto_shrink([false, false])
             .stick_to_bottom(!reading)
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(self.text)
-                            .font(font)
-                            .color(theme::palette(ui).text),
-                    )
-                    .wrap()
-                    .selectable(true),
-                )
+                let p = theme::palette(ui);
+                let bg = draft_fill(p);
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    self.text,
+                    0.0_f32,
+                    egui::TextFormat {
+                        font_id: font.clone(),
+                        color: p.text,
+                        ..Default::default()
+                    },
+                );
+                if !self.truncated {
+                    let caret_col = phosphor_caret_color(ui, p, bg);
+                    job.append(
+                        " ▍",
+                        0.0_f32,
+                        egui::TextFormat {
+                            font_id: egui::FontId::monospace(13.5_f32),
+                            color: caret_col,
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.add(egui::Label::new(job).wrap().selectable(true))
             });
         // Egui releases the bottom anchor on manual scroll. Hold it during text
         // selection too, so the reader can finish selecting and copying a passage.
@@ -97,10 +127,22 @@ impl<'a> Draft<'a> {
     }
 }
 
+fn draft_fill(p: theme::Palette) -> Color32 {
+    p.field.lerp_to_gamma(p.header, 0.45_f32)
+}
+
+fn phosphor_caret_color(ui: &Ui, p: theme::Palette, bg: Color32) -> Color32 {
+    let t = ui.input(|i| i.time);
+    let pulse = ((t * 2.8_f64).sin() as f32) * 0.5_f32 + 0.5_f32;
+    ui.ctx().request_repaint_after(Duration::from_millis(65));
+    let alpha = 0.28_f32 + 0.68_f32 * pulse;
+    p.ink_on(TEAL, bg).gamma_multiply(alpha)
+}
+
 fn draft_frame(ui: &Ui) -> egui::Frame {
     let p = theme::palette(ui);
     egui::Frame::new()
-        .fill(p.field.lerp_to_gamma(p.header, 0.45_f32))
+        .fill(draft_fill(p))
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(9, 6))
@@ -154,11 +196,12 @@ impl App {
             .iter()
             .position(|d| d.id == self.live_board.draft_call)
             .unwrap_or(0);
-        // Keep the saved rows anchored at the top and the composer reachable as the text grows.
+        // Keep the saved timeline rows and composer generous while a reply streams.
         let available = ui.available_height().max(0.0_f32);
-        let height = (available * 0.38_f32)
-            .clamp(86.0_f32, 116.0_f32)
-            .min(available * 0.58_f32);
+        let height = (available * 0.24_f32)
+            .clamp(68.0_f32, 96.0_f32)
+            .min((available * 0.34_f32).max(52.0_f32))
+            .min(available);
         egui::TopBottomPanel::bottom(egui::Id::new(("current-public-reply", &self.work)))
             .exact_height(height)
             .resizable(false)

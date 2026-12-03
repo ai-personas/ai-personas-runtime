@@ -1,27 +1,35 @@
 //! A bounded in-page preview of a single immutable package member.
-use super::super::super::data_view;
 use super::{issued_document, *};
 use ai_personas::neural::issued_files::{Edition, Source};
+use crate::desktop::{
+    data_view, design, document, html_view as html,
+    neural::pdf_pages as pdf,
+    renderers::{
+        decode_text_bytes, probe_bytes, probe_path, RenderInput, RenderOutcome, RenderProfile,
+        RendererGroup, RendererOffer, RendererRegistry, ShellAction, ViewCommand,
+    },
+};
 use std::{
-    io::Cursor,
+    fmt::Write as _,
+    io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::desktop::html_view as html;
 #[path = "archive.rs"]
 mod archive;
 #[path = "straight_paths.rs"]
 mod straight_paths;
 pub(in crate::desktop::neural) use archive::Member as ZipFile;
-use super::super::pdf_pages as pdf;
 
 // These bounds apply to the inline preview only. The original revision stays
 // available in the full file viewer and in the package.
 pub(super) const SOURCE_LIMIT: u64 = 24 * 1024 * 1024;
+pub(super) const HEX_READ_LIMIT: u64 = 128 * 1024 * 1024;
 const RASTER_PIXELS: u64 = 24_000_000;
-const TEXT_CHARS: usize = 6400;
-const TEXT_LINES: usize = 65;
+const SOURCE_LINES_PER_PAGE: usize = 800;
+const LARGE_MARKDOWN_READ_LIMIT: usize = 512 * 1024;
+const HEX_PAGE_BYTES: u64 = 1024;
 const MIN_IMAGE_ZOOM: f32 = 0.10_f32;
 const MAX_IMAGE_ZOOM: f32 = 8.0_f32;
 const IMAGE_ZOOM_STEP: f32 = 1.25_f32;
@@ -29,8 +37,10 @@ const DARK_PCB_BG: [u8; 3] = [15, 22, 27];
 const CAM_BADGE_EMERALD: Color32 = Color32::from_rgb(82, 206, 152);
 const ZOOM_GESTURE_HINT: &str =
     "Drag to pan · Ctrl+scroll to zoom · Double-click to toggle 100%/Fit";
+const BUILTIN_SOURCE_ID: &str = "__builtin_source";
+const BUILTIN_HEX_ID: &str = "__builtin_hex";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Pdf,
     Vector,
@@ -40,7 +50,7 @@ enum Kind {
     Archive,
     Table(bool), // true for TSV
     Markdown,
-    Text,
+    Registry,
     Other,
 }
 
@@ -48,8 +58,39 @@ enum Kind {
 struct TextMeta {
     bytes: usize,
     total_lines: usize,
-    shown_lines: usize,
-    truncated: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RasterMat {
+    #[default]
+    Checker,
+    Paper,
+    Dark,
+}
+
+impl RasterMat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checker => "Check",
+            Self::Paper => "Paper",
+            Self::Dark => "Dark",
+        }
+    }
+
+    fn hover(self) -> &'static str {
+        match self {
+            Self::Checker => "Theme-aware checkerboard transparency mat",
+            Self::Paper => "Warm studio paper backdrop",
+            Self::Dark => "Dark optical backdrop",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageMode {
+    Drawn,
+    Centerlines,
+    Source,
 }
 
 #[derive(Clone, Copy)]
@@ -130,30 +171,40 @@ impl Format {
             _ if print_preview::is_html(path, media) => Kind::Html,
             ("md" | "markdown", _) | (_, "text/markdown") => Kind::Markdown,
             (
-                "txt" | "json" | "yaml" | "yml" | "xml" | "net" | "kicad_sch"
-                | "kicad_pcb" | "cir" | "spice" | "py" | "rs" | "sh" | "js" | "ts" | "toml"
-                | "sha256" | "scad",
-                _,
-            ) => Kind::Text,
-            (
                 "gbr" | "ger" | "gerber" | "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp"
                 | "gbp" | "gko" | "gml" | "gm1",
                 _,
             ) => Kind::Cam(false),
             ("drl" | "xln" | "exc", _) => Kind::Cam(true),
-            (other, _)
-                if other
-                    .strip_prefix('g')
-                    .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) =>
+            (other, _) if widgets::is_numbered_gerber_ext(other) => Kind::Cam(false),
+            // Geometry and trace formats handled by Studio's native decoders.
+            ("stl" | "obj" | "gltf" | "glb" | "3mf" | "vcd" | "dxf", _) => Kind::Other,
+            (
+                "txt" | "json" | "jsonl" | "geojson" | "gbrjob" | "yaml" | "yml" | "xml"
+                | "toml" | "ini" | "cfg" | "conf" | "net" | "kicad_pro" | "kicad_sch"
+                | "kicad_pcb" | "kicad_mod" | "kicad_sym" | "kicad_wks" | "cir" | "sp"
+                | "spice" | "py" | "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh"
+                | "v" | "sv" | "vh" | "sh" | "bash" | "zsh" | "js" | "jsx" | "mjs" | "cjs"
+                | "ts" | "tsx" | "diff" | "patch" | "ipynb" | "dot" | "gv" | "mmd" | "mermaid"
+                | "puml" | "plantuml" | "d2" | "scad" | "docx" | "xlsx" | "pptx" | "odt"
+                | "ods" | "odp" | "epub" | "sql" | "css" | "scss" | "rst" | "log" | "sha256"
+                | "go" | "java" | "kt" | "swift" | "zig" | "rb" | "pl" | "r" | "nix" | "tf"
+                | "makefile" | "mk" | "cmake" | "dockerfile" | "glsl" | "wgsl" | "s" | "asm"
+                | "ld",
+                _,
+            ) => Kind::Registry,
+            (_, mime)
+                if mime.starts_with("text/")
+                    || mime == "application/json"
+                    || mime == "application/xml"
+                    || mime.ends_with("+json")
+                    || mime.ends_with("+xml") =>
             {
-                Kind::Cam(false)
+                Kind::Registry
             }
-            // Text-encoded geometry and digital traces need the full native
-            // decoder, not a truncated text/plain excerpt.
-            ("stl" | "obj" | "gltf" | "glb" | "vcd" | "dxf", _) => Kind::Other,
-            (_, mime) if mime.starts_with("text/") || mime == "application/json" => Kind::Text,
             _ => Kind::Other,
         };
+        let probed = probe_path(path, (!mime.is_empty()).then_some(mime.as_str()));
         let label = match (kind, ext.as_str()) {
             (Kind::Pdf, _) => "PDF document".into(),
             (Kind::Vector, _) => "SVG drawing".into(),
@@ -165,37 +216,63 @@ impl Format {
             (Kind::Table(false), _) => "CSV table".into(),
             (Kind::Table(true), _) => "TSV table".into(),
             (Kind::Markdown, _) => "Markdown".into(),
-            (Kind::Text, "kicad_sch") => "KiCad schematic".into(),
-            (Kind::Text, "kicad_pcb") => "KiCad PCB".into(),
+            (Kind::Registry, "json" | "jsonl" | "geojson") => "JSON document".into(),
+            (Kind::Registry, "gbrjob") => "Gerber job".into(),
+            (Kind::Registry, "kicad_pro") => "KiCad project".into(),
+            (Kind::Registry, "kicad_sch") => "KiCad schematic".into(),
+            (Kind::Registry, "kicad_pcb") => "KiCad PCB".into(),
+            (Kind::Registry, "ipynb") => "Jupyter notebook".into(),
+            (Kind::Registry, "diff" | "patch") => "Diff / patch".into(),
+            (Kind::Registry, "dot" | "gv") => "Graphviz diagram".into(),
+            (Kind::Registry, "mmd" | "mermaid") => "Mermaid diagram".into(),
+            (Kind::Registry, "scad") => "OpenSCAD model".into(),
+            (Kind::Other, "3mf") => "3MF model".into(),
+            (Kind::Registry, "py") => "Python source".into(),
+            (Kind::Registry, "rs") => "Rust source".into(),
+            (Kind::Registry, "c") => "C source".into(),
+            (Kind::Registry, "h") => "C header".into(),
+            (Kind::Registry, "v") => "Verilog source".into(),
+            (Kind::Registry, "sv") => "SystemVerilog source".into(),
+            (Kind::Registry, "cir" | "sp" | "spice") => "SPICE netlist".into(),
+            (Kind::Registry, "xml") => "XML document".into(),
+            (Kind::Registry, "yaml" | "yml") => "YAML document".into(),
+            (Kind::Registry, "toml") => "TOML document".into(),
+            (Kind::Registry, "txt" | "") => "Text file".into(),
             (Kind::Other, "vcd") => "Digital logic trace".into(),
-            (Kind::Text, "py") => "Python source".into(),
-            (Kind::Text, "txt" | "") => "Text file".into(),
+            _ if probed.tag != "FILE" && !probed.display_name.is_empty() => {
+                probed.display_name.into()
+            }
             (_, "") => {
                 if mime.is_empty() {
                     "File".into()
                 } else {
-                    mime.into()
+                    mime
                 }
             }
             (_, ext) => format!("{} file", ext.to_uppercase()),
         };
         Self { label, kind }
     }
+
     pub fn visual(&self) -> bool {
         matches!(
             self.kind,
             Kind::Vector | Kind::Raster | Kind::Pdf | Kind::Cam(_)
         )
     }
+
     pub fn inline(&self) -> bool {
         !matches!(self.kind, Kind::Other)
     }
+
     pub fn html(&self) -> bool {
         matches!(self.kind, Kind::Html)
     }
+
     pub fn markdown(&self) -> bool {
         matches!(self.kind, Kind::Markdown)
     }
+
     pub fn archive(&self) -> bool {
         matches!(self.kind, Kind::Archive)
     }
@@ -208,13 +285,17 @@ struct Job {
     file_path: String,
     file_digest: String,
     path: String,
+    media: String,
     kind: Kind,
     page: u32,
     serial: u64,
     ctx: egui::Context,
     member: Option<archive::Member>,
     cam_cancel: Arc<artifacts::PreviewCancellation>,
+    preferred_renderer: Option<String>,
+    force_hex: bool,
 }
+
 struct CamMeta {
     excellon: bool,
     function: String,
@@ -228,41 +309,452 @@ struct CamMeta {
     drill_tools: usize,
 }
 
+enum HexBacking {
+    Memory(Arc<[u8]>),
+    TempFile {
+        _dir: Arc<tempfile::TempDir>,
+        path: PathBuf,
+    },
+}
+
+struct HexData {
+    backing: HexBacking,
+    len: u64,
+    page: u64,
+    cached_page: Option<u64>,
+    cached_bytes: Vec<u8>,
+    cached_text: String,
+    show_text: bool,
+    reason: Option<String>,
+    offers: Vec<RendererOffer>,
+    has_source_fallback: bool,
+}
+
+impl HexData {
+    fn from_arc(
+        bytes: Arc<[u8]>,
+        reason: Option<String>,
+        offers: Vec<RendererOffer>,
+        has_source_fallback: bool,
+    ) -> ai_personas::neural::Result<Self> {
+        let len = bytes.len() as u64;
+        let backing = if len > SOURCE_LIMIT {
+            let dir = Arc::new(tempfile::Builder::new().prefix("studio-hex-").tempdir()?);
+            let path = dir.path().join("payload.bin");
+            std::fs::write(&path, &bytes)?;
+            HexBacking::TempFile { _dir: dir, path }
+        } else {
+            HexBacking::Memory(bytes)
+        };
+        let mut out = Self {
+            backing,
+            len,
+            page: 0,
+            cached_page: None,
+            cached_bytes: Vec::new(),
+            cached_text: String::new(),
+            show_text: false,
+            reason,
+            offers,
+            has_source_fallback,
+        };
+        out.ensure_page(0);
+        Ok(out)
+    }
+
+    fn read_slice(&self, offset: u64, count: usize) -> Vec<u8> {
+        match &self.backing {
+            HexBacking::Memory(buf) => {
+                let start = (offset as usize).min(buf.len());
+                let end = start.saturating_add(count).min(buf.len());
+                buf[start..end].to_vec()
+            }
+            HexBacking::TempFile { path, .. } => {
+                let Ok(mut f) = std::fs::File::open(path) else {
+                    return Vec::new();
+                };
+                if f.seek(SeekFrom::Start(offset)).is_err() {
+                    return Vec::new();
+                }
+                let mut out = vec![0u8; count];
+                let mut total = 0usize;
+                while total < count {
+                    match f.read(&mut out[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(_) => break,
+                    }
+                }
+                out.truncate(total);
+                out
+            }
+        }
+    }
+
+    fn ensure_page(&mut self, page: u64) {
+        let max_page = self.len.saturating_sub(1) / HEX_PAGE_BYTES;
+        let page = page.min(max_page);
+        if self.cached_page == Some(page) {
+            return;
+        }
+        let offset = page * HEX_PAGE_BYTES;
+        let mut raw = self.read_slice(offset, HEX_PAGE_BYTES as usize + 3);
+        let end = raw.len().min(HEX_PAGE_BYTES as usize);
+        let bom = self.read_slice(0, 3);
+        let text = hex_page_text(&raw, end, page, &bom);
+        raw.truncate(end);
+        self.page = page;
+        self.cached_page = Some(page);
+        self.cached_bytes = raw;
+        self.cached_text = text;
+    }
+
+    fn ui(&mut self, ui: &mut Ui, reference: &str, stage_height: Option<f32>) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let total_pages = self.len.div_ceil(HEX_PAGE_BYTES).max(1);
+        let mut target = self.page + 1;
+        if let Some(reason) = &self.reason {
+            let wash = widgets::dual_wash(p, dark, theme::ACCENT);
+            let ink = p.ink_on(theme::ACCENT, wash);
+            egui::Frame::new()
+                .fill(wash)
+                .stroke(Stroke::new(0.85_f32, widgets::dual_border(p, dark, theme::ACCENT)))
+                .corner_radius(5)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(RichText::new(reason).small().color(ink)).wrap(),
+                    );
+                });
+            ui.add_space(4.0_f32);
+        }
+        egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.selectable_value(&mut self.show_text, false, "Hexadecimal");
+                    ui.selectable_value(&mut self.show_text, true, "Decoded text");
+                    ui.separator();
+                    if ui
+                        .add_enabled(target > 1, egui::Button::new("Previous").small())
+                        .clicked()
+                    {
+                        target -= 1;
+                    }
+                    ui.small("Page");
+                    ui.add(egui::DragValue::new(&mut target).range(1..=total_pages));
+                    ui.small(format!("of {total_pages}"));
+                    if ui
+                        .add_enabled(target < total_pages, egui::Button::new("Next").small())
+                        .clicked()
+                    {
+                        target += 1;
+                    }
+                    ui.label(
+                        RichText::new(format!("·  {}", size(self.len)))
+                            .monospace()
+                            .small()
+                            .color(p.muted),
+                    )
+                    .on_hover_text(counted(self.len, "byte", "bytes"));
+                });
+            });
+        let next_page = target.saturating_sub(1);
+        if next_page != self.page {
+            self.ensure_page(next_page);
+        }
+        ui.add_space(4.0_f32);
+        let chrome_deduct = if self.reason.is_some() { 96.0_f32 } else { 62.0_f32 };
+        let height = stage_height
+            .map(|h| (h - chrome_deduct).clamp(200.0_f32, 920.0_f32))
+            .unwrap_or(360.0_f32);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::both()
+                    .id_salt(("delivery-hex-preview", reference, self.page, self.show_text))
+                    .min_scrolled_height(height)
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if self.cached_bytes.is_empty() {
+                            ui.weak("Empty file");
+                            return;
+                        }
+                        if self.show_text {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.cached_text).monospace().size(12.5_f32),
+                                )
+                                .selectable(true),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 18.0_f32;
+                                let mut offsets = String::new();
+                                let mut hex = String::new();
+                                let mut chars = String::new();
+                                for (row, chunk) in self.cached_bytes.chunks(16).enumerate() {
+                                    let _ = writeln!(
+                                        offsets,
+                                        "{:08X}",
+                                        self.page * HEX_PAGE_BYTES + (row * 16) as u64
+                                    );
+                                    for (i, &byte) in chunk.iter().enumerate() {
+                                        if i == 8 {
+                                            hex.push(' ');
+                                        }
+                                        let _ = write!(hex, "{byte:02X} ");
+                                        chars.push(if byte == b' ' || byte.is_ascii_graphic() {
+                                            byte as char
+                                        } else {
+                                            '·'
+                                        });
+                                    }
+                                    hex.push('\n');
+                                    chars.push('\n');
+                                }
+                                for (label, body, color) in [
+                                    ("Offset", offsets, p.accent),
+                                    ("Bytes", hex, p.text),
+                                    ("ASCII", chars, p.muted),
+                                ] {
+                                    ui.vertical(|ui| {
+                                        ui.label(design::caption(label, p.muted));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(body.trim_end_matches('\n'))
+                                                    .monospace()
+                                                    .size(12.5_f32)
+                                                    .color(color),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
+                                }
+                            });
+                        }
+                    });
+            });
+    }
+}
+
+fn hex_page_text(bytes: &[u8], end: usize, page: u64, bom: &[u8]) -> String {
+    let little = bom.starts_with(&[0xff, 0xfe]);
+    if little || bom.starts_with(&[0xfe, 0xff]) {
+        let unit = |b: &[u8]| {
+            if little {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            }
+        };
+        let mut words: Vec<u16> = bytes[..end].chunks_exact(2).map(unit).collect();
+        if matches!(words.last(), Some(0xd800..=0xdbff)) {
+            if let Some(next) = bytes
+                .get(end..end + 2)
+                .map(unit)
+                .filter(|v| (0xdc00..=0xdfff).contains(v))
+            {
+                words.push(next);
+            }
+        }
+        let skip = usize::from(words.first().is_some_and(|n| {
+            (page == 0 && *n == 0xfeff) || (page > 0 && (0xdc00..=0xdfff).contains(n))
+        }));
+        return String::from_utf16_lossy(&words[skip..]);
+    }
+    let start = if page == 0 && bom.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else if page > 0 {
+        bytes[..end]
+            .iter()
+            .take(3)
+            .take_while(|b| **b & 0xc0 == 0x80)
+            .count()
+    } else {
+        0
+    };
+    let continuation = bytes[end..]
+        .iter()
+        .take_while(|b| **b & 0xc0 == 0x80)
+        .count();
+    String::from_utf8_lossy(&bytes[start.min(end)..end + continuation]).into_owned()
+}
+
+struct TextDoc {
+    body: String,
+    meta: TextMeta,
+    offers: Vec<RendererOffer>,
+    is_large_markdown: bool,
+    markdown_reading: bool,
+}
+
+impl TextDoc {
+    fn new(body: String, bytes: usize, offers: Vec<RendererOffer>, is_large_markdown: bool) -> Self {
+        let total_lines = body.lines().count();
+        let can_read_md = is_large_markdown && body.len() <= LARGE_MARKDOWN_READ_LIMIT;
+        Self {
+            body,
+            meta: TextMeta { bytes, total_lines },
+            offers,
+            is_large_markdown,
+            markdown_reading: can_read_md,
+        }
+    }
+}
+
+struct RegistryState {
+    outcome: RenderOutcome,
+    has_text_source: bool,
+    find_query: String,
+    find_open: bool,
+    toast: Option<String>,
+}
+
 enum Content {
     Image {
         pixels: egui::ColorImage,
         note: Option<String>,
         drawing: Option<straight_paths::Drawing>,
         cam: Option<CamMeta>,
+        source_text: Option<String>,
+        source_meta: Option<TextMeta>,
     },
     Pdf(egui::ColorImage, u32),
-    Html(html::Preview),
+    Html {
+        preview: html::Preview,
+        source_text: String,
+        meta: TextMeta,
+    },
     Archive(archive::Listing),
-    Table(Vec<Vec<String>>, TextMeta),
+    Table {
+        rows: Vec<Vec<String>>,
+        source_text: String,
+        meta: TextMeta,
+    },
     Studio(Arc<tempfile::TempDir>, PathBuf, String),
-    Text(String, TextMeta),
+    Text(TextDoc),
+    Registry {
+        outcome: RenderOutcome,
+        has_text_source: bool,
+    },
+    Hex(HexData),
     Document(issued_document::Document),
 }
+
 struct Identity {
     source: Source,
     member: Option<(String, usize, String)>,
 }
+
 impl Identity {
-    fn show(&self, ui: &mut Ui, inner_open: bool) {
+    fn details_text(&self) -> String {
         let s = &self.source;
-        egui::CollapsingHeader::new(if inner_open { "Verified enclosing archive" } else { "Verified file identity" })
-            .id_salt(("issued-file-identity", &s.edition, &s.file))
-            .show(ui, |ui| {
-                ui.weak("Checked against the issuing decision, the original file write and the retained bytes. Not a quality verdict or physical receipt.");
-                let mut details = format!("Edition: {}\nIssue decision: {}\nFile: {}\nPath: {}\nContent revision: {}\nWriter: {}\nWrite decision: {}\nBytes: {}\nSHA-256: {}", s.edition, s.issuing_decision, s.file, s.path, s.content_revision, s.content_author, s.content_decision, s.bytes, s.sha256);
-                if let Some((path, bytes, hash)) = &self.member {
-                    details.push_str(&format!("\nZIP member: {path}\nMember bytes: {bytes}\nMember SHA-256: {hash}"));
-                }
-                ui.add(egui::Label::new(RichText::new(&details).small().monospace()).wrap().selectable(true));
-                if ui.small_button("Copy file identity").clicked() { ui.ctx().copy_text(details); }
+        let mut details = format!(
+            "Edition: {}\nIssue decision: {}\nFile: {}\nPath: {}\nContent revision: {}\nWriter: {}\nWrite decision: {}\nBytes: {}\nSHA-256: {}",
+            s.edition,
+            s.issuing_decision,
+            s.file,
+            s.path,
+            s.content_revision,
+            s.content_author,
+            s.content_decision,
+            s.bytes,
+            s.sha256
+        );
+        if let Some((path, bytes, hash)) = &self.member {
+            details.push_str(&format!(
+                "\nZIP member: {path}\nMember bytes: {bytes}\nMember SHA-256: {hash}"
+            ));
+        }
+        details
+    }
+
+    fn show_pill(&self, ui: &mut Ui, inner_open: bool) {
+        let p = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let wash = widgets::dual_wash(p, dark, theme::GREEN);
+        let ink = p.ink_on(theme::GREEN, wash);
+        let border = widgets::dual_border(p, dark, theme::GREEN);
+        let label = if inner_open {
+            "Archive verified ✓"
+        } else {
+            "Verified ✓"
+        };
+        let btn = ui
+            .add(
+                egui::Button::new(RichText::new(label).monospace().size(10.5_f32).strong().color(ink))
+                    .fill(wash)
+                    .stroke(Stroke::new(0.85_f32, border))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .small(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(
+                "Checked against the issuing decision, original write, and retained bytes.\nClick for full verified identity and SHA-256.",
+            );
+        let popup_w = 420.0_f32.min((ui.ctx().content_rect().width() - 24.0_f32).max(200.0_f32));
+        egui::Popup::from_toggle_button_response(&btn)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(popup_w)
+            .show(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if inner_open {
+                            "Verified enclosing archive"
+                        } else {
+                            "Verified file identity"
+                        })
+                        .strong()
+                        .color(p.text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Checked against the issuing decision, the original file write and the retained bytes. Not a quality verdict or physical receipt.",
+                            )
+                            .small()
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0_f32);
+                    let details = self.details_text();
+                    egui::Frame::new()
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.75_f32, p.border))
+                        .corner_radius(5)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(RichText::new(&details).small().monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    ui.add_space(5.0_f32);
+                    if ui.small_button("Copy file identity").clicked() {
+                        ui.ctx().copy_text(details);
+                        ui.close();
+                    }
+                });
             });
     }
 }
+
 type Answer = (u64, ai_personas::neural::Result<(Identity, Content)>);
 
 struct Worker {
@@ -305,14 +797,27 @@ enum View {
         texture: egui::TextureHandle,
         note: Option<String>,
         drawing: Option<straight_paths::Drawing>,
-        centerlines: bool,
+        mode: ImageMode,
         cam: Option<CamMeta>,
+        source_text: Option<String>,
+        source_meta: Option<TextMeta>,
     },
     Pdf(egui::TextureHandle),
-    Html(html::Preview),
+    Html {
+        preview: html::Preview,
+        source_text: String,
+        meta: TextMeta,
+    },
     Archive(archive::Listing),
-    Table(Vec<Vec<String>>, data_view::TableView, TextMeta),
-    Text(String, TextMeta),
+    Table {
+        rows: Vec<Vec<String>>,
+        table: data_view::TableView,
+        source_text: String,
+        meta: TextMeta,
+    },
+    Text(TextDoc),
+    Registry(RegistryState),
+    Hex(HexData),
     Studio,
     Document(issued_document::Document),
     Note(String),
@@ -331,6 +836,12 @@ pub(super) struct Inline {
     identity: Option<Identity>,
     pages: pdf::Pages,
     html_source: bool,
+    doc_source: bool,
+    table_source: bool,
+    source_wrap: bool,
+    source_page: usize,
+    raster_mat: RasterMat,
+    preferred_renderer: Option<String>,
     image_zoom: ImageZoom,
     view: View,
     member: Option<archive::Member>,
@@ -347,27 +858,16 @@ impl Drop for Inline {
 
 impl Inline {
     pub fn new(gl: Option<&Arc<eframe::glow::Context>>) -> Self {
-        Self {
-            gl: gl.cloned(),
-            studio: None,
-            worker: None,
-            latest: Arc::default(),
-            cam_cancel: Arc::default(),
-            reference: String::new(),
-            edition: String::new(),
-            file_bytes: None,
-            identity: None,
-            pages: pdf::Pages::default(),
-            html_source: false,
-            image_zoom: ImageZoom::default(),
-            view: View::Pending,
-            member: None,
-            directory: None,
-        }
+        let mut s = Self::default();
+        s.gl = gl.cloned();
+        s.source_wrap = true;
+        s
     }
 
     pub fn release(&mut self) {
-        if let Some(mut viewer) = self.studio.take() { viewer.destroy(); }
+        if let Some(mut viewer) = self.studio.take() {
+            viewer.destroy();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -378,8 +878,15 @@ impl Inline {
         self.edition.clear();
         self.file_bytes = None;
         self.identity = None;
-        if let Some(viewer) = &mut self.studio { viewer.clear_selection(); }
+        if let Some(viewer) = &mut self.studio {
+            viewer.clear_selection();
+        }
         self.pages = Default::default();
+        self.html_source = false;
+        self.doc_source = false;
+        self.table_source = false;
+        self.source_page = 0;
+        self.preferred_renderer = None;
         self.image_zoom.reset();
         self.view = View::Pending;
         self.member = None;
@@ -394,17 +901,40 @@ impl Inline {
         self.member.as_ref()
     }
 
+    pub fn self_scrolls(&self) -> bool {
+        !matches!(self.view, View::Note(_))
+    }
+
+    pub fn identity_pill(&self, ui: &mut Ui) {
+        if let Some(identity) = &self.identity {
+            let inner_open = matches!(self.view, View::Studio)
+                && self.studio.as_ref().is_some_and(|v| v.inside_archive());
+            identity.show_pill(ui, inner_open);
+        }
+    }
+
     /// The embedded reader can descend farther than the delivery’s first
     /// ZIP listing. Its actions must follow the visible file at every depth.
     pub fn viewed_member(&self) -> Result<Option<artifacts::ViewedMember>, String> {
-        if !matches!(self.view, View::Studio) { return Ok(None); }
-        let Some(entry) = self.studio.as_ref().and_then(|viewer| viewer.viewed_member()) else { return Ok(None) };
-        let identity = self.identity.as_ref().ok_or("Missing verified archive identity.")?;
+        if !matches!(self.view, View::Studio) {
+            return Ok(None);
+        }
+        let Some(entry) = self.studio.as_ref().and_then(|viewer| viewer.viewed_member()) else {
+            return Ok(None);
+        };
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or("Missing verified archive identity.")?;
         let original = &identity.source;
         match (&identity.member, &self.member) {
-            (Some((path, _, digest)), Some(parent)) if path == &parent.path =>
-                entry.in_issued_zip(digest, &original.sha256, &original.path, parent.index, path).map(Some),
-            (None, None) => { entry.check_archive(&original.sha256)?; Ok(Some(entry)) }
+            (Some((path, _, digest)), Some(parent)) if path == &parent.path => entry
+                .in_issued_zip(digest, &original.sha256, &original.path, parent.index, path)
+                .map(Some),
+            (None, None) => {
+                entry.check_archive(&original.sha256)?;
+                Ok(Some(entry))
+            }
             _ => Err("The selected archive changed. Reopen the member.".into()),
         }
     }
@@ -415,13 +945,20 @@ impl Inline {
         self.cam_cancel = Arc::default();
         ui.ctx().request_repaint();
         self.identity = None;
+        self.source_page = 0;
+        let force_hex = self.preferred_renderer.as_deref() == Some(BUILTIN_HEX_ID);
         self.view = match (file.bytes, &file.digest) {
-            (None, Some(digest)) => View::Note(format!("Missing retained file bytes for {} (object:{digest})", file.path)),
+            (None, Some(digest)) => View::Note(format!(
+                "Missing retained file bytes for {} (object:{digest})",
+                file.path
+            )),
             (_, None) => View::Note("The file metadata is unavailable.".into()),
-            (Some(n), _) if n > SOURCE_LIMIT => {
-                View::Note("This file is too large for an inline preview.".into())
-            }
-            (Some(_), Some(digest)) => {
+            (Some(n), _) if n > HEX_READ_LIMIT => View::Note(format!(
+                "This file ({}) exceeds the inline preview limit. Use Open full file or Save this file.",
+                size(n)
+            )),
+            (Some(n), Some(digest)) => {
+                let over_rich_limit = n > SOURCE_LIMIT;
                 let worker = self
                     .worker
                     .get_or_insert_with(|| Worker::new(self.latest.clone()));
@@ -431,13 +968,23 @@ impl Inline {
                     reference: file.reference.clone(),
                     file_path: file.path.clone(),
                     file_digest: digest.clone(),
-                    path: self.member.as_ref().map_or_else(|| file.path.clone(), |m| m.path.clone()),
+                    path: self
+                        .member
+                        .as_ref()
+                        .map_or_else(|| file.path.clone(), |m| m.path.clone()),
+                    media: if self.member.is_some() {
+                        String::new()
+                    } else {
+                        file.media.clone()
+                    },
                     kind: self.member.as_ref().map_or(file.format.kind, |m| m.kind),
                     page: self.pages.page,
                     serial,
                     ctx: ui.ctx().clone(),
                     member: self.member.clone(),
                     cam_cancel: self.cam_cancel.clone(),
+                    preferred_renderer: self.preferred_renderer.clone(),
+                    force_hex: force_hex || over_rich_limit,
                 };
                 if worker.tx.send(job).is_ok() {
                     View::Pending
@@ -448,14 +995,7 @@ impl Inline {
         };
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        root: &Path,
-        edition: &str,
-        file: &File,
-        stage_height: Option<f32>,
-    ) -> Option<(String, String)> {
+    pub fn sync_and_poll(&mut self, ui: &Ui, root: &Path, edition: &str, file: &File) {
         if self.reference != file.reference
             || self.edition != edition
             || self.file_bytes != file.bytes
@@ -464,64 +1004,27 @@ impl Inline {
             self.file_bytes = file.bytes;
             self.reference.clone_from(&file.reference);
             self.edition = edition.into();
-            self.html_source = false;
             self.request(ui, root, file);
         }
-        let mut back_to_archive = false;
         let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
         let reference = member_key.as_deref().unwrap_or(&file.reference);
-        let (path, kind) = match &self.member {
-            Some(m) => {
-                let p_col = theme::palette(ui);
-                let tag = super::classify_artifact(&m.path);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0_f32;
-                    if ui
-                        .small_button("← Archive")
-                        .on_hover_text("Return to ZIP archive directory")
-                        .clicked()
-                    {
-                        back_to_archive = true;
-                    }
-                    super::file_tag_pill(ui, tag.label, tag.color, "");
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&m.path)
-                                .monospace()
-                                .size(12.0_f32)
-                                .strong()
-                                .color(p_col.text),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&m.path);
-                });
-                (m.path.clone(), m.kind)
-            }
-            None => (file.path.clone(), file.format.kind),
-        };
-        if back_to_archive {
-            self.latest.fetch_add(1, Ordering::Relaxed);
-            self.member = None;
-            if let Some(viewer) = &mut self.studio {
-                viewer.clear_selection();
-            }
-            self.pages = Default::default();
-            self.html_source = false;
-            self.image_zoom.reset();
-            self.request(ui, root, file);
-        }
+        let kind = self.member.as_ref().map_or(file.format.kind, |m| m.kind);
         if let Some(worker) = &self.worker {
             for (serial, result) in worker.rx.try_iter() {
                 if serial != self.latest.load(Ordering::Relaxed) {
                     continue;
                 }
-                self.view = match result.map(|(identity, content)| { self.identity = Some(identity); content }) {
+                self.view = match result.map(|(identity, content)| {
+                    self.identity = Some(identity);
+                    content
+                }) {
                     Ok(Content::Image {
                         pixels,
                         note,
                         drawing,
                         cam,
+                        source_text,
+                        source_meta,
                     }) => View::Image {
                         texture: ui.ctx().load_texture(
                             format!("delivery-{reference}"),
@@ -530,8 +1033,10 @@ impl Inline {
                         ),
                         note,
                         drawing,
-                        centerlines: false,
+                        mode: ImageMode::Drawn,
                         cam,
+                        source_text,
+                        source_meta,
                     },
                     Ok(Content::Pdf(pixels, pages)) => {
                         if self.pages.count.is_none() && !matches!(kind, Kind::Pdf) {
@@ -544,13 +1049,45 @@ impl Inline {
                             pdf::SAMPLING,
                         ))
                     }
-                    Ok(Content::Html(page)) => View::Html(page),
-                    Ok(Content::Archive(listing)) => View::Archive(self.directory.take().unwrap_or(listing)),
-                    Ok(Content::Table(rows, meta)) => View::Table(rows, Default::default(), meta),
-                    Ok(Content::Text(body, meta)) => View::Text(body, meta),
+                    Ok(Content::Html {
+                        preview,
+                        source_text,
+                        meta,
+                    }) => View::Html {
+                        preview,
+                        source_text,
+                        meta,
+                    },
+                    Ok(Content::Archive(listing)) => {
+                        View::Archive(self.directory.take().unwrap_or(listing))
+                    }
+                    Ok(Content::Table {
+                        rows,
+                        source_text,
+                        meta,
+                    }) => View::Table {
+                        rows,
+                        table: Default::default(),
+                        source_text,
+                        meta,
+                    },
+                    Ok(Content::Text(doc)) => View::Text(doc),
+                    Ok(Content::Registry {
+                        outcome,
+                        has_text_source,
+                    }) => View::Registry(RegistryState {
+                        outcome,
+                        has_text_source,
+                        find_query: String::new(),
+                        find_open: false,
+                        toast: None,
+                    }),
+                    Ok(Content::Hex(hex)) => View::Hex(hex),
                     Ok(Content::Document(doc)) => View::Document(doc),
                     Ok(Content::Studio(directory, path, sha256)) => {
-                        let viewer = self.studio.get_or_insert_with(|| artifacts::Viewer::new(ui.ctx(), self.gl.as_ref()));
+                        let viewer = self
+                            .studio
+                            .get_or_insert_with(|| artifacts::Viewer::new(ui.ctx(), self.gl.as_ref()));
                         match viewer.open_snapshot(directory, path, sha256, None) {
                             Ok(()) => View::Studio,
                             Err(e) => View::Note(format!("Preview unavailable. {e}")),
@@ -568,18 +1105,85 @@ impl Inline {
                 };
             }
         }
-        if let Some(identity) = &self.identity {
-            let inner_open = matches!(self.view, View::Studio) && self.studio.as_ref().is_some_and(|v| v.inside_archive());
-            identity.show(ui, inner_open);
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        root: &Path,
+        edition: &str,
+        file: &File,
+        stage_height: Option<f32>,
+    ) -> Option<(String, String)> {
+        self.sync_and_poll(ui, root, edition, file);
+        let mut back_to_archive = false;
+        let studio_inside_archive = matches!(self.view, View::Studio)
+            && self.studio.as_ref().is_some_and(|v| v.inside_archive());
+        let member_key = self.member.as_ref().map(|m| m.key(&file.reference));
+        let reference = member_key.as_deref().unwrap_or(&file.reference);
+        let (path, kind) = match &self.member {
+            Some(m) => {
+                let p_col = theme::palette(ui);
+                let tag = super::classify_artifact(&m.path);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    // Avoid duplicate back button when embedded Studio viewer is already
+                    // displaying its own "← Back to archive" for a nested archive.
+                    if !studio_inside_archive
+                        && ui
+                            .small_button("← Archive")
+                            .on_hover_text("Return to ZIP archive directory")
+                            .clicked()
+                    {
+                        back_to_archive = true;
+                    }
+                    super::file_tag_pill(ui, tag.label, tag.color, "");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&m.path)
+                                .monospace()
+                                .size(12.0_f32)
+                                .strong()
+                                .color(p_col.text),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&m.path);
+                });
+                ui.add_space(3.0_f32);
+                (m.path.clone(), m.kind)
+            }
+            None => (file.path.clone(), file.format.kind),
+        };
+        if back_to_archive {
+            self.latest.fetch_add(1, Ordering::Relaxed);
+            self.member = None;
+            if let Some(viewer) = &mut self.studio {
+                viewer.clear_selection();
+            }
+            self.pages = Default::default();
+            self.html_source = false;
+            self.doc_source = false;
+            self.table_source = false;
+            self.source_page = 0;
+            self.preferred_renderer = None;
+            self.image_zoom.reset();
+            self.request(ui, root, file);
         }
+
         let document = file.bytes.is_some_and(|n| n <= SOURCE_LIMIT)
             && (matches!(kind, Kind::Pdf) || self.pages.count.is_some());
         if document && self.pages.navigation(ui, reference) {
             self.request(ui, root, file);
         }
+        // Pass live stage height into PDF viewport so PDFs fill the tall workbench pane.
+        self.pages.height_limit = stage_height.map(|h| (h - 46.0_f32).max(240.0_f32));
+
         let p = theme::palette(ui);
         let mut selected = None;
         let mut follow = None;
+        let mut switch_renderer: Option<String> = None;
+
         match &mut self.view {
             View::Pending if document => self.pages.loading(ui),
             View::Pending => {
@@ -589,91 +1193,247 @@ impl Inline {
                 });
             }
             View::Pdf(texture) => self.pages.show(ui, texture, &path, reference),
-            View::Html(page) => page.show(ui, reference, &mut self.html_source),
-            View::Archive(listing) => selected = listing.show(ui, stage_height),
-            View::Table(rows, table, meta) => {
-                let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-                let dims = format!("{} × {}", number(rows.len() as u64), number(cols as u64));
-                let status = if matches!(kind, Kind::Table(true)) {
-                    "TSV table"
-                } else {
-                    "CSV table"
-                };
-                text_preview_header(ui, &path, *meta, status, Some(&dims), None);
+            View::Html {
+                preview,
+                source_text,
+                meta,
+            } => {
+                let active_id = if self.html_source { "source" } else { "document" };
+                let pills = [
+                    ViewPill {
+                        id: "document",
+                        label: "Document",
+                        description: "Rendered passive document text from HTML",
+                        accent: TEAL,
+                    },
+                    ViewPill {
+                        id: "source",
+                        label: "Source",
+                        description: "Syntax-highlighted HTML source with line numbers",
+                        accent: theme::BLUE,
+                    },
+                ];
+                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                    self.html_source = picked == "source";
+                }
                 ui.add_space(4.0_f32);
-                ui.push_id(("issued-table", reference), |ui| {
-                    let height = stage_height
-                        .map(|h| (h - 62.0_f32).clamp(240.0_f32, 680.0_f32))
-                        .unwrap_or_else(|| {
-                            let viewport_h = ui.ctx().content_rect().height();
-                            440.0_f32.min((viewport_h * 0.54_f32).max(1.0_f32))
-                        });
-                    let area = egui::vec2(ui.available_width(), height);
-                    ui.allocate_ui(area, |ui| table.ui(ui, rows));
-                });
+                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                if self.html_source {
+                    render_code_document(
+                        ui,
+                        reference,
+                        &path,
+                        source_text,
+                        "html",
+                        *meta,
+                        "HTML source",
+                        &mut self.source_wrap,
+                        &mut self.source_page,
+                        inner_h,
+                    );
+                } else {
+                    preview.show(ui, reference, &mut self.html_source);
+                }
+            }
+            View::Archive(listing) => selected = listing.show(ui, stage_height),
+            View::Table {
+                rows,
+                table,
+                source_text,
+                meta,
+            } => {
+                let active_id = if self.table_source { "source" } else { "table" };
+                let pills = [
+                    ViewPill {
+                        id: "table",
+                        label: "Table",
+                        description: "Interactive delimited table with sorting and plots",
+                        accent: TEAL,
+                    },
+                    ViewPill {
+                        id: "source",
+                        label: "Source",
+                        description: "Raw delimited source with line numbers",
+                        accent: theme::BLUE,
+                    },
+                ];
+                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                    self.table_source = picked == "source";
+                }
+                ui.add_space(4.0_f32);
+                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                if self.table_source {
+                    let lang = if matches!(kind, Kind::Table(true)) {
+                        "tsv"
+                    } else {
+                        "csv"
+                    };
+                    render_code_document(
+                        ui,
+                        reference,
+                        &path,
+                        source_text,
+                        lang,
+                        *meta,
+                        if matches!(kind, Kind::Table(true)) {
+                            "TSV source"
+                        } else {
+                            "CSV source"
+                        },
+                        &mut self.source_wrap,
+                        &mut self.source_page,
+                        inner_h,
+                    );
+                } else {
+                    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                    let dims = format!("{} × {}", number(rows.len() as u64), number(cols as u64));
+                    let status = if matches!(kind, Kind::Table(true)) {
+                        "TSV table"
+                    } else {
+                        "CSV table"
+                    };
+                    text_preview_header(ui, &path, *meta, status, Some(&dims), None, None);
+                    ui.add_space(4.0_f32);
+                    ui.push_id(("issued-table", reference), |ui| {
+                        let height = inner_h
+                            .map(|h| (h - 42.0_f32).clamp(220.0_f32, 900.0_f32))
+                            .unwrap_or_else(|| {
+                                let viewport_h = ui.ctx().content_rect().height();
+                                460.0_f32.min((viewport_h * 0.56_f32).max(1.0_f32))
+                            });
+                        let area = egui::vec2(ui.available_width(), height);
+                        ui.allocate_ui(area, |ui| table.ui(ui, rows));
+                    });
+                }
             }
             View::Image {
                 texture,
                 note,
                 drawing,
-                centerlines,
+                mode,
                 cam,
+                source_text,
+                source_meta,
             } => {
-                if let Some(drawing) = drawing.as_ref() {
-                    drawing.controls(ui, centerlines, &path);
-                }
-                if let Some(cam_meta) = cam.as_ref() {
-                    cam_preview_header(ui, cam_meta);
-                    ui.add_space(4.0_f32);
-                }
-                let centerlines_active = drawing.is_some() && *centerlines;
-                let available = ui.available_width();
-                let chrome_deduct = if cam.is_some() { 118.0_f32 } else { 82.0_f32 }
-                    + if note.is_some() { 22.0_f32 } else { 0.0_f32 }
-                    + if drawing.is_some() { 28.0_f32 } else { 0.0_f32 }
-                    + if self.member.is_some() { 28.0_f32 } else { 0.0_f32 }
-                    + if self.identity.is_some() { 24.0_f32 } else { 0.0_f32 };
-                let height = stage_height
-                    .map(|h| (h - chrome_deduct).clamp(260.0_f32, 660.0_f32))
-                    .unwrap_or_else(|| {
-                        let viewport_h = ui.ctx().content_rect().height();
-                        (available * 0.72_f32)
-                            .clamp(160.0_f32, 440.0_f32)
-                            .min((viewport_h * 0.54_f32).max(1.0_f32))
+                // Multi-view switcher bar for SVG ([As drawn | Centerlines | Source])
+                let mut switcher_h = 0.0_f32;
+                if source_text.is_some() || drawing.is_some() {
+                    let mut pills = Vec::with_capacity(3);
+                    pills.push(ViewPill {
+                        id: "drawn",
+                        label: "As drawn",
+                        description: "Rendered vector drawing",
+                        accent: TEAL,
                     });
-                let resolution = texture.size_vec2();
-                let inner_w = (available - 12.0_f32).max(1.0_f32);
-                let inner_h = (height - 12.0_f32).max(1.0_f32);
-                let fit_scale = (inner_w / resolution.x.max(1.0_f32))
-                    .min(inner_h / resolution.y.max(1.0_f32))
-                    .max(0.01_f32);
-                let current_scale = self.image_zoom.effective(fit_scale);
+                    if drawing.is_some() {
+                        pills.push(ViewPill {
+                            id: "centerlines",
+                            label: "Centerlines",
+                            description: "Resolved stroke centerlines in SVG page coordinates",
+                            accent: theme::ACCENT,
+                        });
+                    }
+                    if source_text.is_some() {
+                        pills.push(ViewPill {
+                            id: "source",
+                            label: "Source",
+                            description: "Syntax-highlighted SVG XML source",
+                            accent: theme::BLUE,
+                        });
+                    }
+                    let active_id = match *mode {
+                        ImageMode::Drawn => "drawn",
+                        ImageMode::Centerlines => "centerlines",
+                        ImageMode::Source => "source",
+                    };
+                    if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                        let next_mode = match picked.as_str() {
+                            "centerlines" => ImageMode::Centerlines,
+                            "source" => ImageMode::Source,
+                            _ => ImageMode::Drawn,
+                        };
+                        if next_mode != *mode {
+                            *mode = next_mode;
+                            self.image_zoom.reset();
+                        }
+                    }
+                    ui.add_space(4.0_f32);
+                    switcher_h = 34.0_f32;
+                }
 
-                egui::Frame::new()
-                    .fill(p.header)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(5)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.scope(|ui| {
-                            configure_zoom_toolbar_visuals(ui, p);
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.5_f32);
+                if *mode == ImageMode::Source {
+                    if let (Some(src), Some(meta)) = (source_text.as_deref(), *source_meta) {
+                        let inner_h = stage_height.map(|h| (h - switcher_h).max(200.0_f32));
+                        render_code_document(
+                            ui,
+                            reference,
+                            &path,
+                            src,
+                            "svg",
+                            meta,
+                            "SVG source",
+                            &mut self.source_wrap,
+                            &mut self.source_page,
+                            inner_h,
+                        );
+                    }
+                } else {
+                    let centerlines_active = *mode == ImageMode::Centerlines && drawing.is_some();
+                    if centerlines_active {
+                        if let Some(drawing) = drawing.as_ref() {
+                            drawing.info_bar(ui, &path);
+                            ui.add_space(3.0_f32);
+                        }
+                    }
+                    if let Some(cam_meta) = cam.as_ref() {
+                        cam_preview_header(ui, cam_meta);
+                        ui.add_space(4.0_f32);
+                    }
+                    let available = ui.available_width();
+                    let chrome_deduct = if cam.is_some() { 96.0_f32 } else { 54.0_f32 }
+                        + switcher_h
+                        + if note.is_some() { 22.0_f32 } else { 0.0_f32 }
+                        + if centerlines_active { 26.0_f32 } else { 0.0_f32 }
+                        + if self.member.is_some() { 28.0_f32 } else { 0.0_f32 };
+                    let height = stage_height
+                        .map(|h| (h - chrome_deduct).clamp(240.0_f32, 900.0_f32))
+                        .unwrap_or_else(|| {
+                            let viewport_h = ui.ctx().content_rect().height();
+                            (available * 0.72_f32)
+                                .clamp(180.0_f32, 480.0_f32)
+                                .min((viewport_h * 0.58_f32).max(1.0_f32))
+                        });
+                    let resolution = texture.size_vec2();
+                    let basis = if centerlines_active {
+                        drawing.as_ref().map_or(resolution, |d| d.page_size())
+                    } else {
+                        resolution
+                    };
+                    let inner_w = (available - 12.0_f32).max(1.0_f32);
+                    let inner_h = (height - 12.0_f32).max(1.0_f32);
+                    let fit_scale = (inner_w / basis.x.max(1.0_f32))
+                        .min(inner_h / basis.y.max(1.0_f32))
+                        .max(0.01_f32);
+                    let current_scale = self.image_zoom.effective(fit_scale);
+
+                    egui::Frame::new()
+                        .fill(p.header)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                let can_zoom = !centerlines_active;
+                                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.5_f32);
                                 if zoom_toolbar_button(
                                     ui,
                                     "−",
-                                    can_zoom && current_scale > MIN_IMAGE_ZOOM + 1e-3_f32,
+                                    current_scale > MIN_IMAGE_ZOOM + 1e-3_f32,
                                     false,
                                     24.0_f32,
                                     "Zoom out",
-                                    if centerlines_active {
-                                        "Switch to As drawn to zoom"
-                                    } else {
-                                        "Minimum zoom reached"
-                                    },
+                                    "Minimum zoom reached",
                                 ) {
                                     self.image_zoom.zoom_by(
                                         current_scale,
@@ -681,32 +1441,27 @@ impl Inline {
                                         egui::Vec2::ZERO,
                                     );
                                 }
-                                let at_actual = !centerlines_active
-                                    && !self.image_zoom.fit
+                                let at_actual = !self.image_zoom.fit
                                     && (self.image_zoom.scale - 1.0_f32).abs() < 0.01_f32;
                                 if zoom_toolbar_button(
                                     ui,
                                     "100%",
-                                    can_zoom,
+                                    true,
                                     at_actual,
                                     42.0_f32,
                                     "Reset to 100%",
-                                    "Switch to As drawn to zoom",
+                                    "",
                                 ) {
                                     self.image_zoom.set_actual();
                                 }
                                 if zoom_toolbar_button(
                                     ui,
                                     "+",
-                                    can_zoom && current_scale < MAX_IMAGE_ZOOM - 1e-3_f32,
+                                    current_scale < MAX_IMAGE_ZOOM - 1e-3_f32,
                                     false,
                                     24.0_f32,
                                     "Zoom in",
-                                    if centerlines_active {
-                                        "Switch to As drawn to zoom"
-                                    } else {
-                                        "Maximum zoom reached"
-                                    },
+                                    "Maximum zoom reached",
                                 ) {
                                     self.image_zoom.zoom_by(
                                         current_scale,
@@ -717,26 +1472,19 @@ impl Inline {
                                 if zoom_toolbar_button(
                                     ui,
                                     "Fit",
-                                    can_zoom,
-                                    centerlines_active || self.image_zoom.fit,
+                                    true,
+                                    self.image_zoom.fit,
                                     34.0_f32,
                                     "Fit to viewport",
-                                    "Centerlines always fit the viewport",
+                                    "",
                                 ) {
                                     self.image_zoom.reset();
                                 }
                                 let shown_scale = self.image_zoom.effective(fit_scale);
                                 let pct = (shown_scale * 100.0_f32).round() as u32;
-                                let zoom_tip = if centerlines_active {
-                                    "Switch to As drawn to zoom"
-                                } else {
-                                    ZOOM_GESTURE_HINT
-                                };
                                 ui.add_space(2.0_f32);
                                 ui.label(
-                                    RichText::new(if centerlines_active {
-                                        "Fit".to_owned()
-                                    } else if self.image_zoom.fit {
+                                    RichText::new(if self.image_zoom.fit {
                                         format!("Fit · {pct}%")
                                     } else {
                                         format!("{pct}%")
@@ -745,7 +1493,7 @@ impl Inline {
                                     .small()
                                     .color(p.text),
                                 )
-                                .on_hover_text(zoom_tip);
+                                .on_hover_text(ZOOM_GESTURE_HINT);
                                 ui.label(
                                     RichText::new(format!(
                                         "·  {} × {} px",
@@ -755,39 +1503,39 @@ impl Inline {
                                     .monospace()
                                     .small()
                                     .color(p.muted),
-                                );
-                                ui.label(
-                                    RichText::new(if centerlines_active {
-                                        "·  Switch to As drawn to zoom"
-                                    } else if !self.image_zoom.fit {
-                                        "·  Drag to pan · Double-click to fit"
-                                    } else {
-                                        "·  Ctrl+scroll or double-click to zoom"
-                                    })
-                                    .small()
-                                    .color(p.muted),
                                 )
-                                .on_hover_text(zoom_tip);
+                                .on_hover_text(ZOOM_GESTURE_HINT);
+                                if cam.is_none() && !centerlines_active {
+                                    ui.separator();
+                                    for mat in [RasterMat::Checker, RasterMat::Paper, RasterMat::Dark] {
+                                        if zoom_toolbar_button(
+                                            ui,
+                                            mat.label(),
+                                            true,
+                                            self.raster_mat == mat,
+                                            0.0_f32,
+                                            mat.hover(),
+                                            "",
+                                        ) {
+                                            self.raster_mat = mat;
+                                        }
+                                    }
+                                }
                             });
                         });
-                    });
-                ui.add_space(4.0_f32);
+                    ui.add_space(4.0_f32);
 
-                let sense = if centerlines_active {
-                    egui::Sense::hover()
-                } else {
-                    egui::Sense::click_and_drag()
-                };
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(available, height), sense);
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Image,
-                        true,
-                        format!("Preview of {path}"),
-                    )
-                });
-                if !centerlines_active {
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(available, height),
+                        egui::Sense::click_and_drag(),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Image,
+                            true,
+                            format!("Preview of {path}"),
+                        )
+                    });
                     if response.dragged() {
                         if self.image_zoom.fit {
                             self.image_zoom.scale = fit_scale;
@@ -807,7 +1555,8 @@ impl Inline {
                     }
                     if response.double_clicked() {
                         if self.image_zoom.fit {
-                            let target = 1.0_f32.max((fit_scale * 2.0_f32).min(MAX_IMAGE_ZOOM));
+                            let target =
+                                1.0_f32.max((fit_scale * 2.0_f32).min(MAX_IMAGE_ZOOM));
                             let anchor = response
                                 .interact_pointer_pos()
                                 .map_or(egui::Vec2::ZERO, |pos| pos - rect.center());
@@ -821,7 +1570,7 @@ impl Inline {
                     if self.image_zoom.fit {
                         self.image_zoom.pan = egui::Vec2::ZERO;
                     } else {
-                        let display = resolution * scale;
+                        let display = basis * scale;
                         let max_x =
                             (display.x - rect.width()).max(0.0_f32) * 0.5_f32 + 32.0_f32;
                         let max_y =
@@ -834,106 +1583,478 @@ impl Inline {
                     } else if response.hovered() && !self.image_zoom.fit {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                     }
-                }
+                    response.on_hover_text(ZOOM_GESTURE_HINT);
 
-                let dark_canvas = cam.is_some();
-                let painter = ui.painter_at(rect);
-                let canvas_bg = if dark_canvas {
-                    Color32::from_rgb(DARK_PCB_BG[0], DARK_PCB_BG[1], DARK_PCB_BG[2])
-                } else {
-                    Color32::WHITE
-                };
-                painter.rect_filled(rect, 5.0_f32, canvas_bg);
-                if let Some(drawing) = drawing.as_ref().filter(|_| *centerlines) {
-                    drawing.paint(ui, rect);
-                } else {
-                    let scale = self.image_zoom.effective(fit_scale);
-                    let bounds = egui::Rect::from_center_size(
-                        rect.center() + self.image_zoom.pan,
-                        resolution * scale,
-                    );
-                    let uv = egui::Rect::from_min_max(
-                        egui::pos2(0.0_f32, 0.0_f32),
-                        egui::pos2(1.0_f32, 1.0_f32),
-                    );
-                    painter.image(texture.id(), bounds, uv, Color32::WHITE);
-                }
-                let frame_stroke = if dark_canvas {
-                    if ui.visuals().dark_mode {
-                        Color32::from_rgb(54, 72, 78)
+                    let dark_canvas = cam.is_some();
+                    let painter = ui.painter_at(rect);
+                    if let Some(drawing) = drawing.as_ref().filter(|_| centerlines_active) {
+                        drawing.paint(ui, rect, scale, self.image_zoom.pan);
                     } else {
-                        Color32::from_rgb(44, 58, 66)
+                        if dark_canvas {
+                            painter.rect_filled(
+                                rect,
+                                5.0_f32,
+                                Color32::from_rgb(
+                                    DARK_PCB_BG[0],
+                                    DARK_PCB_BG[1],
+                                    DARK_PCB_BG[2],
+                                ),
+                            );
+                        } else {
+                            paint_raster_mat(
+                                &painter,
+                                rect,
+                                self.raster_mat,
+                                p,
+                                ui.visuals().dark_mode,
+                            );
+                        }
+                        let bounds = egui::Rect::from_center_size(
+                            rect.center() + self.image_zoom.pan,
+                            resolution * scale,
+                        );
+                        let uv = egui::Rect::from_min_max(
+                            egui::pos2(0.0_f32, 0.0_f32),
+                            egui::pos2(1.0_f32, 1.0_f32),
+                        );
+                        painter.image(texture.id(), bounds, uv, Color32::WHITE);
                     }
-                } else {
-                    p.border
-                };
-                painter.rect_stroke(
-                    rect,
-                    5.0_f32,
-                    Stroke::new(1.0_f32, frame_stroke),
-                    egui::StrokeKind::Inside,
-                );
-                if let Some(note) = note {
-                    ui.add_space(2.0_f32);
-                    ui.label(RichText::new(note.as_str()).small().color(p.muted));
+                    let frame_stroke = if dark_canvas {
+                        if ui.visuals().dark_mode {
+                            Color32::from_rgb(54, 72, 78)
+                        } else {
+                            Color32::from_rgb(44, 58, 66)
+                        }
+                    } else {
+                        p.border
+                    };
+                    painter.rect_stroke(
+                        rect,
+                        5.0_f32,
+                        Stroke::new(1.0_f32, frame_stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(note) = note {
+                        ui.add_space(2.0_f32);
+                        ui.label(RichText::new(note.as_str()).small().color(p.muted));
+                    }
                 }
             }
             View::Document(doc) => {
+                let active_id = if self.doc_source { "source" } else { "document" };
+                let pills = [
+                    ViewPill {
+                        id: "document",
+                        label: "Document",
+                        description: "Formatted verified Markdown reading view",
+                        accent: TEAL,
+                    },
+                    ViewPill {
+                        id: "source",
+                        label: "Source",
+                        description: "Syntax-highlighted Markdown source with line numbers",
+                        accent: theme::BLUE,
+                    },
+                ];
+                if let Some(picked) = view_switcher_bar(ui, &pills, active_id) {
+                    self.doc_source = picked == "source";
+                }
+                ui.add_space(4.0_f32);
+                let inner_h = stage_height.map(|h| (h - 34.0_f32).max(200.0_f32));
                 if let Some(identity) = &self.identity {
                     let hash = identity
                         .member
                         .as_ref()
                         .map_or(&identity.source.sha256, |m| &m.2);
-                    follow = doc.show(ui, (edition, reference, hash), stage_height);
+                    follow = doc.show(ui, (edition, reference, hash), self.doc_source, inner_h);
                 }
             }
-            View::Text(body, meta) => {
-                let status = if meta.truncated && matches!(kind, Kind::Markdown) {
-                    "Source excerpt · open the full file for this document"
-                } else if meta.truncated {
-                    "Source excerpt"
-                } else {
-                    "File contents"
-                };
-                text_preview_header(ui, &path, *meta, status, None, Some(body.as_str()));
-                ui.add_space(4.0_f32);
-                let text_max_h = stage_height
-                    .map(|h| (h - 76.0_f32).clamp(240.0_f32, 660.0_f32))
-                    .unwrap_or(360.0_f32);
+            View::Registry(state) => {
+                let mut pills: Vec<ViewPill<'_>> = state
+                    .outcome
+                    .offers
+                    .iter()
+                    .map(|offer| ViewPill {
+                        id: offer.id.as_str(),
+                        label: offer.label.as_str(),
+                        description: offer.description.as_str(),
+                        accent: group_accent(offer.group, p),
+                    })
+                    .collect();
+                if state.has_text_source
+                    && !state
+                        .outcome
+                        .offers
+                        .iter()
+                        .any(|o| o.group == RendererGroup::Source)
+                {
+                    pills.push(ViewPill {
+                        id: BUILTIN_SOURCE_ID,
+                        label: "Source",
+                        description: "Syntax-highlighted source with line numbers",
+                        accent: theme::BLUE,
+                    });
+                }
+                if !state
+                    .outcome
+                    .offers
+                    .iter()
+                    .any(|o| o.group == RendererGroup::Binary)
+                {
+                    pills.push(ViewPill {
+                        id: BUILTIN_HEX_ID,
+                        label: "Hex",
+                        description: "Paginated hexadecimal and decoded byte inspector",
+                        accent: p.muted,
+                    });
+                }
+                let mut chrome_h = 0.0_f32;
+                if pills.len() > 1 {
+                    if let Some(picked) =
+                        view_switcher_bar(ui, &pills, state.outcome.active_id.as_str())
+                    {
+                        if picked != state.outcome.active_id {
+                            switch_renderer = Some(picked);
+                        }
+                    }
+                    ui.add_space(4.0_f32);
+                    chrome_h += 34.0_f32;
+                }
+                drop(pills);
+                let chips = state.outcome.view.metadata_chips();
+                let caps = state.outcome.view.capabilities();
+                let has_cmd_bar = !chips.is_empty()
+                    || caps.searchable
+                    || caps.copyable
+                    || caps.zoomable
+                    || caps.wrappable
+                    || state.outcome.fallback_note.is_some()
+                    || state.toast.is_some();
+                if has_cmd_bar {
+                    let dark = ui.visuals().dark_mode;
+                    egui::Frame::new()
+                        .fill(p.header)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
+                                for chip in &chips {
+                                    let tone = chip.tone.unwrap_or(p.muted);
+                                    let fill = widgets::dual_wash(p, dark, tone);
+                                    let ink = p.ink_on(tone, fill);
+                                    egui::Frame::new()
+                                        .fill(fill)
+                                        .stroke(Stroke::new(
+                                            0.75_f32,
+                                            widgets::dual_border(p, dark, tone),
+                                        ))
+                                        .corner_radius(4)
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&chip.label)
+                                                    .monospace()
+                                                    .size(10.5_f32)
+                                                    .color(ink),
+                                            );
+                                        });
+                                }
+                                if caps.searchable {
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Find")
+                                                .small()
+                                                .selected(state.find_open),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.find_open = !state.find_open;
+                                        if !state.find_open && !state.find_query.is_empty() {
+                                            state.find_query.clear();
+                                            state
+                                                .outcome
+                                                .view
+                                                .on_command(ViewCommand::Find(String::new()), ui.ctx());
+                                        }
+                                    }
+                                    if state.find_open
+                                        && ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut state.find_query)
+                                                    .hint_text("Find…")
+                                                    .desired_width(140.0_f32),
+                                            )
+                                            .changed()
+                                    {
+                                        state.outcome.view.on_command(
+                                            ViewCommand::Find(state.find_query.clone()),
+                                            ui.ctx(),
+                                        );
+                                    }
+                                }
+                                if caps.wrappable && ui.small_button("Wrap").clicked() {
+                                    state
+                                        .outcome
+                                        .view
+                                        .on_command(ViewCommand::ToggleWrap, ui.ctx());
+                                }
+                                if caps.zoomable && ui.small_button("Reset zoom").clicked() {
+                                    state
+                                        .outcome
+                                        .view
+                                        .on_command(ViewCommand::ResetZoom, ui.ctx());
+                                }
+                                if caps.copyable && ui.small_button("Copy").clicked() {
+                                    state
+                                        .outcome
+                                        .view
+                                        .on_command(ViewCommand::Copy, ui.ctx());
+                                }
+                                if let Some(toast) = &state.toast {
+                                    ui.label(
+                                        RichText::new(toast.as_str())
+                                            .small()
+                                            .color(p.ink(TEAL)),
+                                    );
+                                } else if let Some(note) = &state.outcome.fallback_note {
+                                    ui.label(
+                                        RichText::new(note.as_str())
+                                            .small()
+                                            .color(p.muted),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(4.0_f32);
+                    chrome_h += 34.0_f32;
+                }
+                let height = stage_height
+                    .map(|h| (h - chrome_h - 6.0_f32).clamp(220.0_f32, 920.0_f32))
+                    .unwrap_or_else(|| {
+                        (ui.ctx().content_rect().height() * 0.54_f32).clamp(240.0_f32, 560.0_f32)
+                    });
+                let mut actions = Vec::new();
+                let reg_view_id = egui::Id::new((
+                    "delivery-registry-view",
+                    reference,
+                    state.outcome.active_id.as_str(),
+                ));
                 egui::Frame::new()
                     .fill(p.canvas)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(5)
-                    .inner_margin(9)
+                    .corner_radius(6)
+                    .inner_margin(8)
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if body.is_empty() {
-                            ui.weak("Empty file");
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt(("delivery-text-preview", reference))
-                                .max_height(text_max_h)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(body.as_str())
-                                                .monospace()
-                                                .size(12.0_f32),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                });
-                        }
+                        let inner_w = ui.available_width().max(1.0_f32);
+                        let inner_h = (height - 16.0_f32).max(180.0_f32);
+                        ui.push_id(reg_view_id, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(inner_w, inner_h),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_min_height(inner_h);
+                                    state.outcome.view.ui(ui, &mut actions);
+                                },
+                            );
+                        });
                     });
+                for action in actions {
+                    match action {
+                        ShellAction::SwitchRenderer(id) => {
+                            switch_renderer = Some(id);
+                        }
+                        ShellAction::CopyText(text) => {
+                            ui.ctx().copy_text(text);
+                            state.toast = Some("Copied".into());
+                        }
+                        ShellAction::Toast(msg) => {
+                            state.toast = Some(msg);
+                        }
+                        ShellAction::OpenMember { .. }
+                        | ShellAction::OpenExternal
+                        | ShellAction::NavigateLink(_) => {}
+                    }
+                }
+            }
+            View::Text(doc) => {
+                let mut pills: Vec<ViewPill<'_>> = Vec::new();
+                if doc.is_large_markdown {
+                    pills.push(ViewPill {
+                        id: "__large_md_doc",
+                        label: "Document",
+                        description: "Formatted Markdown document view",
+                        accent: TEAL,
+                    });
+                    pills.push(ViewPill {
+                        id: BUILTIN_SOURCE_ID,
+                        label: "Source",
+                        description: "Syntax-highlighted Markdown source with line numbers",
+                        accent: theme::BLUE,
+                    });
+                } else {
+                    for offer in &doc.offers {
+                        pills.push(ViewPill {
+                            id: offer.id.as_str(),
+                            label: offer.label.as_str(),
+                            description: offer.description.as_str(),
+                            accent: group_accent(offer.group, p),
+                        });
+                    }
+                    if !doc.offers.iter().any(|o| o.group == RendererGroup::Source) {
+                        pills.push(ViewPill {
+                            id: BUILTIN_SOURCE_ID,
+                            label: "Source",
+                            description: "Syntax-highlighted source with line numbers",
+                            accent: theme::BLUE,
+                        });
+                    }
+                }
+                if !doc.offers.iter().any(|o| o.group == RendererGroup::Binary) {
+                    pills.push(ViewPill {
+                        id: BUILTIN_HEX_ID,
+                        label: "Hex",
+                        description: "Paginated hexadecimal and decoded byte inspector",
+                        accent: p.muted,
+                    });
+                }
+                let active_id = if doc.is_large_markdown && doc.markdown_reading {
+                    "__large_md_doc"
+                } else {
+                    BUILTIN_SOURCE_ID
+                };
+                let picked = if pills.len() > 1 {
+                    let res = view_switcher_bar(ui, &pills, active_id);
+                    ui.add_space(4.0_f32);
+                    res
+                } else {
+                    None
+                };
+                drop(pills);
+                if let Some(picked) = picked {
+                    if picked == "__large_md_doc" {
+                        doc.markdown_reading = true;
+                    } else if picked == BUILTIN_SOURCE_ID {
+                        doc.markdown_reading = false;
+                    } else {
+                        switch_renderer = Some(picked);
+                    }
+                }
+                let inner_h = stage_height.map(|h| (h - 36.0_f32).max(200.0_f32));
+                if doc.is_large_markdown && doc.markdown_reading {
+                    if doc.body.len() > LARGE_MARKDOWN_READ_LIMIT {
+                        ui.small(
+                            "Document exceeds 512 KiB formatted reading limit; showing source view.",
+                        );
+                        doc.markdown_reading = false;
+                    } else {
+                        let md_h = inner_h
+                            .map(|h| (h - 14.0_f32).clamp(220.0_f32, 920.0_f32))
+                            .unwrap_or(420.0_f32);
+                        let plate = egui::Frame::new()
+                            .fill(p.canvas)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(6)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("delivery-large-md", reference))
+                                    .min_scrolled_height(md_h)
+                                    .max_height(md_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        document::markdown(ui, &doc.body);
+                                    });
+                            })
+                            .response;
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            plate.rect,
+                            6.0_f32,
+                            Some(p.accent),
+                            p,
+                            ui.visuals().dark_mode,
+                        );
+                    }
+                }
+                if !(doc.is_large_markdown && doc.markdown_reading) {
+                    let lang = Path::new(&path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    render_code_document(
+                        ui,
+                        reference,
+                        &path,
+                        &doc.body,
+                        lang,
+                        doc.meta,
+                        "Source view",
+                        &mut self.source_wrap,
+                        &mut self.source_page,
+                        inner_h,
+                    );
+                }
+            }
+            View::Hex(hex) => {
+                let mut pills: Vec<ViewPill<'_>> = hex
+                    .offers
+                    .iter()
+                    .map(|offer| ViewPill {
+                        id: offer.id.as_str(),
+                        label: offer.label.as_str(),
+                        description: offer.description.as_str(),
+                        accent: group_accent(offer.group, p),
+                    })
+                    .collect();
+                if hex.has_source_fallback
+                    && !hex.offers.iter().any(|o| o.group == RendererGroup::Source)
+                {
+                    pills.push(ViewPill {
+                        id: BUILTIN_SOURCE_ID,
+                        label: "Source",
+                        description: "Syntax-highlighted source with line numbers",
+                        accent: theme::BLUE,
+                    });
+                }
+                let hex_pill_id = hex
+                    .offers
+                    .iter()
+                    .find(|o| o.group == RendererGroup::Binary)
+                    .map_or(BUILTIN_HEX_ID, |o| o.id.as_str());
+                if !hex.offers.iter().any(|o| o.group == RendererGroup::Binary) {
+                    pills.push(ViewPill {
+                        id: BUILTIN_HEX_ID,
+                        label: "Hex",
+                        description: "Paginated hexadecimal and decoded byte inspector",
+                        accent: p.muted,
+                    });
+                }
+                let inner_h = if pills.len() > 1 {
+                    if let Some(picked) = view_switcher_bar(ui, &pills, hex_pill_id) {
+                        if picked != hex_pill_id {
+                            switch_renderer = Some(picked);
+                        }
+                    }
+                    ui.add_space(4.0_f32);
+                    stage_height.map(|h| (h - 36.0_f32).max(200.0_f32))
+                } else {
+                    stage_height
+                };
+                drop(pills);
+                hex.ui(ui, reference, inner_h);
             }
             View::Studio => {
                 if let Some(viewer) = &mut self.studio {
                     let height = stage_height
-                        .map(|h| (h - 32.0_f32).clamp(240.0_f32, 680.0_f32))
+                        .map(|h| (h - 16.0_f32).clamp(240.0_f32, 920.0_f32))
                         .unwrap_or_else(|| {
-                            (ui.ctx().content_rect().height() * 0.48_f32)
-                                .clamp(200.0_f32, 420.0_f32)
+                            (ui.ctx().content_rect().height() * 0.50_f32)
+                                .clamp(220.0_f32, 460.0_f32)
                         });
                     let area = egui::vec2(ui.available_width(), height);
                     ui.push_id(("delivery-studio-preview", reference), |ui| {
@@ -943,12 +2064,24 @@ impl Inline {
             }
             View::Note(text) => {
                 ui.weak(text.as_str());
-                if file.digest.is_some() && file.bytes.is_some_and(|n| n <= SOURCE_LIMIT)
-                    && ui.small_button(if document { "Retry page" } else { "Retry preview" }).clicked()
+                if file.digest.is_some()
+                    && file.bytes.is_some_and(|n| n <= HEX_READ_LIMIT)
+                    && ui
+                        .small_button(if document {
+                            "Retry page"
+                        } else {
+                            "Retry preview"
+                        })
+                        .clicked()
                 {
                     self.request(ui, root, file);
                 }
             }
+        }
+
+        if let Some(next_id) = switch_renderer {
+            self.preferred_renderer = Some(next_id);
+            self.request(ui, root, file);
         }
         if let Some(member) = selected {
             if let View::Archive(listing) = std::mem::take(&mut self.view) {
@@ -957,6 +2090,10 @@ impl Inline {
             self.member = Some(member);
             self.pages = Default::default();
             self.html_source = false;
+            self.doc_source = false;
+            self.table_source = false;
+            self.source_page = 0;
+            self.preferred_renderer = None;
             self.image_zoom.reset();
             self.request(ui, root, file);
         }
@@ -964,39 +2101,300 @@ impl Inline {
     }
 }
 
-fn configure_zoom_toolbar_visuals(ui: &mut Ui, p: theme::Palette) {
+struct ViewPill<'a> {
+    id: &'a str,
+    label: &'a str,
+    description: &'a str,
+    accent: Color32,
+}
+
+fn group_accent(group: RendererGroup, p: theme::Palette) -> Color32 {
+    match group {
+        RendererGroup::Primary => TEAL,
+        RendererGroup::Visual => theme::ACCENT,
+        RendererGroup::Structured => PURPLE,
+        RendererGroup::Source => theme::BLUE,
+        RendererGroup::Binary => p.muted,
+    }
+}
+
+/// Calm Stage multi-view switcher pill bar with guaranteed `p.ink_on` contrast.
+fn view_switcher_bar(ui: &mut Ui, pills: &[ViewPill<'_>], active_id: &str) -> Option<String> {
+    if pills.len() <= 1 {
+        return None;
+    }
+    let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let v = ui.visuals_mut();
-    if dark {
-        v.widgets.inactive.bg_fill = Color32::from_rgb(62, 66, 71);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(62, 66, 71);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(94, 99, 106));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(245, 244, 236));
-        v.widgets.hovered.bg_fill = Color32::from_rgb(75, 80, 86);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(75, 80, 86);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(138, 144, 152));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        v.widgets.active.bg_fill = p.selection;
-        v.widgets.active.weak_bg_fill = p.selection;
-        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        v.selection.bg_fill = Color32::from_rgb(86, 65, 54);
-        v.selection.stroke = Stroke::new(1.0_f32, p.accent);
-    } else {
-        v.widgets.inactive.bg_fill = p.panel;
-        v.widgets.inactive.weak_bg_fill = p.panel;
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(184, 182, 170));
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(249, 247, 240);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(249, 247, 240);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(132, 130, 118));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(24, 26, 22));
-        v.widgets.active.bg_fill = p.selection;
-        v.widgets.active.weak_bg_fill = p.selection;
-        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(36, 31, 27));
-        v.selection.bg_fill = p.selection;
-        v.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    let mut chosen = None;
+    egui::Frame::new()
+        .fill(if dark { p.plinth } else { p.header })
+        .stroke(Stroke::new(0.85_f32, p.hairline))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(5, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                for pill in pills {
+                    let active = pill.id == active_id;
+                    let fill = if active {
+                        widgets::dual_wash(p, dark, pill.accent)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let ink = if active {
+                        p.ink_on(pill.accent, fill)
+                    } else {
+                        p.muted
+                    };
+                    let rich = if active {
+                        RichText::new(pill.label).size(12.0_f32).strong()
+                    } else {
+                        RichText::new(pill.label).size(12.0_f32)
+                    };
+                    let galley = egui::WidgetText::from(rich).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                    let pad = egui::vec2(8.0_f32, 3.0_f32);
+                    let size = egui::vec2(
+                        galley.size().x + pad.x * 2.0_f32,
+                        (galley.size().y + pad.y * 2.0_f32).max(20.0_f32),
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            active,
+                            pill.label,
+                        )
+                    });
+                    let hovered = resp.hovered() || resp.has_focus();
+                    let (draw_fill, draw_stroke, draw_ink) = if active {
+                        (
+                            fill,
+                            Stroke::new(1.0_f32, widgets::dual_border(p, dark, pill.accent)),
+                            ink,
+                        )
+                    } else if hovered {
+                        (
+                            p.hover,
+                            Stroke::new(0.8_f32, p.border),
+                            p.ink_on(p.text, p.hover),
+                        )
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::NONE, p.muted)
+                    };
+                    if draw_fill != Color32::TRANSPARENT || draw_stroke != Stroke::NONE {
+                        ui.painter().rect(
+                            rect,
+                            egui::CornerRadius::same(5),
+                            draw_fill,
+                            draw_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().galley(
+                        egui::pos2(
+                            rect.left() + pad.x,
+                            rect.center().y - galley.size().y * 0.5_f32,
+                        ),
+                        galley,
+                        draw_ink,
+                    );
+                    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if !pill.description.is_empty() {
+                        resp = resp.on_hover_text(pill.description);
+                    }
+                    if resp.clicked() {
+                        chosen = Some(pill.id.to_owned());
+                    }
+                }
+            });
+        });
+    chosen
+}
+
+fn paint_raster_mat(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    mat: RasterMat,
+    p: theme::Palette,
+    dark: bool,
+) {
+    match mat {
+        RasterMat::Paper => {
+            painter.rect_filled(rect, 5.0_f32, Color32::from_rgb(248, 246, 240));
+        }
+        RasterMat::Dark => {
+            painter.rect_filled(rect, 5.0_f32, Color32::from_rgb(20, 23, 27));
+        }
+        RasterMat::Checker => {
+            let (c0, c1) = if dark {
+                (p.plinth, p.panel)
+            } else {
+                (p.panel, p.header)
+            };
+            painter.rect_filled(rect, 5.0_f32, c0);
+            let inner = rect.shrink(1.0_f32);
+            if !(inner.width() > 0.0_f32 && inner.height() > 0.0_f32) {
+                return;
+            }
+            let clip_painter = painter.with_clip_rect(inner);
+            let tile = 16.0_f32;
+            let cols = (inner.width() / tile).ceil() as usize;
+            let rows = (inner.height() / tile).ceil() as usize;
+            for r in 0..rows {
+                let y0 = inner.top() + (r as f32) * tile;
+                let y1 = (y0 + tile).min(inner.bottom());
+                for c in 0..cols {
+                    if (r + c) % 2 == 1 {
+                        let x0 = inner.left() + (c as f32) * tile;
+                        let x1 = (x0 + tile).min(inner.right());
+                        clip_painter.rect_filled(
+                            egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
+                            0.0_f32,
+                            c1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn line_page_slice(text: &str, page: usize, per_page: usize) -> (&str, usize, usize) {
+    let total_lines = text.split('\n').count().max(1);
+    let total_pages = total_lines.div_ceil(per_page).max(1);
+    let page = page.min(total_pages - 1);
+    let start_line_idx = page * per_page;
+    let end_line_idx = (start_line_idx + per_page).min(total_lines);
+    let mut start_byte = 0usize;
+    let mut end_byte = text.len();
+    let mut line_idx = 0usize;
+    if start_line_idx > 0 {
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                if line_idx == start_line_idx {
+                    start_byte = idx + 1;
+                    break;
+                }
+            }
+        }
+    }
+    if end_line_idx < total_lines {
+        let mut cur = start_line_idx;
+        for (offset, b) in text[start_byte..].bytes().enumerate() {
+            if b == b'\n' {
+                cur += 1;
+                if cur == end_line_idx {
+                    end_byte = start_byte + offset;
+                    break;
+                }
+            }
+        }
+    }
+    (&text[start_byte..end_byte], start_line_idx + 1, total_pages)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_code_document(
+    ui: &mut Ui,
+    reference: &str,
+    path: &str,
+    body: &str,
+    language: &str,
+    meta: TextMeta,
+    status: &str,
+    wrap: &mut bool,
+    page: &mut usize,
+    stage_height: Option<f32>,
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let lang_badge = document::language_label(language);
+    text_preview_header(
+        ui,
+        path,
+        meta,
+        status,
+        Some(&lang_badge),
+        Some(body),
+        Some(wrap),
+    );
+    ui.add_space(4.0_f32);
+    let (chunk, start_line, total_pages) = line_page_slice(body, *page, SOURCE_LINES_PER_PAGE);
+    *page = (*page).min(total_pages.saturating_sub(1));
+    let pager_h = if total_pages > 1 { 30.0_f32 } else { 0.0_f32 };
+    let code_max_h = stage_height
+        .map(|h| (h - 46.0_f32 - pager_h).clamp(200.0_f32, 920.0_f32))
+        .unwrap_or(390.0_f32);
+    let plate = egui::Frame::new()
+        .fill(p.field)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(6)
+        .inner_margin(0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if body.is_empty() {
+                egui::Frame::NONE.inner_margin(10).show(ui, |ui| {
+                    ui.weak("Empty file");
+                });
+            } else if *wrap {
+                egui::ScrollArea::vertical()
+                    .id_salt(("delivery-code-preview", reference, *page, true))
+                    .min_scrolled_height(code_max_h)
+                    .max_height(code_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        document::code_view(ui, chunk, language, true, start_line);
+                    });
+            } else {
+                egui::ScrollArea::both()
+                    .id_salt(("delivery-code-preview", reference, *page, false))
+                    .min_scrolled_height(code_max_h)
+                    .max_height(code_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        document::code_view(ui, chunk, language, false, start_line);
+                    });
+            }
+        })
+        .response;
+    design::specimen_card_chrome(ui.painter(), plate.rect, 6.0_f32, None, p, dark);
+    if total_pages > 1 {
+        ui.add_space(4.0_f32);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let end_line = (start_line + SOURCE_LINES_PER_PAGE - 1).min(meta.total_lines.max(1));
+            ui.label(
+                RichText::new(format!(
+                    "Lines {}–{} of {}",
+                    number(start_line as u64),
+                    number(end_line as u64),
+                    number(meta.total_lines.max(1) as u64)
+                ))
+                .monospace()
+                .small()
+                .color(p.muted),
+            );
+            if ui
+                .add_enabled(*page > 0, egui::Button::new("Previous").small())
+                .clicked()
+            {
+                *page -= 1;
+            }
+            if ui
+                .add_enabled(*page + 1 < total_pages, egui::Button::new("Next").small())
+                .clicked()
+            {
+                *page += 1;
+            }
+        });
     }
 }
 
@@ -1009,24 +2407,38 @@ fn zoom_toolbar_button(
     hover: &str,
     disabled_hover: &str,
 ) -> bool {
-    let dark = ui.visuals().dark_mode;
-    let rich = if selected && enabled {
-        RichText::new(label).color(if dark {
-            Color32::from_rgb(252, 243, 236)
-        } else {
-            Color32::from_rgb(82, 33, 18)
-        })
+    let p = theme::palette(ui);
+    let (fill, stroke, text_color) = if !enabled {
+        (p.header, Stroke::new(0.75_f32, p.hairline), p.muted)
+    } else if selected {
+        let ink = p.ink_on(p.accent, p.selection);
+        (
+            p.selection,
+            Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.accent, 0.55_f32)),
+            ink,
+        )
     } else {
-        RichText::new(label)
+        (p.panel, Stroke::new(0.85_f32, p.border), p.text)
     };
-    let mut button = egui::Button::new(rich).small().selected(selected);
+    let mut rich = RichText::new(label).size(12.0_f32).color(text_color);
+    if selected && enabled {
+        rich = rich.strong();
+    }
+    let mut button = egui::Button::new(rich)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(5))
+        .small();
     if min_width > 0.0_f32 {
         button = button.min_size(egui::vec2(min_width, 20.0_f32));
     }
-    let mut resp = ui
-        .add_enabled(enabled, button)
-        .on_hover_text(hover)
-        .on_disabled_hover_text(disabled_hover);
+    let mut resp = ui.add_enabled(enabled, button);
+    if !hover.is_empty() {
+        resp = resp.on_hover_text(hover);
+    }
+    if !disabled_hover.is_empty() {
+        resp = resp.on_disabled_hover_text(disabled_hover);
+    }
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -1034,13 +2446,17 @@ fn zoom_toolbar_button(
 }
 
 fn cam_layer_badge(ui: &mut Ui, label: &str, tint: Color32, hover: &str) {
+    let p = theme::palette(ui);
+    let bg = Color32::from_rgb(DARK_PCB_BG[0], DARK_PCB_BG[1], DARK_PCB_BG[2]);
+    let text_col = p.ink_on(tint, bg);
     let max_text_w = (ui.max_rect().width() - 36.0_f32).max(48.0_f32);
-    let galley = egui::WidgetText::from(RichText::new(label).size(11.5_f32).color(tint)).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        max_text_w,
-        egui::TextStyle::Small,
-    );
+    let galley = egui::WidgetText::from(RichText::new(label).size(11.5_f32).color(text_col))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            max_text_w,
+            egui::TextStyle::Small,
+        );
     let dot_d = 7.0_f32;
     let dot_gap = 5.5_f32;
     let pad = egui::vec2(7.0_f32, 2.5_f32);
@@ -1050,7 +2466,6 @@ fn cam_layer_badge(ui: &mut Ui, label: &str, tint: Color32, hover: &str) {
         (galley.size().y + pad.y * 2.0_f32).max(20.0_f32),
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let bg = Color32::from_rgb(DARK_PCB_BG[0], DARK_PCB_BG[1], DARK_PCB_BG[2]);
     let border = if ui.visuals().dark_mode {
         tint.gamma_multiply(0.58_f32)
     } else {
@@ -1072,7 +2487,7 @@ fn cam_layer_badge(ui: &mut Ui, label: &str, tint: Color32, hover: &str) {
             rect.center().y - galley.size().y * 0.5_f32,
         ),
         galley,
-        tint,
+        text_col,
     );
     if !hover.is_empty() {
         resp.on_hover_text(hover);
@@ -1174,6 +2589,7 @@ fn text_preview_header(
     status: &str,
     extra: Option<&str>,
     copy_body: Option<&str>,
+    wrap: Option<&mut bool>,
 ) {
     let p = theme::palette(ui);
     let (tag, col) = widgets::format_pill(path);
@@ -1181,32 +2597,20 @@ fn text_preview_header(
         .fill(p.header)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(9, 5))
+        .inner_margin(egui::Margin::symmetric(9, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 3.0_f32);
                 theme::badge(ui, tag, col);
                 ui.label(RichText::new(status).small().strong().color(p.text));
                 ui.label(RichText::new("·").small().color(p.muted));
-                let lines_text = if meta.truncated {
-                    format!(
-                        "{} / {}",
-                        number(meta.shown_lines as u64),
-                        counted(meta.total_lines as u64, "line", "lines")
-                    )
-                } else {
-                    counted(meta.total_lines as u64, "line", "lines")
-                };
-                ui.label(RichText::new(lines_text).monospace().small().color(p.muted))
-                    .on_hover_text(if meta.truncated {
-                        format!(
-                            "Showing {} of {} (inline preview excerpt)",
-                            counted(meta.shown_lines as u64, "line", "lines"),
-                            counted(meta.total_lines as u64, "line", "lines")
-                        )
-                    } else {
-                        counted(meta.total_lines as u64, "line", "lines")
-                    });
+                ui.label(
+                    RichText::new(counted(meta.total_lines as u64, "line", "lines"))
+                        .monospace()
+                        .small()
+                        .color(p.muted),
+                );
                 ui.label(RichText::new("·").small().color(p.muted));
                 ui.label(
                     RichText::new(size(meta.bytes as u64))
@@ -1219,6 +2623,18 @@ fn text_preview_header(
                     ui.label(RichText::new("·").small().color(p.muted));
                     ui.label(RichText::new(detail).monospace().small().color(p.muted));
                 }
+                if let Some(wrap_flag) = wrap {
+                    let wrap_label = RichText::new("Wrap")
+                        .size(12.0_f32)
+                        .color(if *wrap_flag { p.accent } else { p.muted });
+                    if ui
+                        .add(egui::Button::new(wrap_label).small().selected(*wrap_flag))
+                        .on_hover_text("Toggle soft line wrapping")
+                        .clicked()
+                    {
+                        *wrap_flag = !*wrap_flag;
+                    }
+                }
                 if ui
                     .small_button("Copy path")
                     .on_hover_text(format!("Copy path:\n{path}"))
@@ -1227,18 +2643,9 @@ fn text_preview_header(
                     ui.ctx().copy_text(path.to_owned());
                 }
                 if let Some(body) = copy_body.filter(|s| !s.is_empty()) {
-                    let label = if meta.truncated {
-                        "Copy excerpt"
-                    } else {
-                        "Copy text"
-                    };
                     if ui
-                        .small_button(label)
-                        .on_hover_text(if meta.truncated {
-                            "Copy visible preview excerpt"
-                        } else {
-                            "Copy full file text"
-                        })
+                        .small_button("Copy text")
+                        .on_hover_text("Copy full file text")
                         .clicked()
                     {
                         ui.ctx().copy_text(body.to_owned());
@@ -1251,11 +2658,19 @@ fn text_preview_header(
 fn load(job: &Job, cancelled: impl Fn() -> bool) -> ai_personas::neural::Result<(Identity, Content)> {
     let db = data::open(&job.root)?;
     let edition = Edition::open(&db, &job.edition)?;
-    let (source, bytes) = edition.read(&job.reference, Some(SOURCE_LIMIT))?;
+    let limit = if job.force_hex {
+        Some(HEX_READ_LIMIT)
+    } else {
+        Some(SOURCE_LIMIT)
+    };
+    let (source, bytes) = edition.read(&job.reference, limit)?;
     if source.path != job.file_path || source.sha256 != job.file_digest {
-        return Err(ai_personas::neural::failure("The file differs from the selection on the delivery desk."));
+        return Err(ai_personas::neural::failure(
+            "The file differs from the selection on the delivery desk.",
+        ));
     }
-    let paths = (matches!(job.kind, Kind::Markdown)
+    let paths = (!job.force_hex
+        && matches!(job.kind, Kind::Markdown)
         && job.member.is_none()
         && bytes.len() <= issued_document::LIMIT)
         .then(|| edition.into_paths());
@@ -1263,7 +2678,14 @@ fn load(job: &Job, cancelled: impl Fn() -> bool) -> ai_personas::neural::Result<
     let (member, bytes) = match &job.member {
         Some(entry) => {
             let bytes = entry.contents(&bytes)?;
-            (Some((entry.path.clone(), bytes.len(), ai_personas::store::sha256_bytes(&bytes))), bytes)
+            (
+                Some((
+                    entry.path.clone(),
+                    bytes.len(),
+                    ai_personas::store::sha256_bytes(&bytes),
+                )),
+                bytes,
+            )
         }
         None => (None, bytes),
     };
@@ -1350,10 +2772,7 @@ fn cam_layer_style(info: &CamLayerInfo, path: &str, excellon: bool) -> (&'static
         "gtp" => return ("Top Paste", [238, 122, 144]),
         "gbp" => return ("Bottom Paste", [126, 176, 238]),
         "gko" | "gml" | "gm1" => return ("Board Outline", [202, 218, 234]),
-        _ if ext
-            .strip_prefix('g')
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) =>
-        {
+        _ if widgets::is_numbered_gerber_ext(ext) => {
             return ("Inner Copper", [224, 188, 92]);
         }
         _ => {}
@@ -1690,6 +3109,8 @@ fn render_cam_layer(
         note: Some(note),
         drawing: None,
         cam: Some(cam),
+        source_text: None,
+        source_meta: None,
     })
 }
 
@@ -1705,22 +3126,114 @@ fn studio_snapshot(job: &Job, bytes: Vec<u8>) -> ai_personas::neural::Result<Con
     Ok(Content::Studio(directory, path, sha256))
 }
 
+fn render_via_registry(
+    job: &Job,
+    bytes: Vec<u8>,
+    is_large_markdown: bool,
+) -> ai_personas::neural::Result<Content> {
+    let bytes_arc: Arc<[u8]> = Arc::from(bytes);
+    let declared_mime = (!job.media.is_empty()).then_some(job.media.as_str());
+    let probe = probe_bytes(&job.path, &bytes_arc, declared_mime);
+    let profile = RenderProfile::InlineBounded {
+        max_bytes: SOURCE_LIMIT,
+    };
+    let registry = RendererRegistry::standard();
+
+    if job.force_hex || (bytes_arc.len() as u64) > SOURCE_LIMIT {
+        let over_limit = (bytes_arc.len() as u64) > SOURCE_LIMIT;
+        let offers = if over_limit {
+            Vec::new()
+        } else {
+            registry.match_all(&probe, profile)
+        };
+        let has_source = !over_limit && decode_text_bytes(&bytes_arc).is_some();
+        let reason = over_limit.then(|| {
+            format!(
+                "File exceeds the {} rich-preview bound — showing paged byte / hex inspector.",
+                size(SOURCE_LIMIT)
+            )
+        });
+        return Ok(Content::Hex(HexData::from_arc(
+            bytes_arc,
+            reason,
+            offers,
+            has_source,
+        )?));
+    }
+
+    if job.preferred_renderer.as_deref() == Some(BUILTIN_SOURCE_ID) {
+        let offers = registry.match_all(&probe, profile);
+        if let Some(text) = decode_text_bytes(&bytes_arc) {
+            return Ok(Content::Text(TextDoc::new(
+                text,
+                bytes_arc.len(),
+                offers,
+                is_large_markdown,
+            )));
+        }
+        return Ok(Content::Hex(HexData::from_arc(
+            bytes_arc,
+            Some("Binary or non-UTF-8 content — showing byte / hex inspector.".into()),
+            offers,
+            false,
+        )?));
+    }
+
+    let input = RenderInput {
+        path: None,
+        display_name: job.path.clone(),
+        probe,
+        bytes: Some(Arc::clone(&bytes_arc)),
+        allow_adjacent_resources: false,
+    };
+    if let Ok(outcome) =
+        registry.render_with_fallback(&input, job.preferred_renderer.as_deref(), profile)
+    {
+        let has_text_source = decode_text_bytes(&bytes_arc).is_some();
+        return Ok(Content::Registry {
+            outcome,
+            has_text_source,
+        });
+    }
+
+    // Graceful fallback when no registry renderer matches this file yet.
+    if let Some(text) = decode_text_bytes(&bytes_arc) {
+        return Ok(Content::Text(TextDoc::new(
+            text,
+            bytes_arc.len(),
+            Vec::new(),
+            is_large_markdown,
+        )));
+    }
+    Ok(Content::Hex(HexData::from_arc(
+        bytes_arc,
+        Some("Binary or non-UTF-8 content — showing byte / hex inspector.".into()),
+        Vec::new(),
+        false,
+    )?))
+}
+
 fn render(
     job: &Job,
     bytes: Vec<u8>,
     paths: Option<&BTreeMap<PathBuf, String>>,
     cancelled: impl Fn() -> bool,
 ) -> ai_personas::neural::Result<Content> {
+    if job.force_hex || (bytes.len() as u64) > SOURCE_LIMIT {
+        return render_via_registry(job, bytes, false);
+    }
     let pdf_header = match job.kind {
         Kind::Other => ai_personas::pdf_preview::is_pdf(&bytes),
-        Kind::Text | Kind::Markdown | Kind::Html | Kind::Table(_) => bytes.starts_with(b"%PDF-"),
+        Kind::Registry | Kind::Markdown | Kind::Html | Kind::Table(_) => bytes.starts_with(b"%PDF-"),
         _ => false,
     };
     let kind = if pdf_header {
         Kind::Pdf
     } else if job.member.is_some() && matches!(job.kind, Kind::Archive) {
         Kind::Other
-    } else { job.kind };
+    } else {
+        job.kind
+    };
     match kind {
         Kind::Pdf => {
             let max_side = job.ctx.input(|i| i.max_texture_side);
@@ -1748,11 +3261,18 @@ fn render(
                     counted(omitted as u64, "external image", "external images")
                 )
             });
+            let source_text = decode_text_bytes(&bytes);
+            let source_meta = source_text.as_ref().map(|t| TextMeta {
+                bytes: bytes.len(),
+                total_lines: t.lines().count(),
+            });
             Ok(Content::Image {
                 pixels,
                 note,
                 drawing: straight_paths::Drawing::inspect(&tree, &bytes),
                 cam: None,
+                source_text,
+                source_meta,
             })
         }
         Kind::Raster => {
@@ -1777,6 +3297,8 @@ fn render(
                 note,
                 drawing: None,
                 cam: None,
+                source_text: None,
+                source_meta: None,
             })
         }
         Kind::Cam(excellon) => {
@@ -1790,59 +3312,45 @@ fn render(
             }
             studio_snapshot(job, bytes)
         }
-        Kind::Html => Ok(Content::Html(html::Preview::read(&bytes)?)),
-        Kind::Archive => Ok(Content::Archive(archive::Listing::read(&bytes)?)),
-        Kind::Table(tsv) => {
-            let text = std::str::from_utf8(&bytes)?;
-            let total_lines = text.lines().count();
+        Kind::Html => {
+            let preview = html::Preview::read(&bytes)?;
+            let source_text = decode_text_bytes(&bytes).unwrap_or_default();
             let meta = TextMeta {
                 bytes: bytes.len(),
-                total_lines,
-                shown_lines: total_lines,
-                truncated: false,
+                total_lines: source_text.lines().count(),
             };
-            Ok(Content::Table(
-                data_view::delimited_rows(text, tsv)?,
+            Ok(Content::Html {
+                preview,
+                source_text,
                 meta,
-            ))
+            })
         }
-        Kind::Text | Kind::Markdown => {
-            if matches!(kind, Kind::Markdown) {
-                if let Some(doc) = issued_document::Document::read(&bytes, &job.path, paths) {
-                    return Ok(Content::Document(doc));
-                }
-            }
-            if bytes.contains(&0) {
-                return Err(ai_personas::neural::failure(
-                    "The file contains binary data.",
-                ));
-            }
-            let content = std::str::from_utf8(&bytes)?;
-            let total_lines = content.lines().count();
-            let mut lines = 0usize;
-            let mut end = content.len();
-            for (count, (at, ch)) in content.char_indices().enumerate() {
-                if count == TEXT_CHARS || lines == TEXT_LINES {
-                    end = at;
-                    break;
-                }
-                if ch == '\n' {
-                    lines += 1;
-                }
-            }
-            let excerpt = content[..end].trim_end_matches(['\n', '\r']);
-            let truncated = end < content.len();
-            let shown_lines = excerpt.lines().count();
-            Ok(Content::Text(
-                excerpt.into(),
-                TextMeta {
-                    bytes: bytes.len(),
-                    total_lines,
-                    shown_lines,
-                    truncated,
-                },
-            ))
+        Kind::Archive => Ok(Content::Archive(archive::Listing::read(&bytes)?)),
+        Kind::Table(tsv) => {
+            let text = match decode_text_bytes(&bytes) {
+                Some(t) => t,
+                None => return render_via_registry(job, bytes, false),
+            };
+            let meta = TextMeta {
+                bytes: bytes.len(),
+                total_lines: text.lines().count(),
+            };
+            let rows = data_view::delimited_rows(&text, tsv)?;
+            Ok(Content::Table {
+                rows,
+                source_text: text,
+                meta,
+            })
         }
+        Kind::Markdown => {
+            if let Some(doc) = issued_document::Document::read(&bytes, &job.path, paths) {
+                return Ok(Content::Document(doc));
+            }
+            // >64 KiB or complex Markdown routes through RendererRegistry / rich fallback,
+            // never into a 65-line monochrome truncation cliff.
+            render_via_registry(job, bytes, true)
+        }
+        Kind::Registry => render_via_registry(job, bytes, false),
         Kind::Other => studio_snapshot(job, bytes),
     }
 }

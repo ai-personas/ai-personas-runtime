@@ -64,7 +64,14 @@ pub(super) fn format_pill(path: &str) -> (&'static str, Color32) {
         | "net" => ("EDA", Color32::from_rgb(238, 178, 88)),
         "png" | "jpg" | "jpeg" | "svg" | "webp" => ("IMG", Color32::from_rgb(219, 134, 158)),
         "zip" | "tar" | "gz" => ("ZIP", Color32::from_rgb(230, 180, 96)),
-        _ => ("FILE", Color32::from_rgb(160, 166, 172)),
+        _ => {
+            let probed = crate::desktop::renderers::probe_path(path, None);
+            if probed.tag != "FILE" {
+                (probed.tag, probed.color)
+            } else {
+                ("FILE", Color32::from_rgb(160, 166, 172))
+            }
+        }
     }
 }
 
@@ -688,28 +695,16 @@ pub(super) fn operator_accepted_stamp(
     clickable && resp.clicked()
 }
 
-pub(super) fn dual_wash(p: theme::Palette, dark: bool, color: Color32) -> Color32 {
-    p.panel
-        .lerp_to_gamma(color, if dark { 0.16_f32 } else { 0.09_f32 })
+pub(super) fn dual_wash(p: theme::Palette, _dark: bool, color: Color32) -> Color32 {
+    p.wash(color)
 }
 
-pub(super) fn dual_border(p: theme::Palette, dark: bool, color: Color32) -> Color32 {
-    let ink = p.ink(color);
-    p.border
-        .lerp_to_gamma(ink, if dark { 0.42_f32 } else { 0.34_f32 })
+pub(super) fn dual_border(p: theme::Palette, _dark: bool, color: Color32) -> Color32 {
+    p.border_for(color)
 }
 
 pub(super) fn folio_shadow(dark: bool) -> egui::Shadow {
-    if dark {
-        egui::Shadow::NONE
-    } else {
-        egui::Shadow {
-            offset: [0, 2],
-            blur: 8,
-            spread: 0,
-            color: Color32::from_black_alpha(10),
-        }
-    }
+    theme::Palette::new(dark).shadow()
 }
 
 /// Paints a concentric vector double-circle blueprint seal medallion (`diameter` px)
@@ -764,12 +759,12 @@ fn last_page(total: usize, size: usize) -> usize {
 
 /// Detect Graphite (dark) vs Paper (light) directly from the active theme palette.
 pub(super) fn palette_is_dark(p: theme::Palette) -> bool {
-    p.panel.r() < 128
+    p.dark
 }
 
 /// Stroke a symmetric dashed reference circle aligned with radial spokes so the
 /// neutral `0.0` boundary separates positive (`> 0`) from restrained (`< 0`) poles.
-pub(super) fn paint_dashed_circle(
+pub fn paint_dashed_circle(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,
@@ -829,23 +824,33 @@ fn radar_label_align(cos_a: f32, sin_a: f32) -> egui::Align2 {
     }
 }
 
+fn canonical_axis_abbr(id: &str) -> Option<&'static str> {
+    match id {
+        "exploration" => Some("Expl"),
+        "initiative" => Some("Init"),
+        "persistence" => Some("Pers"),
+        "verification" => Some("Verif"),
+        "clarification" => Some("Clar"),
+        "challenge" => Some("Chal"),
+        "collaboration" => Some("Coll"),
+        "warmth" => Some("Warm"),
+        "assertiveness" => Some("Asst"),
+        "detail" => Some("Det"),
+        "revision" => Some("Rev"),
+        "integration" => Some("Intg"),
+        _ => None,
+    }
+}
+
+/// Canonical compact `'static` label for the 12 behavioral inclination axes.
+#[allow(dead_code)]
+pub fn short_axis_label(id: &str) -> &'static str {
+    canonical_axis_abbr(id).unwrap_or("Axis")
+}
+
 /// Crisp canonical short label for a radar spoke so perimeter text stays compact.
 pub(super) fn radar_axis_label(id: &str) -> &str {
-    match id {
-        "exploration" => "Expl",
-        "initiative" => "Init",
-        "persistence" => "Pers",
-        "verification" => "Verif",
-        "clarification" => "Clar",
-        "challenge" => "Chal",
-        "collaboration" => "Coll",
-        "warmth" => "Warm",
-        "assertiveness" => "Asst",
-        "detail" => "Det",
-        "revision" => "Rev",
-        "integration" => "Intg",
-        other => other,
-    }
+    canonical_axis_abbr(id).unwrap_or(id)
 }
 
 /// Choose a spoke-aligned dash count for the neutral `0.0` ring based on radar size.

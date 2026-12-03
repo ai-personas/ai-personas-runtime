@@ -147,7 +147,7 @@ pub(super) fn current(
             top: 11,
             bottom: 11,
         })
-        .shadow(widgets::folio_shadow(dark))
+        .shadow(p.shadow())
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -204,41 +204,79 @@ pub(super) fn current(
                 };
                 let (_, step_col) = inbox::phase(s(step, "state"));
                 ui.push_id(id, |ui| {
+                    let bg_slot = ui.painter().add(egui::Shape::Noop);
                     let row = egui::Frame::new()
-                        .fill(p.field)
-                        .stroke(Stroke::new(0.8_f32, p.hairline))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
                         .corner_radius(6)
-                        .inner_margin(egui::Margin {
-                            left: 12,
-                            right: 10,
-                            top: 7,
-                            bottom: 7,
-                        })
+                        .inner_margin(egui::Margin::symmetric(11, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            if ui
-                                .link(
-                                    RichText::new(s(step, "title"))
-                                        .size(14.0_f32)
-                                        .strong(),
-                                )
-                                .on_hover_text(s(step, "reference"))
-                                .clicked()
-                            {
-                                action = Some(Action::OpenRequest(id.into()));
-                            }
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Open →")
+                                                    .size(11.5_f32)
+                                                    .color(p.muted),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(s(step, "title"))
+                                                            .size(14.0_f32)
+                                                            .strong()
+                                                            .color(p.text),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                             ui.add_space(3.0_f32);
                             status(ui, members, sigils, step);
                         });
                     let rr = row.response.rect;
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(rr.left() + 1.0_f32, rr.top() + 5.0_f32),
-                            egui::pos2(rr.left() + 3.2_f32, rr.bottom() - 5.0_f32),
-                        ),
-                        1.0_f32,
-                        p.ink(step_col),
+                    let hit_id = ui.make_persistent_id(("outside-step-card", id));
+                    let resp = ui
+                        .interact(rr, hit_id, egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(s(step, "reference"));
+                    let hovered = resp.hovered() || resp.has_focus();
+                    let fill = if hovered { p.hover } else { p.field };
+                    let stroke = if resp.has_focus() {
+                        Stroke::new(1.25_f32, p.ink(step_col))
+                    } else if hovered {
+                        Stroke::new(1.0_f32, p.border_for(step_col))
+                    } else {
+                        Stroke::new(0.85_f32, p.hairline)
+                    };
+                    let corner = egui::CornerRadius::same(6);
+                    ui.painter().set(
+                        bg_slot,
+                        egui::Shape::Vec(vec![
+                            egui::epaint::RectShape::filled(rr, corner, fill).into(),
+                            egui::epaint::RectShape::stroke(
+                                rr,
+                                corner,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            )
+                            .into(),
+                        ]),
                     );
+                    if resp.clicked() {
+                        action = Some(Action::OpenRequest(id.into()));
+                    }
                 });
             }
         });
@@ -250,21 +288,39 @@ pub(super) fn current(
         p,
         dark,
     );
-    let r = rendered.response.rect;
-    ui.painter().rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(r.left() + 1.0_f32, r.top() + 7.0_f32),
-            egui::pos2(r.left() + 3.5_f32, r.bottom() - 7.0_f32),
-        ),
-        1.5_f32,
-        p.ink(card_accent),
-    );
     action
 }
 
 fn unavailable(ui: &mut Ui, step: &Value, label: &str) {
-    ui.weak(label).on_hover_text(s(step, "request_id"));
-    ui.small(s(step, "unavailable"));
+    let p = theme::palette(ui);
+    let fill = p.wash(theme::ACCENT);
+    let ink = p.ink_on(theme::ACCENT, fill);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.85_f32, p.border_for(theme::ACCENT)))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                theme::glyph(ui, Icon::Alert, ink);
+                ui.label(RichText::new(label).size(12.5_f32).strong().color(ink))
+                    .on_hover_text(s(step, "request_id"));
+            });
+            let detail = s(step, "unavailable");
+            if !detail.is_empty() {
+                ui.add_space(2.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(detail)
+                            .size(12.0_f32)
+                            .color(p.ink_on(p.text, fill)),
+                    )
+                    .wrap(),
+                );
+            }
+        });
 }
 
 pub(super) fn at_end(

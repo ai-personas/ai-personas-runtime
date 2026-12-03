@@ -1,8 +1,9 @@
 //! Read actual needle records, not the DST header's advertised size or a companion picture.
-use super::{native_preview::Cancellation, theme};
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Ui};
+use super::{design, native_preview::Cancellation, theme};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use resvg::tiny_skia as sk;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 // Bound preview work, not the size of a file a recipient can take unchanged.
 pub(super) const MAX_BYTES: usize = 512 + 3 * 250_000;
@@ -49,15 +50,49 @@ enum Kind {
 struct Record {
     kind: Kind,
     at: Point,
+    block: usize,
+}
+struct BlockInfo {
+    id: usize,
+    stitches: usize,
 }
 struct Pattern {
     moves: Vec<Record>,
+    blocks: Vec<BlockInfo>,
     travel: Bounds,
     needle: Option<Bounds>,
     stitches: usize,
     jumps: usize,
     changes: usize,
     sewn_blocks: usize,
+}
+
+fn thread_rgb(block: usize, dark_mat: bool) -> (u8, u8, u8) {
+    const DARK_COLORS: [(u8, u8, u8); 8] = [
+        (251, 195, 144),
+        (103, 210, 195),
+        (186, 165, 226),
+        (135, 188, 237),
+        (242, 212, 118),
+        (238, 146, 164),
+        (146, 218, 152),
+        (240, 152, 122),
+    ];
+    const LIGHT_COLORS: [(u8, u8, u8); 8] = [
+        (186, 84, 42),
+        (22, 126, 116),
+        (110, 72, 166),
+        (40, 102, 178),
+        (164, 114, 18),
+        (174, 54, 80),
+        (42, 132, 74),
+        (172, 70, 52),
+    ];
+    if dark_mat {
+        DARK_COLORS[block % DARK_COLORS.len()]
+    } else {
+        LIGHT_COLORS[block % LIGHT_COLORS.len()]
+    }
 }
 
 fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
@@ -69,6 +104,7 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
     }
     let mut p = Pattern {
         moves: Vec::new(),
+        blocks: Vec::new(),
         travel: Bounds::at([0, 0]),
         needle: None,
         stitches: 0,
@@ -77,6 +113,8 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
         sewn_blocks: 0,
     };
     let mut at = [0, 0];
+    let mut block = 0usize;
+    let mut block_stitches = 0usize;
     let mut new_block = true;
     // Each signed ternary digit is stored as two bits; X and Y use different bit orders.
     let digit =
@@ -92,6 +130,12 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
                 .all(|b| matches!(b, 0 | 0x1a | b' '))
             {
                 return Err("Additional non-padding data follows the DST end record.".into());
+            }
+            if block_stitches > 0 {
+                p.blocks.push(BlockInfo {
+                    id: block,
+                    stitches: block_stitches,
+                });
             }
             return Ok(p);
         }
@@ -117,10 +161,12 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
             + 27 * digit(b, 5, 4)
             + 81 * digit(c, 5, 4);
         p.travel.include(at);
+        let record_block = block;
         match kind {
             Kind::Pierce => {
                 p.needle.get_or_insert(Bounds::at(at)).include(at);
                 p.stitches += 1;
+                block_stitches += 1;
                 if new_block {
                     p.sewn_blocks += 1;
                     new_block = false;
@@ -128,18 +174,319 @@ fn decode(bytes: &[u8], cancel: &Cancellation) -> Result<Pattern, String> {
             }
             Kind::Jump => p.jumps += 1,
             Kind::Change => {
+                if block_stitches > 0 {
+                    p.blocks.push(BlockInfo {
+                        id: block,
+                        stitches: block_stitches,
+                    });
+                    block_stitches = 0;
+                }
                 p.changes += 1;
+                block += 1;
                 new_block = true;
             }
         }
-        p.moves.push(Record { kind, at });
+        p.moves.push(Record {
+            kind,
+            at,
+            block: record_block,
+        });
     }
     Err("The DST stream has no complete end record.".into())
 }
 
+fn rasterize_moves(
+    moves: &[Record],
+    w: u32,
+    h: u32,
+    origin: Pos2,
+    scale: f32,
+    include_travel: bool,
+    dark_mat: bool,
+    stitch_limit: usize,
+    hidden_blocks: &BTreeSet<usize>,
+    cancel: Option<&Cancellation>,
+) -> Result<(egui::ColorImage, Option<Point>), String> {
+    let pos = |[x, y]: Point| origin + egui::vec2(x as f32 * scale, -y as f32 * scale);
+    let mut sewn = sk::Pixmap::new(w, h).ok_or("Cannot allocate DST preview.")?;
+    let mut jumps = if include_travel {
+        Some(sewn.clone())
+    } else {
+        None
+    };
+    let mut paint = sk::Paint::default();
+    let sew_stroke = sk::Stroke {
+        width: 2.5,
+        line_cap: sk::LineCap::Round,
+        line_join: sk::LineJoin::Round,
+        ..Default::default()
+    };
+    let jump_stroke = sk::Stroke {
+        width: 1.7,
+        dash: sk::StrokeDash::new(vec![6., 4.], 0.),
+        ..Default::default()
+    };
+    let (jr, jg, jb, ja) = if dark_mat {
+        (135, 186, 221, 195)
+    } else {
+        (72, 118, 156, 170)
+    };
+
+    let mut prev = origin;
+    let mut previous_pierced = false;
+    let mut stitches_drawn = 0usize;
+    let mut last_needle: Option<Point> = None;
+    let mut path = sk::PathBuilder::new();
+    let mut active_color: Option<(u8, u8, u8)> = None;
+
+    let flush_path = |pixmap: &mut sk::Pixmap,
+                      builder: &mut sk::PathBuilder,
+                      col: Option<(u8, u8, u8)>,
+                      paint: &mut sk::Paint<'_>| {
+        if let (Some((r, g, b)), Some(seg)) =
+            (col, std::mem::replace(builder, sk::PathBuilder::new()).finish())
+        {
+            paint.set_color_rgba8(r, g, b, 255);
+            pixmap.stroke_path(&seg, paint, &sew_stroke, sk::Transform::identity(), None);
+        }
+    };
+
+    for (i, r) in moves.iter().enumerate() {
+        if i % 2048 == 0 && cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err("Preview cancelled.".into());
+        }
+        let to = pos(r.at);
+        let visible = !hidden_blocks.contains(&r.block);
+        if r.kind == Kind::Pierce {
+            if stitches_drawn >= stitch_limit {
+                break;
+            }
+            stitches_drawn += 1;
+            last_needle = Some(r.at);
+            if visible {
+                let rgb = thread_rgb(r.block, dark_mat);
+                if active_color != Some(rgb) {
+                    flush_path(&mut sewn, &mut path, active_color, &mut paint);
+                    active_color = Some(rgb);
+                    previous_pierced = false;
+                }
+                if !previous_pierced {
+                    path.move_to(to.x, to.y);
+                    paint.set_color_rgba8(rgb.0, rgb.1, rgb.2, 255);
+                    if let Some(dot) = sk::Rect::from_xywh(to.x - 1., to.y - 1., 2., 2.) {
+                        sewn.fill_rect(dot, &paint, sk::Transform::identity(), None);
+                    }
+                } else {
+                    path.line_to(to.x, to.y);
+                }
+                previous_pierced = true;
+                let next_continues = moves
+                    .get(i + 1)
+                    .is_some_and(|next| next.kind == Kind::Pierce && next.block == r.block);
+                if i % 2048 == 2047 || !next_continues || stitches_drawn >= stitch_limit {
+                    flush_path(&mut sewn, &mut path, active_color, &mut paint);
+                    path.move_to(to.x, to.y);
+                }
+            } else {
+                flush_path(&mut sewn, &mut path, active_color, &mut paint);
+                previous_pierced = false;
+            }
+        } else {
+            flush_path(&mut sewn, &mut path, active_color, &mut paint);
+            previous_pierced = false;
+            if let Some(jump_map) = jumps.as_mut() {
+                if visible && prev != to {
+                    let mut line = sk::PathBuilder::new();
+                    line.move_to(prev.x, prev.y);
+                    line.line_to(to.x, to.y);
+                    paint.set_color_rgba8(jr, jg, jb, ja);
+                    if let Some(line) = line.finish() {
+                        jump_map.stroke_path(
+                            &line,
+                            &paint,
+                            &jump_stroke,
+                            sk::Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        prev = to;
+    }
+    flush_path(&mut sewn, &mut path, active_color, &mut paint);
+
+    let final_map = if let Some(mut jump_map) = jumps {
+        jump_map.draw_pixmap(
+            0,
+            0,
+            sewn.as_ref(),
+            &Default::default(),
+            sk::Transform::identity(),
+            None,
+        );
+        jump_map
+    } else {
+        sewn
+    };
+    Ok((
+        egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], final_map.data()),
+        last_needle,
+    ))
+}
+
+fn nice_mm_step(target_mm: f64) -> f64 {
+    if !target_mm.is_finite() || target_mm <= 0.0 {
+        return 10.0;
+    }
+    let mag = 10.0_f64.powf(target_mm.log10().floor());
+    let norm = target_mm / mag;
+    let step = if norm <= 1.0 {
+        1.0
+    } else if norm <= 2.0 {
+        2.0
+    } else if norm <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    (step * mag).max(0.5)
+}
+
+fn hidden_set_hash(set: &BTreeSet<usize>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in set {
+        h ^= v as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3_u64);
+    }
+    h
+}
+
+fn stat_pill(ui: &mut Ui, text: &str, color: Color32, p: theme::Palette) {
+    egui::Frame::new()
+        .fill(p.plinth)
+        .stroke(Stroke::new(0.75_f32, p.hairline))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(color),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+            );
+        });
+}
+
+fn paint_hud_pill(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: egui::Align2,
+    text: &str,
+    dark_mat: bool,
+) {
+    let fg = if dark_mat {
+        Color32::from_rgb(220, 224, 228)
+    } else {
+        Color32::from_rgb(44, 46, 42)
+    };
+    let (bg, border) = if dark_mat {
+        (
+            Color32::from_rgba_unmultiplied(18, 21, 26, 224),
+            Color32::from_rgba_unmultiplied(82, 88, 96, 185),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(250, 248, 242, 234),
+            Color32::from_rgba_unmultiplied(156, 152, 142, 185),
+        )
+    };
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::monospace(11.0_f32), fg);
+    let size = galley.size() + egui::vec2(12.0_f32, 6.0_f32);
+    let min = Pos2::new(
+        match align.x() {
+            egui::Align::Min => anchor.x,
+            egui::Align::Center => anchor.x - size.x * 0.5_f32,
+            egui::Align::Max => anchor.x - size.x,
+        },
+        match align.y() {
+            egui::Align::Min => anchor.y,
+            egui::Align::Center => anchor.y - size.y * 0.5_f32,
+            egui::Align::Max => anchor.y - size.y,
+        },
+    );
+    let pill = Rect::from_min_size(min, size);
+    painter.rect_filled(pill, 4.0_f32, bg);
+    painter.rect_stroke(
+        pill,
+        4.0_f32,
+        Stroke::new(0.75_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(
+            pill.left() + 6.0_f32,
+            pill.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        fg,
+    );
+}
+
+#[derive(Clone)]
+struct StitchUiState {
+    digest: String,
+    dark_mat: Option<bool>,
+    zoom: f32,
+    pan: Vec2,
+    show_grid: bool,
+    hidden_blocks: BTreeSet<usize>,
+    scrub: usize,
+    // Cached GPU textures for full design so toggling Show travel or mat never reallocates.
+    sewn_dark: Option<egui::TextureHandle>,
+    jumps_dark: Option<egui::TextureHandle>,
+    sewn_light: Option<egui::TextureHandle>,
+    jumps_light: Option<egui::TextureHandle>,
+    // Cached GPU texture for filtered/scrubbed view.
+    custom_key: Option<(bool, bool, usize, u64)>,
+    custom_tex: Option<egui::TextureHandle>,
+    custom_needle: Option<Point>,
+}
+
+impl StitchUiState {
+    fn new(digest: &str, total_stitches: usize) -> Self {
+        Self {
+            digest: digest.to_owned(),
+            dark_mat: None,
+            zoom: 1.0_f32,
+            pan: Vec2::ZERO,
+            show_grid: true,
+            hidden_blocks: BTreeSet::new(),
+            scrub: total_stitches,
+            sewn_dark: None,
+            jumps_dark: None,
+            sewn_light: None,
+            jumps_light: None,
+            custom_key: None,
+            custom_tex: None,
+            custom_needle: None,
+        }
+    }
+}
+
 pub(super) struct Plan {
-    sewn: egui::ColorImage,
-    with_jumps: egui::ColorImage,
+    digest: String,
+    moves: Vec<Record>,
+    blocks: Vec<BlockInfo>,
+    total_stitches: usize,
+    tex_w: u32,
+    tex_h: u32,
+    sewn_dark: egui::ColorImage,
+    jumps_dark: egui::ColorImage,
     pixels_per_unit: f32,
     origin: Pos2,
     size: String,
@@ -150,12 +497,13 @@ pub(super) struct Plan {
 impl Plan {
     pub fn read(bytes: &[u8], name: &str, cancel: &Cancellation) -> Result<Self, String> {
         let p = decode(bytes, cancel)?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
         let size = p.needle.map_or_else(
             || "No needle penetrations".into(),
             |n| format!("{:.1} × {:.1} mm sewn", mm(n.span(0)), mm(n.span(1))),
         );
         let counts = format!(
-            "{} needle records · {} jumps · {} changes",
+            "{} stitches · {} jumps · {} changes",
             p.stitches, p.jumps, p.changes
         );
         let needle = p.needle.map_or_else(
@@ -169,13 +517,15 @@ impl Plan {
                 )
             },
         );
-        let report = format!("{name}\nSHA-256: {:x}\nTajima DST · front view (+X right, +Y up)\n{size}\nNeedle positions: {needle}\nAll movement including origin: {}\n{counts} · Thread blocks with stitches: {}\n",
-            Sha256::digest(bytes), p.travel.ranges(), p.sewn_blocks);
+        let report = format!(
+            "{name}\nSHA-256: {digest}\nTajima DST · front view (+X right, +Y up)\n{size}\nNeedle positions: {needle}\nAll movement including origin: {}\n{counts} · Thread blocks with stitches: {}\n",
+            p.travel.ranges(),
+            p.sewn_blocks
+        );
 
-        // Rasterize once on the file worker. Zoom-independent stats use the full integer records.
         let dx = p.travel.span(0) as f32;
         let dy = p.travel.span(1) as f32;
-        let scale = (900. / dx.max(1.)).min(540. / dy.max(1.)).min(15.);
+        let scale = (960. / dx.max(1.)).min(600. / dy.max(1.)).min(15.);
         let (w, h) = (
             (dx * scale).ceil() as u32 + 32,
             (dy * scale).ceil() as u32 + 32,
@@ -184,103 +534,40 @@ impl Plan {
             16. - p.travel.lo[0] as f32 * scale,
             16. + p.travel.hi[1] as f32 * scale,
         );
-        let pos = |[x, y]: Point| origin + egui::vec2(x as f32 * scale, -y as f32 * scale);
-        let mut sewn = sk::Pixmap::new(w, h).ok_or("Cannot allocate DST preview.")?;
-        let mut jumps = sewn.clone();
-        let colors = [
-            (251, 195, 144),
-            (103, 210, 195),
-            (186, 165, 226),
-            (135, 188, 237),
-        ];
-        let mut paint = sk::Paint::default();
-        let sew_stroke = sk::Stroke {
-            width: 2.6,
-            line_cap: sk::LineCap::Round,
-            line_join: sk::LineJoin::Round,
-            ..Default::default()
-        };
-        let jump_stroke = sk::Stroke {
-            width: 1.8,
-            dash: sk::StrokeDash::new(vec![6., 4.], 0.),
-            ..Default::default()
-        };
-        let mut block = 0;
-        let mut prev = origin;
-        let mut previous_kind = None;
-        let mut path = sk::PathBuilder::new();
-        for (i, r) in p.moves.iter().enumerate() {
-            if i % 2048 == 0 && cancel.is_cancelled() {
-                return Err("Preview cancelled.".into());
-            }
-            let to = pos(r.at);
-            if r.kind == Kind::Pierce {
-                let (red, green, blue) = colors[block % colors.len()];
-                paint.set_color_rgba8(red, green, blue, 255);
-                if previous_kind != Some(Kind::Pierce) {
-                    // A jump is not a sewn connector. Show the first puncture even if it stands alone.
-                    path.move_to(to.x, to.y);
-                    if let Some(dot) = sk::Rect::from_xywh(to.x - 1., to.y - 1., 2., 2.) {
-                        sewn.fill_rect(dot, &paint, sk::Transform::identity(), None);
-                    }
-                } else {
-                    path.line_to(to.x, to.y);
-                }
-                if i % 2048 == 2047
-                    || p.moves
-                        .get(i + 1)
-                        .is_none_or(|next| next.kind != Kind::Pierce)
-                {
-                    if let Some(segment) =
-                        std::mem::replace(&mut path, sk::PathBuilder::new()).finish()
-                    {
-                        sewn.stroke_path(
-                            &segment,
-                            &paint,
-                            &sew_stroke,
-                            sk::Transform::identity(),
-                            None,
-                        );
-                    }
-                    path.move_to(to.x, to.y);
-                }
-            } else {
-                if prev != to {
-                    let mut line = sk::PathBuilder::new();
-                    line.move_to(prev.x, prev.y);
-                    line.line_to(to.x, to.y);
-                    paint.set_color_rgba8(135, 186, 221, 230);
-                    if let Some(line) = line.finish() {
-                        jumps.stroke_path(
-                            &line,
-                            &paint,
-                            &jump_stroke,
-                            sk::Transform::identity(),
-                            None,
-                        );
-                    }
-                }
-                if r.kind == Kind::Change {
-                    block += 1;
-                }
-            }
-            prev = to;
-            previous_kind = Some(r.kind);
-        }
-        jumps.draw_pixmap(
-            0,
-            0,
-            sewn.as_ref(),
-            &Default::default(),
-            sk::Transform::identity(),
-            None,
-        );
-        let image = |map: sk::Pixmap| {
-            egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], map.data())
-        };
+        let empty = BTreeSet::new();
+        let (sewn_dark, _) = rasterize_moves(
+            &p.moves,
+            w,
+            h,
+            origin,
+            scale,
+            false,
+            true,
+            p.stitches,
+            &empty,
+            Some(cancel),
+        )?;
+        let (jumps_dark, _) = rasterize_moves(
+            &p.moves,
+            w,
+            h,
+            origin,
+            scale,
+            true,
+            true,
+            p.stitches,
+            &empty,
+            Some(cancel),
+        )?;
         Ok(Self {
-            sewn: image(sewn),
-            with_jumps: image(jumps),
+            digest,
+            moves: p.moves,
+            blocks: p.blocks,
+            total_stitches: p.stitches,
+            tex_w: w,
+            tex_h: h,
+            sewn_dark,
+            jumps_dark,
             pixels_per_unit: scale,
             origin,
             size,
@@ -290,70 +577,508 @@ impl Plan {
     }
 
     pub fn ui(&self, ui: &mut Ui, travel: &mut bool, texture: &mut Option<egui::TextureHandle>) {
+        let app_dark = ui.visuals().dark_mode;
         let p = theme::palette(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(&self.size);
-            ui.separator();
-            ui.weak(&self.counts);
-        });
-        let changed = ui
-            .horizontal_wrapped(|ui| {
-                let toggled = ui.checkbox(travel, "Show travel").changed();
-                if ui.small_button("Copy measurements").clicked() {
-                    ui.ctx().copy_text(self.report.clone());
-                }
-                toggled
-            })
-            .inner;
-        if texture.is_none() || changed {
-            let image = if *travel {
-                &self.with_jumps
-            } else {
-                &self.sewn
-            };
-            *texture = Some(ui.ctx().load_texture(
-                "dst-records",
-                image.clone(),
-                egui::TextureOptions::LINEAR,
-            ));
+
+        let state_id = ui.id().with("stitch-plan-state");
+        let mut state = ui
+            .data(|d| d.get_temp::<StitchUiState>(state_id))
+            .filter(|s| s.digest == self.digest)
+            .unwrap_or_else(|| StitchUiState::new(&self.digest, self.total_stitches));
+        if state.scrub > self.total_stitches {
+            state.scrub = self.total_stitches;
         }
-        let t = texture.as_ref().unwrap();
-        let (r, response) = ui.allocate_exact_size(
-            egui::vec2(
-                ui.available_width(),
-                (ui.available_height() - 26.).clamp(80., 450.),
-            ),
-            egui::Sense::hover(),
+        let dark_mat = state.dark_mat.unwrap_or(app_dark);
+        let is_fit = (state.zoom - 1.0_f32).abs() < 0.02_f32 && state.pan.length_sq() < 4.0_f32;
+
+        // Top studio toolbar
+        let bar = egui::Frame::new()
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().max(1.0_f32));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Fit")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(if is_fit { p.accent } else { p.text }),
+                            )
+                            .small()
+                            .selected(is_fit),
+                        )
+                        .on_hover_text("Fit entire stitch design to viewport")
+                        .clicked()
+                    {
+                        state.zoom = 1.0_f32;
+                        state.pan = Vec2::ZERO;
+                    }
+                    if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                        state.zoom = (state.zoom / 1.3_f32).clamp(0.25_f32, 24.0_f32);
+                    }
+                    if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                        state.zoom = (state.zoom * 1.3_f32).clamp(0.25_f32, 24.0_f32);
+                    }
+                    stat_pill(
+                        ui,
+                        &format!("{}%", (state.zoom * 100.0_f32).round() as i32),
+                        if is_fit { p.muted } else { p.accent },
+                        p,
+                    );
+                    ui.separator();
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Grid")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(if state.show_grid { p.accent } else { p.text }),
+                            )
+                            .small()
+                            .selected(state.show_grid),
+                        )
+                        .on_hover_text("Toggle metric millimetre grid and origin crosshair")
+                        .clicked()
+                    {
+                        state.show_grid = !state.show_grid;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Travel")
+                                    .size(theme::SMALL_TEXT)
+                                    .color(if *travel { p.accent } else { p.text }),
+                            )
+                            .small()
+                            .selected(*travel),
+                        )
+                        .on_hover_text("Show dashed jump and trim travel connectors")
+                        .clicked()
+                    {
+                        *travel = !*travel;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if dark_mat { "Dark mat" } else { "Linen mat" })
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.text),
+                            )
+                            .small(),
+                        )
+                        .on_hover_text("Switch fabric backdrop between dark charcoal and light linen")
+                        .clicked()
+                    {
+                        state.dark_mat = Some(!dark_mat);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy measurements").clicked() {
+                            ui.ctx().copy_text(self.report.clone());
+                        }
+                        stat_pill(ui, &self.counts, p.muted, p);
+                        stat_pill(ui, &self.size, p.text, p);
+                    });
+                });
+            });
+        design::specimen_card_chrome(ui.painter(), bar.response.rect, 6.0_f32, None, p, app_dark);
+
+        let dark_mat = state.dark_mat.unwrap_or(app_dark);
+
+        // Thread-block filter chips
+        if !self.blocks.is_empty() {
+            ui.add_space(4.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.small(RichText::new("Threads:").color(p.muted));
+                let all_visible = state.hidden_blocks.is_empty();
+                if !all_visible && ui.small_button("Show all").clicked() {
+                    state.hidden_blocks.clear();
+                }
+                for block in self.blocks.iter().take(24) {
+                    let hidden = state.hidden_blocks.contains(&block.id);
+                    let (r, g, b) = thread_rgb(block.id, dark_mat);
+                    let swatch = Color32::from_rgb(r, g, b);
+                    let fill = if hidden {
+                        p.field
+                    } else {
+                        p.panel.lerp_to_gamma(swatch, 0.14_f32)
+                    };
+                    let stroke = if hidden {
+                        Stroke::new(0.75_f32, p.border)
+                    } else {
+                        Stroke::new(1.0_f32, swatch.gamma_multiply(0.7_f32))
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(format!(
+                            "{} T{} · {}",
+                            if hidden { "○" } else { "●" },
+                            block.id + 1,
+                            block.stitches
+                        ))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(if hidden { p.muted } else { p.ink_on(swatch, fill) }),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .small();
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!(
+                            "Toggle thread block {} ({} stitches)",
+                            block.id + 1,
+                            block.stitches
+                        ))
+                        .clicked()
+                    {
+                        if hidden {
+                            state.hidden_blocks.remove(&block.id);
+                        } else {
+                            state.hidden_blocks.insert(block.id);
+                        }
+                    }
+                }
+                if self.blocks.len() > 24 {
+                    ui.small(
+                        RichText::new(format!("+{} more blocks", self.blocks.len() - 24))
+                            .color(p.muted),
+                    );
+                }
+            });
+        }
+
+        // Stitch-sequence progress scrubber (0..N)
+        if self.total_stitches > 0 {
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.small(RichText::new("Sequence:").color(p.muted));
+                if ui.small_button("0").on_hover_text("Start of stitch sequence").clicked() {
+                    state.scrub = 0;
+                }
+                let step = (self.total_stitches / 25).clamp(1, 500);
+                if ui
+                    .small_button(format!("−{step}"))
+                    .on_hover_text("Step back")
+                    .clicked()
+                {
+                    state.scrub = state.scrub.saturating_sub(step);
+                }
+                ui.add(
+                    egui::Slider::new(&mut state.scrub, 0..=self.total_stitches)
+                        .show_value(false),
+                );
+                if ui
+                    .small_button(format!("+{step}"))
+                    .on_hover_text("Step forward")
+                    .clicked()
+                {
+                    state.scrub = (state.scrub + step).min(self.total_stitches);
+                }
+                if state.scrub < self.total_stitches
+                    && ui.small_button("End").on_hover_text("Show complete design").clicked()
+                {
+                    state.scrub = self.total_stitches;
+                }
+                let pct = (state.scrub as f64 * 100.0 / self.total_stitches as f64).round() as u32;
+                stat_pill(
+                    ui,
+                    &format!("{} / {} ({pct}%)", state.scrub, self.total_stitches),
+                    if state.scrub < self.total_stitches {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
+                    p,
+                );
+            });
+        }
+
+        ui.add_space(5.0_f32);
+
+        // Resolve cached GPU texture without reallocating on Show travel / mat toggles!
+        let is_full_default =
+            state.hidden_blocks.is_empty() && state.scrub == self.total_stitches;
+        let mut needle_marker: Option<Point> = None;
+        let active_tex: egui::TextureHandle = if is_full_default {
+            match (dark_mat, *travel) {
+                (true, false) => state
+                    .sewn_dark
+                    .get_or_insert_with(|| {
+                        ui.ctx().load_texture(
+                            "dst-sewn-dark",
+                            self.sewn_dark.clone(),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+                    .clone(),
+                (true, true) => state
+                    .jumps_dark
+                    .get_or_insert_with(|| {
+                        ui.ctx().load_texture(
+                            "dst-jumps-dark",
+                            self.jumps_dark.clone(),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    })
+                    .clone(),
+                (false, false) => state
+                    .sewn_light
+                    .get_or_insert_with(|| {
+                        let empty = BTreeSet::new();
+                        let img = rasterize_moves(
+                            &self.moves,
+                            self.tex_w,
+                            self.tex_h,
+                            self.origin,
+                            self.pixels_per_unit,
+                            false,
+                            false,
+                            self.total_stitches,
+                            &empty,
+                            None,
+                        )
+                        .map(|(img, _)| img)
+                        .unwrap_or_else(|_| self.sewn_dark.clone());
+                        ui.ctx()
+                            .load_texture("dst-sewn-light", img, egui::TextureOptions::LINEAR)
+                    })
+                    .clone(),
+                (false, true) => state
+                    .jumps_light
+                    .get_or_insert_with(|| {
+                        let empty = BTreeSet::new();
+                        let img = rasterize_moves(
+                            &self.moves,
+                            self.tex_w,
+                            self.tex_h,
+                            self.origin,
+                            self.pixels_per_unit,
+                            true,
+                            false,
+                            self.total_stitches,
+                            &empty,
+                            None,
+                        )
+                        .map(|(img, _)| img)
+                        .unwrap_or_else(|_| self.jumps_dark.clone());
+                        ui.ctx()
+                            .load_texture("dst-jumps-light", img, egui::TextureOptions::LINEAR)
+                    })
+                    .clone(),
+            }
+        } else {
+            let key = (
+                dark_mat,
+                *travel,
+                state.scrub,
+                hidden_set_hash(&state.hidden_blocks),
+            );
+            if state.custom_key != Some(key) || state.custom_tex.is_none() {
+                if let Ok((img, needle)) = rasterize_moves(
+                    &self.moves,
+                    self.tex_w,
+                    self.tex_h,
+                    self.origin,
+                    self.pixels_per_unit,
+                    *travel,
+                    dark_mat,
+                    state.scrub,
+                    &state.hidden_blocks,
+                    None,
+                ) {
+                    state.custom_tex = Some(ui.ctx().load_texture(
+                        "dst-custom",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    state.custom_needle = needle;
+                    state.custom_key = Some(key);
+                }
+            }
+            if state.scrub < self.total_stitches {
+                needle_marker = state.custom_needle;
+            }
+            state
+                .custom_tex
+                .clone()
+                .unwrap_or_else(|| {
+                    ui.ctx().load_texture(
+                        "dst-fallback",
+                        self.sewn_dark.clone(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+        };
+        *texture = Some(active_tex.clone());
+
+        // Interactive stitch viewport canvas
+        let avail_h = (ui.available_height() - 24.0_f32).clamp(160.0_f32, 680.0_f32);
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(80.0_f32), avail_h),
+            egui::Sense::click_and_drag(),
         );
-        let paint = ui.painter_at(r);
-        paint.rect_filled(r, 6.0_f32, Color32::from_rgb(35, 42, 50));
-        let a = r.shrink(6.);
-        let scale = (a.width() / t.size_vec2().x)
-            .min(a.height() / t.size_vec2().y)
-            .max(0.001);
-        let target = Rect::from_center_size(r.center(), t.size_vec2() * scale);
-        let origin = target.min + self.origin.to_vec2() * scale;
-        let axis = Stroke::new(1.0_f32, Color32::from_rgb(77, 89, 100));
-        paint.hline(a.x_range(), origin.y, axis);
-        paint.vline(origin.x, a.y_range(), axis);
-        paint.image(
-            t.id(),
+        let painter = ui.painter().with_clip_rect(rect);
+
+        let mat_bg = if dark_mat {
+            Color32::from_rgb(29, 34, 40)
+        } else {
+            Color32::from_rgb(242, 238, 229)
+        };
+        painter.rect_filled(rect, 8.0_f32, mat_bg);
+
+        if response.dragged() {
+            state.pan += ui.input(|i| i.pointer.delta());
+        }
+        if response.hovered() {
+            let sy = ui.input(|i| i.smooth_scroll_delta.y);
+            if sy.abs() > 0.01_f32 {
+                let prev = state.zoom;
+                let next = (prev * (sy * 0.003_f32).exp()).clamp(0.25_f32, 24.0_f32);
+                if let Some(cursor) = response.hover_pos() {
+                    let anchor = cursor - rect.center();
+                    let ratio = next / prev.max(1e-4_f32);
+                    state.pan = anchor * (1.0_f32 - ratio) + state.pan * ratio;
+                }
+                state.zoom = next;
+            }
+        }
+        if response.double_clicked() {
+            state.zoom = 1.0_f32;
+            state.pan = Vec2::ZERO;
+        }
+
+        let inner = rect.shrink(10.0_f32);
+        let tex_sz = active_tex.size_vec2();
+        let fit_scale = (inner.width() / tex_sz.x.max(1.0_f32))
+            .min(inner.height() / tex_sz.y.max(1.0_f32))
+            .max(0.001_f32);
+        let scale = fit_scale * state.zoom;
+        let target = Rect::from_center_size(rect.center() + state.pan, tex_sz * scale);
+        let origin_screen = target.min + self.origin.to_vec2() * scale;
+        let px_per_mm = (scale * self.pixels_per_unit * 10.0_f32).max(1e-4_f32);
+
+        // Metric mm grid + origin axes
+        let mut grid_pitch: Option<String> = None;
+        if state.show_grid {
+            let step_mm = nice_mm_step(64.0 / f64::from(px_per_mm));
+            grid_pitch = Some(if step_mm >= 1.0 {
+                format!("Grid {step_mm:.0} mm")
+            } else {
+                format!("Grid {step_mm:.1} mm")
+            });
+            let grid_col = if dark_mat {
+                Color32::from_rgba_unmultiplied(120, 134, 150, 38)
+            } else {
+                Color32::from_rgba_unmultiplied(120, 114, 102, 46)
+            };
+            let grid_stroke = Stroke::new(0.8_f32, grid_col);
+            let step_px = step_mm as f32 * px_per_mm;
+            if step_px >= 6.0_f32 {
+                let first_gx = ((rect.left() - origin_screen.x) / step_px).floor() as i32;
+                let last_gx = ((rect.right() - origin_screen.x) / step_px).ceil() as i32;
+                for i in first_gx..=last_gx.min(first_gx + 128) {
+                    let x = origin_screen.x + i as f32 * step_px;
+                    painter.vline(x, rect.y_range(), grid_stroke);
+                }
+                let first_gy = ((rect.top() - origin_screen.y) / step_px).floor() as i32;
+                let last_gy = ((rect.bottom() - origin_screen.y) / step_px).ceil() as i32;
+                for i in first_gy..=last_gy.min(first_gy + 128) {
+                    let y = origin_screen.y + i as f32 * step_px;
+                    painter.hline(rect.x_range(), y, grid_stroke);
+                }
+            }
+        }
+
+        let axis_col = if dark_mat {
+            Color32::from_rgba_unmultiplied(136, 152, 168, 95)
+        } else {
+            Color32::from_rgba_unmultiplied(128, 122, 110, 105)
+        };
+        let axis_stroke = Stroke::new(1.0_f32, axis_col);
+        if origin_screen.y >= rect.top() && origin_screen.y <= rect.bottom() {
+            painter.hline(rect.x_range(), origin_screen.y, axis_stroke);
+        }
+        if origin_screen.x >= rect.left() && origin_screen.x <= rect.right() {
+            painter.vline(origin_screen.x, rect.y_range(), axis_stroke);
+        }
+
+        painter.image(
+            active_tex.id(),
             target,
             Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
             Color32::WHITE,
         );
-        paint.circle_stroke(
-            origin,
-            3.5,
-            Stroke::new(1.0_f32, Color32::from_rgb(177, 191, 200)),
-        );
-        if let Some(cursor) = response.hover_pos() {
-            let offset = (cursor - origin) / (scale * self.pixels_per_unit * 10.);
-            response.on_hover_text(format!("X {:+.1} mm · Y {:+.1} mm", offset.x, -offset.y));
+
+        let origin_ring_col = if dark_mat {
+            Color32::from_rgb(186, 200, 212)
+        } else {
+            Color32::from_rgb(92, 90, 84)
+        };
+        if rect.contains(origin_screen) {
+            painter.circle_stroke(origin_screen, 3.8_f32, Stroke::new(1.1_f32, origin_ring_col));
         }
-        ui.colored_label(
-            p.muted,
-            "Front · +X right, +Y up · Colors identify thread blocks, not spool colors.",
+
+        // Active needle position crosshair when scrubbing sequence
+        if let Some([nx, ny]) = needle_marker {
+            let npos = origin_screen
+                + Vec2::new(
+                    nx as f32 * self.pixels_per_unit * scale,
+                    -ny as f32 * self.pixels_per_unit * scale,
+                );
+            let mark_col = p.ink_on(theme::ACCENT, mat_bg);
+            painter.circle_stroke(npos, 6.0_f32, Stroke::new(1.8_f32, mark_col));
+            painter.line_segment(
+                [npos - Vec2::new(10.0_f32, 0.0_f32), npos + Vec2::new(10.0_f32, 0.0_f32)],
+                Stroke::new(1.2_f32, mark_col),
+            );
+            painter.line_segment(
+                [npos - Vec2::new(0.0_f32, 10.0_f32), npos + Vec2::new(0.0_f32, 10.0_f32)],
+                Stroke::new(1.2_f32, mark_col),
+            );
+        }
+
+        painter.rect_stroke(
+            rect,
+            8.0_f32,
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Top-right grid pitch HUD pill
+        if let Some(pitch) = grid_pitch {
+            paint_hud_pill(
+                &painter,
+                rect.right_top() + egui::vec2(-8.0_f32, 8.0_f32),
+                egui::Align2::RIGHT_TOP,
+                &pitch,
+                dark_mat,
+            );
+        }
+
+        // Bottom-left floating (X, Y) mm HUD pill
+        let hud = if let Some(cursor) = response.hover_pos() {
+            let offset = (cursor - origin_screen) / px_per_mm;
+            format!("X {:+.1} mm  ·  Y {:+.1} mm", offset.x, -offset.y)
+        } else {
+            "Scroll: zoom · Drag: pan · Double-click: fit".into()
+        };
+        paint_hud_pill(
+            &painter,
+            rect.left_bottom() + egui::vec2(8.0_f32, -8.0_f32),
+            egui::Align2::LEFT_BOTTOM,
+            &hud,
+            dark_mat,
+        );
+
+        ui.data_mut(|d| d.insert_temp(state_id, state));
+
+        ui.small(
+            RichText::new(
+                "Front · +X right, +Y up · Colors identify thread blocks, not physical spool colors.",
+            )
+            .color(p.muted),
         );
     }
 }

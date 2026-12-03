@@ -1,6 +1,6 @@
 //! In-place reading of a verified Markdown file. Never resolve a document
 //! path against a filesystem or against a different edition of the package.
-use crate::desktop::{document, theme};
+use crate::desktop::{design, document, theme};
 use eframe::egui::{self, RichText, Ui};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{
@@ -187,20 +187,22 @@ impl Document {
         &self,
         ui: &mut Ui,
         key: (&str, &str, &str),
+        source: bool,
         stage_height: Option<f32>,
     ) -> Option<(String, String)> {
         // Remember the reading position on this exact file, including when
         // another revision has the same path. It is not a permission to read.
         let id = egui::Id::new(("issued-markdown", ui.ctx().viewport_id(), key));
-        let (mut n, mut source) = ui
-            .data(|d| d.get_temp::<(usize, bool)>(id))
-            .unwrap_or_default();
+        let (mut n, mut full_doc, mut wrap) = ui
+            .data(|d| d.get_temp::<(usize, bool, bool)>(id))
+            .unwrap_or((0, false, true));
         let count = self.sections.len();
         n = n.min(count - 1);
+        let continuous = count <= 1 || full_doc;
         let mut follow = None;
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let mut copy_section = false;
+        let mut copy_active = false;
 
         egui::Frame::new()
             .fill(p.header)
@@ -211,8 +213,10 @@ impl Document {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
-                    ui.selectable_value(&mut source, false, "Reading view");
-                    ui.selectable_value(&mut source, true, "Section source");
+                    if count > 1 {
+                        ui.selectable_value(&mut full_doc, false, "By section");
+                        ui.selectable_value(&mut full_doc, true, "Full document");
+                    }
                     if !self.named.is_empty() {
                         egui::ComboBox::from_id_salt(id.with("files"))
                             .selected_text(format!("Files named here · {}", self.named.len()))
@@ -243,12 +247,18 @@ impl Document {
                             });
                     }
                     if count > 1 {
-                        let sec_ink = p.ink(theme::BLUE);
+                        let sec_fill = p.panel.lerp_to_gamma(
+                            theme::BLUE,
+                            if dark { 0.16_f32 } else { 0.09_f32 },
+                        );
+                        let sec_ink = p.ink_on(theme::BLUE, sec_fill);
+                        let sec_text = if full_doc {
+                            format!("§ {count} sections")
+                        } else {
+                            format!("§ {}/{count}", n + 1)
+                        };
                         egui::Frame::new()
-                            .fill(p.panel.lerp_to_gamma(
-                                theme::BLUE,
-                                if dark { 0.16_f32 } else { 0.09_f32 },
-                            ))
+                            .fill(sec_fill)
                             .stroke(egui::Stroke::new(
                                 0.75_f32,
                                 sec_ink.gamma_multiply(if dark { 0.40_f32 } else { 0.28_f32 }),
@@ -257,23 +267,44 @@ impl Document {
                             .inner_margin(egui::Margin::symmetric(5, 1))
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(format!("§ {}/{count}", n + 1))
+                                    RichText::new(sec_text)
                                         .monospace()
                                         .size(10.5_f32)
                                         .color(sec_ink),
                                 );
                             });
                     }
+                    if source {
+                        let wrap_label = RichText::new("Wrap")
+                            .size(12.0_f32)
+                            .color(if wrap { p.accent } else { p.muted });
+                        if ui
+                            .add(egui::Button::new(wrap_label).small().selected(wrap))
+                            .on_hover_text("Toggle soft line wrapping")
+                            .clicked()
+                        {
+                            wrap = !wrap;
+                        }
+                    }
                     if ui
-                        .small_button("Copy source")
-                        .on_hover_text("Copy raw Markdown for the current section")
+                        .small_button(if continuous {
+                            "Copy document"
+                        } else {
+                            "Copy section"
+                        })
+                        .on_hover_text(if continuous {
+                            "Copy full raw Markdown source"
+                        } else {
+                            "Copy raw Markdown for the current section"
+                        })
                         .clicked()
                     {
-                        copy_section = true;
+                        copy_active = true;
                     }
                 });
             });
-        if count > 1 {
+        let continuous = count <= 1 || full_doc;
+        if !continuous {
             ui.add_space(3.0_f32);
             egui::ComboBox::from_id_salt(id.with("sections"))
                 .selected_text(format!("{} · {}", n + 1, self.sections[n].title))
@@ -303,70 +334,96 @@ impl Document {
                     }
                 });
         }
-        let section = self.range(n);
+        let section = if continuous {
+            0..self.text.len()
+        } else {
+            self.range(n)
+        };
+        let start_line = if section.start == 0 {
+            1
+        } else {
+            self.text[..section.start]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1
+        };
         ui.add_space(4.0_f32);
+        let chrome_deduct = if !continuous { 114.0_f32 } else { 54.0_f32 };
+        let height = stage_height
+            .map(|h| (h - chrome_deduct).clamp(200.0_f32, 920.0_f32))
+            .unwrap_or_else(|| {
+                (ui.ctx().content_rect().height() * 0.48_f32).clamp(180.0_f32, 520.0_f32)
+            });
         let plate_resp = egui::Frame::new()
-            .fill(p.canvas)
+            .fill(if source { p.field } else { p.canvas })
             .stroke(egui::Stroke::new(1.0_f32, p.border))
-            .inner_margin(10)
+            .inner_margin(if source { 0 } else { 10 })
             .corner_radius(6)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let height = stage_height
-                    .map(|h| {
-                        (h - if count > 1 { 126.0_f32 } else { 86.0_f32 })
-                            .clamp(220.0_f32, 680.0_f32)
-                    })
-                    .unwrap_or_else(|| {
-                        (ui.ctx().content_rect().height() * 0.44_f32).clamp(155.0_f32, 450.0_f32)
-                    });
-                egui::ScrollArea::vertical()
-                    .id_salt(id.with(("body", n, source)))
-                    .min_scrolled_height(height)
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if self.text.is_empty() {
-                            ui.weak("Empty document");
-                        } else if source {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.text[section.clone()]).monospace(),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        } else {
-                            let picked = document::issued_section(
-                                ui,
-                                &self.text[self.bom..],
-                                section.start.saturating_sub(self.bom)..section.end - self.bom,
-                                document::Files {
-                                    names: &self.named,
-                                    at: &self.mentions,
-                                },
-                            );
-                            if let Some(file) = picked.and_then(|i| self.named.get(i)) {
-                                follow = Some(file.clone());
+                if source {
+                    let scroll = if wrap {
+                        egui::ScrollArea::vertical()
+                    } else {
+                        egui::ScrollArea::both()
+                    };
+                    scroll
+                        .id_salt(id.with(("src", continuous, n, wrap)))
+                        .min_scrolled_height(height)
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if self.text.is_empty() {
+                                egui::Frame::NONE.inner_margin(10).show(ui, |ui| {
+                                    ui.weak("Empty document");
+                                });
+                            } else {
+                                document::code_view(
+                                    ui,
+                                    &self.text[section.clone()],
+                                    "md",
+                                    wrap,
+                                    start_line,
+                                );
                             }
-                        }
-                    });
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(id.with(("body", continuous, n)))
+                        .min_scrolled_height(height)
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if self.text.is_empty() {
+                                ui.weak("Empty document");
+                            } else {
+                                let picked = document::issued_section(
+                                    ui,
+                                    &self.text[self.bom..],
+                                    section.start.saturating_sub(self.bom)..section.end - self.bom,
+                                    document::Files {
+                                        names: &self.named,
+                                        at: &self.mentions,
+                                    },
+                                );
+                                if let Some(file) = picked.and_then(|i| self.named.get(i)) {
+                                    follow = Some(file.clone());
+                                }
+                            }
+                        });
+                }
             })
             .response;
-        let pr = plate_resp.rect;
-        if pr.width() > 28.0_f32 {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(pr.left() + 8.0_f32, pr.top() + 1.0_f32),
-                    egui::pos2(pr.right() - 8.0_f32, pr.top() + 1.0_f32),
-                ],
-                egui::Stroke::new(
-                    1.25_f32,
-                    p.ink(p.accent).gamma_multiply(if dark { 0.45_f32 } else { 0.35_f32 }),
-                ),
-            );
-        }
-        if count > 1 {
+        design::specimen_card_chrome(
+            ui.painter(),
+            plate_resp.rect,
+            6.0_f32,
+            Some(p.accent),
+            p,
+            dark,
+        );
+        if !continuous {
             ui.add_space(3.0_f32);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0_f32;
@@ -384,10 +441,10 @@ impl Document {
                 }
             });
         }
-        if copy_section {
+        if copy_active {
             ui.ctx().copy_text(self.text[section].into());
         }
-        ui.data_mut(|d| d.insert_temp(id, (n, source)));
+        ui.data_mut(|d| d.insert_temp(id, (n, full_doc, wrap)));
         follow
     }
 }

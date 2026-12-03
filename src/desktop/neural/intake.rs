@@ -11,6 +11,22 @@ pub(super) struct Window {
     report: Option<Report>,
 }
 
+fn panel_card(ui: &mut Ui, accent: Option<Color32>, body: impl FnOnce(&mut Ui)) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let resp = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
+        });
+    design::specimen_card_chrome(ui.painter(), resp.response.rect, 8.0_f32, accent, p, dark);
+}
+
 impl Window {
     pub(super) fn open(ctx: &egui::Context, root: &Path, work: &str) -> Self {
         let mut window = Self { work: work.into(), reader: None, report: None };
@@ -39,10 +55,40 @@ impl Window {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let Some(report) = &self.report else { ui.spinner(); return false; };
+        let p = theme::palette(ui);
+        let Some(report) = &self.report else {
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading intake record…")
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                );
+            });
+            return false;
+        };
         let r = match report {
             Ok(r) => r,
-            Err(e) => { ui.label(e); return false; }
+            Err(e) => {
+                let mut retry = false;
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "Intake record unavailable",
+                    e,
+                    |ui| {
+                        if theme::tinted_btn(ui, "Retry", theme::ACCENT).clicked() {
+                            retry = true;
+                        }
+                    },
+                );
+                if retry {
+                    self.read(ui.ctx(), &app.root, 0, None);
+                }
+                return false;
+            }
         };
         let opening = &r["opening"];
         let files = opening["files"].as_array().map_or(0, Vec::len);
@@ -53,58 +99,193 @@ impl Window {
         let mut next = None;
         let mut selected = None;
         let mut open_edition = false;
-        egui::ScrollArea::vertical().id_salt(("activity-intake", &self.work)).show(ui, |ui| {
-            eyebrow(ui, "ACTIVITY ORIGIN  /  OPENING EDITION");
-            ui.label(RichText::new(s(opening, "need")).size(17.).strong());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{} · {}", s(opening,"requester"), s(opening,"source")));
-                ui.weak(s(opening,"created"));
-            });
-            ui.label(format!("Opening attachments: {files}"));
-            app.source_file_links(ui, &opening["files"], s(opening,"brief"));
-            if let Some(reference) = opening["from_edition"]["reference"].as_str() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Starting edition");
-                    open_edition = ui.link(s(&opening["from_edition"], "title")).on_hover_text(reference).clicked();
+        egui::ScrollArea::vertical()
+            .id_salt(("activity-intake", &self.work))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                panel_card(ui, Some(theme::ACCENT), |ui| {
+                    let p = theme::palette(ui);
+                    eyebrow(ui, "ACTIVITY ORIGIN  /  OPENING BRIEF");
+                    ui.add_space(2.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(s(opening, "need"))
+                                .size(16.0_f32)
+                                .strong()
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                s(opening, "requester"),
+                                s(opening, "source")
+                            ))
+                            .size(theme::SMALL_TEXT)
+                            .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(s(opening, "created"))
+                                .monospace()
+                                .size(11.5_f32)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(4.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        design::pill_tag(
+                            ui,
+                            &format!("Opening attachments: {files}"),
+                            if files > 0 { TEAL } else { p.muted },
+                            true,
+                            false,
+                        );
+                    });
+                    app.source_file_links(ui, &opening["files"], s(opening, "brief"));
+                    if let Some(reference) = opening["from_edition"]["reference"].as_str() {
+                        ui.add_space(4.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(design::caption("Starting edition", p.muted));
+                            open_edition = ui
+                                .link(s(&opening["from_edition"], "title"))
+                                .on_hover_text(reference)
+                                .clicked();
+                        });
+                    }
                 });
-            }
-            ui.add_space(6.);
-            ui.strong("Working folder at workspace creation");
-            let observation = match s(setup, "entry_state") {
-                "empty" => "No entries observed",
-                "entries_present" => "At least one entry present",
-                "unobserved" => "Folder could not be inspected",
-                _ => "No setup observation recorded",
-            };
-            ui.label(observation).on_hover_text(s(setup,"directory"));
-            ui.small("This was not an inventory at invitation time. Later changes and other host files are not measured here.");
-            ui.add_space(8.);
-            ui.separator();
-            ui.strong("Events without a linked persona decision");
-            ui.small("Includes operator invitations, messages, amendments and host actions for this activity. It does not show what a program read or whether a persona saw a message.");
-            let kinds = &r["event_kinds"];
-            ui.horizontal_wrapped(|ui| {
-                for (key, name) in [("invitation", "Invitations"), ("user_message", "User messages"), ("requirements_amended", "Amendments")] {
-                    ui.label(format!("{name}: {}", kinds[key].as_u64().unwrap_or(0)));
-                }
-            });
-            for event in r["events"].as_array().into_iter().flatten() {
-                let seq = event["event"].as_i64().unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.link(format!("#{seq}")).on_hover_text(s(event,"record")).clicked() { selected = Some(seq); }
-                    ui.strong(s(event,"kind").replace('_', " "));
-                    ui.label(format!("{} → {}", s(event,"actor"), s(event,"target")));
-                    ui.small(s(event,"at"));
+
+                ui.add_space(8.0_f32);
+
+                panel_card(ui, None, |ui| {
+                    let p = theme::palette(ui);
+                    design::section_header(ui, "Working folder at workspace creation", None);
+                    let (observation, tone) = match s(setup, "entry_state") {
+                        "empty" => ("No entries observed", theme::GREEN),
+                        "entries_present" => ("At least one entry present", p.amber),
+                        "unobserved" => ("Folder could not be inspected", theme::CORAL),
+                        _ => ("No setup observation recorded", p.muted),
+                    };
+                    let dir = s(setup, "directory");
+                    ui.horizontal_wrapped(|ui| {
+                        let resp = design::pill_tag(ui, observation, tone, false, true);
+                        if !dir.is_empty() {
+                            resp.on_hover_text(dir);
+                        }
+                    });
+                    ui.add_space(4.0_f32);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "This was not an inventory at invitation time. Later changes and other host files are not measured here.",
+                            )
+                            .size(12.0_f32)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
                 });
-            }
-            ui.horizontal_wrapped(|ui| {
-                if count > 0 { ui.small(format!("{}–{} of {count}", offset + 1, (offset + ROWS).min(count))); }
-                if ui.add_enabled(offset > 0, egui::Button::new("Previous")).clicked() { next = Some((offset.saturating_sub(ROWS), Some(through))); }
-                if ui.add_enabled(offset + ROWS < count, egui::Button::new("Next")).clicked() { next = Some((offset + ROWS, Some(through))); }
-                if ui.button("Refresh").clicked() { next = Some((0, None)); }
-                ui.small(format!("Through workspace event #{through}"));
+
+                ui.add_space(8.0_f32);
+
+                panel_card(ui, Some(TEAL), |ui| {
+                    let p = theme::palette(ui);
+                    let meta = format!("Through event #{through}");
+                    design::section_header(
+                        ui,
+                        "Events without a linked persona decision",
+                        Some(meta.as_str()),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Includes operator invitations, messages, amendments and host actions for this activity. It does not show what a program read or whether a persona saw a message.",
+                            )
+                            .size(12.0_f32)
+                            .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0_f32);
+                    let kinds = &r["event_kinds"];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        for (key, name, tone) in [
+                            ("invitation", "Invitations", theme::ACCENT),
+                            ("user_message", "User messages", TEAL),
+                            ("requirements_amended", "Amendments", p.amber),
+                        ] {
+                            let n = kinds[key].as_u64().unwrap_or(0);
+                            let tag_tone = if n > 0 { tone } else { p.muted };
+                            design::pill_tag(ui, &format!("{name}: {n}"), tag_tone, true, n > 0);
+                        }
+                    });
+                    ui.add_space(6.0_f32);
+                    let events = r["events"].as_array();
+                    if events.is_none_or(Vec::is_empty) {
+                        ui.label(
+                            RichText::new("No unlinked events recorded on this page.")
+                                .size(theme::SMALL_TEXT)
+                                .color(p.muted),
+                        );
+                    } else {
+                        for (idx, event) in events.into_iter().flatten().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(2.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(2.0_f32);
+                            }
+                            let seq = event["event"].as_i64().unwrap_or_default();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                if ui
+                                    .link(RichText::new(format!("#{seq}")).monospace())
+                                    .on_hover_text(s(event, "record"))
+                                    .clicked()
+                                {
+                                    selected = Some(seq);
+                                }
+                                ui.strong(s(event, "kind").replace('_', " "));
+                                ui.label(format!("{} → {}", s(event, "actor"), s(event, "target")));
+                                ui.label(
+                                    RichText::new(s(event, "at"))
+                                        .monospace()
+                                        .size(11.5_f32)
+                                        .color(p.muted),
+                                );
+                            });
+                        }
+                    }
+                    ui.add_space(8.0_f32);
+                    design::divider_h(ui);
+                    ui.add_space(6.0_f32);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let range_text = if count > 0 {
+                            format!("{}–{} of {count}", offset + 1, (offset + ROWS).min(count))
+                        } else {
+                            "0 events".to_owned()
+                        };
+                        let (prev, nxt) = design::editorial_pager(
+                            ui,
+                            &range_text,
+                            offset > 0,
+                            offset + ROWS < count,
+                        );
+                        if prev {
+                            next = Some((offset.saturating_sub(ROWS), Some(through)));
+                        }
+                        if nxt {
+                            next = Some((offset + ROWS, Some(through)));
+                        }
+                        if theme::ghost_btn(ui, "Refresh").clicked() {
+                            next = Some((0, None));
+                        }
+                    });
+                });
             });
-        });
         if let Some(seq) = selected { app.open_home_event(&self.work, seq); return true; }
         if open_edition {
             let edition = &opening["from_edition"];
@@ -121,9 +302,63 @@ impl App {
         let Some(mut window) = self.intake.take() else { return; };
         let (mut open, mut jumped) = (true, false);
         let preview = self.preview_generation;
-        egui::Window::new("Intake record").id(egui::Id::new("intake-record"))
-            .default_width(585.).resizable(true).open(&mut open)
-            .show(ctx, |ui| { jumped = window.draw(ui, self); });
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("intake-record-scrim");
+        let win_id = egui::Id::new("intake-record");
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        if scrim_resp.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
+            open = false;
+        }
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+
+        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let bounds = viewport.size().max(egui::vec2(1.0_f32, 1.0_f32));
+        let default_size = egui::vec2(620.0_f32, 540.0_f32).min(bounds);
+        let min_size = egui::vec2(320.0_f32, 240.0_f32).min(bounds);
+        let window_frame = egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(p.elevated_shadow());
+
+        egui::Window::new("Intake record")
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
+            .constrain_to(viewport)
+            .frame(window_frame)
+            .default_size(default_size)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .min_size(min_size)
+            .max_size(bounds)
+            .show(ctx, |ui| {
+                if design::sheet_header_bar(
+                    ui,
+                    "Intake record",
+                    Some("Opening brief & local activity journal"),
+                    true,
+                ) {
+                    open = false;
+                }
+                jumped = window.draw(ui, self);
+            });
+
+        if !self.workspace_find.open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if open && !jumped && self.preview_generation == preview { self.intake = Some(window); }
     }
 }

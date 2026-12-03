@@ -650,7 +650,7 @@ fn command_card_summary(event: &Value, p: theme::Palette) -> Option<CommandCardS
     let (status, status_color) = if result["timed_out"] == true {
         ("Timed out".to_owned(), PEER_CONCERN_COLOR)
     } else if result["cancelled"] == true {
-        ("Canceled".to_owned(), theme::ACCENT)
+        ("Cancelled".to_owned(), theme::ACCENT)
     } else if result["process_started"] == false {
         ("Did not start".to_owned(), PEER_CONCERN_COLOR)
     } else if let Some(sig) = result["signal"].as_i64() {
@@ -872,10 +872,12 @@ fn small_text(ui: &mut Ui, text: impl Into<String>) {
 }
 
 fn epoch_badge(ui: &mut Ui, epoch: u64, color: Color32) {
-    let color = theme::palette(ui).ink(color);
+    let p = theme::palette(ui);
+    let fill = p.wash(color);
+    let ink = p.ink_on(color, fill);
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.12_f32))
-        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.35_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(5, 1))
         .corner_radius(6)
         .show(ui, |ui| {
@@ -886,7 +888,7 @@ fn epoch_badge(ui: &mut Ui, epoch: u64, color: Color32) {
                         .monospace()
                         .size(11.0_f32)
                         .strong()
-                        .color(color),
+                        .color(ink),
                 )
                 .selectable(false),
             );
@@ -896,10 +898,12 @@ fn epoch_badge(ui: &mut Ui, epoch: u64, color: Color32) {
 }
 
 fn broadcast_chip(ui: &mut Ui) {
-    let color = theme::palette(ui).ink(TEAL);
+    let p = theme::palette(ui);
+    let fill = p.wash(TEAL);
+    let ink = p.ink_on(TEAL, fill);
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.14_f32))
-        .stroke(Stroke::new(0.75_f32, color.gamma_multiply(0.42_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, p.border_for(TEAL)))
         .inner_margin(egui::Margin::symmetric(6, 1))
         .corner_radius(6)
         .show(ui, |ui| {
@@ -909,7 +913,7 @@ fn broadcast_chip(ui: &mut Ui) {
                     RichText::new("Broadcast → all peers")
                         .size(11.5_f32)
                         .strong()
-                        .color(color),
+                        .color(ink),
                 )
                 .selectable(false),
             );
@@ -920,8 +924,8 @@ fn broadcast_chip(ui: &mut Ui) {
 
 fn mono_stamp(ui: &mut Ui, text: &str, color: Color32) {
     let p = theme::palette(ui);
-    let ink = p.ink(color);
-    let dark = ui.visuals().dark_mode;
+    let fill = p.wash(color);
+    let ink = p.ink_on(color, fill);
     let rich = RichText::new(text)
         .monospace()
         .strong()
@@ -929,8 +933,8 @@ fn mono_stamp(ui: &mut Ui, text: &str, color: Color32) {
         .extra_letter_spacing(1.0_f32)
         .color(ink);
     let frame = egui::Frame::new()
-        .fill(ink.gamma_multiply(if dark { 0.10_f32 } else { 0.09_f32 }))
-        .stroke(Stroke::new(0.8_f32, ink.gamma_multiply(0.38_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.8_f32, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(6, 1))
         .corner_radius(4);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -959,15 +963,15 @@ fn mono_stamp(ui: &mut Ui, text: &str, color: Color32) {
 
 fn compact_pill(ui: &mut Ui, text: &str, color: Color32, monospace: bool, hover: &str) {
     let p = theme::palette(ui);
-    let ink = p.ink(color);
-    let dark = ui.visuals().dark_mode;
+    let fill = p.wash(color);
+    let ink = p.ink_on(color, fill);
     let mut rich = RichText::new(text).size(11.5_f32).color(ink);
     if monospace {
         rich = rich.monospace();
     }
     let frame = egui::Frame::new()
-        .fill(ink.gamma_multiply(if dark { 0.10_f32 } else { 0.09_f32 }))
-        .stroke(Stroke::new(0.75_f32, ink.gamma_multiply(0.34_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, p.border_for(color)))
         .inner_margin(egui::Margin::symmetric(6, 1))
         .corner_radius(6);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -1424,12 +1428,31 @@ impl App {
         action
     }
 
+    pub(super) fn has_resumable_participants(&self) -> bool {
+        let open = self
+            .records("work")
+            .iter()
+            .any(|r| r["body"]["id"] == self.work && r["body"]["phase"] == "open");
+        if !open {
+            return false;
+        }
+        self.records("participation").iter().any(|r| {
+            r["body"]["work"] == self.work
+                && matches!(
+                    dialogs::RecipientState::read(r, true),
+                    Some(dialogs::RecipientState::Review(_))
+                )
+                && !self
+                    .snapshot
+                    .active
+                    .iter()
+                    .any(|call| call["work"] == self.work && call["actor"] == r["body"]["persona"])
+        })
+    }
+
     pub(super) fn show_activity_view(&mut self, ui: &mut Ui) -> bool {
         self.live_board.select_scope(&self.work);
         let available = ui.available_width();
-        let p = theme::palette(ui);
-        let mut open_responsibilities = false;
-        let mut open_agreements = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
             ui.selectable_value(&mut self.live_board.view, View::Live, "Live stream");
@@ -1445,32 +1468,6 @@ impl App {
                 } else { "Work status".into() };
                 ui.selectable_value(&mut self.live_board.view, View::Status, label)
                     .on_hover_text("See chosen waits, actual wake conditions and unfinished outcomes for this activity.");
-                ui.separator();
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Responsibilities").size(12.5_f32).color(p.text))
-                            .small()
-                            .frame(false),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open the Responsibility board for this activity")
-                    .clicked()
-                {
-                    open_responsibilities = true;
-                }
-                ui.label(RichText::new("·").size(12.5_f32).color(p.muted));
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Agreements").size(12.5_f32).color(p.text))
-                            .small()
-                            .frame(false),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open the Agreement book for this activity")
-                    .clicked()
-                {
-                    open_agreements = true;
-                }
             }
             let mut earlier = |ui: &mut Ui| {
                 if ui
@@ -1488,14 +1485,6 @@ impl App {
                 earlier(ui);
             }
         });
-        if open_responsibilities {
-            self.tool = Some(Tool::Responsibilities);
-            return true;
-        }
-        if open_agreements {
-            self.show_agreements(None);
-            return true;
-        }
         ui.add_space(6.0_f32);
         match self.live_board.view {
             View::Work => false,
@@ -1576,7 +1565,7 @@ impl App {
                 .id_salt(("live-message-pane", &self.work))
                 .show(ui, |ui| self.live_composer(ui));
         } else if wide || self.live_board.pane == Pane::Timeline {
-            self.live_timeline(ui, &people, wide);
+            self.live_timeline(ui, wide);
         } else {
             self.live_roster(ui, &people, now);
         }
@@ -1587,7 +1576,6 @@ impl App {
             .swimlane
             .sync(&self.work, self.cursor, &self.events);
         let p = theme::palette(ui);
-        let dark = ui.visuals().dark_mode;
         let ended = self
             .records("work")
             .iter()
@@ -1820,7 +1808,7 @@ impl App {
                             enable_scope = Some(format!("persona:{first_paused}"));
                         }
                     }
-                    if self.resume_all_button(ui) {
+                    if self.has_resumable_participants() && self.resume_all_button(ui) {
                         self.review_resume_all();
                     }
                     if following {
@@ -1867,7 +1855,6 @@ impl App {
                         for person in people {
                             let name = self.label(person).to_owned();
                             let hue = self.color(person);
-                            let ink = p.ink(hue);
                             let filtered = self.live_board.person == *person;
                             let has_worker =
                                 self.runner_observation.has_worker(&self.work, person);
@@ -1908,13 +1895,10 @@ impl App {
                                 .filter(|&e| e > 0);
                             let rev_state = part_rec
                                 .and_then(|r| dialogs::RecipientState::read(r, open_activity));
-                            let chip_fill = if filtered {
-                                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
-                            } else {
-                                p.panel
-                            };
+                            let chip_fill = if filtered { p.wash(hue) } else { p.panel };
+                            let chip_ink = p.ink_on(hue, chip_fill);
                             let chip_stroke = if filtered {
-                                Stroke::new(1.0_f32, ink.gamma_multiply(0.75_f32))
+                                Stroke::new(1.0_f32, p.border_for(hue))
                             } else {
                                 Stroke::new(0.8_f32, p.border)
                             };
@@ -1943,7 +1927,7 @@ impl App {
                                                     RichText::new(&name)
                                                         .size(12.5_f32)
                                                         .strong()
-                                                        .color(if filtered { ink } else { p.text }),
+                                                        .color(if filtered { chip_ink } else { p.text }),
                                                 )
                                                 .selectable(false)
                                                 .sense(egui::Sense::click()),
@@ -1967,7 +1951,7 @@ impl App {
                                                 RichText::new(format!("E{ep}"))
                                                     .monospace()
                                                     .size(10.5_f32)
-                                                    .color(ink),
+                                                    .color(chip_ink),
                                             );
                                         }
                                         let (dot_r, dot_resp) = ui.allocate_exact_size(
@@ -2630,17 +2614,21 @@ impl App {
                 live_dot(ui, color, live_effect);
                 ui.label(RichText::new(state).size(13.0_f32).strong().color(color));
             });
+            let eff_tool = s(effect, "tool");
+            let eff_label = tool_result::operation_name(eff_tool);
             let reference = effect["job"].as_str().or(effect["operation"].as_str());
             if let Some(reference) = reference {
                 if ui
-                    .link(RichText::new(s(effect, "tool")).size(13.0_f32))
-                    .on_hover_text("Inspect the retained job or tool request")
+                    .link(RichText::new(eff_label).size(13.0_f32))
+                    .on_hover_text(format!(
+                        "Inspect the retained job or tool request ({eff_tool})"
+                    ))
                     .clicked()
                 {
                     open = Some(reference.to_owned());
                 }
             } else {
-                small_text(ui, s(effect, "tool"));
+                small_text(ui, eff_label);
             }
             if let Some(reference) = foreground_details(ui, effect, now) {
                 open = Some(reference);
@@ -2852,96 +2840,6 @@ enum EventAction {
     Expand(Option<i64>),
 }
 
-fn filter_chip(
-    ui: &mut Ui,
-    label: &str,
-    count: usize,
-    active: bool,
-    accent: Color32,
-    tooltip: &str,
-) -> egui::Response {
-    let p = theme::palette(ui);
-    let ink = p.ink(accent);
-    let has_items = count > 0;
-    let fill = if active {
-        ink.gamma_multiply(0.14_f32)
-    } else if has_items {
-        p.header
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if active {
-        Stroke::new(1.0_f32, ink.gamma_multiply(0.65_f32))
-    } else if has_items {
-        Stroke::new(0.75_f32, p.border)
-    } else {
-        Stroke::new(0.75_f32, p.border.gamma_multiply(0.65_f32))
-    };
-    let text_color = if active {
-        p.ink_on(accent, fill)
-    } else if has_items {
-        p.text
-    } else {
-        p.muted
-    };
-    let resp = egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .corner_radius(6)
-        .show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0_f32;
-                let mut text = RichText::new(label).size(12.0_f32).color(text_color);
-                if active {
-                    text = text.strong();
-                }
-                ui.add(egui::Label::new(text).selectable(false));
-                if active || has_items {
-                    egui::Frame::new()
-                        .fill(p.panel)
-                        .stroke(Stroke::new(
-                            if active { 0.75_f32 } else { 0.5_f32 },
-                            ink.gamma_multiply(if active { 0.45_f32 } else { 0.32_f32 }),
-                        ))
-                        .inner_margin(egui::Margin::symmetric(5, 0))
-                        .corner_radius(8)
-                        .show(ui, |ui| {
-                            let mut pill = RichText::new(count.to_string())
-                                .monospace()
-                                .size(11.0_f32)
-                                .color(p.ink_on(accent, p.panel));
-                            if active {
-                                pill = pill.strong();
-                            }
-                            ui.add(egui::Label::new(pill).selectable(false));
-                        });
-                }
-            });
-        })
-        .response
-        .interact(egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            active,
-            label,
-        )
-    });
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            resp.rect.shrink(0.5_f32),
-            egui::CornerRadius::same(6),
-            Stroke::new(1.5_f32, p.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-}
-
 impl App {
     fn sync_search_labels(&mut self) {
         if self.live_board.search.trim().is_empty() {
@@ -2966,7 +2864,7 @@ impl App {
         }
     }
 
-    fn live_timeline(&mut self, ui: &mut Ui, people: &[String], wide: bool) {
+    fn live_timeline(&mut self, ui: &mut Ui, wide: bool) {
         let p = theme::palette(ui);
         let avail_h = ui.available_height().max(80.0_f32);
         self.sync_search_labels();
@@ -2983,10 +2881,17 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_max_height((avail_h - 20.0_f32).max(40.0_f32));
-                if wide {
+                let show_header_row = wide
+                    || !self.live_board.matches.is_empty()
+                    || self.live_board.hold.is_some()
+                    || !self.live_board.person.is_empty();
+                if show_header_row {
                     ui.horizontal_wrapped(|ui| {
-                        theme::glyph(ui, Icon::Activity, p.ink(theme::ACCENT));
-                        ui.label(RichText::new("Live stream").size(15.5_f32).strong());
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        if wide {
+                            theme::glyph(ui, Icon::Activity, p.ink(theme::ACCENT));
+                            ui.label(RichText::new("Live stream").size(15.5_f32).strong());
+                        }
                         small_text(
                             ui,
                             counted(self.live_board.matches.len() as u64, "event", "events"),
@@ -2999,14 +2904,6 @@ impl App {
                                 true,
                                 "Timeline held at this event from scrub-bar or scroll",
                             );
-                            if ui
-                                .small_button("× Latest")
-                                .on_hover_text("Release hold and jump back to live latest")
-                                .clicked()
-                            {
-                                self.live_board.hold = None;
-                                self.live_board.jump_to_latest = true;
-                            }
                         }
                         if !self.live_board.person.is_empty() {
                             let focus_name = self.label(&self.live_board.person).to_owned();
@@ -3020,6 +2917,7 @@ impl App {
                             );
                             if ui
                                 .small_button("× Clear")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Show all personas in live stream")
                                 .clicked()
                             {
@@ -3029,158 +2927,72 @@ impl App {
                         }
                     });
                     ui.add_space(4.0_f32);
-                } else if !self.live_board.matches.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        small_text(
-                            ui,
-                            counted(self.live_board.matches.len() as u64, "event", "events"),
-                        );
-                    });
-                    ui.add_space(2.0_f32);
                 }
-                let before = (
-                    self.live_board.filter,
-                    self.live_board.person.clone(),
-                    self.live_board.search.clone(),
-                );
-                let problem_color = Color32::from_rgb(237, 133, 130);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(5.0_f32, 4.0_f32);
-                    for (filter, label, count, accent, active_tip, idle_tip) in [
-                        (
-                            Filter::Broadcasts,
-                            "Broadcasts",
-                            broadcast_count,
-                            TEAL,
-                            "Showing room broadcasts · click to return to highlights",
-                            "Filter timeline to room broadcasts (all peers)",
-                        ),
-                        (
-                            Filter::Messages,
-                            "Messages",
-                            message_count,
-                            theme::BLUE,
-                            "Showing messages · click to return to highlights",
-                            "Filter timeline to messages and replies",
-                        ),
-                        (
-                            Filter::Files,
-                            "Files",
-                            file_count,
-                            PURPLE,
-                            "Showing files & deliveries · click to return to highlights",
-                            "Filter timeline to files, attachments, and deliveries",
-                        ),
-                        (
-                            Filter::Problems,
-                            "Problems",
-                            problem_count,
-                            problem_color,
-                            "Showing problems · click to return to highlights",
-                            "Filter timeline to problem events",
-                        ),
-                    ] {
-                        let active = self.live_board.filter == filter;
-                        if filter_chip(
-                            ui,
-                            label,
-                            count,
-                            active,
-                            accent,
-                            if active { active_tip } else { idle_tip },
-                        )
-                        .clicked()
-                        {
-                            self.live_board.filter = if active {
-                                Filter::Highlights
-                            } else {
-                                filter
-                            };
+                let before = (self.live_board.filter, self.live_board.search.clone());
+                let option_label = |filter: Filter| -> String {
+                    match filter {
+                        Filter::Broadcasts if broadcast_count > 0 => {
+                            format!("Broadcasts · {broadcast_count}")
                         }
+                        Filter::Messages if message_count > 0 => {
+                            format!("Messages · {message_count}")
+                        }
+                        Filter::Files if file_count > 0 => format!("Files · {file_count}"),
+                        Filter::Problems if problem_count > 0 => {
+                            format!("Problems · {problem_count}")
+                        }
+                        other => other.label().to_owned(),
                     }
-                    if matches!(self.live_board.filter, Filter::WithYou | Filter::Tools) {
-                        let (label, accent, tip) = match self.live_board.filter {
-                            Filter::WithYou => (
-                                "With you",
-                                theme::ACCENT,
-                                "Showing events with you · click to return to highlights",
-                            ),
-                            _ => (
-                                "Tools",
-                                p.muted,
-                                "Showing tool results · click to return to highlights",
-                            ),
+                };
+                let end = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
+                        let selected_label = option_label(self.live_board.filter);
+                        egui::ComboBox::from_id_salt("live-event-type")
+                            .width(142.0_f32)
+                            .truncate()
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (filter, _) in Filter::OPTIONS {
+                                    let text = option_label(filter);
+                                    let rich = if filter == Filter::Problems && problem_count > 0 {
+                                        RichText::new(text).color(p.ink(PEER_CONCERN_COLOR))
+                                    } else {
+                                        RichText::new(text)
+                                    };
+                                    ui.selectable_value(&mut self.live_board.filter, filter, rich);
+                                }
+                            });
+                        let reserve = if self.live_board.hold.is_some() {
+                            210.0_f32
+                        } else {
+                            126.0_f32
                         };
-                        if filter_chip(
-                            ui,
-                            label,
-                            self.live_board.matches.len(),
-                            true,
-                            accent,
-                            tip,
-                        )
-                        .clicked()
+                        let max_search = ui.available_width().max(110.0_f32);
+                        let search_w = (ui.available_width() - reserve)
+                            .clamp(120.0_f32, 240.0_f32)
+                            .min(max_search);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(search_w, ui.spacing().interact_size.y),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_width(search_w);
+                                design::search_field(
+                                    ui,
+                                    &mut self.live_board.search,
+                                    "Search timeline…",
+                                    ("live-timeline-search", &self.work),
+                                );
+                            },
+                        );
+                        if before.0 != self.live_board.filter || before.1 != self.live_board.search
                         {
-                            self.live_board.filter = Filter::Highlights;
+                            self.sync_search_labels();
+                            self.live_board.reset_filter();
                         }
-                    }
-                });
-                ui.add_space(4.0_f32);
-                let end = ui.horizontal_wrapped(|ui| {
-                    let name = self.live_board.filter.label();
-                    egui::ComboBox::from_id_salt("live-event-type")
-                        .width(122.0_f32)
-                        .selected_text(name)
-                        .show_ui(ui, |ui| {
-                            for (filter, name) in Filter::OPTIONS {
-                                ui.selectable_value(&mut self.live_board.filter, filter, name);
-                            }
-                        });
-                    let person = if self.live_board.person.is_empty() {
-                        "Everyone".to_owned()
-                    } else {
-                        self.label(&self.live_board.person).to_owned()
-                    };
-                    egui::ComboBox::from_id_salt("live-event-person")
-                        .width(102.0_f32)
-                        .selected_text(excerpt(&person, 16))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.live_board.person,
-                                String::new(),
-                                "Everyone",
-                            );
-                            for id in people {
-                                let name = self.label(id).to_owned();
-                                ui.selectable_value(&mut self.live_board.person, id.clone(), name);
-                            }
-                        });
-                    let max_search = ui.available_width().max(72.0_f32);
-                    let search_w = (ui.available_width() - 126.0_f32)
-                        .clamp(96.0_f32, 185.0_f32)
-                        .min(max_search);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.live_board.search)
-                            .hint_text("Search timeline…")
-                            .desired_width(search_w),
-                    );
-                    if !self.live_board.search.is_empty()
-                        && ui
-                            .small_button("×")
-                            .on_hover_text("Clear timeline search")
-                            .clicked()
-                    {
-                        self.live_board.search.clear();
-                    }
-                    if before.0 != self.live_board.filter
-                        || before.1 != self.live_board.person
-                        || before.2 != self.live_board.search
-                    {
-                        self.sync_search_labels();
-                        self.live_board.reset_filter();
-                    }
-                    self.live_board.follow_control(ui, &self.events, self.cursor)
-                }).inner;
+                        self.live_board.follow_control(ui, &self.events, self.cursor)
+                    })
+                    .inner;
                 ui.separator();
                 self.current_reply_area(ui);
                 let start = end.saturating_sub(self.live_board.limit);
@@ -3469,147 +3281,249 @@ impl App {
                 aura_painter = Some(inner_painter);
             }
             ui.set_min_width(ui.available_width());
-            if voice == TurnVoice::ToolAction {
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_top(|ui| {
-                        let time_width = 62.0_f32;
-                        let info_width =
-                            (ui.available_width() - time_width - ui.spacing().item_spacing.x)
-                                .max(26.0_f32);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(info_width, 0.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                            |ui| {
-                                ui.set_min_width(info_width);
-                                if self.live_board.hold.is_some_and(|h| h.at == seq) {
-                                    theme::badge(ui, &format!("#{seq}"), p.accent);
-                                }
-                                mono_stamp(
-                                    ui,
-                                    "TOOL",
-                                    if problem { PEER_CONCERN_COLOR } else { p.muted },
-                                );
-                                let tool_name = s(body, "tool");
-                                if !tool_name.is_empty() {
-                                    ui.label(
-                                        RichText::new(tool_name)
-                                            .monospace()
-                                            .strong()
-                                            .size(12.0_f32)
-                                            .color(p.text),
-                                    );
-                                }
-                                if let Some(code) = result["exit_code"].as_i64() {
-                                    compact_pill(
+            enum CardVoice {
+                Dialogue,
+                Challenge,
+                Agreement,
+                System,
+            }
+            let card_voice = match voice {
+                TurnVoice::ToolAction => {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_top(|ui| {
+                            let time_width = 62.0_f32;
+                            let info_width =
+                                (ui.available_width() - time_width - ui.spacing().item_spacing.x)
+                                    .max(26.0_f32);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(info_width, 0.0_f32),
+                                egui::Layout::left_to_right(egui::Align::Center)
+                                    .with_main_wrap(true),
+                                |ui| {
+                                    ui.set_min_width(info_width);
+                                    if self.live_board.hold.is_some_and(|h| h.at == seq) {
+                                        theme::badge(ui, &format!("#{seq}"), p.accent);
+                                    }
+                                    mono_stamp(
                                         ui,
-                                        &format!("exit {code}"),
-                                        if code == 0 { TEAL } else { PEER_CONCERN_COLOR },
-                                        true,
-                                        "",
+                                        "TOOL",
+                                        if problem { PEER_CONCERN_COLOR } else { p.muted },
                                     );
-                                }
-                                if let Some(path) =
-                                    result["file_path"].as_str().filter(|v| !v.is_empty())
-                                {
-                                    let filename = path.rsplit('/').next().unwrap_or(path);
-                                    let (tag, tag_color) = widgets::format_pill(path);
-                                    compact_pill(
-                                        ui,
-                                        &format!("{tag} · {}", excerpt(filename, 26)),
-                                        tag_color,
-                                        false,
-                                        path,
-                                    );
-                                } else if problem {
-                                    let status = s(result, "label");
-                                    let label = if status.is_empty() {
-                                        "Failed".to_owned()
-                                    } else {
-                                        excerpt(status, 28)
-                                    };
-                                    compact_pill(ui, &label, PEER_CONCERN_COLOR, false, status);
-                                } else {
-                                    let status = s(result, "label");
-                                    if !status.is_empty() && status != "Recorded" {
+                                    let tool_name = s(body, "tool");
+                                    if !tool_name.is_empty() {
+                                        let op_name = tool_result::operation_name(tool_name);
+                                        let lbl = ui.label(
+                                            RichText::new(op_name)
+                                                .strong()
+                                                .size(12.5_f32)
+                                                .color(p.text),
+                                        );
+                                        if op_name != tool_name {
+                                            lbl.on_hover_text(tool_name);
+                                        }
+                                    }
+                                    if let Some(cmd) = command_card_summary(event, p) {
+                                        if !cmd.program.is_empty() {
+                                            compact_pill(
+                                                ui,
+                                                &cmd.program,
+                                                TEAL,
+                                                true,
+                                                &cmd.full_program,
+                                            );
+                                        }
                                         compact_pill(
                                             ui,
-                                            &excerpt(status, 32),
-                                            TEAL,
-                                            false,
-                                            status,
+                                            &cmd.status,
+                                            cmd.status_color,
+                                            true,
+                                            &format!(
+                                                "{} · {}",
+                                                tool_result::operation_name(tool_name),
+                                                s(result, "label")
+                                            ),
                                         );
+                                        if let Some((base, full_path, obj)) = cmd.lead_output {
+                                            let (_, tag_col) = widgets::format_pill(&full_path);
+                                            let out_lbl = if cmd.output_count > 1 {
+                                                format!(
+                                                    "→ {base} +{}",
+                                                    cmd.output_count - 1
+                                                )
+                                            } else {
+                                                format!("→ {base}")
+                                            };
+                                            if let Some(receipt) = cmd.receipt {
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&out_lbl)
+                                                                .monospace()
+                                                                .size(11.5_f32)
+                                                                .color(p.ink(tag_col)),
+                                                        )
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Produced file: {full_path}\nClick to inspect"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action = Some(EventAction::SourceFile {
+                                                        source: receipt,
+                                                        object: obj,
+                                                        name: full_path,
+                                                    });
+                                                }
+                                            } else {
+                                                compact_pill(
+                                                    ui,
+                                                    &out_lbl,
+                                                    tag_col,
+                                                    true,
+                                                    &full_path,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        if let Some(code) = result["exit_code"].as_i64() {
+                                            compact_pill(
+                                                ui,
+                                                &format!("exit {code}"),
+                                                if code == 0 {
+                                                    TEAL
+                                                } else {
+                                                    PEER_CONCERN_COLOR
+                                                },
+                                                true,
+                                                "",
+                                            );
+                                        }
+                                        if let Some(path) = result["file_path"]
+                                            .as_str()
+                                            .filter(|v| !v.is_empty())
+                                        {
+                                            let filename = path.rsplit('/').next().unwrap_or(path);
+                                            let (tag, tag_color) = widgets::format_pill(path);
+                                            compact_pill(
+                                                ui,
+                                                &format!("{tag} · {}", excerpt(filename, 26)),
+                                                tag_color,
+                                                false,
+                                                path,
+                                            );
+                                        } else if problem {
+                                            let status = s(result, "label");
+                                            let label = if status.is_empty() {
+                                                "Failed".to_owned()
+                                            } else {
+                                                excerpt(status, 28)
+                                            };
+                                            compact_pill(
+                                                ui,
+                                                &label,
+                                                PEER_CONCERN_COLOR,
+                                                false,
+                                                status,
+                                            );
+                                        } else {
+                                            let status = s(result, "label");
+                                            if !status.is_empty() && status != "Recorded" {
+                                                let tint = match status {
+                                                    "Superseded before dispatch"
+                                                    | "Cancellation requested" => p.muted,
+                                                    _ => TEAL,
+                                                };
+                                                compact_pill(
+                                                    ui,
+                                                    &excerpt(status, 32),
+                                                    tint,
+                                                    false,
+                                                    status,
+                                                );
+                                            }
+                                        }
                                     }
-                                }
-                                if let Some(ms) = result["elapsed_milliseconds"].as_u64() {
-                                    ui.label(
-                                        RichText::new(format!("{:.1}s", ms as f64 / 1000.0_f64))
+                                    if let Some(ms) = result["elapsed_milliseconds"].as_u64() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.1}s",
+                                                ms as f64 / 1000.0_f64
+                                            ))
                                             .monospace()
                                             .size(11.0_f32)
                                             .color(p.muted),
-                                    );
-                                }
-                                if persona {
-                                    let (sig_rect, sig_resp) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(18.0_f32),
-                                        egui::Sense::click(),
-                                    );
-                                    self.paint_persona_sigil(
-                                        ui,
-                                        sig_rect,
-                                        actor,
-                                        Some(self.work.as_str()),
-                                    );
-                                    if sig_resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Open {who}"))
-                                        .clicked()
-                                    {
+                                        );
+                                    }
+                                    if persona {
+                                        let (sig_rect, sig_resp) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(18.0_f32),
+                                            egui::Sense::click(),
+                                        );
+                                        self.paint_persona_sigil(
+                                            ui,
+                                            sig_rect,
+                                            actor,
+                                            Some(self.work.as_str()),
+                                        );
+                                        if sig_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!("Open {who}"))
+                                            .clicked()
+                                        {
+                                            action = Some(EventAction::Profile(actor.into()));
+                                        }
+                                    }
+                                    let actor_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(&who).size(12.0_f32).color(tint),
+                                            )
+                                            .sense(if persona {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            }),
+                                        )
+                                        .on_hover_text(if persona {
+                                            format!("Open {who}")
+                                        } else {
+                                            actor.to_owned()
+                                        });
+                                    if persona && actor_resp.clicked() {
                                         action = Some(EventAction::Profile(actor.into()));
                                     }
-                                }
-                                let actor_resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(&who).size(12.0_f32).color(tint),
-                                        )
-                                        .sense(if persona {
-                                            egui::Sense::click()
-                                        } else {
-                                            egui::Sense::hover()
-                                        }),
-                                    )
-                                    .on_hover_text(if persona {
-                                        format!("Open {who}")
-                                    } else {
-                                        actor.to_owned()
-                                    });
-                                if persona && actor_resp.clicked() {
-                                    action = Some(EventAction::Profile(actor.into()));
-                                }
-                            },
+                                },
+                            );
+                            timeline_timestamp(ui, event, seq, p, &mut action);
+                        });
+                        self.timeline_event_body(
+                            ui,
+                            event,
+                            p,
+                            seq,
+                            kind,
+                            actor,
+                            &who,
+                            persona,
+                            voice,
+                            &mut action,
                         );
-                        timeline_timestamp(ui, event, seq, p, &mut action);
                     });
-                    self.timeline_event_body(
-                        ui,
-                        event,
-                        p,
-                        seq,
-                        kind,
-                        actor,
-                        &who,
-                        persona,
-                        voice,
-                        &mut action,
-                    );
-                });
-                return;
-            }
-            let avatar_size = match voice {
-                TurnVoice::Dialogue => 30.0_f32,
-                TurnVoice::Challenge | TurnVoice::Agreement => 26.0_f32,
-                TurnVoice::System | TurnVoice::ToolAction => 26.0_f32,
+                    return;
+                }
+                TurnVoice::Dialogue => CardVoice::Dialogue,
+                TurnVoice::Challenge => CardVoice::Challenge,
+                TurnVoice::Agreement => CardVoice::Agreement,
+                TurnVoice::System => CardVoice::System,
+            };
+            let avatar_size = match card_voice {
+                CardVoice::Dialogue => 30.0_f32,
+                CardVoice::Challenge | CardVoice::Agreement | CardVoice::System => 26.0_f32,
             };
             ui.horizontal_top(|ui| {
                 if persona {
@@ -3646,8 +3560,8 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
                     let time_width = 62.0_f32;
-                    match voice {
-                        TurnVoice::Dialogue => {
+                    match card_voice {
+                        CardVoice::Dialogue => {
                             ui.horizontal_top(|ui| {
                                 let info_width = (ui.available_width()
                                     - time_width
@@ -3734,7 +3648,7 @@ impl App {
                                 }
                             }
                         }
-                        TurnVoice::Challenge => {
+                        CardVoice::Challenge => {
                             let eyebrow_text = match kind {
                                 "package_review" => "PEER REVIEW",
                                 "dissent" => "CHALLENGE",
@@ -3789,7 +3703,7 @@ impl App {
                                 }
                             });
                         }
-                        TurnVoice::Agreement => {
+                        CardVoice::Agreement => {
                             let (verdict_label, verdict_color) = if kind == "agreement_proposed" {
                                 ("Proposed", PURPLE)
                             } else {
@@ -3832,7 +3746,7 @@ impl App {
                                 }
                             });
                         }
-                        TurnVoice::System | TurnVoice::ToolAction => {
+                        CardVoice::System => {
                             ui.horizontal_top(|ui| {
                                 let info_width = (ui.available_width()
                                     - time_width
@@ -3861,73 +3775,7 @@ impl App {
                                                 theme::BLUE,
                                             );
                                         }
-                                        if let Some(cmd) = command_card_summary(event, p) {
-                                            if !cmd.program.is_empty() {
-                                                compact_pill(
-                                                    ui,
-                                                    &cmd.program,
-                                                    TEAL,
-                                                    true,
-                                                    &cmd.full_program,
-                                                );
-                                            }
-                                            compact_pill(
-                                                ui,
-                                                &cmd.status,
-                                                cmd.status_color,
-                                                true,
-                                                &format!(
-                                                    "{} · {}",
-                                                    s(body, "tool"),
-                                                    s(&event["tool_outcome"], "label")
-                                                ),
-                                            );
-                                            if let Some((base, full_path, obj)) = cmd.lead_output {
-                                                let (_, tag_col) = widgets::format_pill(&full_path);
-                                                let out_lbl = if cmd.output_count > 1 {
-                                                    format!(
-                                                        "→ {base} +{}",
-                                                        cmd.output_count - 1
-                                                    )
-                                                } else {
-                                                    format!("→ {base}")
-                                                };
-                                                if let Some(receipt) = cmd.receipt {
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                RichText::new(&out_lbl)
-                                                                    .monospace()
-                                                                    .size(11.5_f32)
-                                                                    .color(p.ink(tag_col)),
-                                                            )
-                                                            .sense(egui::Sense::click()),
-                                                        )
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "Produced file: {full_path}\nClick to inspect"
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        action = Some(EventAction::SourceFile {
-                                                            source: receipt,
-                                                            object: obj,
-                                                            name: full_path,
-                                                        });
-                                                    }
-                                                } else {
-                                                    compact_pill(
-                                                        ui,
-                                                        &out_lbl,
-                                                        tag_col,
-                                                        true,
-                                                        &full_path,
-                                                    );
-                                                }
-                                            }
-                                        } else if !heading.is_empty() {
+                                        if !heading.is_empty() {
                                             ui.label(
                                                 RichText::new(&heading)
                                                     .size(13.0_f32)
@@ -4124,7 +3972,7 @@ impl App {
                 let preview_size = if voice == TurnVoice::ToolAction {
                     12.5_f32
                 } else {
-                    14.0_f32
+                    15.0_f32
                 };
                 ui.add(egui::Label::new(RichText::new(preview).size(preview_size)).wrap());
             }
@@ -4159,45 +4007,6 @@ impl App {
             if let Some(reference) = outside_lookup::show(ui, self, event, page) {
                 *action = Some(EventAction::Open(reference));
             }
-        }
-        if let Some(path) = result["local_launcher"]["path"].as_str() {
-            egui::CollapsingHeader::new("Configured program launcher")
-                .id_salt(("local-launcher", seq))
-                .show(ui, |ui| {
-                    ui.monospace(path);
-                    if let Some(hash) = result["local_launcher"]["sha256_before_launch"].as_str() {
-                        ui.small(format!("SHA-256 before launch: {hash}"));
-                    }
-                    ui.weak("Process status refers to the launcher. The receipt does not enumerate the files or services its child used.");
-                });
-        }
-        if let Some(inputs) = result["project_inputs"].as_object() {
-            egui::CollapsingHeader::new(format!("Project inputs · {}", inputs.len()))
-                .id_salt(("staged-inputs", seq))
-                .show(ui, |ui| {
-                    ui.weak("Observed before launch. Later edits in the shared directory do not change these input bytes.");
-                    for (name, input) in inputs {
-                        let Some(object) = input["object"].as_str() else {
-                            continue;
-                        };
-                        let (tag, tag_color) = widgets::format_pill(name);
-                        ui.horizontal_wrapped(|ui| {
-                            theme::badge(ui, tag, tag_color);
-                            if ui.link(name).on_hover_text(s(input, "reference")).clicked() {
-                                *action = Some(EventAction::SourceFile {
-                                    source: s(result, "receipt").into(),
-                                    object: object.into(),
-                                    name: name.clone(),
-                                });
-                            }
-                            ui.small(match s(input, "staging") {
-                                "created" => "Created",
-                                "present_identical" => "Already present · identical",
-                                _ => "Recorded input",
-                            });
-                        });
-                    }
-                });
         }
         if let Some((run, files)) = captured_files(event) {
             egui::CollapsingHeader::new(format!("Captured files · {}", files.len()))
@@ -4286,48 +4095,181 @@ impl App {
                 });
             }
         }
-        if let (Some(view), Some(files)) = (
-            result["project_view"].as_str(),
-            result["open_sources"].as_array(),
-        ) {
-            if !files.is_empty() {
-                egui::CollapsingHeader::new("Working sources")
-                    .id_salt(("working-sources", seq))
-                    .show(ui, |ui| {
-                        ui.weak("Frozen for this persona’s later decisions. Open a name to inspect the complete captured file.");
-                        for f in files {
-                            let (Some(name), Some(object)) =
-                                (f["path"].as_str(), f["reference"].as_str())
-                            else {
-                                continue;
-                            };
-                            let (tag, tag_color) = widgets::format_pill(name);
-                            ui.horizontal_wrapped(|ui| {
-                                theme::glyph(ui, Icon::Files, p.ink(tag_color));
-                                theme::badge(ui, tag, tag_color);
-                                if ui.link(name).on_hover_text(object).clicked() {
-                                    *action = Some(EventAction::SourceFile {
-                                        source: view.into(),
-                                        object: object.into(),
-                                        name: name.into(),
-                                    });
-                                }
-                                if f["start"] == 0 && f["end"] == f["bytes"] {
-                                    ui.small(format!("Whole file · {} B", f["bytes"]));
-                                } else {
-                                    ui.small(format!(
-                                        "Bytes {}–{} of {} · end exclusive",
-                                        f["start"], f["end"], f["bytes"]
-                                    ));
-                                }
+        let launcher_path = result["local_launcher"]["path"].as_str();
+        let project_inputs = result["project_inputs"]
+            .as_object()
+            .filter(|m| !m.is_empty());
+        let working_sources = result["project_view"].as_str().and_then(|view| {
+            result["open_sources"]
+                .as_array()
+                .filter(|files| !files.is_empty())
+                .map(|files| (view, files))
+        });
+        let raw_tool_receipt = (kind == "tool_result")
+            .then(|| result["result"].as_str())
+            .flatten();
+        if launcher_path.is_some()
+            || project_inputs.is_some()
+            || working_sources.is_some()
+            || raw_tool_receipt.is_some()
+        {
+            egui::CollapsingHeader::new(
+                RichText::new("Technical details")
+                    .size(12.0_f32)
+                    .color(p.muted),
+            )
+            .id_salt(("technical-details", seq))
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut wrote_section = false;
+                if let Some(path) = launcher_path {
+                    ui.label(
+                        RichText::new("Configured program launcher")
+                            .size(12.0_f32)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.monospace(path);
+                    if let Some(hash) = result["local_launcher"]["sha256_before_launch"].as_str() {
+                        ui.small(format!("SHA-256 before launch: {hash}"));
+                    }
+                    ui.weak("Process status refers to the launcher. The receipt does not enumerate the files or services its child used.");
+                    wrote_section = true;
+                }
+                if let Some(inputs) = project_inputs {
+                    if wrote_section {
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(4.0_f32);
+                    }
+                    ui.label(
+                        RichText::new(format!("Project inputs · {}", inputs.len()))
+                            .size(12.0_f32)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.weak("Observed before launch. Later edits in the shared directory do not change these input bytes.");
+                    for (name, input) in inputs {
+                        let Some(object) = input["object"].as_str() else {
+                            continue;
+                        };
+                        let (tag, tag_color) = widgets::format_pill(name);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::badge(ui, tag, tag_color);
+                            if ui.link(name).on_hover_text(s(input, "reference")).clicked() {
+                                *action = Some(EventAction::SourceFile {
+                                    source: s(result, "receipt").into(),
+                                    object: object.into(),
+                                    name: name.clone(),
+                                });
+                            }
+                            ui.small(match s(input, "staging") {
+                                "created" => "Created",
+                                "present_identical" => "Already present · identical",
+                                _ => "Recorded input",
                             });
-                        }
-                    });
-            }
+                        });
+                    }
+                    wrote_section = true;
+                }
+                if let Some((view, files)) = working_sources {
+                    if wrote_section {
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(4.0_f32);
+                    }
+                    ui.label(
+                        RichText::new(format!("Working sources · {}", files.len()))
+                            .size(12.0_f32)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.weak("Frozen for this persona’s later decisions. Open a name to inspect the complete captured file.");
+                    for f in files {
+                        let (Some(name), Some(object)) =
+                            (f["path"].as_str(), f["reference"].as_str())
+                        else {
+                            continue;
+                        };
+                        let (tag, tag_color) = widgets::format_pill(name);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::glyph(ui, Icon::Files, p.ink(tag_color));
+                            theme::badge(ui, tag, tag_color);
+                            if ui.link(name).on_hover_text(object).clicked() {
+                                *action = Some(EventAction::SourceFile {
+                                    source: view.into(),
+                                    object: object.into(),
+                                    name: name.into(),
+                                });
+                            }
+                            if f["start"] == 0 && f["end"] == f["bytes"] {
+                                ui.small(format!("Whole file · {} B", f["bytes"]));
+                            } else {
+                                ui.small(format!(
+                                    "Bytes {}–{} of {} · end exclusive",
+                                    f["start"], f["end"], f["bytes"]
+                                ));
+                            }
+                        });
+                    }
+                    wrote_section = true;
+                }
+                if let Some(raw_ref) = raw_tool_receipt {
+                    if wrote_section {
+                        ui.add_space(4.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(4.0_f32);
+                    }
+                    if provenance_action(ui, "Tool receipt (JSON)")
+                        .on_hover_text(raw_ref)
+                        .clicked()
+                    {
+                        *action = Some(EventAction::Open(raw_ref.into()));
+                    }
+                }
+            });
         }
+        let human_request_id = matches!(
+            kind,
+            "human_request"
+                | "human_request_packet"
+                | "human_request_progress"
+                | "human_request_withdrawn"
+                | "user_message"
+        )
+        .then(|| {
+            body["human_request"]
+                .as_str()
+                .or(body["reference"].as_str())
+                .and_then(|r| r.strip_prefix("human_request:"))
+                .and_then(|r| r.rsplit_once('@'))
+                .map(|(id, _)| id)
+        })
+        .flatten();
+        let peer_msg = message_receipt::is_peer_message(event);
+        let has_delivery_receipt = peer_msg || (kind == "user_message" && event["invocation"].is_null());
+        let has_resume_receipt = kind == "explicit_resume" && event["invocation"].is_null();
+        let has_rejection = kind == "decision_rejected";
+        let provider_receipt = event["failed_call"]["receipt"].as_str();
+        let reply_parent = body["reply_to"].as_str();
+        let packet_changes_edition = if kind == "human_request_packet" && human_request_id.is_some()
+        {
+            body["reference"].as_str()
+        } else {
+            None
+        };
+        let has_secondary = has_delivery_receipt
+            || has_resume_receipt
+            || has_rejection
+            || provider_receipt.is_some()
+            || reply_parent.is_some()
+            || packet_changes_edition.is_some();
+
         ui.horizontal_wrapped(|ui| {
-            if (full_text || original.is_some())
-                && text_action(
+            let mut has_primary = false;
+            if full_text || original.is_some() {
+                has_primary = true;
+                if text_action(
                     ui,
                     if expanded {
                         "Show less"
@@ -4338,10 +4280,12 @@ impl App {
                     },
                 )
                 .clicked()
-            {
-                *action = Some(EventAction::Expand(if expanded { None } else { Some(seq) }));
+                {
+                    *action = Some(EventAction::Expand(if expanded { None } else { Some(seq) }));
+                }
             }
             if persona && event["target"] == "user" && matches!(kind, "message" | "reply") {
+                has_primary = true;
                 if text_action(ui, "Reply").clicked() {
                     *action = Some(EventAction::Reply(
                         actor.into(),
@@ -4357,82 +4301,19 @@ impl App {
                 && self.records("participation").iter().any(|r| {
                     r["body"]["work"] == self.work && r["body"]["persona"] == actor
                 })
-                && text_action(ui, &format!("Message {who}")).clicked()
             {
-                *action = Some(EventAction::Address(actor.into()));
-            }
-            let peer = message_receipt::is_peer_message(event);
-            if peer || (kind == "user_message" && event["invocation"].is_null()) {
-                let label = if peer {
-                    "Peer exchange"
-                } else if feedback_reference(event).is_some() {
-                    "Feedback receipt"
-                } else {
-                    "Delivery status"
-                };
-                if text_action(ui, label).clicked() {
-                    *action = Some(EventAction::Receipt(seq));
+                has_primary = true;
+                if text_action(ui, &format!("Message {who}")).clicked() {
+                    *action = Some(EventAction::Address(actor.into()));
                 }
             }
-            if kind == "explicit_resume"
-                && event["invocation"].is_null()
-                && text_action(ui, "Decision request receipt").clicked()
-            {
-                *action = Some(EventAction::Receipt(seq));
-            }
-            if kind == "decision_rejected"
-                && text_action(ui, "Inspect rejected response").clicked()
-            {
-                *action = Some(EventAction::Rejection(seq));
-            }
-            if let Some(reference) = event["failed_call"]["receipt"].as_str() {
-                if text_action(ui, "Provider receipt")
-                    .on_hover_text(reference)
+            if let Some(id) = human_request_id {
+                has_primary = true;
+                if text_action(ui, "Current request →")
+                    .on_hover_text("Open the latest status and materials, not the historical edition")
                     .clicked()
                 {
-                    *action = Some(EventAction::Open(reference.into()));
-                }
-            }
-            if let Some(parent) = body["reply_to"].as_str() {
-                if text_action(ui, "In reply to").on_hover_text(parent).clicked() {
-                    *action = Some(EventAction::Open(parent.into()));
-                }
-            }
-            if matches!(
-                kind,
-                "human_request"
-                    | "human_request_packet"
-                    | "human_request_progress"
-                    | "human_request_withdrawn"
-                    | "user_message"
-            ) {
-                if let Some(id) = body["human_request"]
-                    .as_str()
-                    .or(body["reference"].as_str())
-                    .and_then(|r| r.strip_prefix("human_request:"))
-                    .and_then(|r| r.rsplit_once('@'))
-                    .map(|(id, _)| id)
-                {
-                    if kind == "human_request_packet" {
-                        if let Some(edition) = body["reference"].as_str() {
-                            if text_action(ui, "Packet changes at issue")
-                                .on_hover_text(edition)
-                                .clicked()
-                            {
-                                *action = Some(EventAction::PacketChanges {
-                                    event: seq,
-                                    edition: edition.into(),
-                                    work: s(event, "work").into(),
-                                });
-                            }
-                        }
-                    }
-                    if text_action(ui, "Current request →")
-                        .on_hover_text("Open the latest status and materials, not the historical edition")
-                        .clicked()
-                    {
-                        *action = Some(EventAction::Request(id.into()));
-                    }
+                    *action = Some(EventAction::Request(id.into()));
                 }
             }
             if kind == "tool_result" {
@@ -4440,6 +4321,7 @@ impl App {
                     .as_str()
                     .filter(|r| r.starts_with("command_run:"))
                 {
+                    has_primary = true;
                     let prog = result["program"]
                         .as_str()
                         .or_else(|| result["local_launcher"]["path"].as_str())
@@ -4473,32 +4355,20 @@ impl App {
                     }
                 }
                 if let Some(pdf) = result["pdf"].as_str() {
+                    has_primary = true;
                     if text_action(ui, "Open printed PDF").clicked() {
                         *action = Some(EventAction::Open(pdf.into()));
                     }
                 }
                 if let Some(image) = result["page_image"].as_str() {
+                    has_primary = true;
                     if text_action(ui, "Open rendered page").clicked() {
                         *action = Some(EventAction::Open(image.into()));
                     }
                 }
-                if let Some(result) = result["result"].as_str() {
-                    if text_action(ui, "Tool receipt").clicked() {
-                        *action = Some(EventAction::Open(result.into()));
-                    }
-                }
             }
             if kind == "package_review" {
-                if voice != TurnVoice::Challenge {
-                    if let Some(verdict) = body["verdict"].as_str() {
-                        let color = match verdict {
-                            "concern" => theme::ACCENT,
-                            "supported" => TEAL,
-                            _ => p.muted,
-                        };
-                        theme::badge(ui, &title(verdict), color);
-                    }
-                }
+                has_primary = true;
                 if text_action(ui, "Read finding")
                     .on_hover_text("Read the published finding and the exact subject it assessed")
                     .clicked()
@@ -4513,8 +4383,61 @@ impl App {
                 if let Some(package) =
                     body["delivery"].as_str().or(body["reference"].as_str())
                 {
+                    has_primary = true;
                     if text_action(ui, "Open package").clicked() {
                         *action = Some(EventAction::Package(package.into()));
+                    }
+                }
+            }
+            if has_secondary {
+                if has_primary {
+                    design::divider_v(ui, 12.0_f32);
+                }
+                if has_delivery_receipt {
+                    let label = if peer_msg {
+                        "Peer exchange"
+                    } else if feedback_reference(event).is_some() {
+                        "Feedback receipt"
+                    } else {
+                        "Delivery status"
+                    };
+                    if provenance_action(ui, label).clicked() {
+                        *action = Some(EventAction::Receipt(seq));
+                    }
+                }
+                if has_resume_receipt && provenance_action(ui, "Decision request receipt").clicked()
+                {
+                    *action = Some(EventAction::Receipt(seq));
+                }
+                if has_rejection && provenance_action(ui, "Inspect rejected response").clicked() {
+                    *action = Some(EventAction::Rejection(seq));
+                }
+                if let Some(reference) = provider_receipt {
+                    if provenance_action(ui, "Provider receipt")
+                        .on_hover_text(reference)
+                        .clicked()
+                    {
+                        *action = Some(EventAction::Open(reference.into()));
+                    }
+                }
+                if let Some(parent) = reply_parent {
+                    if provenance_action(ui, "In reply to")
+                        .on_hover_text(parent)
+                        .clicked()
+                    {
+                        *action = Some(EventAction::Open(parent.into()));
+                    }
+                }
+                if let Some(edition) = packet_changes_edition {
+                    if provenance_action(ui, "Packet changes at issue")
+                        .on_hover_text(edition)
+                        .clicked()
+                    {
+                        *action = Some(EventAction::PacketChanges {
+                            event: seq,
+                            edition: edition.into(),
+                            work: s(event, "work").into(),
+                        });
                     }
                 }
             }
@@ -4668,7 +4591,7 @@ impl App {
                         let exit_tag = if result["timed_out"] == true {
                             "timed out".to_owned()
                         } else if result["cancelled"] == true {
-                            "canceled".to_owned()
+                            "cancelled".to_owned()
                         } else if let Some(code) = result["exit_code"].as_i64() {
                             format!("exit {code}")
                         } else if let Some(sig) = result["signal"].as_i64() {
@@ -4740,4 +4663,9 @@ pub(super) fn event_text(event: &Value) -> &str {
 
 fn text_action(ui: &mut Ui, name: &str) -> egui::Response {
     ui.link(RichText::new(name).size(12.0_f32))
+}
+
+fn provenance_action(ui: &mut Ui, name: &str) -> egui::Response {
+    let p = theme::palette(ui);
+    ui.link(RichText::new(name).size(11.5_f32).color(p.muted))
 }

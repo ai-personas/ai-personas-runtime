@@ -1,5 +1,6 @@
 //! Navigate actual retained paths. The UI never moves files or assigns categories.
 use super::*;
+use crate::desktop::renderers::{probe, probe_path, FormatPresentation};
 use ai_personas::library_folders::{self, Entry};
 
 const GERBER_COLOR: Color32 = Color32::from_rgb(94, 214, 178);
@@ -38,6 +39,25 @@ impl Discipline {
         Self::Other,
     ];
 
+    fn from_probe(probed: &FormatPresentation, ext: &str) -> Self {
+        match probed.discipline {
+            "CAD/3D" | "CAM/Gerber" => Self::CadPcb,
+            "EDA/PCB" => {
+                if is_schematic_ext(ext) {
+                    Self::Schematics
+                } else {
+                    Self::CadPcb
+                }
+            }
+            "Data" | "Databases" => Self::Data,
+            "Media" | "Diagrams" => Self::Media,
+            "Docs" | "Logs" => Self::Docs,
+            "Code" | "Notebooks" | "Diffs" => Self::Code,
+            "Archives" => Self::Packages,
+            _ => Self::from_ext(ext),
+        }
+    }
+
     fn from_ext(ext: &str) -> Self {
         if is_gerber_ext(ext) || is_pcb_cam_ext(ext) || is_3d_cad_ext(ext) {
             Self::CadPcb
@@ -68,6 +88,20 @@ impl Discipline {
             Self::Code => "code",
             Self::Packages => "archives",
             Self::Other => "other",
+        }
+    }
+
+    fn from_canonical_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "cad-pcb" => Some(Self::CadPcb),
+            "schematics" => Some(Self::Schematics),
+            "data" => Some(Self::Data),
+            "media" => Some(Self::Media),
+            "docs" => Some(Self::Docs),
+            "code" => Some(Self::Code),
+            "archives" => Some(Self::Packages),
+            "other" => Some(Self::Other),
+            _ => None,
         }
     }
 
@@ -128,6 +162,105 @@ impl Discipline {
             Self::Other => 7,
         }
     }
+}
+
+struct ParsedFilter {
+    disc: Option<Discipline>,
+    tag: Option<String>,
+    text: String,
+}
+
+impl ParsedFilter {
+    fn has_any(&self) -> bool {
+        self.disc.is_some() || self.tag.is_some() || !self.text.trim().is_empty()
+    }
+}
+
+fn parse_filter(raw: &str) -> ParsedFilter {
+    let mut rest = raw;
+    let mut disc = None;
+    let mut tag = None;
+    loop {
+        if let Some(after) = rest
+            .strip_prefix("disc:")
+            .or_else(|| rest.strip_prefix("DISC:"))
+        {
+            let (tok, tail, has_space) = match after.find(' ') {
+                Some(idx) => (&after[..idx], &after[idx + 1..], true),
+                None => (after, "", false),
+            };
+            let parsed_disc = if has_space {
+                Discipline::from_key(tok)
+            } else {
+                Discipline::from_canonical_key(tok)
+            };
+            if let Some(d) = parsed_disc {
+                disc = Some(d);
+                rest = tail;
+                continue;
+            }
+        }
+        if let Some(after) = rest
+            .strip_prefix("type:")
+            .or_else(|| rest.strip_prefix("TYPE:"))
+        {
+            let (tok, tail, has_space) = match after.find(' ') {
+                Some(idx) => (&after[..idx], &after[idx + 1..], true),
+                None => (after, "", false),
+            };
+            let is_chip_token = !tok.is_empty()
+                && (has_space
+                    || (tok.len() >= 2
+                        && tok.bytes().all(|b| {
+                            b.is_ascii_uppercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'/' | b'-' | b'+')
+                        })));
+            if is_chip_token {
+                tag = Some(tok.to_owned());
+                rest = tail;
+                continue;
+            }
+        }
+        break;
+    }
+    ParsedFilter {
+        disc,
+        tag,
+        text: rest.to_owned(),
+    }
+}
+
+fn compose_filter(disc: Option<Discipline>, tag: Option<&str>, text: &str) -> String {
+    let mut prefix_parts: Vec<String> = Vec::new();
+    if let Some(d) = disc {
+        prefix_parts.push(format!("disc:{}", d.key()));
+    }
+    if let Some(t) = tag.filter(|t| !t.is_empty()) {
+        prefix_parts.push(format!("type:{t}"));
+    }
+    if prefix_parts.is_empty() {
+        text.to_owned()
+    } else if text.is_empty() {
+        prefix_parts.join(" ")
+    } else {
+        format!("{} {text}", prefix_parts.join(" "))
+    }
+}
+
+enum RowAction {
+    Open(String),
+    History(String),
+    Save {
+        reference: String,
+        path: String,
+        blob: String,
+        bytes: Option<u64>,
+    },
+    Feedback {
+        reference: String,
+        work: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -192,6 +325,7 @@ struct IndexedAsset {
     path: String,
     path_lower: String,
     cues_lower: String,
+    display_name_lower: String,
     is_3d_cad: bool,
     is_pcb_cam: bool,
     is_gerber: bool,
@@ -227,7 +361,6 @@ struct CachedScopeSummary {
     active_disc: Option<Discipline>,
     active_tag: Option<String>,
     summary: ScopeSummary,
-    search_tooltip: String,
 }
 
 impl CachedScopeSummary {
@@ -253,7 +386,6 @@ struct CachedLibraryView {
     work: String,
     directory: String,
     raw_filter: String,
-    query: String,
     total: usize,
     rows: Vec<Entry>,
     folder_discs: BTreeMap<String, Vec<Discipline>>,
@@ -291,14 +423,21 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
         let is_retired = b["retired"] == true;
         let is_current = !is_retired && asset["current"] != false;
         let path = s(b, "path");
+        let media = s(asset, "media");
         let ext = path_ext_lower(path);
-        let is_gerber = is_gerber_ext(&ext);
-        let is_3d_cad = is_3d_cad_ext(&ext);
-        let is_pcb_cam = is_gerber || is_pcb_cam_ext(&ext);
-        let discipline = Discipline::from_ext(&ext);
-        let (format_tag, format_col) = widgets::format_pill(path);
-        let (ext_code, ext_col, ext_desc) =
-            specimen_ext_badge_parts(&ext, discipline, format_tag, format_col);
+        let probed = probe_path(path, (!media.is_empty()).then_some(media));
+        let is_gerber = probed.tag == "GBR" || is_gerber_ext(&ext);
+        let is_3d_cad = probed.discipline == "CAD/3D" || is_3d_cad_ext(&ext);
+        let is_pcb_cam = is_gerber
+            || probed.discipline == "CAM/Gerber"
+            || (probed.discipline == "EDA/PCB" && !is_schematic_ext(&ext))
+            || is_pcb_cam_ext(&ext);
+        let discipline = Discipline::from_probe(&probed, &ext);
+        let format_tag = probed.tag;
+        let format_col = probed.color;
+        let ext_code = probed.tag.to_owned();
+        let ext_col = probed.color;
+        let ext_desc = probed.display_name;
         let cues_lower = if b["cues"].is_null() {
             String::new()
         } else {
@@ -313,6 +452,7 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
             path: path.to_owned(),
             path_lower: path.to_lowercase(),
             cues_lower,
+            display_name_lower: ext_desc.to_ascii_lowercase(),
             is_3d_cad,
             is_pcb_cam,
             is_gerber,
@@ -385,12 +525,12 @@ fn build_scope_summary(
             .entry(item.format_tag)
             .or_insert((0, item.format_col))
             .0 += 1;
-        if item.is_gerber {
+        if item.is_gerber && item.format_tag != "GBR" {
             gerber_count += 1;
             disc_tag_counts
                 .entry(item.discipline)
                 .or_default()
-                .entry("GERBER")
+                .entry("GBR")
                 .or_insert((0, GERBER_COLOR))
                 .0 += 1;
         }
@@ -409,16 +549,25 @@ fn build_scope_summary(
         .into_iter()
         .map(|(tag, (count, col))| (tag, count, col))
         .collect();
-    if gerber_count > 0 || active_tag.is_some_and(|t| t.eq_ignore_ascii_case("gerber")) {
-        format_tags.push(("GERBER", gerber_count, GERBER_COLOR));
+    if gerber_count > 0
+        && !format_tags
+            .iter()
+            .any(|(t, _, _)| t.eq_ignore_ascii_case("GBR"))
+    {
+        format_tags.push(("GBR", gerber_count, GERBER_COLOR));
     }
     if let Some(tag_query) = active_tag {
-        let (canonical, col) = format_tag_pill(tag_query);
         if !format_tags
             .iter()
-            .any(|(t, _, _)| t.eq_ignore_ascii_case(canonical))
+            .any(|(t, _, _)| t.eq_ignore_ascii_case(tag_query))
         {
-            format_tags.push((canonical, 0, col));
+            let (canonical, col) = format_tag_pill(tag_query);
+            if !format_tags
+                .iter()
+                .any(|(t, _, _)| t.eq_ignore_ascii_case(canonical))
+            {
+                format_tags.push((canonical, 0, col));
+            }
         }
     }
     format_tags.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), format_tag_rank(tag)));
@@ -444,7 +593,6 @@ fn build_scope_summary(
         format_tags,
         discipline_formats,
     };
-    let search_tooltip = format_search_tooltip(&summary);
     CachedScopeSummary {
         assets_gen: assets_idx.assets_gen.clone(),
         retired: app.retired_assets,
@@ -453,7 +601,6 @@ fn build_scope_summary(
         active_disc,
         active_tag: active_tag.map(str::to_owned),
         summary,
-        search_tooltip,
     }
 }
 
@@ -463,18 +610,31 @@ fn build_library_view(
     summary: &ScopeSummary,
 ) -> CachedLibraryView {
     let raw_filter = app.asset_filter.clone();
-    let query = raw_filter.trim().to_lowercase();
-    let search = !query.is_empty();
-    let active_disc = parse_discipline_filter(&query);
-    let format_tag = parse_format_tag(&query);
+    let parsed = parse_filter(&raw_filter);
+    let text_query = parsed.text.trim().to_lowercase();
+    let inline_disc = parsed
+        .disc
+        .or_else(|| parse_discipline_filter(&text_query));
+    let inline_tag = parsed
+        .tag
+        .as_deref()
+        .or_else(|| parse_format_tag(&text_query));
+    let free_text = if parse_discipline_filter(&text_query).is_some()
+        || parse_format_tag(&text_query).is_some()
+    {
+        ""
+    } else {
+        text_query.as_str()
+    };
+    let search = inline_disc.is_some() || inline_tag.is_some() || !free_text.is_empty();
 
     let mut disc_label_match = [false; 8];
-    if search && active_disc.is_none() && format_tag.is_none() {
+    if !free_text.is_empty() {
         for d in Discipline::ALL {
             disc_label_match[d.rank()] = d
                 .label(summary.has_3d_cad, summary.has_pcb_cam)
                 .to_ascii_lowercase()
-                .contains(&query);
+                .contains(free_text);
         }
     }
 
@@ -500,19 +660,25 @@ fn build_library_view(
         {
             continue;
         }
-        let matches_query = if let Some(disc) = active_disc {
-            item.discipline == disc
-        } else if let Some(tag) = format_tag {
-            item.matches_format_tag(tag)
-        } else {
-            !search
-                || item.path_lower.contains(&query)
-                || item.cues_lower.contains(&query)
-                || item.matches_format_tag(&query)
-                || disc_label_match[item.discipline.rank()]
-        };
-        if !matches_query {
-            continue;
+        if let Some(disc) = inline_disc {
+            if item.discipline != disc {
+                continue;
+            }
+        }
+        if let Some(tag) = inline_tag {
+            if !item.matches_format_tag(tag) {
+                continue;
+            }
+        }
+        if !free_text.is_empty() {
+            let hit = item.path_lower.contains(free_text)
+                || item.cues_lower.contains(free_text)
+                || item.display_name_lower.contains(free_text)
+                || item.matches_format_tag(free_text)
+                || disc_label_match[item.discipline.rank()];
+            if !hit {
+                continue;
+            }
         }
         let p = item.path.as_str();
         paths.push((item.index, p));
@@ -608,7 +774,6 @@ fn build_library_view(
         work: app.asset_work.clone(),
         directory: app.artifact_folders.directory.clone(),
         raw_filter,
-        query,
         total,
         rows,
         folder_discs,
@@ -647,8 +812,14 @@ impl App {
         assets_idx: &AssetsIndexCache,
     ) -> Arc<CachedScopeSummary> {
         let id = egui::Id::new(SCOPE_SUMMARY_CACHE_ID);
-        let active_disc = parse_discipline_filter(&self.asset_filter);
-        let active_tag = parse_format_tag(&self.asset_filter);
+        let parsed = parse_filter(&self.asset_filter);
+        let active_disc = parsed
+            .disc
+            .or_else(|| parse_discipline_filter(&parsed.text));
+        let active_tag = parsed
+            .tag
+            .as_deref()
+            .or_else(|| parse_format_tag(&parsed.text));
         if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CachedScopeSummary>>(id)) {
             if cached.matches(self, active_disc, active_tag) {
                 return cached;
@@ -681,7 +852,7 @@ impl App {
         let dark = ui.visuals().dark_mode;
         let width = ui.available_width();
 
-        // Compact Blender-style Current / Retired segmented toggle
+        // Compact Current / Retired segmented toggle with WCAG-AA contrast on active fill
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0_f32;
             let half = ((width - 4.0_f32) * 0.5_f32).max(60.0_f32);
@@ -690,39 +861,39 @@ impl App {
                 (true, "Retired", retired_count),
             ] {
                 let active = self.retired_assets == is_retired;
-                let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    label,
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::proportional(11.5_f32),
-                        if active { palette.text } else { palette.muted },
-                    ),
-                );
-                job.append(
-                    &format!(" {count}"),
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::monospace(10.0_f32),
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        },
-                    ),
-                );
                 let fill = if active {
                     palette.panel.lerp_to_gamma(
                         palette.accent,
-                        if dark { 0.14_f32 } else { 0.11_f32 },
+                        if dark { 0.16_f32 } else { 0.12_f32 },
                     )
                 } else {
                     palette.field
                 };
+                let label_col = if active {
+                    palette.ink_on(palette.text, fill)
+                } else {
+                    palette.ink_on(palette.muted, fill)
+                };
+                let count_col = if active {
+                    palette.ink_on(palette.accent, fill)
+                } else {
+                    palette.ink_on(palette.muted, fill)
+                };
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    label,
+                    0.0_f32,
+                    egui::TextFormat::simple(FontId::proportional(11.5_f32), label_col),
+                );
+                job.append(
+                    &format!(" {count}"),
+                    0.0_f32,
+                    egui::TextFormat::simple(FontId::monospace(10.0_f32), count_col),
+                );
                 let stroke = Stroke::new(
                     if active { 1.1_f32 } else { 0.75_f32 },
                     if active {
-                        palette.accent.gamma_multiply(0.8_f32)
+                        palette.border_for(palette.accent)
                     } else {
                         palette.hairline
                     },
@@ -759,11 +930,12 @@ impl App {
             .map(|p| (s(&p["body"], "id").to_owned(), s(&p["body"], "label").to_owned()))
             .collect();
 
-        if has_multi_work && width >= 210.0_f32 {
+        ui.add_space(4.0_f32);
+        if has_multi_work {
             let work_label = if self.asset_work.is_empty() {
                 "All activities".to_owned()
             } else {
-                widgets::short_text(&self.work_name(&self.asset_work), 16)
+                widgets::short_text(&self.work_name(&self.asset_work), 28)
             };
             let works: Vec<(String, String)> = self
                 .home_index
@@ -771,71 +943,33 @@ impl App {
                 .iter()
                 .map(|a| (a.id.clone(), a.title.clone()))
                 .collect();
-            let col_w = ((width - 4.0_f32) * 0.5_f32).max(80.0_f32);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0_f32;
-                egui::ComboBox::from_id_salt("artifact-work")
-                    .selected_text(work_label)
-                    .width(col_w)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.asset_work, String::new(), "All activities");
-                        for (id, title) in works {
-                            ui.selectable_value(
-                                &mut self.asset_work,
-                                id,
-                                widgets::short_text(&title, 40),
-                            )
-                            .on_hover_text(title);
-                        }
-                    });
-                egui::ComboBox::from_id_salt("artifact-owner")
-                    .selected_text(widgets::short_text(&owner_label, 16))
-                    .width(col_w)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.asset_owner, String::new(), "All personas");
-                        for (id, label) in personas {
-                            ui.selectable_value(&mut self.asset_owner, id, label);
-                        }
-                    });
-            });
-        } else {
-            if has_multi_work {
-                let work_label = if self.asset_work.is_empty() {
-                    "All activities".to_owned()
-                } else {
-                    widgets::short_text(&self.work_name(&self.asset_work), 28)
-                };
-                let works: Vec<(String, String)> = self
-                    .home_index
-                    .activities
-                    .iter()
-                    .map(|a| (a.id.clone(), a.title.clone()))
-                    .collect();
-                egui::ComboBox::from_id_salt("artifact-work")
-                    .selected_text(work_label)
-                    .width(width)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.asset_work, String::new(), "All activities");
-                        for (id, title) in works {
-                            ui.selectable_value(
-                                &mut self.asset_work,
-                                id,
-                                widgets::short_text(&title, 40),
-                            )
-                            .on_hover_text(title);
-                        }
-                    });
-            }
-            egui::ComboBox::from_id_salt("artifact-owner")
-                .selected_text(owner_label)
+            ui.label(design::caption("Activity", palette.muted));
+            egui::ComboBox::from_id_salt("artifact-work")
+                .selected_text(work_label)
                 .width(width)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.asset_owner, String::new(), "All personas");
-                    for (id, label) in personas {
-                        ui.selectable_value(&mut self.asset_owner, id, label);
+                    ui.selectable_value(&mut self.asset_work, String::new(), "All activities");
+                    for (id, title) in works {
+                        ui.selectable_value(
+                            &mut self.asset_work,
+                            id,
+                            widgets::short_text(&title, 40),
+                        )
+                        .on_hover_text(title);
                     }
                 });
+            ui.add_space(4.0_f32);
         }
+        ui.label(design::caption("Persona", palette.muted));
+        egui::ComboBox::from_id_salt("artifact-owner")
+            .selected_text(owner_label)
+            .width(width)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.asset_owner, String::new(), "All personas");
+                for (id, label) in personas {
+                    ui.selectable_value(&mut self.asset_owner, id, label);
+                }
+            });
     }
 
     fn spectrum_bar(
@@ -843,21 +977,22 @@ impl App {
         ui: &mut Ui,
         summary: &ScopeSummary,
         active_disc: Option<Discipline>,
-    ) -> bool {
+    ) -> Option<Discipline> {
         if summary.total_in_scope == 0 || summary.disciplines.is_empty() {
-            return false;
+            return None;
         }
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let width = ui.available_width().max(24.0_f32);
-        let height = 7.0_f32;
-        let (bar_rect, bar_resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        let height = 5.0_f32;
+        let (bar_rect, bar_resp) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let painter = ui.painter();
 
-        painter.rect_filled(bar_rect, 4, palette.plinth);
+        painter.rect_filled(bar_rect, 3, palette.plinth);
         painter.rect_stroke(
             bar_rect,
-            4,
+            3,
             Stroke::new(0.75_f32, palette.hairline),
             egui::StrokeKind::Inside,
         );
@@ -869,12 +1004,13 @@ impl App {
             .filter(|(_, count, _, _)| *count > 0)
             .collect();
         if nonzero.is_empty() {
-            return false;
+            return None;
         }
 
-        let inner = bar_rect.shrink2(egui::vec2(1.0_f32, 1.0_f32));
+        let inner = bar_rect.shrink2(egui::vec2(1.0_f32, 0.5_f32));
         let gap = if nonzero.len() > 1 { 1.5_f32 } else { 0.0_f32 };
-        let usable_w = (inner.width() - gap * (nonzero.len().saturating_sub(1) as f32)).max(4.0_f32);
+        let usable_w =
+            (inner.width() - gap * (nonzero.len().saturating_sub(1) as f32)).max(4.0_f32);
         let total_f = summary.total_in_scope.max(1) as f32;
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let mut hovered_seg: Option<(Discipline, usize, &'static str)> = None;
@@ -907,13 +1043,15 @@ impl App {
                 ink.gamma_multiply(0.24_f32)
             };
             let corner = egui::CornerRadius {
-                nw: if idx == 0 { 3 } else { 1 },
-                sw: if idx == 0 { 3 } else { 1 },
-                ne: if idx + 1 == nonzero.len() { 3 } else { 1 },
-                se: if idx + 1 == nonzero.len() { 3 } else { 1 },
+                nw: if idx == 0 { 2 } else { 1 },
+                sw: if idx == 0 { 2 } else { 1 },
+                ne: if idx + 1 == nonzero.len() { 2 } else { 1 },
+                se: if idx + 1 == nonzero.len() { 2 } else { 1 },
             };
             painter.rect_filled(seg_rect, corner, fill);
-            if pointer.is_some_and(|pt| seg_rect.expand2(egui::vec2(0.0_f32, 3.0_f32)).contains(pt)) {
+            if pointer
+                .is_some_and(|pt| seg_rect.expand2(egui::vec2(0.0_f32, 3.0_f32)).contains(pt))
+            {
                 hovered_seg = Some((disc, count, label));
             }
             x += seg_w + gap;
@@ -931,258 +1069,248 @@ impl App {
                 "{label} · {} ({pct}%) · {verb}",
                 counted(count as u64, "file", "files")
             );
-            let clicked = resp.on_hover_text(tip).clicked();
-            if clicked {
-                let token = format!("disc:{}", disc.key());
-                if self.asset_filter.trim().eq_ignore_ascii_case(&token) {
-                    self.asset_filter.clear();
-                } else {
-                    self.artifact_folders.directory.clear();
-                    self.asset_filter = token;
-                }
-                return true;
+            if resp.on_hover_text(tip).clicked() {
+                return Some(disc);
             }
         }
-        false
+        None
     }
 
-    fn discipline_filter_ribbon(&mut self, ui: &mut Ui, summary: &ScopeSummary) -> bool {
-        if summary.disciplines.is_empty() && summary.format_tags.is_empty() {
-            return false;
-        }
+    fn format_sub_tags(
+        &self,
+        ui: &mut Ui,
+        tags: &[(&'static str, usize, Color32)],
+        active_tag: Option<&str>,
+    ) -> Option<&'static str> {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let has_filter = !self.asset_filter.trim().is_empty();
-        let active_disc = parse_discipline_filter(&self.asset_filter);
-        let active_tag = parse_format_tag(&self.asset_filter).map(str::to_owned);
-
-        let mut changed = self.spectrum_bar(ui, summary, active_disc);
-        ui.add_space(3.0_f32);
-
-        let mut clicked_all = false;
-        let mut toggled_disc: Option<Discipline> = None;
         let mut toggled_tag: Option<&'static str> = None;
-
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
             ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
             ui.horizontal_wrapped(|ui| {
-                // ALL chip
-                let all_active = !has_filter;
-                let mut all_job = egui::text::LayoutJob::default();
-                all_job.append(
-                    "All",
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::proportional(11.0_f32),
-                        if all_active { palette.text } else { palette.muted },
-                    ),
-                );
-                all_job.append(
-                    &format!(" {}", summary.total_in_scope),
-                    0.0_f32,
-                    egui::TextFormat::simple(
-                        FontId::monospace(10.0_f32),
-                        if all_active {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        },
-                    ),
-                );
-                let all_fill = if all_active {
-                    palette.panel.lerp_to_gamma(
-                        palette.accent,
-                        if dark { 0.16_f32 } else { 0.12_f32 },
-                    )
-                } else {
-                    palette.field
-                };
-                let all_stroke = Stroke::new(
-                    if all_active { 1.2_f32 } else { 0.75_f32 },
-                    if all_active {
-                        palette.accent
+                for &(tag, count, color) in tags {
+                    let active = active_tag.is_some_and(|t| t.eq_ignore_ascii_case(tag));
+                    let fill = if active {
+                        palette
+                            .panel
+                            .lerp_to_gamma(color, if dark { 0.22_f32 } else { 0.14_f32 })
                     } else {
-                        palette.border
-                    },
-                );
-                let all_chip = egui::Button::new(all_job)
-                    .fill(all_fill)
-                    .stroke(all_stroke)
-                    .corner_radius(5)
-                    .small();
-                if ui
-                    .add(all_chip)
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(if all_active {
-                        format!(
-                            "Showing all {} in scope",
-                            counted(summary.total_in_scope as u64, "file", "files")
-                        )
+                        palette.plinth
+                    };
+                    let tag_ink = palette.ink_on(color, fill);
+                    let count_col = if active {
+                        palette.ink_on(palette.text, fill)
                     } else {
-                        "Clear search and show all files in scope".to_owned()
-                    })
-                    .clicked()
-                {
-                    clicked_all = true;
-                }
-
-                // Dynamic discipline chips (strictly computed from real extensions present)
-                for &(disc, count, label, color) in &summary.disciplines {
-                    let ink = palette.ink(color);
-                    let active = active_disc == Some(disc);
+                        palette.ink_on(palette.muted, fill)
+                    };
                     let mut job = egui::text::LayoutJob::default();
                     job.append(
-                        label,
+                        tag,
                         0.0_f32,
-                        egui::TextFormat::simple(
-                            FontId::proportional(11.0_f32),
-                            if active { palette.text } else { ink },
-                        ),
+                        egui::TextFormat::simple(FontId::monospace(9.5_f32), tag_ink),
                     );
                     job.append(
                         &format!(" {count}"),
                         0.0_f32,
-                        egui::TextFormat::simple(
-                            FontId::monospace(10.0_f32),
-                            if active { ink } else { palette.muted },
-                        ),
+                        egui::TextFormat::simple(FontId::monospace(9.5_f32), count_col),
                     );
-                    let fill = if active {
-                        palette
-                            .panel
-                            .lerp_to_gamma(color, if dark { 0.18_f32 } else { 0.13_f32 })
-                    } else {
-                        palette.field
-                    };
                     let stroke = Stroke::new(
-                        if active { 1.2_f32 } else { 0.75_f32 },
+                        if active { 1.1_f32 } else { 0.7_f32 },
                         if active {
-                            ink
+                            tag_ink
                         } else {
-                            ink.gamma_multiply(0.36_f32)
+                            tag_ink.gamma_multiply(0.32_f32)
                         },
                     );
                     let chip = egui::Button::new(job)
                         .fill(fill)
                         .stroke(stroke)
-                        .corner_radius(5)
+                        .corner_radius(4)
                         .small();
-                    let hint = if active {
-                        format!("Click to clear {label} filter")
-                    } else {
-                        format!(
-                            "Show {} in {label}",
-                            counted(count as u64, "file", "files")
-                        )
-                    };
                     if ui
                         .add(chip)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(hint)
+                        .on_hover_text(format_tag_hint(tag, count, active))
                         .clicked()
                     {
-                        toggled_disc = Some(disc);
+                        toggled_tag = Some(tag);
                     }
                 }
             });
-
-            // Secondary fine-grained file-type spectrum chips when drilling into a multi-format
-            // discipline or when an explicit `type:<TAG>` filter is active.
-            let sub_tags: Option<&[(&'static str, usize, Color32)]> = if let Some(d) = active_disc {
-                summary
-                    .discipline_formats
-                    .get(&d)
-                    .filter(|list| list.len() > 1)
-                    .map(Vec::as_slice)
-            } else if active_tag.is_some() && !summary.format_tags.is_empty() {
-                Some(&summary.format_tags)
-            } else {
-                None
-            };
-            if let Some(tags) = sub_tags {
-                ui.add_space(3.0_f32);
-                ui.horizontal_wrapped(|ui| {
-                    for &(tag, count, color) in tags {
-                        let ink = palette.ink(color);
-                        let active = active_tag
-                            .as_deref()
-                            .is_some_and(|t| t.eq_ignore_ascii_case(tag));
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            tag,
-                            0.0_f32,
-                            egui::TextFormat::simple(FontId::monospace(9.5_f32), ink),
-                        );
-                        job.append(
-                            &format!(" {count}"),
-                            0.0_f32,
-                            egui::TextFormat::simple(
-                                FontId::monospace(9.5_f32),
-                                if active { palette.text } else { palette.muted },
-                            ),
-                        );
-                        let fill = if active {
-                            palette
-                                .panel
-                                .lerp_to_gamma(color, if dark { 0.16_f32 } else { 0.12_f32 })
-                        } else {
-                            palette.plinth
-                        };
-                        let stroke = Stroke::new(
-                            if active { 1.1_f32 } else { 0.7_f32 },
-                            if active {
-                                ink
-                            } else {
-                                ink.gamma_multiply(0.32_f32)
-                            },
-                        );
-                        let chip = egui::Button::new(job)
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(4)
-                            .small();
-                        if ui
-                            .add(chip)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format_tag_hint(tag, count, active))
-                            .clicked()
-                        {
-                            toggled_tag = Some(tag);
-                        }
-                    }
-                });
-            }
         });
+        toggled_tag
+    }
 
-        if clicked_all {
-            if has_filter {
-                self.asset_filter.clear();
-                return true;
-            }
-            return changed;
+    /// Single-row horizontal discipline strip with WCAG-AA contrast (`palette.ink_on`).
+    /// Keeps discipline selection compatible alongside active free-text search without leaking tokens.
+    fn discipline_strip(
+        &mut self,
+        ui: &mut Ui,
+        summary: &ScopeSummary,
+        active_disc: Option<Discipline>,
+        active_tag: Option<&str>,
+        wrapped: bool,
+    ) -> (bool, Option<Discipline>) {
+        if summary.disciplines.is_empty() {
+            return (false, None);
         }
-        if let Some(disc) = toggled_disc {
-            let token = format!("disc:{}", disc.key());
-            if self.asset_filter.trim().eq_ignore_ascii_case(&token) {
-                self.asset_filter.clear();
+        let palette = theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let has_chip = active_disc.is_some() || active_tag.is_some();
+
+        let mut clicked_all = false;
+        let mut toggled_disc: Option<Discipline> = None;
+
+        if !wrapped {
+            if let Some(d) = self.spectrum_bar(ui, summary, active_disc) {
+                toggled_disc = Some(d);
+            }
+            ui.add_space(3.0_f32);
+        }
+
+        let draw_chips = |ui: &mut Ui,
+                          clicked_all: &mut bool,
+                          toggled_disc: &mut Option<Discipline>| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 4.0_f32);
+            ui.spacing_mut().button_padding = egui::vec2(6.0_f32, 2.0_f32);
+
+            // ALL chip
+            let all_active = !has_chip;
+            let all_fill = if all_active {
+                palette.panel.lerp_to_gamma(
+                    palette.accent,
+                    if dark { 0.18_f32 } else { 0.12_f32 },
+                )
             } else {
-                self.artifact_folders.directory.clear();
-                self.asset_filter = token;
-            }
-            return true;
-        }
-        if let Some(tag) = toggled_tag {
-            let token = format!("type:{tag}");
-            if self.asset_filter.trim().eq_ignore_ascii_case(&token) {
-                self.asset_filter.clear();
+                palette.field
+            };
+            let all_label_col = if all_active {
+                palette.ink_on(palette.text, all_fill)
             } else {
-                self.artifact_folders.directory.clear();
-                self.asset_filter = token;
+                palette.ink_on(palette.muted, all_fill)
+            };
+            let all_count_col = if all_active {
+                palette.ink_on(palette.accent, all_fill)
+            } else {
+                palette.ink_on(palette.muted, all_fill)
+            };
+            let mut all_job = egui::text::LayoutJob::default();
+            all_job.append(
+                "All",
+                0.0_f32,
+                egui::TextFormat::simple(FontId::proportional(11.0_f32), all_label_col),
+            );
+            all_job.append(
+                &format!(" {}", summary.total_in_scope),
+                0.0_f32,
+                egui::TextFormat::simple(FontId::monospace(10.0_f32), all_count_col),
+            );
+            let all_stroke = Stroke::new(
+                if all_active { 1.15_f32 } else { 0.75_f32 },
+                if all_active {
+                    palette.border_for(palette.accent)
+                } else {
+                    palette.border
+                },
+            );
+            let all_chip = egui::Button::new(all_job)
+                .fill(all_fill)
+                .stroke(all_stroke)
+                .corner_radius(5)
+                .small();
+            if ui
+                .add(all_chip)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if all_active {
+                    format!(
+                        "Showing all {} in scope",
+                        counted(summary.total_in_scope as u64, "file", "files")
+                    )
+                } else {
+                    "Clear discipline and format filters".to_owned()
+                })
+                .clicked()
+            {
+                *clicked_all = true;
             }
-            changed = true;
+
+            // Dynamic discipline chips (WCAG AA via palette.ink_on against exact chip fill)
+            for &(disc, count, label, color) in &summary.disciplines {
+                let active = active_disc == Some(disc);
+                let fill = if active {
+                    palette
+                        .panel
+                        .lerp_to_gamma(color, if dark { 0.20_f32 } else { 0.14_f32 })
+                } else {
+                    palette.field
+                };
+                let chip_ink = palette.ink_on(color, fill);
+                let label_col = if active {
+                    palette.ink_on(palette.text, fill)
+                } else {
+                    chip_ink
+                };
+                let count_col = if active {
+                    chip_ink
+                } else {
+                    palette.ink_on(palette.muted, fill)
+                };
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    label,
+                    0.0_f32,
+                    egui::TextFormat::simple(FontId::proportional(11.0_f32), label_col),
+                );
+                job.append(
+                    &format!(" {count}"),
+                    0.0_f32,
+                    egui::TextFormat::simple(FontId::monospace(10.0_f32), count_col),
+                );
+                let stroke = Stroke::new(
+                    if active { 1.15_f32 } else { 0.75_f32 },
+                    if active {
+                        chip_ink
+                    } else {
+                        chip_ink.gamma_multiply(0.36_f32)
+                    },
+                );
+                let chip = egui::Button::new(job)
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(5)
+                    .small();
+                let hint = if active {
+                    format!("Click to clear {label} filter")
+                } else {
+                    format!(
+                        "Filter {} in {label}",
+                        counted(count as u64, "file", "files")
+                    )
+                };
+                if ui
+                    .add(chip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    *toggled_disc = Some(disc);
+                }
+            }
+        };
+
+        if wrapped {
+            ui.horizontal_wrapped(|ui| draw_chips(ui, &mut clicked_all, &mut toggled_disc));
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt("artifact-disc-strip")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| draw_chips(ui, &mut clicked_all, &mut toggled_disc));
+                });
         }
-        changed
+
+        (clicked_all, toggled_disc)
     }
 
     fn folder_row(
@@ -1196,7 +1324,6 @@ impl App {
     ) -> Option<String> {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let folder_ink = palette.ink(theme::ACCENT);
         let path = library_folders::child(&self.artifact_folders.directory, name);
         let file_count = counted(files as u64, "file", "files");
         let hint = format!("{path}/ · {file_count}");
@@ -1210,6 +1337,9 @@ impl App {
         } else {
             palette.header
         };
+        let folder_ink = palette.ink_on(theme::ACCENT, palette.plinth);
+        let text_ink = palette.ink_on(palette.text, fill);
+        let muted_ink = palette.ink_on(palette.muted, fill);
         let border = if response.has_focus() {
             palette.accent
         } else if hovered {
@@ -1274,7 +1404,7 @@ impl App {
                                 RichText::new("›")
                                     .strong()
                                     .size(14.0_f32)
-                                    .color(if hovered { palette.text } else { palette.muted }),
+                                    .color(if hovered { text_ink } else { muted_ink }),
                             )
                             .selectable(false)
                             .sense(egui::Sense::hover()),
@@ -1285,7 +1415,7 @@ impl App {
                                     RichText::new(name)
                                         .strong()
                                         .size(13.0_f32)
-                                        .color(palette.text),
+                                        .color(text_ink),
                                 )
                                 .truncate()
                                 .selectable(false)
@@ -1302,7 +1432,7 @@ impl App {
                             egui::Label::new(
                                 RichText::new(format!("{path}/"))
                                     .size(11.0_f32)
-                                    .color(palette.muted),
+                                    .color(muted_ink),
                             )
                             .truncate()
                             .selectable(false)
@@ -1317,7 +1447,7 @@ impl App {
                     paint_micro_pill(
                         ui,
                         "FOLDER",
-                        palette.ink_on(theme::ACCENT, palette.plinth),
+                        folder_ink,
                         palette.plinth,
                         folder_ink.gamma_multiply(0.35_f32),
                     );
@@ -1328,8 +1458,11 @@ impl App {
                                 egui::vec2(6.0_f32, 14.0_f32),
                                 egui::Sense::hover(),
                             );
-                            ui.painter()
-                                .circle_filled(dot_r.center(), 2.6_f32, palette.ink(d.color()));
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                2.6_f32,
+                                palette.ink_on(d.color(), fill),
+                            );
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1338,7 +1471,7 @@ impl App {
                                 RichText::new(&file_count)
                                     .monospace()
                                     .size(10.5_f32)
-                                    .color(palette.muted),
+                                    .color(muted_ink),
                             )
                             .truncate()
                             .selectable(false)
@@ -1363,17 +1496,17 @@ impl App {
         card_height: f32,
         three_lines: bool,
         show_work: bool,
-    ) -> Option<String> {
+    ) -> Option<RowAction> {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let b = &asset["body"];
         let path = indexed.path.as_str();
         let reference = s(asset, "reference");
+        let blob = s(b, "blob");
         let (folder, filename) = ai_personas::library_folders::split(path);
         let ext_badge = indexed.ext_code.as_str();
         let pill_color = indexed.ext_col;
         let ext_desc = indexed.ext_desc;
-        let pill_ink = palette.ink(pill_color);
         let selected = reference == self.selected_reference;
 
         let owner = s(b, "owner");
@@ -1387,11 +1520,6 @@ impl App {
             self.label(author).to_owned()
         };
         let author_is_persona = self.is_persona(author);
-        let author_name_color = if author_is_persona {
-            palette.ink(self.color(author))
-        } else {
-            palette.muted
-        };
         let work_id = s(b, "work");
         let work_filter_owned: Option<String> = (!work_id.is_empty())
             .then(|| work_id.to_owned())
@@ -1420,6 +1548,7 @@ impl App {
                 .rsplit_once('@')
                 .and_then(|(_, n)| n.parse::<u64>().ok())
         });
+        let size_bytes = asset["size"].as_u64();
         let size_str = asset_size(asset);
         let credit_hover = if author.is_empty() {
             format!("{path}\n{ext_desc}\n{reference}")
@@ -1437,7 +1566,7 @@ impl App {
             ui.allocate_exact_size(egui::vec2(width, card_height), egui::Sense::click());
         let hovered = response.hovered() || response.has_focus();
 
-        // Tactile specimen plate background + border + specular top sheen
+        // Compute exact row fill FIRST so every ink color guarantees WCAG AA via `palette.ink_on`.
         let fill = if selected {
             palette.panel.lerp_to_gamma(
                 palette.accent,
@@ -1448,8 +1577,16 @@ impl App {
         } else {
             palette.panel
         };
+        let text_ink = palette.ink_on(palette.text, fill);
+        let muted_ink = palette.ink_on(palette.muted, fill);
+        let pill_ink = palette.ink_on(pill_color, fill);
+        let author_name_color = if author_is_persona {
+            palette.ink_on(self.color(author), fill)
+        } else {
+            muted_ink
+        };
         let border = if selected {
-            palette.accent.gamma_multiply(0.85_f32)
+            palette.border_for(palette.accent)
         } else if response.has_focus() {
             palette.accent
         } else if hovered {
@@ -1509,23 +1646,25 @@ impl App {
                     .text_style_height(&egui::TextStyle::Small)
                     .max(15.0_f32);
 
-                // Line 1: Crisp color-coded extension micro-badge + truncated filename
+                // Line 1: Unified probe_path format micro-badge + truncated filename
                 ui.horizontal(|ui| {
                     ui.set_height(title_h);
-                    let pill_bg = pill_ink.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
+                    let pill_bg =
+                        fill.lerp_to_gamma(pill_color, if dark { 0.18_f32 } else { 0.12_f32 });
+                    let badge_fg = palette.ink_on(pill_color, pill_bg);
                     paint_micro_pill(
                         ui,
                         ext_badge,
-                        palette.ink_on(pill_color, pill_bg),
+                        badge_fg,
                         pill_bg,
-                        pill_ink.gamma_multiply(0.42_f32),
+                        badge_fg.gamma_multiply(0.40_f32),
                     );
                     ui.add(
                         egui::Label::new(
                             RichText::new(filename)
                                 .strong()
                                 .size(13.0_f32)
-                                .color(palette.text),
+                                .color(text_ink),
                         )
                         .truncate()
                         .selectable(false)
@@ -1539,9 +1678,7 @@ impl App {
                         ui.set_height(small_h);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(sub)
-                                    .size(11.0_f32)
-                                    .color(palette.muted),
+                                RichText::new(sub).size(11.0_f32).color(muted_ink),
                             )
                             .truncate()
                             .selectable(false)
@@ -1560,7 +1697,7 @@ impl App {
                                 RichText::new(&size_str)
                                     .monospace()
                                     .size(10.0_f32)
-                                    .color(palette.muted),
+                                    .color(muted_ink),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .selectable(false)
@@ -1568,15 +1705,18 @@ impl App {
                         );
                         if let Some(rev) = version {
                             let (v_fg, v_bg, v_stroke) = if rev > 1 {
-                                let amb = palette.ink(palette.amber);
-                                let bg = amb.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 });
-                                (
-                                    palette.ink_on(palette.amber, bg),
-                                    bg,
-                                    amb.gamma_multiply(0.45_f32),
-                                )
+                                let bg = fill.lerp_to_gamma(
+                                    palette.amber,
+                                    if dark { 0.20_f32 } else { 0.13_f32 },
+                                );
+                                let fg = palette.ink_on(palette.amber, bg);
+                                (fg, bg, fg.gamma_multiply(0.42_f32))
                             } else {
-                                (palette.muted, palette.field, palette.hairline)
+                                (
+                                    palette.ink_on(palette.muted, palette.field),
+                                    palette.field,
+                                    palette.hairline,
+                                )
                             };
                             paint_micro_pill(ui, &format!("v{rev}"), v_fg, v_bg, v_stroke);
                         }
@@ -1629,8 +1769,43 @@ impl App {
         });
         let path_owned = path.to_owned();
         let ref_owned = reference.to_owned();
+        let blob_owned = blob.to_owned();
+        let feedback_work = if !work_id.is_empty() {
+            work_id.to_owned()
+        } else {
+            self.work.clone()
+        };
+        let mut ctx_action: Option<RowAction> = None;
         response.context_menu(|ui| {
             ui.small(&path_owned);
+            ui.separator();
+            if ref_owned.starts_with("asset:") && ui.button("File history…").clicked() {
+                ctx_action = Some(RowAction::History(ref_owned.clone()));
+                ui.close();
+            }
+            let can_save = (!blob_owned.is_empty() && size_bytes.is_some())
+                || (selected && !self.preview_metadata.is_null());
+            if ui
+                .add_enabled(can_save, egui::Button::new("Save file…"))
+                .on_disabled_hover_text("Retained bytes are unavailable for this revision.")
+                .clicked()
+            {
+                ctx_action = Some(RowAction::Save {
+                    reference: ref_owned.clone(),
+                    path: path_owned.clone(),
+                    blob: blob_owned.clone(),
+                    bytes: size_bytes,
+                });
+                ui.close();
+            }
+            if ref_owned.starts_with("asset:") && ui.button("Send feedback…").clicked() {
+                ctx_action = Some(RowAction::Feedback {
+                    reference: ref_owned.clone(),
+                    work: feedback_work.clone(),
+                });
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Copy path").clicked() {
                 ui.ctx().copy_text(path_owned.clone());
                 ui.close();
@@ -1643,7 +1818,7 @@ impl App {
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(credit_hover);
-        response.clicked().then_some(ref_owned)
+        ctx_action.or_else(|| response.clicked().then_some(RowAction::Open(ref_owned)))
     }
 
     pub(super) fn retained_library(&mut self, ui: &mut Ui) {
@@ -1657,108 +1832,179 @@ impl App {
         let assets_idx = self.cached_assets_index(ui.ctx());
         let initial_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
         let short_height = ui.available_height() < 280.0_f32;
-        let mut navigated = false;
-        let mut clear_filter = false;
 
-        let search_box =
-            |ui: &mut Ui, filter: &mut String, clear: &mut bool, tooltip: &str| -> bool {
-                let has_text = !filter.is_empty();
-                let mut changed = false;
-                egui::Frame::new()
-                    .fill(palette.field)
-                    .stroke(Stroke::new(0.85_f32, palette.border))
+        // Parse structured filter tokens cleanly so discipline/format chips work alongside
+        // free-text search without leaking raw `disc:`/`type:` prefixes into the search input.
+        let mut parsed = parse_filter(&self.asset_filter);
+        let mut filter_mutated = false;
+        let mut clear_all_filters = false;
+        let mut reset_scope = false;
+
+        let active_scope_count = usize::from(self.retired_assets)
+            + usize::from(!self.asset_owner.is_empty())
+            + usize::from(!self.asset_work.is_empty())
+            + usize::from(parsed.tag.is_some());
+
+        // Row 1: Studio search_field + compact folded Scope / Format popover button
+        let mut toggled_disc_from_menu: Option<Discipline> = None;
+        let mut clicked_all_from_menu = false;
+        let mut toggled_tag_from_menu: Option<&'static str> = None;
+
+        let search_edited = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scope_active = active_scope_count > 0;
+                    let scope_label = if scope_active {
+                        format!("Scope · {active_scope_count}")
+                    } else {
+                        "Scope".to_owned()
+                    };
+                    let scope_fill = if scope_active {
+                        palette.panel.lerp_to_gamma(
+                            palette.accent,
+                            if dark { 0.18_f32 } else { 0.12_f32 },
+                        )
+                    } else {
+                        palette.header
+                    };
+                    let scope_ink = if scope_active {
+                        palette.ink_on(palette.accent, scope_fill)
+                    } else {
+                        palette.ink_on(palette.muted, scope_fill)
+                    };
+                    let scope_btn = egui::Button::new(
+                        RichText::new(scope_label)
+                            .size(11.5_f32)
+                            .color(scope_ink),
+                    )
+                    .fill(scope_fill)
+                    .stroke(Stroke::new(
+                        0.85_f32,
+                        if scope_active {
+                            palette.border_for(palette.accent)
+                        } else {
+                            palette.border
+                        },
+                    ))
                     .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            let (icon_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(13.0_f32, 13.0_f32),
-                                egui::Sense::hover(),
+                    .min_size(egui::vec2(0.0_f32, 26.0_f32))
+                    .wrap_mode(egui::TextWrapMode::Extend);
+
+                    egui::containers::menu::MenuButton::from_button(scope_btn)
+                        .config(
+                            egui::containers::menu::MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(ui, |ui| {
+                            ui.set_min_width(228.0_f32);
+                            ui.set_max_width(276.0_f32);
+                            self.library_filters(
+                                ui,
+                                initial_cached.summary.current_count,
+                                initial_cached.summary.retired_count,
                             );
-                            theme::paint_icon(ui.painter(), icon_rect, Icon::Search, palette.muted);
-                            let clear_reserve = if has_text { 22.0_f32 } else { 0.0_f32 };
-                            let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
-                            let resp = ui
-                                .add(
-                                    egui::TextEdit::singleline(filter)
-                                        .frame(false)
-                                        .hint_text("Search artifacts or disc:/type:…")
-                                        .desired_width(edit_w),
-                                )
-                                .on_hover_text(tooltip);
-                            changed = resp.changed();
-                            if has_text {
+                            let menu_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
+                            if short_height && !menu_cached.summary.disciplines.is_empty() {
+                                ui.add_space(6.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(4.0_f32);
+                                ui.label(design::caption("Discipline", palette.muted));
+                                let (all_c, d_c) = self.discipline_strip(
+                                    ui,
+                                    &menu_cached.summary,
+                                    parsed.disc,
+                                    parsed.tag.as_deref(),
+                                    true,
+                                );
+                                clicked_all_from_menu |= all_c;
+                                if d_c.is_some() {
+                                    toggled_disc_from_menu = d_c;
+                                }
+                            }
+                            let sub_tags: &[(&'static str, usize, Color32)] =
+                                if let Some(d) = parsed.disc {
+                                    menu_cached
+                                        .summary
+                                        .discipline_formats
+                                        .get(&d)
+                                        .map_or(&[][..], Vec::as_slice)
+                                } else {
+                                    &menu_cached.summary.format_tags
+                                };
+                            if !sub_tags.is_empty() {
+                                ui.add_space(6.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(4.0_f32);
+                                ui.label(design::caption("Format", palette.muted));
+                                if let Some(t) =
+                                    self.format_sub_tags(ui, sub_tags, parsed.tag.as_deref())
+                                {
+                                    toggled_tag_from_menu = Some(t);
+                                }
+                            }
+                            if active_scope_count > 0 || parsed.has_any() {
+                                ui.add_space(6.0_f32);
+                                design::divider_h(ui);
+                                ui.add_space(4.0_f32);
                                 if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("×")
-                                                .monospace()
-                                                .size(12.0_f32)
-                                                .color(palette.muted),
-                                        )
-                                        .frame(false),
-                                    )
+                                    .small_button("Reset all filters")
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Clear search filter")
                                     .clicked()
                                 {
-                                    *clear = true;
+                                    reset_scope = true;
+                                    ui.close();
                                 }
                             }
                         });
-                    });
-                changed
-            };
 
-        let edited = if short_height {
-            ui.horizontal(|ui| {
-                ui.menu_button("Filters", |ui| {
-                    ui.set_min_width(220.0_f32);
-                    ui.set_max_width(270.0_f32);
-                    self.library_filters(
-                        ui,
-                        initial_cached.summary.current_count,
-                        initial_cached.summary.retired_count,
-                    );
-                    let menu_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
-                    if !menu_cached.summary.disciplines.is_empty()
-                        || !menu_cached.summary.format_tags.is_empty()
-                    {
-                        ui.separator();
-                        ui.small("Discipline & format filters");
-                        navigated |= self.discipline_filter_ribbon(ui, &menu_cached.summary);
-                    }
-                });
-                search_box(
-                    ui,
-                    &mut self.asset_filter,
-                    &mut clear_filter,
-                    initial_cached.search_tooltip.as_str(),
-                )
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        design::search_field(
+                            ui,
+                            &mut parsed.text,
+                            "Search files…",
+                            "artifact-library-search",
+                        )
+                    })
+                    .inner
+                })
+                .inner
             })
-            .inner
-        } else {
-            let edited = search_box(
-                ui,
-                &mut self.asset_filter,
-                &mut clear_filter,
-                initial_cached.search_tooltip.as_str(),
-            );
-            ui.add_space(3.0_f32);
-            self.library_filters(
-                ui,
-                initial_cached.summary.current_count,
-                initial_cached.summary.retired_count,
-            );
-            edited
-        };
+            .inner;
 
-        if clear_filter {
-            self.asset_filter.clear();
-            navigated = true;
-            clear_filter = false;
+        if search_edited {
+            filter_mutated = true;
         }
+        if clicked_all_from_menu {
+            parsed.disc = None;
+            parsed.tag = None;
+            filter_mutated = true;
+        }
+        if let Some(disc) = toggled_disc_from_menu {
+            if parsed.disc == Some(disc) {
+                parsed.disc = None;
+                parsed.tag = None;
+            } else {
+                parsed.disc = Some(disc);
+                parsed.tag = None;
+                self.artifact_folders.directory.clear();
+            }
+            filter_mutated = true;
+        }
+        if let Some(tag) = toggled_tag_from_menu {
+            if parsed.tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+                parsed.tag = None;
+            } else {
+                parsed.tag = Some(tag.to_owned());
+                self.artifact_folders.directory.clear();
+            }
+            filter_mutated = true;
+        }
+        if filter_mutated {
+            self.asset_filter =
+                compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+        }
+
         let scope_changed = before
             != (
                 self.retired_assets,
@@ -1768,34 +2014,124 @@ impl App {
         if scope_changed {
             self.artifact_folders.directory.clear();
         }
-        let summary_arc = if scope_changed || edited || navigated {
+
+        let summary_arc = if scope_changed || filter_mutated {
             self.cached_scope_summary(ui.ctx(), &assets_idx)
         } else {
             Arc::clone(&initial_cached)
         };
         let summary = &summary_arc.summary;
-        if !short_height && (!summary.disciplines.is_empty() || !summary.format_tags.is_empty()) {
-            ui.add_space(3.0_f32);
-            navigated |= self.discipline_filter_ribbon(ui, summary);
+
+        // Row 2 (normal height): thin spectrum bar + single-row horizontal discipline strip
+        if !short_height && !summary.disciplines.is_empty() {
+            ui.add_space(4.0_f32);
+            let (all_clicked, toggled_disc) = self.discipline_strip(
+                ui,
+                summary,
+                parsed.disc,
+                parsed.tag.as_deref(),
+                false,
+            );
+            if all_clicked && (parsed.disc.is_some() || parsed.tag.is_some()) {
+                parsed.disc = None;
+                parsed.tag = None;
+                self.asset_filter =
+                    compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+            } else if let Some(disc) = toggled_disc {
+                if parsed.disc == Some(disc) {
+                    parsed.disc = None;
+                    parsed.tag = None;
+                } else {
+                    parsed.disc = Some(disc);
+                    parsed.tag = None;
+                    self.artifact_folders.directory.clear();
+                }
+                self.asset_filter =
+                    compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+            }
         }
+
+        // Compact active scope/format pills (only shown when secondary filters are active)
+        let mut clear_retired = false;
+        let mut clear_owner = false;
+        let mut clear_work = false;
+        let mut clear_tag = false;
+        if self.retired_assets
+            || !self.asset_owner.is_empty()
+            || !self.asset_work.is_empty()
+            || parsed.tag.is_some()
+        {
+            ui.add_space(3.0_f32);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
+                if self.retired_assets
+                    && dismissible_chip(ui, "Retired", palette.amber, palette, dark)
+                {
+                    clear_retired = true;
+                }
+                if !self.asset_work.is_empty() {
+                    let wlabel = widgets::short_text(&self.work_name(&self.asset_work), 18);
+                    if dismissible_chip(ui, &wlabel, TEAL, palette, dark) {
+                        clear_work = true;
+                    }
+                }
+                if !self.asset_owner.is_empty() {
+                    let plabel = widgets::short_text(self.label(&self.asset_owner), 16);
+                    let pcol = self.color(&self.asset_owner);
+                    if dismissible_chip(ui, &plabel, pcol, palette, dark) {
+                        clear_owner = true;
+                    }
+                }
+                if let Some(tag) = parsed.tag.as_deref() {
+                    let (canonical, col) = summary
+                        .format_tags
+                        .iter()
+                        .find(|(t, _, _)| t.eq_ignore_ascii_case(tag))
+                        .map(|&(t, _, c)| (t, c))
+                        .unwrap_or_else(|| format_tag_pill(tag));
+                    if dismissible_chip(ui, canonical, col, palette, dark) {
+                        clear_tag = true;
+                    }
+                }
+            });
+        }
+
+        if clear_retired {
+            self.retired_assets = false;
+            self.artifact_folders.directory.clear();
+        }
+        if clear_work {
+            self.asset_work.clear();
+            self.artifact_folders.directory.clear();
+        }
+        if clear_owner {
+            self.asset_owner.clear();
+            self.artifact_folders.directory.clear();
+        }
+        if clear_tag {
+            parsed.tag = None;
+            self.asset_filter =
+                compose_filter(parsed.disc, parsed.tag.as_deref(), &parsed.text);
+        }
+
+        let summary_arc = if clear_retired || clear_work || clear_owner || clear_tag {
+            self.cached_scope_summary(ui.ctx(), &assets_idx)
+        } else {
+            summary_arc
+        };
+        let summary = &summary_arc.summary;
 
         let search = !self.asset_filter.trim().is_empty();
 
         ui.add_space(3.0_f32);
-        ui.painter().hline(
-            ui.available_rect_before_wrap().x_range(),
-            ui.cursor().top(),
-            Stroke::new(0.85_f32, palette.hairline),
-        );
-        ui.add_space(4.0_f32);
-        navigated |= self.artifact_folders.location(ui, "Library folders", search);
+        design::divider_h(ui);
+        ui.add_space(3.0_f32);
+        self.artifact_folders.location(ui, "Library folders", search);
 
         // O(1) cached filtered rows, folder discipline dots & extension tallies
         let view = self.cached_library_view(ui.ctx(), &assets_idx, summary);
-        let active_disc = parse_discipline_filter(&view.query);
-        let format_tag = parse_format_tag(&view.query);
 
-        // Compact status & borderless file-kind / extension summary strip (0px extra chrome)
+        // Compact status & borderless file-kind summary strip
         if search {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1804,26 +2140,10 @@ impl App {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        clear_filter = true;
+                        clear_all_filters = true;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0_f32;
-                        if let Some(disc) = active_disc {
-                            let label = disc.label(summary.has_3d_cad, summary.has_pcb_cam);
-                            let ink = palette.ink(disc.color());
-                            let disc_bg =
-                                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 });
-                            paint_micro_pill(
-                                ui,
-                                label,
-                                palette.ink_on(disc.color(), disc_bg),
-                                disc_bg,
-                                ink.gamma_multiply(0.45_f32),
-                            );
-                        } else if let Some(tag) = format_tag {
-                            let (canonical, col) = format_tag_pill(tag);
-                            theme::badge(ui, canonical, col);
-                        }
                         let count_resp = ui.add(
                             egui::Label::new(
                                 RichText::new(counted(
@@ -1840,12 +2160,7 @@ impl App {
                         if !view.ext_hover.is_empty() {
                             count_resp.on_hover_text(&view.ext_hover);
                         }
-                        let redundant_single_tag =
-                            format_tag.is_some() && view.ext_summary.len() <= 1;
-                        if !redundant_single_tag
-                            && !view.ext_summary.is_empty()
-                            && ui.available_width() >= 76.0_f32
-                        {
+                        if !view.ext_summary.is_empty() && ui.available_width() >= 76.0_f32 {
                             let shown_n = if ui.available_width() >= 148.0_f32 { 3 } else { 2 };
                             let ext_job =
                                 build_ext_summary_job(&view.ext_summary, shown_n, palette);
@@ -1885,40 +2200,19 @@ impl App {
 
         ui.add_space(3.0_f32);
         let mut open_directory: Option<String> = None;
-        let mut open_reference: Option<String> = None;
-        let mut reset_scope = false;
+        let mut row_action: Option<RowAction> = None;
         let mut show_current = false;
         let mut go_root = false;
 
         if self.snapshot.status.is_null() || (self.polling && self.snapshot.assets.is_empty()) {
-            // Refined specimen loading state
-            egui::Frame::new()
-                .fill(palette.panel)
-                .stroke(Stroke::new(0.85_f32, palette.hairline))
-                .inner_margin(egui::Margin::symmetric(12, 14))
-                .corner_radius(7)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            ui.label(
-                                RichText::new("Indexing retained artifacts…")
-                                    .strong()
-                                    .size(12.5_f32)
-                                    .color(palette.text),
-                            );
-                            ui.label(
-                                RichText::new("Reading versions, paths, and authorship.")
-                                    .size(11.0_f32)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                });
+            design::state_card(
+                ui,
+                design::StateKind::Loading,
+                "Indexing retained artifacts…",
+                "Reading versions, paths, and authorship.",
+                |_| {},
+            );
         } else if view.rows.is_empty() {
-            // Zero-clutter empty-state guidance with contextual 1-click recovery
             let has_scope_filter =
                 !self.asset_owner.is_empty() || !self.asset_work.is_empty();
             let in_subfolder = !search && !self.artifact_folders.directory.is_empty();
@@ -1942,7 +2236,7 @@ impl App {
             } else if has_scope_filter {
                 (
                     "No files in this scope",
-                    "Widen the persona or activity filter above to inspect other artifacts."
+                    "Widen the persona or activity scope above to inspect other artifacts."
                         .to_owned(),
                 )
             } else if in_subfolder {
@@ -1957,106 +2251,46 @@ impl App {
                         .to_owned(),
                 )
             };
-            let frame_resp = egui::Frame::new()
-                .fill(palette.field)
-                .stroke(Stroke::new(0.75_f32, palette.hairline))
-                .inner_margin(egui::Margin::symmetric(12, 12))
-                .corner_radius(7)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0_f32;
-                        let (badge_rect, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(24.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(badge_rect, 6, palette.plinth);
-                        ui.painter().rect_stroke(
-                            badge_rect,
-                            6,
-                            Stroke::new(0.75_f32, palette.hairline),
-                            egui::StrokeKind::Inside,
-                        );
-                        theme::paint_icon(
-                            ui.painter(),
-                            badge_rect.shrink(5.5_f32),
-                            if search {
-                                Icon::Search
-                            } else if in_subfolder {
-                                Icon::Folder
-                            } else {
-                                Icon::Files
-                            },
-                            palette.muted,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0_f32;
-                            ui.label(
-                                RichText::new(empty_title)
-                                    .strong()
-                                    .size(12.5_f32)
-                                    .color(palette.text),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(empty_detail)
-                                        .size(11.0_f32)
-                                        .color(palette.muted),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-                    if search || has_scope_filter || self.retired_assets || in_subfolder {
-                        ui.add_space(7.0_f32);
-                        ui.horizontal_wrapped(|ui| {
-                            if search
-                                && ui
-                                    .small_button("Clear search")
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                clear_filter = true;
-                            }
-                            if has_scope_filter
-                                && ui
-                                    .small_button("Reset scope")
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                reset_scope = true;
-                            }
-                            if in_subfolder
-                                && ui
-                                    .small_button("Library root")
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                go_root = true;
-                            }
-                            if self.retired_assets
-                                && summary.current_count > 0
-                                && ui
-                                    .small_button(format!(
-                                        "Show current ({})",
-                                        summary.current_count
-                                    ))
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                show_current = true;
-                            }
-                        });
+            design::state_card(
+                ui,
+                design::StateKind::Empty,
+                empty_title,
+                &empty_detail,
+                |ui| {
+                    if search
+                        && ui
+                            .small_button("Clear search")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        clear_all_filters = true;
                     }
-                })
-                .response;
-            design::specimen_card_chrome(
-                ui.painter(),
-                frame_resp.rect,
-                7.0_f32,
-                None,
-                palette,
-                dark,
+                    if has_scope_filter
+                        && ui
+                            .small_button("Reset scope")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        reset_scope = true;
+                    }
+                    if in_subfolder
+                        && ui
+                            .small_button("Library root")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        go_root = true;
+                    }
+                    if self.retired_assets
+                        && summary.current_count > 0
+                        && ui
+                            .small_button(format!("Show current ({})", summary.current_count))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        show_current = true;
+                    }
+                },
             );
         } else {
             let show_work = self.home_index.activities.len() > 1 && self.asset_work.is_empty();
@@ -2070,7 +2304,6 @@ impl App {
                 + sub_h
                 + 19.0_f32.max(small_h)
                 + 2.0_f32;
-            // Honor shared compact row cadence floor while staying crisp and dense
             let shared_floor = self.compact_artifact_height(ui, three_lines) * 0.72_f32;
             let row_stride = (desired_card_h + CARD_GAP).max(shared_floor);
             let card_height = (row_stride - CARD_GAP).max(46.0_f32);
@@ -2078,7 +2311,7 @@ impl App {
             let scroll = egui::Id::new((
                 "library-folder-rows",
                 &self.artifact_folders.directory,
-                &view.query,
+                &view.raw_filter,
                 self.retired_assets,
                 &self.asset_owner,
                 &self.asset_work,
@@ -2115,7 +2348,7 @@ impl App {
                                 let asset = &self.snapshot.assets[*index];
                                 let indexed = &assets_idx.items[*index];
                                 ui.push_id(s(asset, "reference"), |ui| {
-                                    if let Some(reference) = self.specimen_file_row(
+                                    if let Some(act) = self.specimen_file_row(
                                         ui,
                                         asset,
                                         indexed,
@@ -2123,7 +2356,7 @@ impl App {
                                         three_lines,
                                         show_work,
                                     ) {
-                                        open_reference = Some(reference);
+                                        row_action = Some(act);
                                     }
                                 });
                                 ui.add_space(CARD_GAP);
@@ -2134,38 +2367,88 @@ impl App {
                 });
         }
 
-        if let Some(reference) = open_reference {
-            self.open_resource(ui.ctx(), reference);
+        if let Some(act) = row_action {
+            match act {
+                RowAction::Open(reference) => self.open_resource(ui.ctx(), reference),
+                RowAction::History(reference) => self.open_file_history(ui.ctx(), &reference),
+                RowAction::Save {
+                    reference,
+                    path,
+                    blob,
+                    bytes,
+                } => {
+                    if self.selected_reference == reference && !self.preview_metadata.is_null() {
+                        self.save_artifact(None);
+                    } else {
+                        self.save_listed_artifact(&reference, &path, &blob, bytes);
+                    }
+                }
+                RowAction::Feedback { reference, work } => {
+                    self.asset_feedback
+                        .open(ui.ctx(), &self.root, &reference, &work);
+                }
+            }
         }
 
         if let Some(dir) = open_directory {
             self.artifact_folders.directory = dir;
-            navigated = true;
         }
-        if clear_filter {
+        if clear_all_filters {
             self.asset_filter.clear();
-            navigated = true;
         }
         if reset_scope {
             self.asset_filter.clear();
             self.asset_owner.clear();
             self.asset_work.clear();
+            self.retired_assets = false;
             self.artifact_folders.directory.clear();
-            navigated = true;
         }
         if go_root {
             self.artifact_folders.directory.clear();
-            navigated = true;
         }
         if show_current {
             self.retired_assets = false;
             self.artifact_folders.directory.clear();
-            navigated = true;
         }
-        if navigated || edited || scope_changed {
-            self.clear_file_preview();
-        }
+        // Keep active file preview alive while searching, filtering, or browsing folders.
     }
+}
+
+fn dismissible_chip(
+    ui: &mut Ui,
+    label: &str,
+    tone: Color32,
+    palette: theme::Palette,
+    dark: bool,
+) -> bool {
+    let fill = palette
+        .panel
+        .lerp_to_gamma(tone, if dark { 0.18_f32 } else { 0.12_f32 });
+    let ink = palette.ink_on(tone, fill);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        label,
+        0.0_f32,
+        egui::TextFormat::simple(FontId::proportional(10.5_f32), ink),
+    );
+    job.append(
+        " ×",
+        0.0_f32,
+        egui::TextFormat::simple(
+            FontId::monospace(10.0_f32),
+            palette.ink_on(palette.muted, fill),
+        ),
+    );
+    ui.add(
+        egui::Button::new(job)
+            .fill(fill)
+            .stroke(Stroke::new(0.8_f32, palette.border_for(tone)))
+            .corner_radius(5)
+            .small(),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(format!("Clear {label} filter"))
+    .clicked()
 }
 
 fn paint_micro_pill(
@@ -2284,7 +2567,7 @@ fn is_gerber_ext(ext: &str) -> bool {
             | "gml"
             | "gm1"
             | "exc"
-    ) || widgets::is_numbered_gerber_ext(ext)
+    ) || probe::is_numbered_gerber_ext(ext)
 }
 
 fn is_pcb_cam_ext(ext: &str) -> bool {
@@ -2313,7 +2596,7 @@ fn is_3d_cad_ext(ext: &str) -> bool {
     matches!(
         ext,
         "stl" | "scad" | "obj" | "step" | "stp" | "dxf" | "iges" | "igs" | "glb" | "gltf"
-            | "blend" | "fcstd"
+            | "blend" | "fcstd" | "3mf"
     )
 }
 
@@ -2331,6 +2614,8 @@ fn is_data_ext(ext: &str) -> bool {
         "csv"
             | "tsv"
             | "json"
+            | "jsonl"
+            | "ndjson"
             | "yaml"
             | "yml"
             | "toml"
@@ -2448,79 +2733,6 @@ fn is_archive_ext(ext: &str) -> bool {
     )
 }
 
-fn specimen_ext_badge_parts(
-    ext: &str,
-    disc: Discipline,
-    format_tag: &'static str,
-    format_col: Color32,
-) -> (String, Color32, &'static str) {
-    if is_gerber_ext(ext) {
-        let code = if ext.len() <= 4 && !ext.is_empty() {
-            ext.to_ascii_uppercase()
-        } else {
-            "GBR".to_owned()
-        };
-        return (code, GERBER_COLOR, "Gerber PCB layer");
-    }
-    match ext {
-        "kicad_pcb" => ("PCB".to_owned(), EDA_COLOR, "KiCad PCB layout"),
-        "kicad_sch" => ("SCH".to_owned(), EDA_COLOR, "KiCad schematic"),
-        "kicad_pro" | "kicad_prl" => ("KPRO".to_owned(), EDA_COLOR, "KiCad project"),
-        "kicad_sym" => ("SYM".to_owned(), EDA_COLOR, "KiCad symbol library"),
-        "kicad_mod" => ("MOD".to_owned(), EDA_COLOR, "KiCad footprint"),
-        "kicad_wks" => ("WKS".to_owned(), EDA_COLOR, "KiCad worksheet"),
-        "spice" | "cir" | "sp" => ("SPIC".to_owned(), EDA_COLOR, "SPICE netlist"),
-        "drl" | "xln" | "pos" | "cpl" | "ipc" => (ext.to_ascii_uppercase(), CAM_COLOR, "CAM output"),
-        "markdown" => ("MD".to_owned(), TEAL, "Markdown document"),
-        "sqlite3" | "sqlite" => ("SQL".to_owned(), PURPLE, "SQLite database"),
-        "parquet" => ("PARQ".to_owned(), PURPLE, "Parquet dataset"),
-        "gcode" => ("GCOD".to_owned(), CAM_COLOR, "CNC toolpath"),
-        "blend" => ("BLND".to_owned(), theme::GREEN, "Blender scene"),
-        "fcstd" => ("FCAD".to_owned(), theme::GREEN, "FreeCAD model"),
-        _ => {
-            let badge = if !ext.is_empty() && ext.len() <= 4 {
-                ext.to_ascii_uppercase()
-            } else {
-                format_tag.to_owned()
-            };
-            let color = if format_col == OTHER_COLOR {
-                disc.color()
-            } else {
-                format_col
-            };
-            let desc = match disc {
-                Discipline::CadPcb => "CAD / PCB artifact",
-                Discipline::Schematics => "Schematic / netlist",
-                Discipline::Data => "Structured data",
-                Discipline::Media => "Image / media",
-                Discipline::Docs => "Document",
-                Discipline::Code => "Source code / script",
-                Discipline::Packages => "Archive package",
-                Discipline::Other => "Retained file",
-            };
-            (badge, color, desc)
-        }
-    }
-}
-
-fn format_search_tooltip(summary: &ScopeSummary) -> String {
-    let examples: Vec<String> = summary
-        .disciplines
-        .iter()
-        .filter(|(_, count, _, _)| *count > 0)
-        .take(3)
-        .map(|(d, _, _, _)| format!("disc:{}", d.key()))
-        .collect();
-    let sample = if examples.is_empty() {
-        "disc:docs, disc:data, type:CODE".to_owned()
-    } else {
-        examples.join(", ")
-    };
-    format!(
-        "Search across folders by path, filename, discipline/format ({sample}) or discovery cue"
-    )
-}
-
 fn parse_discipline_filter(filter: &str) -> Option<Discipline> {
     let trimmed = filter.trim();
     let prefix = trimmed.get(..5)?;
@@ -2537,21 +2749,19 @@ fn parse_format_tag(filter: &str) -> Option<&str> {
         return None;
     }
     let tag = trimmed[5..].trim();
-    (!tag.is_empty()).then_some(tag)
+    (!tag.is_empty() && !tag.contains(' ')).then_some(tag)
 }
 
 fn format_tag_rank(tag: &str) -> usize {
     match tag {
-        "CAM" => 0,
-        "GERBER" => 1,
-        "EDA" => 2,
-        "CAD" => 3,
-        "CODE" => 4,
-        "MD" => 5,
-        "DATA" => 6,
-        "DOC" => 7,
-        "IMG" => 8,
-        "ZIP" => 9,
+        "GBR" | "CAM" | "DRL" => 0,
+        "PCB" | "SCH" | "EDA" => 1,
+        "STL" | "STEP" | "CAD" | "OBJ" | "GLB" => 2,
+        "RS" | "PY" | "TS" | "JS" | "CODE" => 3,
+        "MD" | "PDF" | "HTML" | "DOC" => 4,
+        "JSON" | "CSV" | "YAML" | "TOML" | "DATA" => 5,
+        "PNG" | "SVG" | "JPG" | "IMG" => 6,
+        "ZIP" | "TAR" => 7,
         _ => 10,
     }
 }
@@ -2562,29 +2772,43 @@ fn format_tag_hint(tag: &str, count: usize, active: bool) -> String {
     }
     let files = counted(count as u64, "file", "files");
     match tag {
-        "CAM" => format!("Show {files} · CAM manufacturing (Gerber & drill)"),
-        "GERBER" => format!("Show {files} · Gerber PCB artwork layers (.gbr, .gtl, .gbl, .gko…)"),
-        "EDA" => format!("Show {files} · EDA schematics, PCB layouts & netlists"),
-        "CAD" => format!("Show {files} · CAD / 3D geometry (.stl, .scad, .step, .dxf…)"),
+        "GBR" | "GERBER" => {
+            format!("Show {files} · Gerber PCB artwork layers (.gbr, .gtl, .gbl, .gko…)")
+        }
+        "CAM" | "DRL" => format!("Show {files} · CAM manufacturing (Gerber & drill)"),
+        "PCB" | "SCH" | "EDA" => format!("Show {files} · EDA schematics, PCB layouts & netlists"),
+        "STL" | "STEP" | "CAD" => format!("Show {files} · CAD / 3D geometry"),
         _ => format!("Show {files} tagged {tag}"),
     }
 }
 
 fn format_tag_pill(tag: &str) -> (&'static str, Color32) {
-    if tag.eq_ignore_ascii_case("gerber") {
-        return ("GERBER", GERBER_COLOR);
+    if tag.eq_ignore_ascii_case("gerber") || tag.eq_ignore_ascii_case("gbr") {
+        return ("GBR", GERBER_COLOR);
     }
     let sample = match tag.to_ascii_uppercase().as_str() {
         "MD" => "a.md",
+        "RS" => "a.rs",
+        "PY" => "a.py",
+        "JS" => "a.js",
+        "TS" => "a.ts",
         "CODE" => "a.rs",
+        "JSON" => "a.json",
+        "CSV" => "a.csv",
         "DATA" => "a.json",
+        "PDF" => "a.pdf",
+        "HTML" => "a.html",
         "DOC" => "a.pdf",
-        "CAD" => "a.stl",
-        "CAM" => "a.gbr",
-        "EDA" => "a.kicad_pcb",
-        "IMG" => "a.png",
+        "STL" | "CAD" => "a.stl",
+        "CAM" => "a.gbrjob",
+        "DRL" => "a.drl",
+        "PCB" | "EDA" => "a.kicad_pcb",
+        "SCH" => "a.kicad_sch",
+        "PNG" | "IMG" => "a.png",
+        "SVG" => "a.svg",
         "ZIP" => "a.zip",
         _ => "a.bin",
     };
-    widgets::format_pill(sample)
+    let probed = probe_path(sample, None);
+    (probed.tag, probed.color)
 }

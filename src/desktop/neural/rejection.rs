@@ -39,6 +39,29 @@ enum Action {
     Refresh,
 }
 
+fn panel_card(ui: &mut Ui, accent: Option<Color32>, body: impl FnOnce(&mut Ui)) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let resp = egui::Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .shadow(p.shadow())
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui);
+        });
+    design::specimen_card_chrome(ui.painter(), resp.response.rect, 8.0_f32, accent, p, dark);
+}
+
+fn muted_note(ui: &mut Ui, text: &str) {
+    let p = theme::palette(ui);
+    ui.add(
+        egui::Label::new(RichText::new(text).size(12.0_f32).color(p.muted)).wrap(),
+    );
+}
+
 impl Reader {
     pub(super) fn return_from_away(&mut self) {
         self.away = None;
@@ -88,127 +111,348 @@ impl Reader {
     }
     fn draw(&mut self, ui: &mut Ui, app: &App) -> Option<Action> {
         let seq = self.target.seq;
+        let p = theme::palette(ui);
         let mut action = None;
         if let Some((t, _)) = self.back.last() {
-            if ui.link(format!("← Response at #{}", t.seq)).clicked() {
+            if theme::ghost_btn(ui, &format!("← Response at #{}", t.seq)).clicked() {
                 return Some(Action::Back);
             }
+            ui.add_space(4.0_f32);
         }
         let Some(result) = &self.report else {
-            ui.spinner();
+            ui.add_space(6.0_f32);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!("Loading response record for event #{seq}…"))
+                        .size(theme::SMALL_TEXT)
+                        .color(p.muted),
+                );
+            });
             return None;
         };
         let r = match result {
             Ok(r) => r,
             Err(e) => {
-                ui.strong("Response record unavailable");
-                ui.label(e);
-                return ui
-                    .button("Check records again")
-                    .clicked()
-                    .then_some(Action::Refresh);
+                let mut refresh = false;
+                design::state_card(
+                    ui,
+                    design::StateKind::Error,
+                    "Response record unavailable",
+                    e,
+                    |ui| {
+                        if theme::tinted_btn(ui, "Check records again", theme::ACCENT).clicked() {
+                            refresh = true;
+                        }
+                    },
+                );
+                return refresh.then_some(Action::Refresh);
             }
         };
-        let person = app.label(s(r, "persona"));
-        eyebrow(ui, &format!("ACTIVITY RECORD   /   EVENT #{seq}"));
-        ui.heading(format!("{person}’s rejected response"));
-        ui.label("The provider returned a response. The runtime did not adopt it.");
-        ui.add_space(6.);
+        let persona_id = s(r, "persona");
+        let person = app.label(persona_id);
+        let hue = persona_color(persona_id);
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.page, Page::Response, "Proposal");
-            ui.selectable_value(&mut self.page, Page::Input, "Input & citations");
-            ui.selectable_value(&mut self.page, Page::Following, "What followed");
+            ui.spacing_mut().item_spacing.x = 8.0_f32;
+            let (sig_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(28.0_f32), egui::Sense::hover());
+            app.paint_persona_sigil(ui, sig_rect, persona_id, Some(self.target.work.as_str()));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0_f32;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    ui.label(
+                        RichText::new(format!("{person}’s rejected response"))
+                            .size(15.5_f32)
+                            .strong()
+                            .color(p.ink(hue)),
+                    );
+                    design::pill_tag(ui, &format!("EVENT #{seq}"), theme::CORAL, true, false);
+                });
+                ui.label(
+                    RichText::new(
+                        "The provider returned a response. The runtime did not adopt it.",
+                    )
+                    .size(theme::SMALL_TEXT)
+                    .color(p.muted),
+                );
+            });
         });
-        ui.separator();
-        egui::ScrollArea::vertical().id_salt(("refusal-page",seq,self.page as u8)).auto_shrink([false,false]).show(ui, |ui| {
-            match self.page {
+        ui.add_space(8.0_f32);
+        let following_count = r["following"].as_array().map(Vec::len);
+        design::segmented_tabs(
+            ui,
+            ("refusal-tabs", seq),
+            &mut self.page,
+            &[
+                (Page::Response, "Proposal", None),
+                (Page::Input, "Input & citations", None),
+                (Page::Following, "What followed", following_count),
+            ],
+            None,
+        );
+        ui.add_space(8.0_f32);
+        egui::ScrollArea::vertical()
+            .id_salt(("refusal-page", seq, self.page as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.page {
                 Page::Response => {
                     let p = theme::palette(ui);
-                    egui::Frame::new().fill(p.header).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(7).inner_margin(10).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        eyebrow(ui,"Runtime’s reason"); ui.label(s(r,"reason"));
-                    });
-                    ui.add_space(8.);
-                    eyebrow(ui,"Proposed · not applied");
-                    if r["proposed"].is_object() {
-                        choices(ui, &r["proposed"], true, s(r,"invocation"));
-                        if r["proposed"]["named_invocation"] != r["invocation"] {
-                            ui.small("The response does not name the call identified by its provider receipt.");
+                    let dark = ui.visuals().dark_mode;
+                    let wash = p.wash(theme::CORAL);
+                    let border = p.border_for(theme::CORAL);
+                    let label_ink = p.ink_on(theme::CORAL, wash);
+                    let body_ink = p.ink_on(p.text, wash);
+                    let reason_resp = egui::Frame::new()
+                        .fill(wash)
+                        .stroke(Stroke::new(1.0_f32, border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(design::caption("Runtime’s reason", label_ink));
+                            ui.add_space(3.0_f32);
+                            ui.add(
+                                egui::Label::new(RichText::new(s(r, "reason")).color(body_ink))
+                                    .wrap(),
+                            );
+                        })
+                        .response;
+                    design::specimen_card_chrome(
+                        ui.painter(),
+                        reason_resp.rect,
+                        8.0_f32,
+                        Some(theme::CORAL),
+                        p,
+                        dark,
+                    );
+                    ui.add_space(8.0_f32);
+                    panel_card(ui, None, |ui| {
+                        eyebrow(ui, "Proposed · not applied");
+                        ui.add_space(2.0_f32);
+                        if r["proposed"].is_object() {
+                            choices(ui, &r["proposed"], true, s(r, "invocation"));
+                            if r["proposed"]["named_invocation"] != r["invocation"] {
+                                ui.add_space(4.0_f32);
+                                muted_note(
+                                    ui,
+                                    "The response does not name the call identified by its provider receipt.",
+                                );
+                            }
+                        } else {
+                            ui.label("No unambiguous response object. Inspect the original bytes below.");
                         }
-                    }
-                    else { ui.label("No unambiguous response object. Inspect the original bytes below."); }
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        for (label, key) in [("Original response ↗","response"),("Provider receipt ↗","receipt")] {
-                            if ui.link(label).clicked() { action=Some(Action::Read(s(&r["records"],key).into())); }
-                        }
-                        if ui.link("Notice body ↗").clicked() { action=Some(Action::Read(s(r,"source").into())); }
+                        ui.add_space(6.0_f32);
+                        design::divider_h(ui);
+                        ui.add_space(6.0_f32);
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, key) in [
+                                ("Original response ↗", "response"),
+                                ("Provider receipt ↗", "receipt"),
+                            ] {
+                                if ui.link(label).clicked() {
+                                    action = Some(Action::Read(s(&r["records"], key).into()));
+                                }
+                            }
+                            if ui.link("Notice body ↗").clicked() {
+                                action = Some(Action::Read(s(r, "source").into()));
+                            }
+                        });
                     });
                 }
                 Page::Input => {
-                    eyebrow(ui,"Experiences cited for character maintenance");
-                    if let Some(rows)=r["cited_for_character"].as_array() {
-                        if rows.is_empty() { ui.weak("The response cited none."); }
-                        for row in rows {
-                            ui.horizontal_wrapped(|ui| {
-                                address(ui,s(row,"reference"));
-                                ui.label(match s(row,"observation") {
-                                    "previous_choice" => "Previous choice", "record" => "Supplied record", "incoming_event" => "Incoming event",
-                                    "recalled_pair" => "Recalled pair", "action_with_return" => "Action with its return", "before_action" => "Carried with appraisal",
-                                    _ if row["in_previous_judgment"] == true => "Earlier citation · no observation here",
-                                    _ => "Not supplied as an observation",
+                    panel_card(ui, None, |ui| {
+                        eyebrow(ui, "Experiences cited for character maintenance");
+                        ui.add_space(2.0_f32);
+                        if let Some(rows) = r["cited_for_character"].as_array() {
+                            if rows.is_empty() {
+                                ui.weak("The response cited none.");
+                            }
+                            for row in rows {
+                                ui.horizontal_wrapped(|ui| {
+                                    address(ui, s(row, "reference"));
+                                    ui.label(match s(row, "observation") {
+                                        "previous_choice" => "Previous choice",
+                                        "record" => "Supplied record",
+                                        "incoming_event" => "Incoming event",
+                                        "recalled_pair" => "Recalled pair",
+                                        "action_with_return" => "Action with its return",
+                                        "before_action" => "Carried with appraisal",
+                                        _ if row["in_previous_judgment"] == true => {
+                                            "Earlier citation · no observation here"
+                                        }
+                                        _ => "Not supplied as an observation",
+                                    });
                                 });
-                            });
+                            }
+                        } else {
+                            ui.weak("No citation list in the response.");
                         }
-                    } else {ui.weak("No citation list in the response.");}
-                    ui.add_space(7.); ui.separator();
-                    let count=r["incoming_count"].as_u64().map_or_else(|| "unknown".to_owned(),|n|n.to_string());
-                    let entries = if count == "1" { "entry" } else { "entries" };
-                    ui.strong(format!("In this input · {count} inbox {entries}"));
-                    if let Some(rows)=r["selected"].as_array() {
-                        ui.label(format!("Selected resources: {}",rows.len()));
-                        for row in rows {
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(path)=row["path"].as_str() {ui.strong(path).on_hover_text(s(row,"reference"));} else {address(ui,s(row,"reference"));}
-                                if let (Some(a),Some(b),Some(n))=(row["range"][0].as_u64(),row["range"][1].as_u64(),row["bytes"].as_u64()) {
-                                    let form=title(s(row,"form"));
-                                    if a == 0 && b == n { ui.weak(format!("{form} · all {n} bytes")); }
-                                    else { ui.weak(format!("{form} · bytes {a}–{b} of {n}")).on_hover_text("End exclusive"); }
-                                } else { ui.weak(match s(row,"form") {
-                                    "binary_metadata" => "Binary file · metadata only", "recovery_metadata" => "Withheld in context recovery",
-                                    "pointer" => "Pointer to another input slot", "record" => "Record", _ => "Other supplied view",
-                                }); }
-                            });
+                    });
+                    ui.add_space(8.0_f32);
+                    panel_card(ui, None, |ui| {
+                        let count = r["incoming_count"]
+                            .as_u64()
+                            .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                        let entries = if count == "1" { "entry" } else { "entries" };
+                        ui.strong(format!("In this input · {count} inbox {entries}"));
+                        ui.add_space(3.0_f32);
+                        if let Some(rows) = r["selected"].as_array() {
+                            ui.label(format!("Selected resources: {}", rows.len()));
+                            for row in rows {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(path) = row["path"].as_str() {
+                                        ui.strong(path).on_hover_text(s(row, "reference"));
+                                    } else {
+                                        address(ui, s(row, "reference"));
+                                    }
+                                    if let (Some(a), Some(b), Some(n)) = (
+                                        row["range"][0].as_u64(),
+                                        row["range"][1].as_u64(),
+                                        row["bytes"].as_u64(),
+                                    ) {
+                                        let form = title(s(row, "form"));
+                                        if a == 0 && b == n {
+                                            ui.weak(format!("{form} · all {n} bytes"));
+                                        } else {
+                                            ui.weak(format!("{form} · bytes {a}–{b} of {n}"))
+                                                .on_hover_text("End exclusive");
+                                        }
+                                    } else {
+                                        ui.weak(match s(row, "form") {
+                                            "binary_metadata" => "Binary file · metadata only",
+                                            "recovery_metadata" => "Withheld in context recovery",
+                                            "pointer" => "Pointer to another input slot",
+                                            "record" => "Record",
+                                            _ => "Other supplied view",
+                                        });
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.weak("Selection register unavailable.");
                         }
-                    } else {ui.weak("Selection register unavailable.");}
-                    inputs::roster(ui,app,r);
-                    ui.add_space(6.); ui.small("An event address in a note, or a file named by that event, is not the event itself.");
-                    if ui.link("Open frozen input ↗").clicked() {action=Some(Action::Read(s(&r["records"],"input").into()));}
+                        inputs::roster(ui, app, r);
+                        ui.add_space(6.0_f32);
+                        muted_note(
+                            ui,
+                            "An event address in a note, or a file named by that event, is not the event itself.",
+                        );
+                        ui.add_space(4.0_f32);
+                        if ui.link("Open frozen input ↗").clicked() {
+                            action = Some(Action::Read(s(&r["records"], "input").into()));
+                        }
+                    });
                 }
                 Page::Following => {
-                    ui.small("Later responses from this persona in this activity, through the next accepted choice. Receipt means the full notice appeared in that input’s inbox.");
-                    if self.input_changed { ui.label("The later input could not be verified again. Nothing was opened."); }
-                    for row in r["following"].as_array().into_iter().flatten() {
-                        ui.add_space(7.);
-                        if let Some(gap)=row["unavailable"].as_str() { ui.strong("Later response unavailable"); ui.label(gap); continue; }
-                        let accepted=row["state"]=="accepted";
-                        ui.horizontal_wrapped(|ui| {
-                            theme::badge(ui,if accepted {"Accepted choice"} else {"Rejected again"},if accepted {TEAL} else {theme::palette(ui).accent});
-                            ui.label(if row["received_notice"]==true { format!("Received notice #{seq}") } else { format!("No full notice #{seq} in its inbox") });
-                        });
-                        choices(ui,&row["choice"],false,s(row,"invocation"));
-                        if let Some(n)=row["notice_event"].as_i64() {
-                            if ui.link(format!("Inspect rejection #{n} →")).clicked() { action=Some(Action::Follow(Target{seq:n,work:self.target.work.clone(),call:s(row,"invocation").into(),source:s(row,"notice_source").into()})); }
-                        } else if let Some(choice)=row["decision"].as_str() { if ui.link("Read accepted choice →").clicked() {action=Some(Action::Journal(choice.into()));} }
-                        if inputs::show(ui,row,seq) { action=Some(Action::LaterInput(s(row,"invocation").into(),s(row,"input").into())); }
-                        ui.separator();
+                    muted_note(
+                        ui,
+                        "Later responses from this persona in this activity, through the next accepted choice. Receipt means the full notice appeared in that input’s inbox.",
+                    );
+                    if self.input_changed {
+                        ui.add_space(6.0_f32);
+                        let p = theme::palette(ui);
+                        let wash = p.wash(theme::ACCENT);
+                        egui::Frame::new()
+                            .fill(wash)
+                            .stroke(Stroke::new(0.85_f32, p.border_for(theme::ACCENT)))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "The later input could not be verified again. Nothing was opened.",
+                                        )
+                                        .size(theme::SMALL_TEXT)
+                                        .color(p.ink_on(theme::ACCENT, wash)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                     }
-                    if r["following"].as_array().is_some_and(Vec::is_empty) {ui.label("No later accepted or rejected response recorded for this participation.");}
-                    ui.small("Acceptance applies to that later choice, not to the refused proposal. It does not establish that a tool succeeded.");
-                    if ui.small_button("Refresh later responses").clicked() { action=Some(Action::Refresh); }
+                    for row in r["following"].as_array().into_iter().flatten() {
+                        ui.add_space(8.0_f32);
+                        if let Some(gap) = row["unavailable"].as_str() {
+                            panel_card(ui, None, |ui| {
+                                ui.strong("Later response unavailable");
+                                muted_note(ui, gap);
+                            });
+                            continue;
+                        }
+                        let accepted = row["state"] == "accepted";
+                        let card_tone = if accepted { TEAL } else { theme::CORAL };
+                        panel_card(ui, Some(card_tone), |ui| {
+                            let p = theme::palette(ui);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                design::pill_tag(
+                                    ui,
+                                    if accepted {
+                                        "Accepted choice"
+                                    } else {
+                                        "Rejected again"
+                                    },
+                                    card_tone,
+                                    false,
+                                    true,
+                                );
+                                ui.label(
+                                    RichText::new(if row["received_notice"] == true {
+                                        format!("Received notice #{seq}")
+                                    } else {
+                                        format!("No full notice #{seq} in its inbox")
+                                    })
+                                    .size(theme::SMALL_TEXT)
+                                    .color(p.muted),
+                                );
+                            });
+                            ui.add_space(4.0_f32);
+                            choices(ui, &row["choice"], false, s(row, "invocation"));
+                            ui.add_space(4.0_f32);
+                            if let Some(n) = row["notice_event"].as_i64() {
+                                if ui.link(format!("Inspect rejection #{n} →")).clicked() {
+                                    action = Some(Action::Follow(Target {
+                                        seq: n,
+                                        work: self.target.work.clone(),
+                                        call: s(row, "invocation").into(),
+                                        source: s(row, "notice_source").into(),
+                                    }));
+                                }
+                            } else if let Some(choice) = row["decision"].as_str() {
+                                if ui.link("Read accepted choice →").clicked() {
+                                    action = Some(Action::Journal(choice.into()));
+                                }
+                            }
+                            if inputs::show(ui, row, seq) {
+                                action = Some(Action::LaterInput(
+                                    s(row, "invocation").into(),
+                                    s(row, "input").into(),
+                                ));
+                            }
+                        });
+                    }
+                    if r["following"].as_array().is_some_and(Vec::is_empty) {
+                        ui.add_space(8.0_f32);
+                        panel_card(ui, None, |ui| {
+                            ui.label(
+                                "No later accepted or rejected response recorded for this participation.",
+                            );
+                        });
+                    }
+                    ui.add_space(8.0_f32);
+                    muted_note(
+                        ui,
+                        "Acceptance applies to that later choice, not to the refused proposal. It does not establish that a tool succeeded.",
+                    );
+                    ui.add_space(6.0_f32);
+                    if theme::ghost_btn(ui, "Refresh later responses").clicked() {
+                        action = Some(Action::Refresh);
+                    }
                 }
-            }
-        });
+            });
         action
     }
 }
@@ -335,19 +579,56 @@ impl App {
         let checked = r.poll();
         let mut open = true;
         let mut action = None;
-        let viewport = ctx.content_rect().shrink(6.);
-        let available =
-            (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(1., 1.));
+        let popup_open_before = egui::Popup::is_any_open(ctx);
+        let scrim_id = egui::Id::new("refused-response-scrim");
+        let win_id = egui::Id::new("refused-response");
+        let scrim_resp = design::backdrop_scrim(ctx, scrim_id, egui::Order::Foreground);
+        if scrim_resp.clicked() && !popup_open_before && !egui::Popup::is_any_open(ctx) {
+            open = false;
+        }
+        ctx.set_sublayer(
+            egui::LayerId::new(egui::Order::Foreground, scrim_id),
+            egui::LayerId::new(egui::Order::Foreground, win_id),
+        );
+        let p = theme::Palette::new(ctx.style().visuals.dark_mode);
+        let viewport = ctx.content_rect().shrink(14.0_f32);
+        let bounds = viewport.size().max(egui::vec2(1.0_f32, 1.0_f32));
+        let default_size = egui::vec2(600.0_f32, 500.0_f32).min(bounds);
+        let min_size = egui::vec2(300.0_f32, 220.0_f32).min(bounds);
+        let window_frame = egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .shadow(p.elevated_shadow());
+        let subtitle = format!("Activity record · Event #{}", r.target.seq);
         egui::Window::new("Response record")
-            .id(egui::Id::new("refused-response"))
-            .open(&mut open)
+            .id(win_id)
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(true)
             .constrain_to(viewport)
-            .default_size(egui::vec2(540., 430.).min(available))
-            .min_size(egui::vec2(210., 150.).min(available))
-            .max_size(available)
+            .frame(window_frame)
+            .default_size(default_size)
+            .default_pos(viewport.center() - default_size * 0.5_f32)
+            .min_size(min_size)
+            .max_size(bounds)
             .show(ctx, |ui| {
+                if design::sheet_header_bar(ui, "Response record", Some(subtitle.as_str()), true) {
+                    open = false;
+                }
                 action = r.draw(ui, self);
             });
+        if !self.workspace_find.open
+            && !popup_open_before
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
         if !open {
             return;
         }

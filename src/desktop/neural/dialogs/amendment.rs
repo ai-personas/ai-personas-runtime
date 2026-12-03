@@ -54,6 +54,11 @@ fn latest_change(ui: &mut Ui, app: &App, work: &str, change: &Value) {
     });
 }
 
+pub(super) struct BodyState {
+    pub ready: bool,
+    pub shortcut_submit: bool,
+}
+
 impl Form {
     pub(super) fn open(app: &App) -> Option<Self> {
         let basis = current(app, &app.work)?;
@@ -69,11 +74,16 @@ impl Form {
         s(&self.basis["reference"], "id")
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, app: &mut App) -> Option<Command> {
+    pub(super) fn show_body(&mut self, ui: &mut Ui, app: &mut App) -> BodyState {
         let brief = inbox::handle(&self.basis);
         let work_id = self.work().to_owned();
         let body = &self.basis["body"];
-        let n = self.basis["reference"]["revision"].as_i64()?;
+        let Some(n) = self.basis["reference"]["revision"].as_i64() else {
+            return BodyState {
+                ready: false,
+                shortcut_submit: false,
+            };
+        };
         let mut inspect = None;
         let need = s(body, "original_need");
         modal_plate(ui, Some(theme::ACCENT), |ui| {
@@ -143,14 +153,17 @@ impl Form {
                             "Brief {next} is current. Your draft is still based on brief {n}."
                         ),
                     );
-                    let prior = body["amendments"].as_array()?;
-                    let changes = now["body"]["amendments"].as_array()?;
-                    if let Some(last) = changes
-                        .strip_prefix(prior.as_slice())
-                        .and_then(|added| added.last())
-                    {
-                        ui.add_space(5.0_f32);
-                        latest_change(ui, app, &work_id, last);
+                    if let (Some(prior), Some(changes)) = (
+                        body["amendments"].as_array(),
+                        now["body"]["amendments"].as_array(),
+                    ) {
+                        if let Some(last) = changes
+                            .strip_prefix(prior.as_slice())
+                            .and_then(|added| added.last())
+                        {
+                            ui.add_space(5.0_f32);
+                            latest_change(ui, app, &work_id, last);
+                        }
                     }
                     ui.add_space(4.0_f32);
                     brief_terms::show(
@@ -194,6 +207,9 @@ impl Form {
         }
         ui.add_space(8.0_f32);
         ui.strong("Your amendment");
+        let can_submit_before =
+            ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
+        let shortcut_submit = consume_submit_shortcut(ui, app, can_submit_before);
         multiline(ui, &mut self.text, "What should change?");
         self.sources.picker.show(ui, &mut self.sources.files);
         ui.label(
@@ -203,15 +219,19 @@ impl Form {
             .size(theme::SMALL_TEXT)
             .color(theme::palette(ui).muted),
         );
-        ui.add_space(6.0_f32);
-        let enabled = ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
-        ui.add_enabled(enabled, theme::primary("Save amendment"))
-            .clicked()
-            .then(|| Command::Amend {
-                brief,
-                expect_digest: Some(s(&self.basis["reference"], "digest").to_owned()),
-                text: self.text.clone(),
-                files: InputFiles::from(self.sources.files.clone()),
-            })
+        let can_submit = ready && !self.sources.picker.busy() && !self.text.trim().is_empty();
+        BodyState {
+            ready: can_submit,
+            shortcut_submit,
+        }
+    }
+
+    pub(super) fn build_command(&self) -> Command {
+        Command::Amend {
+            brief: inbox::handle(&self.basis),
+            expect_digest: Some(s(&self.basis["reference"], "digest").to_owned()),
+            text: self.text.clone(),
+            files: InputFiles::from(self.sources.files.clone()),
+        }
     }
 }

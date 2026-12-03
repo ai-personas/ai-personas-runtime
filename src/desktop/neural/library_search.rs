@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::renderers::probe_path;
 use ai_personas::neural::{
     self,
     discovery::{self, Catalog, FindText},
@@ -36,6 +37,7 @@ impl Window {
             ..Default::default()
         };
     }
+
     pub(super) fn registrations(&mut self, ctx: &egui::Context, root: &Path, reference: String) {
         *self = Self {
             open: true,
@@ -45,6 +47,7 @@ impl Window {
         };
         self.search(ctx, root);
     }
+
     pub(super) fn document(&mut self, reference: String) {
         *self = Self {
             open: true,
@@ -52,6 +55,7 @@ impl Window {
             ..Default::default()
         };
     }
+
     fn clear(&mut self) {
         self.offset = 0;
         self.report = None;
@@ -59,6 +63,7 @@ impl Window {
         self.error = None;
         self.pending = None;
     }
+
     fn worker(
         &mut self,
         ctx: &egui::Context,
@@ -78,10 +83,12 @@ impl Window {
             ctx.request_repaint();
         });
     }
+
     fn search(&mut self, ctx: &egui::Context, root: &Path) {
         let query = self.term.clone();
         let regex = self.regex;
         let offset = self.offset;
+        self.nearby = self.nearby.min(10);
         self.excerpt = None;
         self.report = None;
         if let Some(reference) = self.document.clone() {
@@ -115,6 +122,7 @@ impl Window {
             });
         }
     }
+
     fn poll(&mut self) {
         let Some(receiver) = &self.pending else {
             return;
@@ -131,6 +139,7 @@ impl Window {
             Err(reason) => self.error = Some(reason),
         }
     }
+
     pub(super) fn show(&mut self, ctx: &egui::Context, root: &Path) -> Option<String> {
         if !self.open {
             return None;
@@ -145,54 +154,298 @@ impl Window {
         } else {
             "Search retained library"
         };
-        egui::Window::new(title).id(egui::Id::new("neural-library-search")).open(&mut open)
-            .default_width(620.0_f32).resizable(true).show(ctx,|ui|{
-                if let Some(reference)=self.document.as_ref().or(self.same_content.as_ref()){ui.small(reference);}
-                let edit=ui.horizontal(|ui|{
-                    let edit=ui.add(egui::TextEdit::singleline(&mut self.term).hint_text(if self.document.is_some(){"Text or pattern…"}else{"Name, cue or qualification…"}).desired_width((ui.available_width()-83.0_f32).clamp(85.0_f32,470.0_f32)));
-                    let submit=ui.add_enabled(self.document.is_none() || !self.term.is_empty(),theme::primary("Search")).clicked()
-                        || (edit.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)));
-                    (edit.changed(),submit)
-                }).inner;
-                let changed=ui.horizontal_wrapped(|ui|{
-                    let pattern=ui.checkbox(&mut self.regex,"Regular expression").changed();
-                    let scope=if self.document.is_some(){
-                        ui.label("Surrounding lines");ui.add(egui::DragValue::new(&mut self.nearby)).changed()
-                    }else{ui.checkbox(&mut self.history,"Include earlier revisions").changed()};
-                    pattern || scope
-                }).inner;
-                if edit.0 || changed{self.clear();}
-                if edit.1{self.offset=0;self.search(ctx,root);}
-                if self.pending.is_some(){ui.spinner();}
-                if let Some(reason)=&self.error{ui.colored_label(theme::palette(ui).ink(theme::ACCENT),reason);}
-                if let Some((text,range))=&self.excerpt{
-                    let base=text["range"][0].as_u64().unwrap_or(0) as usize;
-                    if let Some(raw)=text["text"].as_str(){
-                        ui.separator();
-                        ui.horizontal_wrapped(|ui|{
-                            ui.strong(format!("Bytes {}–{}",base,text["range"][1]));
-                            if ui.small_button("Copy selection").clicked(){
-                                ui.ctx().copy_text(json!({"reference":text["reference"],"start":base,"end":text["range"][1]}).to_string());
-                            }
-                        });
-                        let (a,b)=(range[0].saturating_sub(base),range[1].saturating_sub(base));
-                        let mut job=egui::text::LayoutJob::default();
-                        let format=egui::TextFormat{font_id:egui::FontId::monospace(13.0_f32),color:ui.visuals().text_color(),..Default::default()};
-                        if let (Some(before),Some(hit),Some(after))=(raw.get(..a),raw.get(a..b),raw.get(b..)){
-                            job.append(before,0.0_f32,format.clone());
-                            job.append(hit,0.0_f32,egui::TextFormat{background:ui.visuals().selection.bg_fill,..format.clone()});
-                            job.append(after,0.0_f32,format);
-                        }else{job.append(raw,0.0_f32,format);}
-                        egui::ScrollArea::vertical().id_salt("found-text").max_height(132.0_f32).show(ui,|ui|{ui.add(egui::Label::new(job).wrap().selectable(true));});
+
+        let viewport = ctx.content_rect().shrink(8.0_f32);
+        let available =
+            (viewport.size() - theme::titled_window_chrome(ctx)).max(egui::vec2(220.0_f32, 180.0_f32));
+        let scrim = design::backdrop_scrim(
+            ctx,
+            egui::Id::new("neural-library-search-scrim"),
+            egui::Order::Middle,
+        );
+
+        egui::Window::new(title)
+            .id(egui::Id::new("neural-library-search"))
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(egui::vec2(660.0_f32, 540.0_f32).min(available))
+            .min_size(egui::vec2(300.0_f32, 220.0_f32).min(available))
+            .max_size(available)
+            .constrain_to(viewport)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let p = theme::palette(ui);
+                let dark = ui.visuals().dark_mode;
+
+                if let Some(reference) = self.document.as_ref().or(self.same_content.as_ref()) {
+                    ui.label(
+                        RichText::new(reference)
+                            .monospace()
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0_f32);
+                }
+
+                let has_query = !self.term.trim().is_empty();
+                let can_submit = self.document.is_none() || has_query;
+                let edit_id = ui.id().with("library-search-query");
+                let edit_focused = ui.memory(|m| m.has_focus(edit_id));
+
+                let (edit_changed, submit) = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        let mut changed = false;
+                        let mut enter = false;
+                        let field_w = (ui.available_width() - 92.0_f32).max(110.0_f32);
+                        egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(
+                                if edit_focused { 1.2_f32 } else { 1.0_f32 },
+                                if edit_focused { p.accent } else { p.border },
+                            ))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.set_width((field_w - 18.0_f32).max(80.0_f32));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(13.0_f32, 13.0_f32),
+                                        egui::Sense::hover(),
+                                    );
+                                    theme::paint_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        Icon::Search,
+                                        if edit_focused { p.accent } else { p.muted },
+                                    );
+                                    let clear_w = if self.term.is_empty() { 0.0_f32 } else { 22.0_f32 };
+                                    let text_w = (ui.available_width() - clear_w).max(40.0_f32);
+                                    let edit = ui.add(
+                                        egui::TextEdit::singleline(&mut self.term)
+                                            .id(edit_id)
+                                            .frame(false)
+                                            .hint_text(if self.document.is_some() {
+                                                "Text or pattern…"
+                                            } else {
+                                                "Name, cue or qualification…"
+                                            })
+                                            .desired_width(text_w),
+                                    );
+                                    changed = edit.changed();
+                                    // Guard Enter on non-empty query.
+                                    enter = !self.term.trim().is_empty()
+                                        && edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if !self.term.is_empty() {
+                                        let (clear_rect, clear_resp) = ui.allocate_exact_size(
+                                            egui::vec2(18.0_f32, 18.0_f32),
+                                            egui::Sense::click(),
+                                        );
+                                        let clear_resp = clear_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Clear search");
+                                        if clear_resp.hovered() || clear_resp.has_focus() {
+                                            ui.painter().rect_filled(clear_rect, 4.0_f32, p.hover);
+                                        }
+                                        theme::paint_icon(
+                                            ui.painter(),
+                                            clear_rect.shrink(4.0_f32),
+                                            Icon::Close,
+                                            if clear_resp.hovered() { p.text } else { p.muted },
+                                        );
+                                        if clear_resp.clicked() {
+                                            self.term.clear();
+                                            changed = true;
+                                            ui.memory_mut(|m| m.request_focus(edit_id));
+                                        }
+                                    }
+                                });
+                            });
+                        let submit_clicked = ui
+                            .add_enabled(can_submit, theme::primary("Search"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked();
+                        (changed, submit_clicked || enter)
+                    })
+                    .inner;
+
+                ui.add_space(4.0_f32);
+                let options_changed = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0_f32;
+                        let pattern = ui.checkbox(&mut self.regex, "Regular expression").changed();
+                        let scope = if self.document.is_some() {
+                            ui.label(RichText::new("Surrounding lines").color(p.muted));
+                            ui.add(egui::DragValue::new(&mut self.nearby).range(0..=10))
+                                .changed()
+                        } else {
+                            ui.checkbox(&mut self.history, "Include earlier revisions")
+                                .changed()
+                        };
+                        pattern || scope
+                    })
+                    .inner;
+
+                if edit_changed {
+                    self.clear();
+                }
+                let has_query_now = !self.term.trim().is_empty();
+                let can_submit_now = self.document.is_none() || has_query_now;
+                if submit && can_submit_now {
+                    self.offset = 0;
+                    self.search(ctx, root);
+                } else if options_changed {
+                    let should_rerun = can_submit_now
+                        && (self.report.is_some()
+                            || self.error.is_some()
+                            || self.pending.is_some()
+                            || self.same_content.is_some()
+                            || has_query_now);
+                    if should_rerun {
+                        self.offset = 0;
+                        self.search(ctx, root);
+                    } else {
+                        self.clear();
                     }
                 }
-                let Some(report)=&self.report else{return;};
-                if report["searchable"]==false{ui.label(s(report,"reason"));return;}
+
+                if self.pending.is_some() {
+                    ui.add_space(6.0_f32);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0_f32));
+                        ui.label(RichText::new("Searching retained library…").color(p.muted));
+                    });
+                }
+
+                if let Some(reason) = &self.error {
+                    ui.add_space(6.0_f32);
+                    let err_fill = p.wash(theme::CORAL);
+                    let err_ink = p.ink_on(theme::CORAL, err_fill);
+                    egui::Frame::new()
+                        .fill(err_fill)
+                        .stroke(Stroke::new(1.0_f32, p.border_for(theme::CORAL)))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(reason).size(theme::SMALL_TEXT).color(err_ink),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                if let Some((text, range)) = &self.excerpt {
+                    let base = text["range"][0].as_u64().unwrap_or(0) as usize;
+                    if let Some(raw) = text["text"].as_str() {
+                        ui.add_space(6.0_f32);
+                        let excerpt_resp = egui::Frame::new()
+                            .fill(p.field)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                    ui.label(
+                                        RichText::new(format!("Bytes {}–{}", base, text["range"][1]))
+                                            .monospace()
+                                            .size(11.5_f32)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    if ui
+                                        .small_button("Copy selection")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Copy excerpt text")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(raw.to_owned());
+                                    }
+                                    if ui
+                                        .small_button("Copy ref")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Copy exact byte-range citation JSON")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(
+                                            json!({
+                                                "reference": text["reference"],
+                                                "start": base,
+                                                "end": text["range"][1]
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0_f32);
+                                let (a, b) = (
+                                    range[0].saturating_sub(base),
+                                    range[1].saturating_sub(base),
+                                );
+                                let mut job = egui::text::LayoutJob::default();
+                                let format = egui::TextFormat {
+                                    font_id: egui::FontId::monospace(13.0_f32),
+                                    color: p.ink_on(p.text, p.field),
+                                    ..Default::default()
+                                };
+                                if let (Some(before), Some(hit), Some(after)) =
+                                    (raw.get(..a), raw.get(a..b), raw.get(b..))
+                                {
+                                    job.append(before, 0.0_f32, format.clone());
+                                    job.append(
+                                        hit,
+                                        0.0_f32,
+                                        egui::TextFormat {
+                                            background: p.selection,
+                                            color: p.ink_on(p.text, p.selection),
+                                            ..format.clone()
+                                        },
+                                    );
+                                    job.append(after, 0.0_f32, format);
+                                } else {
+                                    job.append(raw, 0.0_f32, format);
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("found-text")
+                                    .max_height(132.0_f32)
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(job).wrap().selectable(true));
+                                    });
+                            })
+                            .response;
+                        design::specimen_card_chrome(
+                            ui.painter(),
+                            excerpt_resp.rect,
+                            6.0_f32,
+                            None,
+                            p,
+                            dark,
+                        );
+                    }
+                }
+
+                let Some(report) = &self.report else {
+                    return;
+                };
+                if report["searchable"] == false {
+                    ui.add_space(6.0_f32);
+                    ui.label(RichText::new(s(report, "reason")).color(p.muted));
+                    return;
+                }
                 let total = report["total"].as_u64().unwrap_or(0);
                 let items = report["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                ui.separator();
+                ui.add_space(6.0_f32);
+                design::divider_h(ui);
+                ui.add_space(4.0_f32);
                 let matches = counted(total, "match", "matches");
-                ui.small(if items.is_empty() {
+                let range_text = if items.is_empty() {
                     matches
                 } else {
                     format!(
@@ -200,50 +453,236 @@ impl Window {
                         number((self.offset + 1) as u64),
                         number((self.offset + items.len()) as u64)
                     )
-                });
-                let mut next=None;let mut read=None;let mut find=None;
-                egui::ScrollArea::vertical().id_salt("search-hits").max_height(270.0_f32).show(ui,|ui|{
-                    for (i,item) in items.iter().enumerate(){
-                        ui.push_id(i,|ui|{
-                            if self.document.is_some(){
-                                let line=&item["match_lines"];let range=&item["match_bytes"];let selection=&item["selection"];
-                                ui.horizontal_wrapped(|ui|{
-                                    ui.strong(if line[0]==line[1]{format!("Line {}",line[0])}else{format!("Lines {}–{}",line[0],line[1])});
-                                    ui.small(format!("bytes {}–{}",range[0],range[1]));
-                                    if ui.small_button("Read excerpt ↗").clicked(){read=Some((selection.clone(),range.clone()));}
-                                });
-                            }else{
-                                ui.horizontal_wrapped(|ui|{
-                                    ui.strong(s(item,"path"));
-                                    if item["reference"]!=item["current_reference"] {ui.weak(format!("Current name  ·  {}",s(item,"current_path")));}
-                                });
-                                ui.horizontal_wrapped(|ui|{
-                                    let reference=s(item,"reference");
-                                    if item["retired"]==true{ui.weak("Retired");}
-                                    if ui.small_button("Open version ↗").on_hover_text(reference).clicked(){open_reference=Some(reference.into());}
-                                    if ui.small_button("Find in version…").clicked(){find=Some(reference.to_owned());}
-                                    if item["current_reference"]!=reference && ui.small_button("Open current ↗").on_hover_text(s(item,"current_path")).clicked(){open_reference=Some(s(item,"current_reference").into());}
+                };
+                ui.label(
+                    RichText::new(&range_text)
+                        .monospace()
+                        .size(11.5_f32)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0_f32);
+
+                let mut next = None;
+                let mut read = None;
+                let mut find = None;
+                let list_h = (ui.available_height() - 36.0_f32).clamp(160.0_f32, 340.0_f32);
+
+                if items.is_empty() {
+                    design::state_card(
+                        ui,
+                        design::StateKind::Empty,
+                        "No matches found",
+                        "Try broadening your search terms or enabling earlier revisions.",
+                        |_| {},
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("search-hits")
+                        .max_height(list_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, item) in items.iter().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    let card_resp = egui::Frame::new()
+                                        .fill(p.panel)
+                                        .stroke(Stroke::new(0.85_f32, p.border))
+                                        .corner_radius(6)
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            if self.document.is_some() {
+                                                let line = &item["match_lines"];
+                                                let range = &item["match_bytes"];
+                                                let selection = &item["selection"];
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                                    ui.strong(if line[0] == line[1] {
+                                                        format!("Line {}", line[0])
+                                                    } else {
+                                                        format!("Lines {}–{}", line[0], line[1])
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "bytes {}–{}",
+                                                            range[0], range[1]
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.0_f32)
+                                                        .color(p.muted),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("Read excerpt ↗")
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                read = Some((
+                                                                    selection.clone(),
+                                                                    range.clone(),
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            } else {
+                                                let path = s(item, "path");
+                                                let media = s(item, "media");
+                                                let probed = probe_path(
+                                                    path,
+                                                    (!media.is_empty()).then_some(media),
+                                                );
+                                                let reference = s(item, "reference");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        egui::vec2(6.0_f32, 3.0_f32);
+                                                    design::pill_tag(
+                                                        ui,
+                                                        probed.tag,
+                                                        probed.color,
+                                                        true,
+                                                        false,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(path)
+                                                            .strong()
+                                                            .size(13.5_f32)
+                                                            .color(p.text),
+                                                    );
+                                                    if item["retired"] == true {
+                                                        design::pill_tag(
+                                                            ui,
+                                                            "Retired",
+                                                            p.muted,
+                                                            false,
+                                                            false,
+                                                        );
+                                                    }
+                                                });
+                                                if item["reference"] != item["current_reference"] {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Current path · {}",
+                                                            s(item, "current_path")
+                                                        ))
+                                                        .size(11.5_f32)
+                                                        .color(p.muted),
+                                                    );
+                                                }
+                                                ui.add_space(4.0_f32);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                                                    if ui
+                                                        .small_button("Open version ↗")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(reference)
+                                                        .clicked()
+                                                    {
+                                                        open_reference = Some(reference.into());
+                                                    }
+                                                    if ui
+                                                        .small_button("Find in version…")
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        find = Some(reference.to_owned());
+                                                    }
+                                                    if item["current_reference"] != reference
+                                                        && ui
+                                                            .small_button("Open current ↗")
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .on_hover_text(s(item, "current_path"))
+                                                            .clicked()
+                                                    {
+                                                        open_reference =
+                                                            Some(s(item, "current_reference").into());
+                                                    }
+                                                });
+                                            }
+                                        })
+                                        .response;
+                                    design::specimen_card_chrome(
+                                        ui.painter(),
+                                        card_resp.rect,
+                                        6.0_f32,
+                                        None,
+                                        p,
+                                        dark,
+                                    );
+                                    ui.add_space(5.0_f32);
                                 });
                             }
-                            ui.separator();
                         });
+                }
+
+                let next_off = report["next_offset"].as_u64();
+                if self.offset > 0 || next_off.is_some() {
+                    ui.add_space(4.0_f32);
+                    let (prev, go_next) = design::editorial_pager(
+                        ui,
+                        &range_text,
+                        self.offset > 0,
+                        next_off.is_some(),
+                    );
+                    if prev {
+                        next = Some(self.offset.saturating_sub(20));
+                    } else if go_next {
+                        if let Some(offset) = next_off {
+                            next = Some(offset as usize);
+                        }
                     }
-                });
-                ui.horizontal(|ui|{
-                    if self.offset>0 && ui.small_button("← Previous").clicked(){next=Some(self.offset.saturating_sub(20));}
-                    if let Some(offset)=report["next_offset"].as_u64(){if ui.small_button("Next →").clicked(){next=Some(offset as usize);}}
-                });
-                if let Some(offset)=next{self.offset=offset;self.search(ctx,root);}
-                if let Some(reference)=find{self.document(reference);}
-                if let Some((selection,range))=read{
-                    self.worker(ctx,root,move|db|{
-                        let ref_=selection["reference"].as_str().ok_or_else(||neural::failure("Missing selected reference"))?;
-                        let at=|n:&Value|n.as_u64().and_then(|v|usize::try_from(v).ok()).ok_or_else(||neural::failure("Invalid selected byte offset"));
-                        Ok(Reply::Excerpt(neural::context::read(db,ref_,Some(at(&selection["start"])?),Some(at(&selection["end"])?))?,[at(&range[0])?,at(&range[1])?]))
+                }
+
+                if let Some(offset) = next {
+                    self.offset = offset;
+                    self.search(ctx, root);
+                }
+                if let Some(reference) = find {
+                    self.document(reference);
+                }
+                if let Some((selection, range)) = read {
+                    self.worker(ctx, root, move |db| {
+                        let ref_ = selection["reference"]
+                            .as_str()
+                            .ok_or_else(|| neural::failure("Missing selected reference"))?;
+                        let at = |n: &Value| {
+                            n.as_u64()
+                                .and_then(|v| usize::try_from(v).ok())
+                                .ok_or_else(|| neural::failure("Invalid selected byte offset"))
+                        };
+                        Ok(Reply::Excerpt(
+                            neural::context::read(
+                                db,
+                                ref_,
+                                Some(at(&selection["start"])?),
+                                Some(at(&selection["end"])?),
+                            )?,
+                            [at(&range[0])?, at(&range[1])?],
+                        ))
                     });
                 }
             });
-        self.open = open && open_reference.is_none();
+
+        if open
+            && !egui::Popup::is_any_open(ctx)
+            && (scrim.clicked()
+                || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            open = false;
+        }
+        // Keep the search window open when opening a result so search results & scroll position persist.
+        self.open = open;
         open_reference
     }
 }

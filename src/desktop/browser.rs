@@ -175,11 +175,19 @@ impl App {
         self.banner(ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 34.0).max(80.0);
-            ui.add_sized(
-                [width, 26.0_f32],
-                egui::TextEdit::singleline(&mut self.workspace_filter)
-                    .hint_text("Search workspaces or tasks…"),
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            let width = (ui.available_width() - 34.0_f32).max(80.0_f32);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    design::search_field(
+                        ui,
+                        &mut self.workspace_filter,
+                        "Search workspaces or tasks…",
+                        "workspace-browser-search",
+                    );
+                },
             );
             if ui
                 .add_enabled_ui(!self.busy, |ui| {
@@ -242,162 +250,218 @@ impl App {
                 );
             });
         });
-        let width = ui.available_width();
-        let wide = width >= 460.0;
-        let counts = if wide { 115.0_f32 } else { 0.0_f32 };
-        let name_width = (width - counts - 91.0).max(110.0);
-        let (head, _) = ui.allocate_exact_size(egui::vec2(width, 27.0), egui::Sense::hover());
-        ui.painter().rect_filled(head, 0, p.header);
-        let font = egui::FontId::proportional(theme::SMALL_TEXT);
-        ui.painter().text(
-            egui::pos2(head.left() + 7.0, head.center().y),
-            egui::Align2::LEFT_CENTER,
-            "Name",
-            font.clone(),
-            p.muted,
-        );
-        if wide {
-            ui.painter().text(
-                egui::pos2(head.left() + name_width + 22.0, head.center().y),
-                egui::Align2::CENTER_CENTER,
-                "Tasks",
-                font.clone(),
-                p.muted,
-            );
-            ui.painter().text(
-                egui::pos2(head.left() + name_width + 79.0, head.center().y),
-                egui::Align2::CENTER_CENTER,
-                "Sessions",
-                font.clone(),
-                p.muted,
-            );
-        }
-        ui.painter().text(
-            egui::pos2(head.right() - 7.0, head.center().y),
-            egui::Align2::RIGHT_CENTER,
-            "Updated",
-            font,
-            p.muted,
-        );
-        if self.busy {
-            ui.horizontal(|ui| {
-                ui.label("Finding workspaces…");
-            });
-        }
-        if choices.is_empty() && !self.busy {
-            ui.add_space(30.0);
-            ui.label("No matching workspaces");
-            ui.label(RichText::new("Try another search, or open a saved progress folder.").weak());
-        }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .id_salt("workspace-file-list")
+        ui.add_space(4.0_f32);
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .corner_radius(7)
+            .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (index, w) in choices.iter().enumerate() {
-                    let selected = self.browse_selected.as_ref() == Some(&w.root);
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 31.0),
-                        egui::Sense::click(),
-                    );
-                    let fill = if selected {
-                        p.selection
-                    } else if response.hovered() {
-                        p.hover
-                    } else if index % 2 == 0 {
-                        p.canvas
-                    } else {
-                        p.panel
-                    };
-                    ui.painter().rect_filled(rect, 0, fill);
-                    if selected {
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-                            0,
-                            p.ink_on(theme::BLUE, p.selection),
-                        );
-                    }
-                    let icon_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.left() + 15.0, rect.center().y),
-                        egui::vec2(14.0, 14.0),
-                    );
-                    theme::paint_icon(
-                        ui.painter(),
-                        icon_rect,
-                        Icon::Folder,
-                        if w.ready {
-                            p.ink_on(theme::ACCENT, fill)
-                        } else {
-                            p.muted
-                        },
-                    );
-                    let text_rect = egui::Rect::from_min_max(
-                        rect.min + egui::vec2(30.0, 0.0),
-                        egui::pos2(rect.left() + name_width - 5.0, rect.bottom()),
-                    );
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(text_rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(&w.title)
-                                    .truncate()
-                                    .selectable(false)
-                                    .sense(egui::Sense::hover()),
-                            );
-                        },
-                    );
-                    if wide {
-                        ui.painter().text(
-                            egui::pos2(rect.left() + name_width + 22.0, rect.center().y),
-                            egui::Align2::CENTER_CENTER,
-                            w.tasks.to_string(),
-                            egui::FontId::monospace(theme::MONO_TEXT),
-                            p.muted,
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.left() + name_width + 79.0, rect.center().y),
-                            egui::Align2::CENTER_CENTER,
-                            w.sessions.to_string(),
-                            egui::FontId::monospace(theme::MONO_TEXT),
-                            p.muted,
-                        );
-                    }
+                let width = ui.available_width();
+                let wide = width >= 500.0_f32;
+                let date_w = 104.0_f32;
+                let sessions_w = 72.0_f32;
+                let tasks_w = 56.0_f32;
+                let right_cols = date_w + if wide { sessions_w + tasks_w } else { 0.0_f32 };
+                let (head, _) =
+                    ui.allocate_exact_size(egui::vec2(width, 28.0_f32), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    head,
+                    egui::CornerRadius {
+                        nw: 7,
+                        ne: 7,
+                        sw: 0,
+                        se: 0,
+                    },
+                    p.header,
+                );
+                let font = egui::FontId::proportional(theme::SMALL_TEXT);
+                ui.painter().text(
+                    egui::pos2(head.left() + 10.0_f32, head.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Name",
+                    font.clone(),
+                    p.muted,
+                );
+                if wide {
+                    let tasks_x = head.right() - date_w - sessions_w - tasks_w * 0.5_f32;
+                    let sessions_x = head.right() - date_w - sessions_w * 0.5_f32;
                     ui.painter().text(
-                        egui::pos2(rect.right() - 7.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        updated(w),
-                        egui::FontId::proportional(theme::SMALL_TEXT),
+                        egui::pos2(tasks_x, head.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        "Tasks",
+                        font.clone(),
                         p.muted,
                     );
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            ui.is_enabled(),
-                            selected,
-                            &w.title,
-                        )
-                    });
-                    let response = response.on_hover_text(format!(
-                        "{}\n{} · {}\n{}",
-                        w.title,
-                        counted(w.tasks as u64, "task", "tasks"),
-                        counted(w.sessions as u64, "session", "sessions"),
-                        w.root.display()
-                    ));
-                    if response.clicked() {
-                        self.browse_selected = Some(w.root.clone());
-                    }
-                    if !self.busy
-                        && (response.double_clicked()
-                            || (response.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                    {
-                        self.progress = w.root.to_string_lossy().into_owned();
-                        self.open();
-                    }
+                    ui.painter().text(
+                        egui::pos2(sessions_x, head.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        "Sessions",
+                        font.clone(),
+                        p.muted,
+                    );
                 }
+                ui.painter().text(
+                    egui::pos2(head.right() - 10.0_f32, head.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Updated",
+                    font,
+                    p.muted,
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(head.left(), head.bottom() - 0.5_f32),
+                        egui::pos2(head.right(), head.bottom() - 0.5_f32),
+                    ],
+                    egui::Stroke::new(1.0_f32, p.hairline),
+                );
+                if self.busy {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                ui.spinner();
+                                ui.label(RichText::new("Finding workspaces…").color(p.muted));
+                            });
+                        });
+                }
+                if choices.is_empty() && !self.busy {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            design::state_card(
+                                ui,
+                                design::StateKind::Empty,
+                                "No matching workspaces",
+                                "Try another search, or open a saved progress folder.",
+                                |_| {},
+                            );
+                        });
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .id_salt("workspace-file-list")
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0_f32;
+                        for (index, w) in choices.iter().enumerate() {
+                            let selected = self.browse_selected.as_ref() == Some(&w.root);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 32.0_f32),
+                                egui::Sense::click(),
+                            );
+                            let fill = if selected {
+                                p.selection
+                            } else if response.hovered() {
+                                p.hover
+                            } else if index % 2 == 0 {
+                                p.canvas
+                            } else {
+                                p.panel
+                            };
+                            ui.painter().rect_filled(rect, 0, fill);
+                            if selected {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(
+                                        rect.min,
+                                        egui::vec2(3.0_f32, rect.height()),
+                                    ),
+                                    0,
+                                    p.ink_on(p.accent, p.selection),
+                                );
+                            }
+                            let icon_rect = egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 16.0_f32, rect.center().y),
+                                egui::vec2(14.0_f32, 14.0_f32),
+                            );
+                            theme::paint_icon(
+                                ui.painter(),
+                                icon_rect,
+                                Icon::Folder,
+                                if w.ready {
+                                    p.ink_on(theme::ACCENT, fill)
+                                } else {
+                                    p.muted
+                                },
+                            );
+                            let name_right =
+                                (rect.right() - right_cols - 8.0_f32).max(rect.left() + 80.0_f32);
+                            let text_rect = egui::Rect::from_min_max(
+                                rect.min + egui::vec2(30.0_f32, 0.0_f32),
+                                egui::pos2(name_right, rect.bottom()),
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(text_rect)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&w.title).color(p.ink_on(p.text, fill)),
+                                        )
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::hover()),
+                                    );
+                                },
+                            );
+                            let meta_col = p.ink_on(p.muted, fill);
+                            if wide {
+                                let tasks_x =
+                                    rect.right() - date_w - sessions_w - tasks_w * 0.5_f32;
+                                let sessions_x = rect.right() - date_w - sessions_w * 0.5_f32;
+                                ui.painter().text(
+                                    egui::pos2(tasks_x, rect.center().y),
+                                    egui::Align2::CENTER_CENTER,
+                                    w.tasks.to_string(),
+                                    egui::FontId::monospace(theme::MONO_TEXT),
+                                    meta_col,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(sessions_x, rect.center().y),
+                                    egui::Align2::CENTER_CENTER,
+                                    w.sessions.to_string(),
+                                    egui::FontId::monospace(theme::MONO_TEXT),
+                                    meta_col,
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(rect.right() - 10.0_f32, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                updated(w),
+                                egui::FontId::proportional(theme::SMALL_TEXT),
+                                meta_col,
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::WidgetType::SelectableLabel,
+                                    ui.is_enabled(),
+                                    selected,
+                                    &w.title,
+                                )
+                            });
+                            let response = response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{}\n{} · {}\n{}",
+                                    w.title,
+                                    counted(w.tasks as u64, "task", "tasks"),
+                                    counted(w.sessions as u64, "session", "sessions"),
+                                    w.root.display()
+                                ));
+                            if response.clicked() {
+                                self.browse_selected = Some(w.root.clone());
+                            }
+                            if !self.busy
+                                && (response.double_clicked()
+                                    || (response.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                            {
+                                self.progress = w.root.to_string_lossy().into_owned();
+                                self.open();
+                            }
+                        }
+                    });
             });
     }
 }
