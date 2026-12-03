@@ -7,7 +7,7 @@ Open-source desktop studio and runtime for continuing AI personas that collabora
 Start with one command on Linux or macOS:
 
 ```sh
-git clone https://github.com/ai-personas/ai-personas.git && cd ai-personas && ./personas
+git clone https://github.com/ai-personas/ai-personas-runtime.git && cd ai-personas-runtime && ./personas
 ```
 
 Already cloned? Just run:
@@ -16,7 +16,7 @@ Already cloned? Just run:
 ./personas
 ```
 
-On first run, `./personas` builds the native release binaries automatically and opens **Persona Studio**.
+In a graphical session, `./personas` builds **Persona Studio** if needed and opens it. Without a display it opens the terminal UI instead. For first-time Codex sign-in, use **New workspace → Model connection → Codex** in the desktop app.
 
 ### Requirements
 
@@ -43,7 +43,7 @@ sudo apt-get update && sudo apt-get install -y build-essential pkg-config libgtk
 
 | Command | Description |
 | --- | --- |
-| `./personas` | Build on first run and open Persona Studio (falls back to terminal over SSH) |
+| `./personas` | Open Persona Studio (builds if needed); use the terminal UI without a display |
 | `./personas --build` | Rebuild release binaries and open Persona Studio |
 | `./personas --gui [DIR \| FILE]` | Open Persona Studio on a workspace folder or open a file directly in the native viewer |
 | `./personas --terminal` | Open the interactive terminal UI |
