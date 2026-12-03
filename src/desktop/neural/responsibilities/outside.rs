@@ -147,7 +147,7 @@ pub(super) fn current(
             top: 11,
             bottom: 11,
         })
-        .shadow(deliveries_hub::folio_shadow(dark))
+        .shadow(widgets::folio_shadow(dark))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {

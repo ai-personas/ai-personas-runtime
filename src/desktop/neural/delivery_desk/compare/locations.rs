@@ -95,7 +95,7 @@ pub(super) fn show(app: &App, ui: &mut Ui, r: &Comparison, found: &Locations) ->
         });
     }
     let mut page = found.offset / PAGE;
-    home::pager(ui, &mut page, found.matching, PAGE, "matching paths");
+    widgets::pager(ui, &mut page, found.matching, PAGE, "matching paths");
     if page != found.offset / PAGE {
         action = Some(Action::Page(page * PAGE));
     }

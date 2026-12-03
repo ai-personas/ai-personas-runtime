@@ -30,7 +30,7 @@ pub(super) fn starting_profile_credit(person: &Value) -> String {
 pub(super) fn starting_description(ui: &mut Ui, person: &Value) {
     let seed = s(person, "seed").trim();
     if !seed.is_empty() {
-        let copy = RichText::new(home::short_text(seed, 320)).size(15.0_f32);
+        let copy = RichText::new(widgets::short_text(seed, 320)).size(15.0_f32);
         let mut job = egui::WidgetText::from(copy).into_layout_job(
             ui.style(),
             egui::FontSelection::Default,
@@ -770,12 +770,11 @@ pub(super) fn scroll_section<R>(
 
 impl App {
     pub(super) fn show_person(&mut self, id: &str) {
-        self.compact_browser = false;
-        if self.layout.editor != Editor::People {
+        if self.tool != Some(Tool::Profile) {
             self.profile_view = ProfileView::Overview;
         }
         self.persona = id.into();
-        self.layout.editor = Editor::People;
+        self.tool = Some(Tool::Profile);
         self.align_profile_activity();
     }
 
@@ -797,7 +796,6 @@ impl App {
             .unwrap_or_default();
         if self.work != latest {
             self.work = latest.to_owned();
-            self.conversation_page = 0;
         }
     }
 
@@ -808,7 +806,7 @@ impl App {
             return;
         }
         self.align_profile_activity();
-        let compact = Self::constrained_activity_layout(ui.ctx());
+        let compact = Self::constrained_sheet_layout(ui);
         if compact {
             egui::ScrollArea::vertical()
                 .id_salt(("whole-persona-profile", &self.persona, self.profile_view))
@@ -828,7 +826,7 @@ impl App {
         .then_some(self.work.as_str());
 
         let (live_eval, base_eval, basis_code, basis_label) =
-            ecosystem::persona_live_eval(self, pid, scoped_work);
+            widgets::persona_live_eval(self, pid, scoped_work);
 
         let eval_work = if let Some(w) = scoped_work {
             Some(w.to_owned())
@@ -929,7 +927,7 @@ impl App {
         };
         ui.add_space(4.0_f32);
         let tabs = [
-            (ProfileView::Overview, "Overview".to_owned()),
+            (ProfileView::Overview, "Summary".to_owned()),
             (ProfileView::Briefs, "Received briefs".to_owned()),
             (ProfileView::Images, "Visual history".to_owned()),
             (
@@ -951,7 +949,7 @@ impl App {
                 ui.selectable_value(&mut self.profile_view, *view, label.as_str());
             }
         };
-        if Self::constrained_activity_layout(ui.ctx()) || ui.available_width() < 370.0_f32 {
+        if Self::constrained_sheet_layout(ui) {
             egui::ComboBox::from_id_salt("profile-section")
                 .selected_text(current)
                 .width(ui.available_width().min(230.0_f32))
@@ -1084,7 +1082,7 @@ impl App {
         let current = self.label(&self.persona).to_owned();
         let color = self.color(&self.persona);
         let mut selected = None;
-        if Self::constrained_activity_layout(ui.ctx()) || ui.available_width() < 370.0_f32 {
+        if Self::constrained_sheet_layout(ui) {
             let width = ui.available_width().max(1.0_f32);
             egui::ComboBox::from_id_salt("profile-persona")
                 .width(width.min(230.0_f32))
@@ -1273,7 +1271,7 @@ impl App {
                 let current_work_title = person_works
                     .iter()
                     .find(|(w, _)| *w == self.work)
-                    .map(|(_, t)| home::short_text(t, 34))
+                    .map(|(_, t)| widgets::short_text(t, 34))
                     .unwrap_or_else(|| "Select activity".to_owned());
                 egui::ComboBox::from_id_salt(("profile-activity-scope", &pid))
                     .width(220.0_f32)
@@ -1283,7 +1281,7 @@ impl App {
                             if ui
                                 .selectable_label(
                                     *w_id == self.work,
-                                    home::short_text(w_title, 48),
+                                    widgets::short_text(w_title, 48),
                                 )
                                 .on_hover_text(w_title)
                                 .clicked()
@@ -1473,7 +1471,7 @@ impl App {
                                 egui::Sense::hover(),
                             );
                             let painter = ui.painter_at(radar_rect);
-                            ecosystem::paint_radar(
+                            widgets::paint_radar(
                                 &painter,
                                 radar_rect.center(),
                                 40.0_f32,
@@ -1518,7 +1516,7 @@ impl App {
                                     }
                                 });
                             } else if let Some(ev) = &dossier.live_eval {
-                                let drives = ecosystem::top_drives(ev, 2);
+                                let drives = widgets::top_drives(ev, 2);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(4.0_f32, 3.0_f32);
                                     for (ax, val) in drives {
@@ -1555,17 +1553,16 @@ impl App {
             self.profile_view = ProfileView::Origin;
         }
         if open_lab {
-            self.layout.editor = Editor::Character;
+            self.tool = Some(Tool::Character);
         }
         if open_atlas {
-            self.layout.editor = Editor::Atlas;
+            self.tool = Some(Tool::Atlas);
         }
         if let Some(work_id) = message_work {
             self.open_home_message(&work_id, &pid);
         }
         if let Some(work_id) = chosen_work {
             self.work = work_id;
-            self.conversation_page = 0;
         }
         if let Some(id) = selected {
             self.show_person(&id);
@@ -1797,7 +1794,7 @@ impl App {
                         let w_title = self.work_name(w_id);
                         if !w_title.is_empty() {
                             ui.label(
-                                RichText::new(home::short_text(&w_title, 34))
+                                RichText::new(widgets::short_text(&w_title, 34))
                                     .small()
                                     .color(p.muted),
                             )
@@ -2032,7 +2029,7 @@ impl App {
                             let work_title = self.work_name(&st.work);
                             if !work_title.is_empty() {
                                 ui.label(
-                                    RichText::new(home::short_text(&work_title, 34))
+                                    RichText::new(widgets::short_text(&work_title, 34))
                                         .small()
                                         .color(p.muted),
                                 )
@@ -2104,7 +2101,7 @@ impl App {
                             );
                             for drive in st.leading_drives.iter().take(4) {
                                 let nice = title(drive);
-                                let shown = format!("↑ {}", home::short_text(&nice, 28));
+                                let shown = format!("↑ {}", widgets::short_text(&nice, 28));
                                 info_badge(ui, &shown, TEAL, false, Some(&nice));
                             }
                         }
@@ -2120,7 +2117,7 @@ impl App {
                             );
                             for axis in st.restrained_axes.iter().take(4) {
                                 let nice = title(axis);
-                                let shown = format!("↓ {}", home::short_text(&nice, 28));
+                                let shown = format!("↓ {}", widgets::short_text(&nice, 28));
                                 info_badge(ui, &shown, theme::ACCENT, false, Some(&nice));
                             }
                         }
@@ -2551,7 +2548,7 @@ impl App {
                             (None, false) => "Change".to_owned(),
                         };
                         let snippet = if !ep.reason.is_empty() {
-                            home::short_text(&ep.reason, snippet_limit)
+                            widgets::short_text(&ep.reason, snippet_limit)
                         } else if is_rollback {
                             "Rollback".to_owned()
                         } else if ep.epoch == Some(1) {
@@ -2692,7 +2689,7 @@ impl App {
                 ui.label(s(person, "seed"));
                 ui.add_space(8.0_f32);
                 if ui.button("Open Character Lab →").clicked() {
-                    self.layout.editor = Editor::Character;
+                    self.tool = Some(Tool::Character);
                 }
             };
             if let Some(values) = model.filter(|v| v.len() >= 3) {

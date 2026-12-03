@@ -169,7 +169,7 @@ impl Window {
                     .on_hover_text(&c.file);
             });
         }
-        home::pager(ui, &mut self.choose_page, choices.len(), PAGE, "ZIPs");
+        widgets::pager(ui, &mut self.choose_page, choices.len(), PAGE, "ZIPs");
         ui.add_space(6.);
         if let Some(b) = self.baseline {
             ui.small(format!(
@@ -451,7 +451,7 @@ impl Window {
                 });
             });
         }
-        home::pager(ui, &mut self.member_page, rows.len(), PAGE, "members");
+        widgets::pager(ui, &mut self.member_page, rows.len(), PAGE, "members");
     }
     fn show(&mut self, app: &App, ui: &mut Ui, p: &Package) {
         let Some(state) = self.compare.clone() else {
@@ -526,7 +526,7 @@ impl Return {
         let Self { mut window, edition, address, offset } = self;
         if window.root != app.root { return; }
         app.open_issued_package(ctx, &edition);
-        if app.layout.editor != Editor::Delivery || app.layout.delivery != edition { return; }
+        if app.tool != Some(Tool::Delivery) || app.layout.delivery != edition { return; }
         app.refresh_delivery_model();
         window.begin(ctx, Some((address, offset)));
         app.delivery_desk.compare = Some(window);
@@ -578,7 +578,7 @@ impl App {
             // Re-open the real edition on the chosen side (which can belong to
             // a different activity). The Save and Back actions must follow it.
             self.open_issued_package(ctx, &edition);
-            if self.layout.delivery == edition && self.layout.editor == Editor::Delivery {
+            if self.layout.delivery == edition && self.tool == Some(Tool::Delivery) {
                 self.open_package_file(ctx, &edition, &file);
                 self.preview_member = Some(member);
                 if let (Some(Ok(found)), Some(state)) = (w.locations.take(), w.compare.take()) {

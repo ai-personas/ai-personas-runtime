@@ -66,12 +66,12 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!("{} asked", self.label(s(brief, "requester"))));
                     let length = (ui.available_width() / 8.).clamp(30., 92.) as usize;
-                    if ui.link(home::short_text(&need, length)).on_hover_text(&need).clicked() {
+                    if ui.link(widgets::short_text(&need, length)).on_hover_text(&need).clicked() {
                         open = Some(work.to_owned());
                     }
                 });
             }
-            super::super::home::pager(ui, &mut page, total, PER_PAGE, "briefs");
+            super::super::widgets::pager(ui, &mut page, total, PER_PAGE, "briefs");
         });
         self.delivery_desk.brief_page = page;
         if let Some(work) = open { self.open_home_activity(&work); }
@@ -135,7 +135,7 @@ impl App {
                     }
                 });
             }
-            super::super::home::pager(ui, &mut page, total, PER_PAGE, "requests");
+            super::super::widgets::pager(ui, &mut page, total, PER_PAGE, "requests");
         });
         self.delivery_desk.request_page = page;
         if let Some(id) = selected {

@@ -237,10 +237,10 @@ impl Book {
                 let palette = theme::palette(ui);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
-                    if ui.link("← Activity").clicked() {
+                    if ui.small_button("Activity board").clicked() {
                         action = Some(Action::Activity);
                     }
-                    if ui.link("Responsibility board").clicked() {
+                    if ui.small_button("Responsibilities").clicked() {
                         action = Some(Action::Responsibilities);
                     }
                     if self.reading && !wide && ui.link("All editions").clicked() {
@@ -419,7 +419,7 @@ impl Book {
 impl App {
     pub(super) fn show_agreements(&mut self, edition: Option<String>) {
         self.agreement_book.open(&self.work, edition);
-        self.layout.editor = Editor::Agreements;
+        self.tool = Some(Tool::Agreements);
     }
     pub(super) fn agreements(&mut self, ui: &mut Ui) {
         if self.work.is_empty() {
@@ -478,8 +478,8 @@ impl App {
             }
             Some(Action::ResponsePage(offset)) => self.agreement_book.response_offset = offset,
             Some(Action::Index) => self.agreement_book.reading = false,
-            Some(Action::Activity) => self.layout.editor = Editor::Studio,
-            Some(Action::Responsibilities) => self.layout.editor = Editor::Responsibilities,
+            Some(Action::Activity) => self.tool = Some(Tool::Activity),
+            Some(Action::Responsibilities) => self.tool = Some(Tool::Responsibilities),
             Some(Action::Inspect(reference)) => self.open_resource(ui.ctx(), reference),
             Some(Action::Compose(form)) => {
                 self.error = None;

@@ -1,0 +1,1280 @@
+//! Bottom unified activity timeline: collapsible 32px live ticker with a mini
+//! density sparkline, expanding to a resizable activity strip with kind filter
+//! pills, an interactive chronological persona-colored scrubber, and virtualized
+//! event rows. Clicking a row or scrubbing focuses that event.
+use super::{
+    clock,
+    model::{clip, Entry, EntryKind, Node, StageModel},
+    Actions, Focus, View,
+};
+use crate::desktop::theme;
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, RichText, Shape, Stroke, StrokeKind,
+};
+
+const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
+const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
+const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+const ROW_HEIGHT: f32 = 21.0_f32;
+const ROW_SPACING: f32 = 1.0_f32;
+const MAX_ROWS: usize = 2000;
+const MAX_BUCKETS: usize = 96;
+const SPARKLINE_BARS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KindFilter {
+    #[default]
+    All,
+    Dialogue,
+    Deliveries,
+    Tools,
+    Outcomes,
+}
+
+impl KindFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::Dialogue,
+        Self::Deliveries,
+        Self::Tools,
+        Self::Outcomes,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Dialogue => "Dialogue",
+            Self::Deliveries => "Deliveries",
+            Self::Tools => "Tools",
+            Self::Outcomes => "Outcomes",
+        }
+    }
+
+    fn tone(self, p: theme::Palette) -> Color32 {
+        match self {
+            Self::All => p.accent,
+            Self::Dialogue => p.accent,
+            Self::Deliveries => TEAL,
+            Self::Tools => PURPLE,
+            Self::Outcomes => theme::GREEN,
+        }
+    }
+
+    fn matches(self, group: EntryKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Dialogue => matches!(group, EntryKind::Dialogue),
+            Self::Deliveries => matches!(group, EntryKind::Delivery),
+            Self::Tools => matches!(group, EntryKind::Tool),
+            Self::Outcomes => matches!(group, EntryKind::Outcome),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    generation: u64,
+    scope_work: Option<String>,
+    filter: KindFilter,
+    quiet: bool,
+    follow_focus: bool,
+    focus_node: Option<Node>,
+    bucket_count: usize,
+}
+
+impl CacheKey {
+    fn matches_rows(
+        &self,
+        generation: u64,
+        scope_work: Option<&str>,
+        filter: KindFilter,
+        quiet: bool,
+        follow_focus: bool,
+        focus_node: Option<&Node>,
+    ) -> bool {
+        self.generation == generation
+            && self.scope_work.as_deref() == scope_work
+            && self.filter == filter
+            && self.quiet == quiet
+            && self.follow_focus == follow_focus
+            && self.focus_node.as_ref() == focus_node
+    }
+}
+
+struct ExpandedCache {
+    key: CacheKey,
+    scoped_total: usize,
+    rows: Vec<usize>,
+    t_min: i64,
+    t_max: i64,
+    buckets: Vec<Bucket>,
+}
+
+struct CollapsedKey {
+    generation: u64,
+    scope_work: Option<String>,
+}
+
+impl CollapsedKey {
+    fn matches(&self, generation: u64, scope_work: Option<&str>) -> bool {
+        self.generation == generation && self.scope_work.as_deref() == scope_work
+    }
+}
+
+struct CollapsedCache {
+    key: CollapsedKey,
+    scoped_total: usize,
+    latest_idx: Option<usize>,
+    sparkline: Vec<Bucket>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    /// Collapsed to a 32px live ticker bar (defaults to expanded so the scrubber is visible).
+    pub collapsed: bool,
+    /// Active event-kind filter pill.
+    filter: KindFilter,
+    /// Only rows touching the focused node.
+    pub follow_focus: bool,
+    /// Last non-event focus node so clicking/scrubbing an event row keeps the filter anchored.
+    pinned_focus: Option<Node>,
+    /// Include appraisal and bootstrap bookkeeping.
+    pub quiet: bool,
+    /// Event sequence selected from the visual scrubber, consumed to scroll into view.
+    scrub_seq: Option<i64>,
+    /// Cached expanded rows and scrubber buckets.
+    cache: Option<ExpandedCache>,
+    /// Cached collapsed total, 8-bar sparkline, and latest event index.
+    collapsed_cache: Option<CollapsedCache>,
+}
+
+impl State {
+    fn ensure_expanded_cache(
+        &mut self,
+        model: &StageModel,
+        scope_work: Option<&str>,
+        focus: &Focus,
+        bucket_count: usize,
+    ) {
+        let fallback_focus = if self.follow_focus && self.pinned_focus.is_none() {
+            focus.node(model)
+        } else {
+            None
+        };
+        let focus_node = if self.follow_focus {
+            self.pinned_focus.as_ref().or(fallback_focus.as_ref())
+        } else {
+            None
+        };
+        let generation = model.generation;
+        if let Some(cache) = self.cache.as_mut() {
+            if cache.key.matches_rows(
+                generation,
+                scope_work,
+                self.filter,
+                self.quiet,
+                self.follow_focus,
+                focus_node,
+            ) {
+                if cache.key.bucket_count != bucket_count {
+                    cache.key.bucket_count = bucket_count;
+                    cache.buckets = build_buckets(
+                        &model.timeline,
+                        &cache.rows,
+                        bucket_count,
+                        cache.t_min,
+                        cache.t_max,
+                    );
+                }
+                return;
+            }
+        }
+
+        let mut scoped_total = 0usize;
+        let mut rows: Vec<usize> = Vec::new();
+        let mut t_min = i64::MAX;
+        let mut t_max = i64::MIN;
+        for (idx, e) in model.timeline.iter().enumerate().rev() {
+            if !scope_work.is_none_or(|w| e.work == w) {
+                continue;
+            }
+            if !self.quiet && e.is_quiet() {
+                continue;
+            }
+            scoped_total += 1;
+            if rows.len() < MAX_ROWS
+                && self.filter.matches(e.kind_group)
+                && (!self.follow_focus || focus_node.is_none_or(|n| e.touches(n)))
+            {
+                t_min = t_min.min(e.created);
+                t_max = t_max.max(e.created);
+                rows.push(idx);
+            }
+        }
+        if rows.is_empty() {
+            t_min = 0;
+            t_max = 0;
+        }
+        let buckets = build_buckets(&model.timeline, &rows, bucket_count, t_min, t_max);
+        let key_focus_node = focus_node.cloned();
+        self.cache = Some(ExpandedCache {
+            key: CacheKey {
+                generation,
+                scope_work: scope_work.map(str::to_owned),
+                filter: self.filter,
+                quiet: self.quiet,
+                follow_focus: self.follow_focus,
+                focus_node: key_focus_node,
+                bucket_count,
+            },
+            scoped_total,
+            rows,
+            t_min,
+            t_max,
+            buckets,
+        });
+    }
+
+    fn ensure_collapsed_cache(&mut self, model: &StageModel, scope_work: Option<&str>) {
+        if self
+            .collapsed_cache
+            .as_ref()
+            .is_some_and(|c| c.key.matches(model.generation, scope_work))
+        {
+            return;
+        }
+        self.collapsed_cache = Some(build_collapsed_cache(model, scope_work));
+    }
+}
+
+fn has_focus_node(focus: &Focus, model: &StageModel) -> bool {
+    match focus {
+        Focus::None => false,
+        Focus::Persona(_) | Focus::Work(_) | Focus::Outcome(_) | Focus::Delivery(_) => true,
+        Focus::Event(seq) => model.entry(*seq).is_some(),
+        Focus::Request(r) => model.need(r).and_then(|n| n.work.as_deref()).is_some(),
+    }
+}
+
+fn scrubber_bucket_count(available_width: f32) -> usize {
+    let width = if available_width.is_finite() {
+        available_width.max(64.0_f32)
+    } else {
+        64.0_f32
+    };
+    let inner_width = (width - 8.0_f32).max(0.0_f32);
+    ((inner_width / 5.0_f32).floor() as usize).clamp(16, MAX_BUCKETS)
+}
+
+fn find_row_pos(timeline: &[Entry], rows: &[usize], seq: i64) -> Option<usize> {
+    rows.binary_search_by(|&idx| {
+        timeline
+            .get(idx)
+            .map_or(std::cmp::Ordering::Greater, |e| seq.cmp(&e.seq))
+    })
+    .ok()
+}
+
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let head = bytes.len() % 3;
+    if head > 0 {
+        out.push_str(&s[..head]);
+    }
+    for chunk in bytes[head..].chunks_exact(3) {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        for &b in chunk {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Paint the timeline as the bottom-most panel.
+pub(super) fn show(
+    ctx: &egui::Context,
+    view: &View,
+    state: &mut State,
+    focus: &mut Focus,
+    _actions: &mut Actions,
+) {
+    let dark = ctx.style().visuals.dark_mode;
+    let p = theme::Palette::new(dark);
+    let collapsed = state.collapsed || view.model.timeline.is_empty();
+    let panel_id = if collapsed {
+        "stage-timeline-collapsed"
+    } else {
+        "stage-timeline"
+    };
+    let panel = egui::TopBottomPanel::bottom(panel_id)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::new()
+                .fill(p.panel)
+                .inner_margin(egui::Margin::symmetric(14, if collapsed { 4 } else { 6 })),
+        );
+    let panel = if collapsed {
+        panel.resizable(false).exact_height(32.0_f32)
+    } else {
+        panel
+            .resizable(true)
+            .default_height(154.0_f32)
+            .height_range(100.0_f32..=360.0_f32)
+    };
+    let bar = panel.show(ctx, |ui| {
+        let model = view.model;
+        if !matches!(*focus, Focus::Event(_)) {
+            state.pinned_focus = focus.node(model);
+        }
+        if collapsed {
+            collapsed_bar(ui, view, state, focus, p, dark);
+            return;
+        }
+        let has_focus = state.pinned_focus.is_some() || has_focus_node(focus, model);
+        let bucket_count = scrubber_bucket_count(ui.available_width());
+        state.ensure_expanded_cache(model, view.scope_work, focus, bucket_count);
+        let (rows_len, scoped_total) = match state.cache.as_ref() {
+            Some(c) => (c.rows.len(), c.scoped_total),
+            None => (0, 0),
+        };
+
+        // Header bar: toggle + filtered count + pill filters + right-aligned toggles.
+        let mut filter_changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
+            if toggle_heading(ui, false, p).clicked() {
+                state.collapsed = true;
+            }
+            let count_text = if rows_len == scoped_total {
+                format!(
+                    "{} {}",
+                    fmt_count(rows_len),
+                    if rows_len == 1 { "event" } else { "events" }
+                )
+            } else if scoped_total > rows_len && rows_len == MAX_ROWS {
+                format!(
+                    "latest {} of {}",
+                    fmt_count(rows_len),
+                    fmt_count(scoped_total)
+                )
+            } else {
+                format!("{} / {}", fmt_count(rows_len), fmt_count(scoped_total))
+            };
+            ui.label(RichText::new(count_text).monospace().size(10.5_f32).color(p.muted));
+            ui.add_space(4.0_f32);
+            for kind in KindFilter::ALL {
+                let active = state.filter == kind;
+                if pill_button(ui, kind.label(), active, kind.tone(p), p, dark).clicked()
+                    && state.filter != kind
+                {
+                    state.filter = kind;
+                    filter_changed = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0_f32;
+                ui.spacing_mut().button_padding = egui::vec2(7.0_f32, 2.0_f32);
+                if pill_button(ui, "Bookkeeping", state.quiet, p.muted, p, dark)
+                    .on_hover_text("Show appraisal and bootstrap bookkeeping events")
+                    .clicked()
+                {
+                    state.quiet = !state.quiet;
+                    filter_changed = true;
+                }
+                ui.add_enabled_ui(has_focus, |ui| {
+                    let active = has_focus && state.follow_focus;
+                    if pill_button(ui, "Only focus", active, p.accent, p, dark)
+                        .on_hover_text("Filter timeline to events touching the current focus")
+                        .clicked()
+                    {
+                        state.follow_focus = !state.follow_focus;
+                        filter_changed = true;
+                    }
+                });
+            });
+        });
+
+        let post_bucket_count = scrubber_bucket_count(ui.available_width());
+        if filter_changed || post_bucket_count != bucket_count {
+            state.ensure_expanded_cache(model, view.scope_work, focus, post_bucket_count);
+        }
+
+        let mut reset_filters = false;
+        let mut next_scrub_seq = state.scrub_seq.take();
+        if let Some(cache) = state.cache.as_ref() {
+            ui.add_space(3.0_f32);
+            scrubber(ui, view, cache, focus, &mut next_scrub_seq, p, dark);
+            ui.add_space(4.0_f32);
+
+            if cache.rows.is_empty() {
+                ui.horizontal(|ui| {
+                    let empty_copy = if model.timeline.is_empty() {
+                        "No activity recorded yet."
+                    } else if !state.quiet
+                        && state.filter == KindFilter::All
+                        && !state.follow_focus
+                    {
+                        "Only bookkeeping events recorded — toggle Bookkeeping to view."
+                    } else {
+                        "No events match the active filter."
+                    };
+                    ui.label(RichText::new(empty_copy).size(12.0_f32).color(p.muted));
+                    if !model.timeline.is_empty()
+                        && (state.filter != KindFilter::All || state.follow_focus)
+                    {
+                        let reset = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Reset")
+                                        .size(11.5_f32)
+                                        .color(p.ink_on(p.accent, p.panel)),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if reset.clicked() {
+                            reset_filters = true;
+                        }
+                    }
+                });
+            } else {
+                let scroll_target = next_scrub_seq
+                    .take()
+                    .and_then(|seq| find_row_pos(&model.timeline, &cache.rows, seq))
+                    .map(|idx| (idx.saturating_sub(1) as f32) * (ROW_HEIGHT + ROW_SPACING));
+                let show_work = model.works.len() > 1;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = ROW_SPACING;
+                    ui.style_mut().interaction.selectable_labels = false;
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt("stage-timeline-rows")
+                        .auto_shrink([false, false]);
+                    if let Some(offset) = scroll_target {
+                        scroll = scroll.vertical_scroll_offset(offset);
+                    }
+                    scroll.show_rows(ui, ROW_HEIGHT, cache.rows.len(), |ui, range| {
+                        for idx in range {
+                            if let Some(entry) = cache
+                                .rows
+                                .get(idx)
+                                .and_then(|&timeline_idx| model.timeline.get(timeline_idx))
+                            {
+                                row(ui, view, entry, idx, show_work, focus, p, dark);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        state.scrub_seq = next_scrub_seq;
+        if reset_filters {
+            state.filter = KindFilter::All;
+            state.follow_focus = false;
+        }
+    });
+    let r = bar.response.rect;
+    ctx.layer_painter(bar.response.layer_id).line_segment(
+        [
+            Pos2::new(r.left(), r.top() + 0.5_f32),
+            Pos2::new(r.right(), r.top() + 0.5_f32),
+        ],
+        Stroke::new(1.0_f32, p.border),
+    );
+}
+
+fn collapsed_bar(
+    ui: &mut egui::Ui,
+    view: &View,
+    state: &mut State,
+    focus: &mut Focus,
+    p: theme::Palette,
+    dark: bool,
+) {
+    if view.model.timeline.is_empty() {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.label(
+                RichText::new("▸ ACTIVITY")
+                    .monospace()
+                    .size(10.5_f32)
+                    .strong()
+                    .color(p.muted)
+                    .extra_letter_spacing(0.8_f32),
+            );
+            ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+            ui.label(
+                RichText::new("No activity yet")
+                    .size(11.5_f32)
+                    .color(p.muted),
+            );
+        });
+        return;
+    }
+    state.ensure_collapsed_cache(view.model, view.scope_work);
+    let mut expand = false;
+    if let Some(cache) = state.collapsed_cache.as_ref() {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0_f32;
+            if toggle_heading(ui, true, p).clicked() {
+                expand = true;
+            }
+            let count_label = format!(
+                "{} {}",
+                fmt_count(cache.scoped_total),
+                if cache.scoped_total == 1 {
+                    "event"
+                } else {
+                    "events"
+                }
+            );
+            ui.label(RichText::new(count_label).monospace().size(10.5_f32).color(p.muted));
+            mini_sparkline(ui, view, &cache.sparkline, cache.scoped_total, p);
+
+            // Subtle vertical divider between sparkline and latest event ticker.
+            let (sep_rect, _) =
+                ui.allocate_exact_size(egui::vec2(1.0_f32, 14.0_f32), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    Pos2::new(sep_rect.center().x, sep_rect.top()),
+                    Pos2::new(sep_rect.center().x, sep_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, p.hairline),
+            );
+
+            if let Some(latest) = cache
+                .latest_idx
+                .and_then(|idx| view.model.timeline.get(idx))
+            {
+                ticker_latest(ui, view, latest, focus, p, dark);
+            } else {
+                ui.label(
+                    RichText::new("No activity yet")
+                        .size(11.5_f32)
+                        .color(p.muted),
+                );
+            }
+        });
+    }
+    if expand {
+        state.collapsed = false;
+    }
+}
+
+fn toggle_heading(ui: &mut egui::Ui, collapsed: bool, p: theme::Palette) -> egui::Response {
+    let arrow = if collapsed { "▸" } else { "▾" };
+    let text = RichText::new(format!("{arrow} ACTIVITY"))
+        .monospace()
+        .size(10.5_f32)
+        .strong()
+        .color(p.muted)
+        .extra_letter_spacing(0.8_f32);
+    ui.add(egui::Button::new(text).frame(false))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if collapsed {
+            "Expand activity timeline"
+        } else {
+            "Collapse activity timeline"
+        })
+}
+
+fn pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    tone: Color32,
+    p: theme::Palette,
+    dark: bool,
+) -> egui::Response {
+    let fill = if active {
+        p.panel.lerp_to_gamma(tone, if dark { 0.22_f32 } else { 0.14_f32 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let ink = if active {
+        p.ink_on(tone, fill)
+    } else {
+        p.muted
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, ink.gamma_multiply(0.65_f32))
+    } else {
+        Stroke::new(0.75_f32, p.hairline)
+    };
+    let mut text = RichText::new(label).size(11.0_f32).color(ink);
+    if active {
+        text = text.strong();
+    }
+    let button = egui::Button::new(text)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(0.0_f32, 19.0_f32))
+        .wrap_mode(egui::TextWrapMode::Extend);
+    ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn mini_sparkline(
+    ui: &mut egui::Ui,
+    view: &View,
+    buckets: &[Bucket],
+    total_events: usize,
+    p: theme::Palette,
+) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0_f32, 14.0_f32), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.bottom() - 0.5_f32),
+            Pos2::new(rect.right(), rect.bottom() - 0.5_f32),
+        ],
+        Stroke::new(0.75_f32, p.hairline),
+    );
+    if buckets.is_empty() || total_events == 0 {
+        return;
+    }
+    let bars = buckets.len();
+    let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
+    let slot_w = rect.width() / bars as f32;
+    let bar_w = (slot_w - 1.0_f32).max(2.0_f32);
+    for (i, b) in buckets.iter().enumerate() {
+        if b.count == 0 {
+            continue;
+        }
+        let frac = b.count as f32 / max_count as f32;
+        let h = 2.0_f32 + (rect.height() - 3.0_f32) * frac;
+        let x0 = rect.left() + i as f32 * slot_w + (slot_w - bar_w) * 0.5_f32;
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(x0, rect.bottom() - 1.0_f32 - h),
+            Pos2::new(x0 + bar_w, rect.bottom() - 1.0_f32),
+        );
+        let raw = b
+            .dominant_actor
+            .as_deref()
+            .map_or(p.accent, |actor| actor_color(view, actor, p));
+        let col = p.ink_on(raw, p.panel);
+        painter.rect_filled(bar_rect, CornerRadius::same(1), col);
+    }
+    resp.on_hover_text(format!(
+        "{} {} · click ACTIVITY to inspect",
+        fmt_count(total_events),
+        if total_events == 1 { "event" } else { "events" }
+    ));
+}
+
+fn ticker_latest(
+    ui: &mut egui::Ui,
+    view: &View,
+    e: &Entry,
+    focus: &mut Focus,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let selected = *focus == Focus::Event(e.seq);
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let resp = ui
+        .scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                ui.add_space(4.0_f32);
+                let row_bg = if selected { p.selection } else { p.panel };
+                ui.label(
+                    RichText::new(clock(e.created))
+                        .monospace()
+                        .size(10.5_f32)
+                        .color(p.muted),
+                );
+                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                let raw_actor = actor_color(view, &e.actor, p);
+                let ink_actor = p.ink_on(raw_actor, row_bg);
+                paint_dot(ui, ink_actor, 6.0_f32);
+                ui.label(
+                    RichText::new(view.model.label(&e.actor))
+                        .size(12.0_f32)
+                        .strong()
+                        .color(ink_actor),
+                );
+                ui.label(RichText::new("·").size(11.0_f32).color(p.muted));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&e.summary)
+                            .size(12.0_f32)
+                            .color(if selected {
+                                p.text
+                            } else if dark {
+                                p.text.lerp_to_gamma(p.muted, 0.45_f32)
+                            } else {
+                                p.muted
+                            }),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(4.0_f32);
+            })
+            .response
+        })
+        .inner
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if selected || resp.hovered() {
+        let fill = if selected { p.selection } else { p.hover };
+        ui.painter().set(
+            bg_slot,
+            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(4), fill),
+        );
+    }
+    if resp.clicked() {
+        *focus = Focus::Event(e.seq);
+    }
+}
+
+struct Bucket {
+    count: usize,
+    latest_idx: Option<usize>,
+    dominant_actor: Option<String>,
+}
+
+fn pick_dominant_actor(actors: &[(&str, usize)]) -> Option<String> {
+    actors
+        .iter()
+        .max_by_key(|(actor, count)| {
+            (
+                *count,
+                usize::from(!matches!(*actor, "" | "User" | "user" | "*")),
+            )
+        })
+        .map(|(actor, _)| (*actor).to_owned())
+}
+
+fn bucket_index(
+    created: i64,
+    chron_idx: usize,
+    total: usize,
+    t_min: i64,
+    t_max: i64,
+    n: usize,
+) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let span = (t_max as i128 - t_min as i128) as f64;
+    if span > 0.0 {
+        let frac = (((created as i128 - t_min as i128) as f64) / span).clamp(0.0, 1.0);
+        ((frac * n as f64).floor() as usize).min(n - 1)
+    } else if total >= n && total > 0 {
+        (((chron_idx as u128 * n as u128) / total as u128) as usize).min(n - 1)
+    } else {
+        (n.saturating_sub(total) + chron_idx).min(n - 1)
+    }
+}
+
+fn build_buckets(
+    timeline: &[Entry],
+    rows_newest_first: &[usize],
+    n_buckets: usize,
+    t_min: i64,
+    t_max: i64,
+) -> Vec<Bucket> {
+    if rows_newest_first.is_empty() || n_buckets == 0 {
+        return Vec::new();
+    }
+    let n = n_buckets;
+    let mut counts = vec![0usize; n];
+    let mut latest: Vec<Option<usize>> = vec![None; n];
+    let mut actors: Vec<Vec<(&str, usize)>> = vec![Vec::new(); n];
+    let total = rows_newest_first.len();
+    for (chron_idx, &timeline_idx) in rows_newest_first.iter().rev().enumerate() {
+        let Some(entry) = timeline.get(timeline_idx) else {
+            continue;
+        };
+        let bucket_idx = bucket_index(entry.created, chron_idx, total, t_min, t_max, n);
+        counts[bucket_idx] += 1;
+        latest[bucket_idx] = Some(timeline_idx);
+        let actor = entry.actor.as_str();
+        let bucket_actors = &mut actors[bucket_idx];
+        if let Some((_, count)) = bucket_actors.iter_mut().find(|(a, _)| *a == actor) {
+            *count += 1;
+        } else {
+            bucket_actors.push((actor, 1));
+        }
+    }
+    (0..n)
+        .map(|i| Bucket {
+            count: counts[i],
+            latest_idx: latest[i],
+            dominant_actor: pick_dominant_actor(&actors[i]),
+        })
+        .collect()
+}
+
+fn build_collapsed_cache(model: &StageModel, scope_work: Option<&str>) -> CollapsedCache {
+    let mut scoped_total = 0usize;
+    let mut latest_idx: Option<usize> = None;
+    let mut t_min = i64::MAX;
+    let mut t_max = i64::MIN;
+    for (idx, e) in model.timeline.iter().enumerate() {
+        if !scope_work.is_none_or(|w| e.work == w) || e.is_quiet() {
+            continue;
+        }
+        scoped_total += 1;
+        latest_idx = Some(idx);
+        t_min = t_min.min(e.created);
+        t_max = t_max.max(e.created);
+    }
+    let sparkline = if scoped_total == 0 {
+        Vec::new()
+    } else {
+        let mut counts = [0usize; SPARKLINE_BARS];
+        let mut latest = [None::<usize>; SPARKLINE_BARS];
+        let mut actors: [Vec<(&str, usize)>; SPARKLINE_BARS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut chron_idx = 0usize;
+        for (idx, e) in model.timeline.iter().enumerate() {
+            if !scope_work.is_none_or(|w| e.work == w) || e.is_quiet() {
+                continue;
+            }
+            let bucket_idx =
+                bucket_index(e.created, chron_idx, scoped_total, t_min, t_max, SPARKLINE_BARS);
+            chron_idx += 1;
+            counts[bucket_idx] += 1;
+            latest[bucket_idx] = Some(idx);
+            let actor = e.actor.as_str();
+            let bucket_actors = &mut actors[bucket_idx];
+            if let Some((_, count)) = bucket_actors.iter_mut().find(|(a, _)| *a == actor) {
+                *count += 1;
+            } else {
+                bucket_actors.push((actor, 1));
+            }
+        }
+        (0..SPARKLINE_BARS)
+            .map(|i| Bucket {
+                count: counts[i],
+                latest_idx: latest[i],
+                dominant_actor: pick_dominant_actor(&actors[i]),
+            })
+            .collect()
+    };
+    CollapsedCache {
+        key: CollapsedKey {
+            generation: model.generation,
+            scope_work: scope_work.map(str::to_owned),
+        },
+        scoped_total,
+        latest_idx,
+        sparkline,
+    }
+}
+
+fn focused_bucket_index(
+    timeline: &[Entry],
+    rows: &[usize],
+    t_min: i64,
+    t_max: i64,
+    n_buckets: usize,
+    focused_seq: Option<i64>,
+) -> Option<usize> {
+    let seq = focused_seq?;
+    let total = rows.len();
+    if total == 0 || n_buckets == 0 {
+        return None;
+    }
+    let pos = find_row_pos(timeline, rows, seq)?;
+    let entry = rows.get(pos).and_then(|&idx| timeline.get(idx))?;
+    let chron_idx = total - 1 - pos;
+    Some(bucket_index(entry.created, chron_idx, total, t_min, t_max, n_buckets))
+}
+
+fn nearest_non_empty(buckets: &[Bucket], idx: usize) -> Option<usize> {
+    if buckets.get(idx).is_some_and(|b| b.count > 0) {
+        return Some(idx);
+    }
+    for offset in 1..buckets.len() {
+        if let Some(right) = idx.checked_add(offset) {
+            if buckets.get(right).is_some_and(|b| b.count > 0) {
+                return Some(right);
+            }
+        }
+        if let Some(left) = idx.checked_sub(offset) {
+            if buckets.get(left).is_some_and(|b| b.count > 0) {
+                return Some(left);
+            }
+        }
+    }
+    None
+}
+
+fn scrubber(
+    ui: &mut egui::Ui,
+    view: &View,
+    cache: &ExpandedCache,
+    focus: &mut Focus,
+    scrub_seq: &mut Option<i64>,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let width = ui.available_width().max(64.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 18.0_f32),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), p.plinth);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(0.75_f32, p.hairline),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(egui::vec2(4.0_f32, 2.0_f32));
+    if cache.rows.is_empty() || cache.buckets.is_empty() || inner.width() <= 4.0_f32 {
+        painter.line_segment(
+            [
+                Pos2::new(inner.left(), inner.center().y),
+                Pos2::new(inner.right(), inner.center().y),
+            ],
+            Stroke::new(0.75_f32, p.hairline),
+        );
+        return;
+    }
+
+    let buckets = &cache.buckets;
+    let n_buckets = buckets.len();
+    let focused_seq = match *focus {
+        Focus::Event(seq) => Some(seq),
+        _ => None,
+    };
+    let focused_bucket = focused_bucket_index(
+        &view.model.timeline,
+        &cache.rows,
+        cache.t_min,
+        cache.t_max,
+        n_buckets,
+        focused_seq,
+    );
+    let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
+    let slot_w = inner.width() / n_buckets as f32;
+    let gap = if slot_w >= 4.5_f32 { 1.5_f32 } else { 0.75_f32 };
+    let bar_w = (slot_w - gap).max(1.5_f32);
+
+    let pointer_bucket = resp
+        .hover_pos()
+        .or_else(|| resp.interact_pointer_pos())
+        .map(|pos| {
+            let rel = ((pos.x - inner.left()) / inner.width().max(1.0_f32)).clamp(0.0_f32, 0.9999_f32);
+            ((rel * n_buckets as f32).floor() as usize).min(n_buckets - 1)
+        });
+    let hovered_target = pointer_bucket.and_then(|idx| nearest_non_empty(buckets, idx));
+
+    // Faint bottom calibration line across the trough.
+    painter.line_segment(
+        [
+            Pos2::new(inner.left(), inner.bottom() - 0.5_f32),
+            Pos2::new(inner.right(), inner.bottom() - 0.5_f32),
+        ],
+        Stroke::new(0.5_f32, p.hairline),
+    );
+
+    let accent_tick = p.ink_on(p.accent, p.plinth);
+    for (i, b) in buckets.iter().enumerate() {
+        let slot_left = inner.left() + i as f32 * slot_w;
+        let slot_rect = Rect::from_min_max(
+            Pos2::new(slot_left, rect.top() + 1.0_f32),
+            Pos2::new(slot_left + slot_w, rect.bottom() - 1.0_f32),
+        );
+        let contains_focused = focused_bucket == Some(i);
+
+        if contains_focused {
+            painter.rect_filled(
+                slot_rect,
+                CornerRadius::same(2),
+                p.accent.gamma_multiply(if dark { 0.24_f32 } else { 0.18_f32 }),
+            );
+        } else if hovered_target == Some(i) {
+            painter.rect_filled(
+                slot_rect,
+                CornerRadius::same(2),
+                p.text.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 }),
+            );
+        }
+
+        if b.count > 0 {
+            let frac = b.count as f32 / max_count as f32;
+            let bar_h = 3.0_f32 + (inner.height() - 3.5_f32) * frac;
+            let x0 = slot_left + (slot_w - bar_w) * 0.5_f32;
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(x0, inner.bottom() - bar_h),
+                Pos2::new(x0 + bar_w, inner.bottom()),
+            );
+            let raw = b
+                .dominant_actor
+                .as_deref()
+                .map_or(p.accent, |actor| actor_color(view, actor, p));
+            let base = p.ink_on(raw, p.plinth);
+            let col = if contains_focused || hovered_target == Some(i) {
+                base
+            } else {
+                base.gamma_multiply(if dark { 0.82_f32 } else { 0.88_f32 })
+            };
+            painter.rect_filled(bar_rect, CornerRadius::same(1), col);
+        }
+
+        if contains_focused {
+            let cx = slot_rect.center().x;
+            painter.line_segment(
+                [
+                    Pos2::new(cx, rect.top() + 1.0_f32),
+                    Pos2::new(cx, rect.top() + 4.5_f32),
+                ],
+                Stroke::new(2.0_f32, accent_tick),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(cx, rect.bottom() - 3.0_f32),
+                    Pos2::new(cx, rect.bottom() - 1.0_f32),
+                ],
+                Stroke::new(2.0_f32, accent_tick),
+            );
+        }
+    }
+
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() || resp.dragged() {
+        if let Some(latest) = hovered_target
+            .and_then(|target_idx| buckets.get(target_idx))
+            .and_then(|b| b.latest_idx)
+            .and_then(|idx| view.model.timeline.get(idx))
+        {
+            *focus = Focus::Event(latest.seq);
+            *scrub_seq = Some(latest.seq);
+        }
+    }
+
+    if let Some(b) = hovered_target.and_then(|target_idx| buckets.get(target_idx)) {
+        if let Some(latest) = b.latest_idx.and_then(|idx| view.model.timeline.get(idx)) {
+            let count_word = if b.count == 1 { "event" } else { "events" };
+            let who = view.model.label(&latest.actor);
+            let sum = clip(&latest.summary, 68);
+            let tone = actor_color(view, &latest.actor, p);
+            resp.on_hover_ui(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                    ui.label(
+                        RichText::new(format!("{} UTC", clock(latest.created)))
+                            .monospace()
+                            .size(11.0_f32)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        RichText::new(format!("· {} {count_word} · latest:", fmt_count(b.count)))
+                            .size(11.5_f32)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        RichText::new(who)
+                            .size(11.5_f32)
+                            .strong()
+                            .color(p.ink(tone)),
+                    );
+                    ui.label(
+                        RichText::new(format!("— {sum}"))
+                            .size(11.5_f32)
+                            .color(p.text),
+                    );
+                });
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row(
+    ui: &mut egui::Ui,
+    view: &View,
+    e: &Entry,
+    row_idx: usize,
+    show_work: bool,
+    focus: &mut Focus,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let model = view.model;
+    let selected = *focus == Focus::Event(e.seq);
+    let zebra_bg = p
+        .panel
+        .lerp_to_gamma(p.header, if dark { 0.32_f32 } else { 0.28_f32 });
+    let base_bg = if selected {
+        p.selection
+    } else if row_idx % 2 == 1 {
+        zebra_bg
+    } else {
+        p.panel
+    };
+
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let resp = ui
+        .horizontal(|ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(ROW_HEIGHT);
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.add_space(5.0_f32);
+
+            // HH:MM mono clock.
+            ui.label(
+                RichText::new(clock(e.created))
+                    .monospace()
+                    .size(10.5_f32)
+                    .color(p.muted),
+            );
+
+            // Colored 6px actor dot + bold Actor (+ optional → Target).
+            let raw_actor = actor_color(view, &e.actor, p);
+            let ink_actor = p.ink_on(raw_actor, base_bg);
+            paint_dot(ui, ink_actor, 6.0_f32);
+            ui.label(
+                RichText::new(model.label(&e.actor))
+                    .size(12.0_f32)
+                    .strong()
+                    .color(ink_actor),
+            );
+            if !e.target.is_empty() && e.target != e.actor && e.target != "*" {
+                ui.label(
+                    RichText::new(format!("→ {}", model.label(&e.target)))
+                        .size(11.5_f32)
+                        .color(p.muted),
+                );
+            }
+
+            // Tiny kind pill.
+            let (kind_label, kind_tone) = kind_pill(e, p);
+            mini_pill(ui, kind_label, kind_tone, p, dark);
+
+            // Work badge ONLY when the workspace has more than one work.
+            if show_work && !e.work.is_empty() {
+                let work_label = clip(model.work_title(&e.work), 22);
+                mini_pill(ui, &work_label, p.accent, p, dark);
+            }
+
+            // Crisp truncated summary.
+            let summary_color = if selected {
+                p.text
+            } else {
+                p.text.lerp_to_gamma(p.muted, 0.35_f32)
+            };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&e.summary)
+                        .size(12.0_f32)
+                        .color(summary_color),
+                )
+                .truncate(),
+            );
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let hovered = resp.hovered();
+    if selected {
+        let accent_bar = Rect::from_min_max(
+            Pos2::new(resp.rect.left(), resp.rect.top() + 2.0_f32),
+            Pos2::new(resp.rect.left() + 2.5_f32, resp.rect.bottom() - 2.0_f32),
+        );
+        ui.painter().set(
+            bg_slot,
+            Shape::Vec(vec![
+                egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(4), p.selection)
+                    .into(),
+                egui::epaint::RectShape::stroke(
+                    resp.rect,
+                    CornerRadius::same(4),
+                    Stroke::new(0.75_f32, p.accent.gamma_multiply(0.55_f32)),
+                    StrokeKind::Inside,
+                )
+                .into(),
+                egui::epaint::RectShape::filled(
+                    accent_bar,
+                    CornerRadius::same(1),
+                    p.ink_on(p.accent, p.selection),
+                )
+                .into(),
+            ]),
+        );
+    } else if hovered {
+        ui.painter().set(
+            bg_slot,
+            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(4), p.hover),
+        );
+    } else if row_idx % 2 == 1 {
+        ui.painter().set(
+            bg_slot,
+            egui::epaint::RectShape::filled(resp.rect, CornerRadius::same(3), zebra_bg),
+        );
+    }
+
+    if resp.clicked() {
+        *focus = Focus::Event(e.seq);
+    }
+}
+
+fn kind_pill(e: &Entry, p: theme::Palette) -> (&'static str, Color32) {
+    if e.kind == "delivery_check" {
+        let tone = if e.summary.starts_with("Check failed") {
+            CORAL
+        } else {
+            theme::GREEN
+        };
+        return ("check", tone);
+    }
+    match e.kind_group {
+        EntryKind::Dialogue => ("msg", p.accent),
+        EntryKind::Delivery => ("delivery", TEAL),
+        EntryKind::Tool => ("tool", PURPLE),
+        EntryKind::Outcome => ("outcome", theme::GREEN),
+        EntryKind::System => ("sys", p.muted),
+    }
+}
+
+fn mini_pill(ui: &mut egui::Ui, label: &str, tone: Color32, p: theme::Palette, dark: bool) {
+    let fill = p
+        .panel
+        .lerp_to_gamma(tone, if dark { 0.16_f32 } else { 0.11_f32 });
+    let ink = p.ink_on(tone, fill);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(0.6_f32, ink.gamma_multiply(0.32_f32)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(label)
+                        .monospace()
+                        .size(9.5_f32)
+                        .color(ink),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .selectable(false),
+            );
+        });
+}
+
+fn paint_dot(ui: &mut egui::Ui, color: Color32, diameter: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), diameter * 0.5_f32, color);
+}
+
+fn actor_color(view: &View, actor: &str, p: theme::Palette) -> Color32 {
+    if actor.is_empty() || matches!(actor, "User" | "user" | "*") {
+        p.accent
+    } else {
+        view.color(actor)
+    }
+}

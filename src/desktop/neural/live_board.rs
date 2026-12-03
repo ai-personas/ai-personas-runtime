@@ -1489,7 +1489,7 @@ impl App {
             }
         });
         if open_responsibilities {
-            self.layout.editor = Editor::Responsibilities;
+            self.tool = Some(Tool::Responsibilities);
             return true;
         }
         if open_agreements {
@@ -2186,7 +2186,7 @@ impl App {
             self.show_human_request(&id);
         } else if inbox {
             self.inbox.list();
-            self.layout.editor = Editor::Inbox;
+            self.tool = Some(Tool::Inbox);
         }
         let n = self
             .records("deliveries")
@@ -2294,7 +2294,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if !self.toolchain.is_empty() {
-                            ecosystem::toolchain_strip(ui, &self.toolchain, "live", 10, true);
+                            widgets::toolchain_strip(ui, &self.toolchain, "live", 10, true);
                             ui.add_space(6.0_f32);
                         }
                         if people.is_empty() {
@@ -2413,7 +2413,7 @@ impl App {
             .and_then(|r| r["body"]["epoch"].as_u64())
             .filter(|&e| e > 0);
         let (live_eval, base_eval, basis_code, basis_label) =
-            ecosystem::persona_live_eval(self, person, Some(&self.work));
+            widgets::persona_live_eval(self, person, Some(&self.work));
         let mut toggle_filter = false;
         let mut open_lab = false;
         let mut enable_paused = false;
@@ -2512,7 +2512,7 @@ impl App {
             }
         });
         if let Some(ev) = live_eval {
-            let drives = ecosystem::top_drives(ev, 3)
+            let drives = widgets::top_drives(ev, 3)
                 .into_iter()
                 .map(|(k, v)| {
                     let delta = if basis_code == "contextual" {
@@ -2543,7 +2543,7 @@ impl App {
         }
         if open_lab {
             self.persona = person.to_owned();
-            self.layout.editor = Editor::Character;
+            self.tool = Some(Tool::Character);
         }
         if enable_paused {
             self.command(
@@ -3513,7 +3513,7 @@ impl App {
                                     result["file_path"].as_str().filter(|v| !v.is_empty())
                                 {
                                     let filename = path.rsplit('/').next().unwrap_or(path);
-                                    let (tag, tag_color) = ecosystem::format_pill(path);
+                                    let (tag, tag_color) = widgets::format_pill(path);
                                     compact_pill(
                                         ui,
                                         &format!("{tag} · {}", excerpt(filename, 26)),
@@ -3883,7 +3883,7 @@ impl App {
                                                 ),
                                             );
                                             if let Some((base, full_path, obj)) = cmd.lead_output {
-                                                let (_, tag_col) = ecosystem::format_pill(&full_path);
+                                                let (_, tag_col) = widgets::format_pill(&full_path);
                                                 let out_lbl = if cmd.output_count > 1 {
                                                     format!(
                                                         "→ {base} +{}",
@@ -4138,7 +4138,7 @@ impl App {
         }
         if let Some(file) = result["file_reference"].as_str() {
             let path = result["file_path"].as_str().unwrap_or(file);
-            let (tag, tag_color) = ecosystem::format_pill(path);
+            let (tag, tag_color) = widgets::format_pill(path);
             ui.horizontal(|ui| {
                 theme::glyph(ui, Icon::Files, p.ink(tag_color));
                 theme::badge(ui, tag, tag_color);
@@ -4180,7 +4180,7 @@ impl App {
                         let Some(object) = input["object"].as_str() else {
                             continue;
                         };
-                        let (tag, tag_color) = ecosystem::format_pill(name);
+                        let (tag, tag_color) = widgets::format_pill(name);
                         ui.horizontal_wrapped(|ui| {
                             theme::badge(ui, tag, tag_color);
                             if ui.link(name).on_hover_text(s(input, "reference")).clicked() {
@@ -4209,7 +4209,7 @@ impl App {
                         let Some(object) = file["object"].as_str() else {
                             continue;
                         };
-                        let (tag, tag_color) = ecosystem::format_pill(name);
+                        let (tag, tag_color) = widgets::format_pill(name);
                         ui.horizontal_wrapped(|ui| {
                             theme::glyph(ui, Icon::Files, p.ink(tag_color));
                             theme::badge(ui, tag, tag_color);
@@ -4301,7 +4301,7 @@ impl App {
                             else {
                                 continue;
                             };
-                            let (tag, tag_color) = ecosystem::format_pill(name);
+                            let (tag, tag_color) = widgets::format_pill(name);
                             ui.horizontal_wrapped(|ui| {
                                 theme::glyph(ui, Icon::Files, p.ink(tag_color));
                                 theme::badge(ui, tag, tag_color);

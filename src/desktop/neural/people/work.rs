@@ -152,7 +152,7 @@ impl App {
         }) {
             active_library_files += 1;
             let path = s(&asset["body"], "path");
-            let (tag, col) = ecosystem::format_pill(path);
+            let (tag, col) = widgets::format_pill(path);
             discipline_counts.entry(tag).or_insert((0, col)).0 += 1;
         }
         let mut disciplines: Vec<(&'static str, usize, Color32)> = discipline_counts
@@ -858,7 +858,7 @@ impl App {
                 self.profile_view = view;
             }
             Action::CharacterLab => {
-                self.layout.editor = Editor::Character;
+                self.tool = Some(Tool::Character);
             }
         }
     }
@@ -959,7 +959,7 @@ impl App {
             let mut counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
             for f in &files {
                 let path = asset_paths.get(f).copied().unwrap_or(f);
-                let (tag, col) = ecosystem::format_pill(path);
+                let (tag, col) = widgets::format_pill(path);
                 counts.entry(tag).or_insert((0, col)).0 += 1;
             }
             let activity_name = self.work_name(work);

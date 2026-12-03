@@ -4,8 +4,6 @@ mod event;
 mod index;
 use index::{Index, Kind, MatchReason};
 
-const SHORTCUT: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::K);
 const FIND_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
 const QUERY: &str = "workspace-find-query";
@@ -41,14 +39,6 @@ fn text_edit_focused(ctx: &egui::Context) -> bool {
 }
 
 impl App {
-    pub(super) fn find_hint(&self, ctx: &egui::Context) -> String {
-        format!(
-            "Find in workspace ({} / {})",
-            ctx.format_shortcut(&SHORTCUT),
-            ctx.format_shortcut(&FIND_SHORTCUT)
-        )
-    }
-
     pub(super) fn find_shortcut(&mut self, ctx: &egui::Context) {
         // egui keeps a modal's focus boundary until the end of its last frame.
         // Restore the prior editor when it can accept keyboard events again.
@@ -65,15 +55,15 @@ impl App {
                 }
             }
         }
-        let open_k = ctx.input_mut(|input| input.consume_shortcut(&SHORTCUT));
         let open_f = !text_edit_focused(ctx)
             && ctx.input_mut(|input| input.consume_shortcut(&FIND_SHORTCUT));
-        if open_k || open_f {
+        if open_f {
             self.open_workspace_find(ctx);
         }
     }
 
     pub(super) fn open_workspace_find(&mut self, ctx: &egui::Context) {
+        self.stage.palette.open = false;
         let finder = &mut self.workspace_find;
         if !finder.open {
             finder.previous_focus = ctx.memory(|m| m.focused());
@@ -84,11 +74,6 @@ impl App {
         finder.open = true;
         finder.focus_input = true;
         ctx.memory_mut(|m| m.request_focus(egui::Id::new(QUERY)));
-    }
-
-    pub(super) fn find_activities(&mut self, ctx: &egui::Context) {
-        self.open_workspace_find(ctx);
-        self.workspace_find.kind = Some(Kind::Activity);
     }
 
     pub(super) fn workspace_find_window(&mut self, ctx: &egui::Context) {
@@ -131,6 +116,12 @@ impl App {
 }
 
 impl Finder {
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.focus_input = false;
+        self.previous_focus = None;
+    }
+
     fn show(&mut self, ctx: &egui::Context, app: &App) -> Option<(Kind, String, String)> {
         let field_id = egui::Id::new(QUERY);
         let opening = std::mem::take(&mut self.focus_input);
@@ -158,7 +149,7 @@ impl Finder {
         let id = egui::Id::new(OVERLAY);
         let dark = ctx.style().visuals.dark_mode;
         let p = theme::Palette::new(dark);
-        let shortcut_label = ctx.format_shortcut(&SHORTCUT);
+        let shortcut_label = ctx.format_shortcut(&FIND_SHORTCUT);
         let area = egui::Modal::default_area(id).anchor(
             egui::Align2::CENTER_TOP,
             egui::vec2(
@@ -1247,7 +1238,7 @@ fn file_format_badge(path: &str) -> (String, Color32, &'static str) {
             | "gml"
             | "gm1"
             | "exc"
-    ) || ecosystem::is_numbered_gerber_ext(&ext);
+    ) || widgets::is_numbered_gerber_ext(&ext);
     if is_gerber {
         let code = if !ext.is_empty() && ext.len() <= 4 {
             ext.to_ascii_uppercase()
@@ -1265,7 +1256,7 @@ fn file_format_badge(path: &str) -> (String, Color32, &'static str) {
         "markdown" => ("MD".to_owned(), TEAL, "MD"),
         "sqlite3" | "sqlite" => ("SQL".to_owned(), PURPLE, "DATA"),
         _ => {
-            let (tag, col) = ecosystem::format_pill(path);
+            let (tag, col) = widgets::format_pill(path);
             let code = if !ext.is_empty() && ext.len() <= 4 {
                 ext.to_ascii_uppercase()
             } else {

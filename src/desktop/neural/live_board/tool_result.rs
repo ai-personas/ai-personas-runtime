@@ -10,29 +10,6 @@ impl App {
         Some((seq, &self.events[index]))
     }
 
-    pub(in super::super) fn overview_tool_result(
-        &self,
-        ui: &mut Ui,
-        work: &str,
-        person: &str,
-    ) -> Option<String> {
-        let (seq, event) = self.latest_tool_notice(work, person)?;
-        let receipt = &event["tool_outcome"];
-        let reference = receipt["result"].as_str()?;
-        let tool = s(&event["body"], "tool");
-        let mut open = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.weak(RichText::new("Last tool").small());
-            open = ui.link(RichText::new(operation_name(tool)).small())
-                .on_hover_text(format!("Open the {tool} receipt · event {seq}\n{}", s(event, "created_utc")))
-                .clicked();
-            if let Some(status) = result_status(receipt) {
-                ui.colored_label(theme::palette(ui).ink(theme::ACCENT), RichText::new(status).small());
-            }
-        });
-        open.then(|| reference.into())
-    }
-
     pub(super) fn last_tool_result(&mut self, ui: &mut Ui, person: &str, now: i64) {
         let Some((seq, event)) = self.latest_tool_notice(&self.work, person) else {
             return;

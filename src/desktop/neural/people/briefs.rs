@@ -192,7 +192,7 @@ impl ReceivedBriefs {
                             if !hit.work.trim().is_empty() {
                                 brief_pill(
                                     ui,
-                                    &home::short_text(hit.work.trim(), 22),
+                                    &widgets::short_text(hit.work.trim(), 22),
                                     p.muted,
                                     true,
                                     &format!("Activity scope: {}", hit.work.trim()),
@@ -211,7 +211,7 @@ impl ReceivedBriefs {
                         if !self.term.is_empty()
                             && (hit.preview_bytes[0] > 0 || hit.amendment_number.is_some())
                         {
-                            ui.strong(home::short_text(s(&hit.record, "original_need"), 96));
+                            ui.strong(widgets::short_text(s(&hit.record, "original_need"), 96));
                         }
                         if let Some(n) = hit.amendment_number {
                             brief_pill(

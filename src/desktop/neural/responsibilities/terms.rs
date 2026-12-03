@@ -252,13 +252,13 @@ pub(super) fn show(
             };
             let on = panel.as_ref().is_some_and(|p| p.actor == actor);
             let fill = if on {
-                deliveries_hub::dual_wash(palette, dark, hue)
+                widgets::dual_wash(palette, dark, hue)
             } else {
                 palette.panel
             };
             let ink = palette.ink_on(hue, fill);
             let stroke = if on {
-                Stroke::new(1.0_f32, deliveries_hub::dual_border(palette, dark, hue))
+                Stroke::new(1.0_f32, widgets::dual_border(palette, dark, hue))
             } else {
                 Stroke::new(0.9_f32, palette.border)
             };
@@ -354,7 +354,7 @@ pub(super) fn show(
         .fill(palette.panel)
         .stroke(Stroke::new(
             1.0_f32,
-            deliveries_hub::dual_border(palette, dark, actor_hue),
+            widgets::dual_border(palette, dark, actor_hue),
         ))
         .corner_radius(8)
         .inner_margin(egui::Margin {
@@ -363,7 +363,7 @@ pub(super) fn show(
             top: 11,
             bottom: 11,
         })
-        .shadow(deliveries_hub::folio_shadow(dark))
+        .shadow(widgets::folio_shadow(dark))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             eyebrow(ui, "Participation  /  Posted terms");

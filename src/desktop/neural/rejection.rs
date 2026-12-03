@@ -23,7 +23,7 @@ pub(super) struct Reader {
     target: Target,
     back: Vec<(Target, Page)>,
     page: Page,
-    away: Option<(String, Editor)>,
+    away: Option<(String, Option<Tool>)>,
     pending: Option<mpsc::Receiver<Report>>,
     report: Option<Report>,
     open_after_check: Option<(String, String)>,
@@ -40,6 +40,9 @@ enum Action {
 }
 
 impl Reader {
+    pub(super) fn return_from_away(&mut self) {
+        self.away = None;
+    }
     fn load(&mut self, ctx: &egui::Context, root: &std::path::Path) {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
@@ -298,9 +301,9 @@ impl App {
             return;
         };
         let journal =
-            self.layout.editor == Editor::Studio && self.live_board.holding_choice(reference);
+            self.tool == Some(Tool::Activity) && self.live_board.holding_choice(reference);
         let record =
-            self.layout.editor == Editor::Artifacts && self.selected_reference == *reference;
+            self.tool == Some(Tool::Artifacts) && self.selected_reference == *reference;
         if !(journal || record) || self.work != reader.target.work {
             self.rejection = None;
             return;
@@ -309,16 +312,22 @@ impl App {
             .link(format!("← Response at #{}", reader.target.seq))
             .clicked()
         {
-            self.layout.editor = *editor;
+            self.tool = *editor;
             if journal {
                 self.live_board
                     .show_event(&reader.target.work, reader.target.seq, self.cursor);
             }
-            reader.away = None;
+            reader.return_from_away();
             reader.load(ui.ctx(), &self.root);
         }
     }
     pub(super) fn rejection_window(&mut self, ctx: &egui::Context) {
+        if self.tool.is_none() {
+            if let Some(reader) = self.rejection.as_mut().filter(|r| r.away.is_some()) {
+                reader.return_from_away();
+                reader.load(ctx, &self.root);
+            }
+        }
         if self.rejection.as_ref().is_none_or(|r| r.away.is_some()) {
             return;
         }
@@ -348,11 +357,11 @@ impl App {
                 r.open_after_check = Some((call, input));
             }
             Some(Action::Read(reference)) => {
-                r.away = Some((reference.clone(), self.layout.editor));
+                r.away = Some((reference.clone(), self.tool));
                 self.open_resource(ctx, reference);
             }
             Some(Action::Journal(reference)) => {
-                r.away = Some((reference.clone(), self.layout.editor));
+                r.away = Some((reference.clone(), self.tool));
                 self.open_choice_or_record(ctx, reference);
             }
             Some(Action::Follow(t)) => {

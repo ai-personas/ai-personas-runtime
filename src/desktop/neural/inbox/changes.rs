@@ -241,7 +241,7 @@ impl App {
             return;
         };
         if let Some(generation) = r.preview {
-            if self.layout.editor == Editor::Artifacts
+            if self.tool == Some(Tool::Artifacts)
                 && self.artifact_mode == ArtifactView::Retained
                 && generation == self.preview_generation
             {

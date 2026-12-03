@@ -199,21 +199,6 @@ impl Desk {
         self.model.as_ref()?.files.get(self.selected).map(|f| f.reference.as_str())
     }
 
-    pub(super) fn select_file_reference(&mut self, delivery: &str, reference: &str) {
-        self.pending_file = Some(reference.to_owned());
-        if self.package == delivery {
-            if let Some(idx) = self
-                .model
-                .as_ref()
-                .and_then(|p| p.by_reference.get(reference).copied())
-            {
-                self.selected = idx;
-                self.focus_preview = true;
-                self.pending_file = None;
-            }
-        }
-    }
-
     pub(super) fn record_origin(
         &mut self,
         from_delivery: bool,
@@ -1200,21 +1185,12 @@ impl App {
 
     fn delivery_breadcrumb(&mut self, ui: &mut Ui, package: Option<&Package>, compact: bool) {
         ui.horizontal_wrapped(|ui| {
-            let overview = if compact {
-                "← Overview"
-            } else {
-                "← Workspace overview"
-            };
-            if ui.link(overview).clicked() {
-                self.layout.editor = Editor::Home;
-            }
-            ui.weak("/");
             if ui
-                .link("Deliveries")
-                .on_hover_text("Browse all deliveries across the workspace")
+                .link("Issued editions")
+                .on_hover_text("Browse issued editions for this activity")
                 .clicked()
             {
-                self.layout.editor = Editor::Deliveries;
+                self.browse_editions();
             }
             if let Some(p) = package {
                 let work = s(&p.body, "work");
@@ -1223,7 +1199,7 @@ impl App {
                 let label = if compact {
                     "Activity".to_owned()
                 } else {
-                    home::short_text(
+                    widgets::short_text(
                         &title,
                         (ui.available_width() / 9.0_f32).clamp(14.0_f32, 72.0_f32) as usize,
                     )
@@ -1251,8 +1227,7 @@ impl App {
         };
         let has_md = p.files.iter().any(|f| f.format.markdown());
         let has_zip = p.files.iter().any(|f| f.format.archive());
-        let mut go_home = false;
-        let mut go_deliveries = false;
+        let mut go_editions = false;
         let mut go_activity: Option<String> = None;
 
         egui::Frame::new()
@@ -1385,23 +1360,19 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0_f32;
-                            if ui.link("← Overview").clicked() {
-                                go_home = true;
-                            }
-                            ui.weak("/");
                             if ui
-                                .link("Deliveries")
-                                .on_hover_text("Browse all deliveries across the workspace")
+                                .link("Issued editions")
+                                .on_hover_text("Browse issued editions for this activity")
                                 .clicked()
                             {
-                                go_deliveries = true;
+                                go_editions = true;
                             }
                             let work = s(b, "work");
                             if !work.is_empty() {
                                 let act_title = self.work_name(work);
                                 ui.weak("/");
                                 let max_chars = ((ui.available_width() / 7.8_f32) as usize).clamp(12, 46);
-                                let short = home::short_text(&act_title, max_chars);
+                                let short = widgets::short_text(&act_title, max_chars);
                                 if ui
                                     .link(short)
                                     .on_hover_text(format!("{act_title}\n{work}"))
@@ -1415,10 +1386,8 @@ impl App {
                 });
             });
 
-        if go_home {
-            self.layout.editor = Editor::Home;
-        } else if go_deliveries {
-            self.layout.editor = Editor::Deliveries;
+        if go_editions {
+            self.browse_editions();
         } else if let Some(work) = go_activity {
             self.open_home_activity(&work);
         }
@@ -1574,7 +1543,7 @@ impl App {
                         let issue_col = if check_tally.passed > 0 {
                             theme::ACCENT
                         } else {
-                            deliveries_hub::PEER_CONCERN_COLOR
+                            widgets::PEER_CONCERN_COLOR
                         };
                         let stamp_lbl = if check_tally.total > 1 {
                             format!("! CHECK ISSUE · {}/{}", check_tally.issues, check_tally.total)
@@ -1585,7 +1554,7 @@ impl App {
                             .as_ref()
                             .map(|(_, _, h)| h.as_str())
                             .unwrap_or("Receiving check recorded an issue");
-                        deliveries_hub::verification_seal_stamp(ui, &stamp_lbl, issue_col, true, hover);
+                        widgets::verification_seal_stamp(ui, &stamp_lbl, issue_col, true, hover);
                     } else if check_tally.all_passed() {
                         let mut hover = check_badge
                             .as_ref()
@@ -1596,7 +1565,7 @@ impl App {
                                 "\nNote: issuer declared this edition partial or with open items — see Use & limits.",
                             );
                         }
-                        deliveries_hub::verification_seal_stamp(
+                        widgets::verification_seal_stamp(
                             ui,
                             "VERIFIED SEAL",
                             theme::GREEN,
@@ -1611,7 +1580,7 @@ impl App {
                         let hover = format!(
                             "{base}\n0 receiving checks recorded for this edition — operator acceptance is distinct from a Verified Seal.\nClick to inspect Checks & reviews."
                         );
-                        if deliveries_hub::operator_accepted_stamp(
+                        if widgets::operator_accepted_stamp(
                             ui,
                             "ACCEPTED · NO CHECKS",
                             theme::BLUE,
@@ -1922,7 +1891,7 @@ impl App {
         self.finding_return_link(ui);
         self.refresh_delivery_model();
         let package = self.delivery_desk.model.clone();
-        let compact = Self::constrained_activity_layout(ui.ctx());
+        let compact = ui.available_width() < 760.0_f32;
         let Some(p) = package else {
             self.delivery_breadcrumb(ui, None, compact);
             ui.add_space(6.0_f32);
@@ -1958,7 +1927,7 @@ impl App {
             self.workbench_command_bar(ui, &p);
             ui.add_space(8.0_f32);
 
-            let pane_h = (ui.available_height() - 4.0_f32).max(460.0_f32);
+            let pane_h = (ui.available_height() - 4.0_f32).max(260.0_f32);
             let gap = 12.0_f32;
             let left_w = (avail_w * 0.34_f32).clamp(372.0_f32, 416.0_f32);
             let right_w = (avail_w - gap - left_w).max(460.0_f32);
@@ -2407,7 +2376,7 @@ impl App {
         let mut open_issuer = None;
         let mut toggle_category = None;
         let colors = theme::palette(ui);
-        let compact = Self::constrained_activity_layout(ui.ctx());
+        let compact = ui.available_width() < 760.0_f32;
         let (scope_label, scope_tint) = scope(b);
         let owner = s(b, "owner");
         let owner_label = self.label(owner).to_owned();
@@ -2925,10 +2894,10 @@ impl App {
                                         .strong()
                                         .color(cam_ink),
                                 )
-                                .fill(deliveries_hub::dual_wash(colors, dark, cam_hue))
+                                .fill(widgets::dual_wash(colors, dark, cam_hue))
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    deliveries_hub::dual_border(colors, dark, cam_hue),
+                                    widgets::dual_border(colors, dark, cam_hue),
                                 ))
                                 .corner_radius(5)
                                 .small();
@@ -2958,14 +2927,17 @@ impl App {
                     });
                 } else {
                     heading(ui, "File preview");
+                    let combo_w = ui.available_width();
                     egui::ComboBox::from_id_salt(("issued-file-select", &p.reference))
                         .selected_text(&p.files[desk.selected].path)
-                        .width(ui.available_width())
+                        .width(combo_w)
                         .truncate()
                         .show_ui(ui, |ui| {
-                            if Self::constrained_activity_layout(ui.ctx()) {
+                            if combo_w < 760.0_f32 {
                                 ui.set_max_width(
-                                    (ui.ctx().content_rect().width() - 18.0_f32).max(1.0_f32),
+                                    combo_w
+                                        .min(ui.ctx().content_rect().width() - 18.0_f32)
+                                        .max(1.0_f32),
                                 );
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             }

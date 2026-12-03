@@ -22,7 +22,20 @@ impl Panel {
         reference: &str,
         last_event: Option<i64>,
     ) {
-        let (request, _) = reference.rsplit_once('@').unwrap();
+        let Some((request, _)) = reference.rsplit_once('@') else {
+            if self
+                .observed
+                .as_ref()
+                .is_none_or(|(r, e)| r != reference || *e != last_event)
+            {
+                *self = Self {
+                    observed: Some((reference.into(), last_event)),
+                    page: Some(Err("Invalid request reference.".into())),
+                    ..Default::default()
+                };
+            }
+            return;
+        };
         if self.request != request {
             *self = Self {
                 request: request.into(),

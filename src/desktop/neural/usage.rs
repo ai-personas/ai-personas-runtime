@@ -74,7 +74,7 @@ impl Panel {
                         .find(|(id, _)| id == work)
                         .map(|(_, t)| t.as_str());
                     let current = full_title
-                        .map(|t| home::short_text(t, text_limit))
+                        .map(|t| widgets::short_text(t, text_limit))
                         .unwrap_or_else(|| "Choose activity…".into());
                     let combo = egui::ComboBox::from_id_salt("usage-activity-picker")
                         .selected_text(current)
@@ -85,7 +85,7 @@ impl Panel {
                                 ui.selectable_value(
                                     work,
                                     id.clone(),
-                                    home::short_text(title, dropdown_limit),
+                                    widgets::short_text(title, dropdown_limit),
                                 )
                                 .on_hover_text(title);
                             }

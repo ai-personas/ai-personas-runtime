@@ -65,8 +65,11 @@ fn save_new_file_with(
     path: &std::path::Path,
     write: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())
-        .map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Invalid export path".to_owned())?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     write(file.as_file_mut())?;
     file.as_file().sync_all().map_err(|e| e.to_string())?;
     file.persist_noclobber(path)
@@ -332,7 +335,7 @@ impl App {
             } else {
                 if let Contents::Deliveries { work, label, editions } = &dialog.contents {
                     eyebrow(ui, if work.is_some() { "Issued editions  /  Selected activity" } else { "Issued editions  /  Whole workspace" });
-                    ui.add(egui::Label::new(RichText::new(home::short_text(label, 110)).strong()).wrap());
+                    ui.add(egui::Label::new(RichText::new(widgets::short_text(label, 110)).strong()).wrap());
                     ui.push_id(("listed-editions", dialog.serial), |ui| ui.collapsing(counted(editions.len() as u64, "issued edition", "issued editions"), |ui| {
                         if let Some(work) = work { ui.small(work); }
                         for edition in editions {

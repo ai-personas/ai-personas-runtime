@@ -84,7 +84,7 @@ impl Form {
                     RichText::new(if need.is_empty() {
                         "Open conversation".to_owned()
                     } else {
-                        home::short_text(need, 80)
+                        widgets::short_text(need, 80)
                     })
                     .strong()
                     .color(p.text),

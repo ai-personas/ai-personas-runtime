@@ -58,7 +58,7 @@ enum Target {
 
 #[derive(Clone)]
 struct Origin {
-    editor: Editor,
+    editor: Option<Tool>,
     asset: String,
     person: String,
     work: String,
@@ -208,24 +208,24 @@ fn rows(page: &Value) -> &[Value] {
 impl App {
     pub(super) fn open_file_history(&mut self, ctx: &egui::Context, reference: &str) {
         self.print_preview = None;
-        let package = match self.layout.editor {
-            Editor::Delivery => Some(delivery_desk::ReturnTo {
+        let package = match self.tool {
+            Some(Tool::Delivery) => Some(delivery_desk::ReturnTo {
                 package: self.layout.delivery.clone(),
                 work: self.work.clone(),
                 file: reference.into(),
             }),
-            Editor::Artifacts => self.delivery_desk.return_for(&self.selected_reference),
+            Some(Tool::Artifacts) => self.delivery_desk.return_for(&self.selected_reference),
             _ => None,
         };
         let origin = Origin {
-            editor: self.layout.editor,
+            editor: self.tool,
             asset: self.selected_reference.clone(),
             person: self.persona.clone(),
             work: self.work.clone(),
             profile: self.profile_view,
-            edition: match self.layout.editor {
-                Editor::Delivery => Some(self.layout.delivery.clone()),
-                Editor::Artifacts if self.selected_reference == reference => self.preview_package.clone(),
+            edition: match self.tool {
+                Some(Tool::Delivery) => Some(self.layout.delivery.clone()),
+                Some(Tool::Artifacts) if self.selected_reference == reference => self.preview_package.clone(),
                 _ => None,
             },
             package,
@@ -247,16 +247,20 @@ impl App {
         }
         let matches = match &self.file_history.target {
             Some(Target::File(r)) => {
-                self.layout.editor == Editor::Artifacts && self.selected_reference == *r
+                self.tool == Some(Tool::Artifacts) && self.selected_reference == *r
             }
-            Some(Target::Activity(w)) => self.layout.editor == Editor::Studio && self.work == *w,
+            Some(Target::Activity(w)) => self.tool == Some(Tool::Activity) && self.work == *w,
             Some(Target::Delivery(r)) => {
-                (self.layout.editor == Editor::Delivery && self.layout.delivery == *r)
-                    || (self.layout.editor == Editor::Artifacts && self.selected_reference == *r)
+                (self.tool == Some(Tool::Delivery) && self.layout.delivery == *r)
+                    || (self.tool == Some(Tool::Artifacts) && self.selected_reference == *r)
             }
-            None => false,
+            None => return,
         };
-        if !matches || !ui.link("← Back to file history").clicked() {
+        if !matches {
+            self.file_history.target = None;
+            return;
+        }
+        if !ui.link("← Back to file history").clicked() {
             return;
         }
         self.print_preview = None;
@@ -265,21 +269,21 @@ impl App {
         };
         self.persona = origin.person;
         self.work = origin.work;
-        self.layout.editor = origin.editor;
+        self.tool = origin.editor;
         match origin.editor {
-            Editor::Delivery => {
+            Some(Tool::Delivery) => {
                 if let Some(package) = &origin.package {
                     self.return_to_issued_file(package);
                 }
             }
-            Editor::Artifacts => {
+            Some(Tool::Artifacts) => {
                 if self.selected_reference != origin.asset || self.preview_package != origin.edition {
                     let selected = origin.edition.map(|edition| self.issued_selection(edition, &origin.asset));
                     self.open_named_resource(ui.ctx(), origin.asset.clone(), selected);
                 }
                 self.delivery_desk.set_return(&origin.asset, origin.package);
             }
-            Editor::People => self.profile_view = origin.profile,
+            Some(Tool::Profile) => self.profile_view = origin.profile,
             _ => {}
         }
         self.file_history.visible = true;

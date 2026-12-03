@@ -77,13 +77,6 @@ pub(super) enum Dialog {
         provider: String,
     },
     Review(edition_review::Form),
-    Reasoning {
-        persona: String,
-        expected: String,
-        model: String,
-        effort: String,
-        reason: String,
-    },
     Settings(connection::Form),
     Render(super::render::RenderDialog),
 }
@@ -125,9 +118,6 @@ impl Dialog {
         match self {
             Self::Review(form) => id.with(&form.edition),
             Self::Amendment(form) => id.with(form.work()),
-            Self::Reasoning {
-                persona, expected, ..
-            } => id.with((persona, expected)),
             Self::Participation {
                 work,
                 person,
@@ -162,7 +152,6 @@ impl Dialog {
             Self::Persona { .. } => "New persona",
             Self::Review(_) => "Review delivery",
             Self::Amendment(_) => "Amend the brief",
-            Self::Reasoning { .. } => "Change reasoning settings",
             Self::Agreement(form) => form.title(),
             Self::Settings(_) => "Workspace settings",
             Self::Render(_) => "Render OpenSCAD project",
@@ -278,14 +267,6 @@ impl Dialog {
                 accent: theme::ACCENT,
                 default_w: 540.0_f32,
                 default_h: 580.0_f32,
-            },
-            Self::Reasoning { persona, .. } => ModalChrome {
-                window_id: "studio-reasoning",
-                category: "MODEL",
-                icon: None,
-                accent: persona_color(persona),
-                default_w: 500.0_f32,
-                default_h: 470.0_f32,
             },
             Self::Agreement(_) => ModalChrome {
                 window_id: "studio-agreement",
@@ -506,7 +487,7 @@ impl App {
         if self.dialog.is_none() {
             self.dialog = Some(Dialog::Settings(connection::Form::new(self)));
         } else if !matches!(self.dialog, Some(Dialog::Settings(_))) {
-            self.notice = "Close the current form before opening settings. To keep the draft, open another operator desk from + New.".into();
+            self.notice = "Close the current form before opening settings. To keep the draft, open another operator desk from the command palette (⌘K).".into();
         }
     }
 
@@ -601,17 +582,6 @@ impl App {
         }
     }
 
-    pub(super) fn delivery_review(&mut self, ui: &mut Ui, delivery: &Value) {
-        let r = &delivery["reference"];
-        if let (Some(id), Some(revision)) = (r["id"].as_str(), r["revision"].as_i64()) {
-            self.review_controls(
-                ui,
-                &format!("delivery:{id}@{revision}"),
-                s(&delivery["body"], "title"),
-            );
-        }
-    }
-
     pub(super) fn review_controls(&mut self, ui: &mut Ui, reference: &str, title: &str) {
         let basis = &self.snapshot.status["delivery_mandates"][reference];
         if basis["same_revision"] == false {
@@ -679,7 +649,6 @@ impl App {
         let title: String = if max_w < 360.0_f32 {
             match &draft {
                 Dialog::Settings(_) => "Settings",
-                Dialog::Reasoning { .. } => "Reasoning",
                 Dialog::Resume(_) => "Participation",
                 Dialog::ResumeAll(_) => "Resume all",
                 Dialog::Review(_) => "Review",
@@ -733,7 +702,6 @@ impl App {
             .resizable(true)
             .show(ctx, |ui| {
                 let p = theme::palette(ui);
-                let wf = (!self.work.is_empty()).then_some(self.work.as_str());
                 let show_badge = ui.available_width() >= 270.0_f32;
                 let hdr = egui::Frame::new()
                     .fill(p.header)
@@ -745,13 +713,6 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0_f32;
                             match &draft {
-                                Dialog::Reasoning { persona, .. } => {
-                                    let (sig_rect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(20.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    self.paint_persona_sigil(ui, sig_rect, persona, wf);
-                                }
                                 Dialog::Persona { name, .. } => {
                                     let (sig_rect, _) = ui.allocate_exact_size(
                                         egui::Vec2::splat(20.0_f32),
@@ -1005,7 +966,7 @@ impl App {
                                 if !activity_name.is_empty() && activity_name != *work {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(home::short_text(&activity_name, 80))
+                                            RichText::new(widgets::short_text(&activity_name, 80))
                                                 .strong()
                                                 .color(p.text),
                                         )
@@ -1251,87 +1212,6 @@ impl App {
                         }
                         Dialog::Review(form) => command = form.show(ui, self),
                         Dialog::Amendment(form) => command = form.show(ui, self),
-                        Dialog::Reasoning {
-                            persona,
-                            expected,
-                            model,
-                            effort,
-                            reason,
-                        } => {
-                            let wf = (!self.work.is_empty()).then_some(self.work.as_str());
-                            let hue = persona_color(persona);
-                            let person_label = self.label(persona).to_owned();
-                            modal_plate(ui, Some(hue), |ui| {
-                                let p = theme::palette(ui);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 9.0_f32;
-                                    let (sig_rect, _) = ui.allocate_exact_size(
-                                        egui::Vec2::splat(28.0_f32),
-                                        egui::Sense::hover(),
-                                    );
-                                    self.paint_persona_sigil(ui, sig_rect, persona, wf);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0_f32;
-                                        ui.label(
-                                            RichText::new(&person_label)
-                                                .size(16.0_f32)
-                                                .strong()
-                                                .color(p.ink(hue)),
-                                        );
-                                        ui.label(
-                                            RichText::new(persona.as_str())
-                                                .monospace()
-                                                .size(11.0_f32)
-                                                .color(p.muted),
-                                        )
-                                        .on_hover_text(expected.as_str());
-                                    });
-                                });
-                            });
-                            ui.add_space(6.0_f32);
-                            let model_label = ui.strong("Model ID");
-                            ui.add(
-                                egui::TextEdit::singleline(model)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text("Model identifier…")
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .labelled_by(model_label.id);
-                            ui.add_space(4.0_f32);
-                            let effort_label = ui.strong("Reasoning effort");
-                            ui.add(
-                                egui::TextEdit::singleline(effort)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text("low, medium, high…")
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .labelled_by(effort_label.id);
-                            ui.add_space(4.0_f32);
-                            ui.strong("Reason for change");
-                            multiline(
-                                ui,
-                                reason,
-                                "Why are you changing this connection setting?",
-                            );
-                            ui.add_space(6.0_f32);
-                            if ui
-                                .add_enabled(
-                                    !model.trim().is_empty()
-                                        && !effort.trim().is_empty()
-                                        && !reason.trim().is_empty(),
-                                    theme::primary("Save reasoning settings"),
-                                )
-                                .clicked()
-                            {
-                                command = Some(Command::Configure {
-                                    persona: persona.clone(),
-                                    model: Some(model.trim().into()),
-                                    effort: Some(effort.trim().into()),
-                                    expected: Some(expected.clone()),
-                                    reason: reason.clone(),
-                                });
-                            }
-                        }
                         Dialog::Resume(form) => command = form.show(ui, self),
                         Dialog::ResumeAll(form) => command = form.show(ui, self),
                         Dialog::Agreement(form) => command = form.show(ui, self),
@@ -1544,7 +1424,7 @@ impl App {
 
         modal_plate(ui, None, |ui| {
             let p = theme::palette(ui);
-            ui.label(design::caption("Appearance & panels", p.muted));
+            ui.label(design::caption("Appearance", p.muted));
             ui.add_space(4.0_f32);
             let dark = ui
                 .horizontal_wrapped(|ui| {
@@ -1575,9 +1455,6 @@ impl App {
             }
             ui.add_space(4.0_f32);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.layout.inspector, "Inspector");
-                ui.checkbox(&mut self.layout.activity, "Activity dock");
-                ui.add_space(6.0_f32);
                 if ui.small_button("Reset layout").clicked() {
                     self.layout = Layout::default();
                     theme::apply(ctx, self.layout.dark, self.layout.scale);

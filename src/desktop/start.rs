@@ -224,13 +224,13 @@ fn onboarding_card(
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     let accent_hue = if completed { theme::GREEN } else { p.accent };
-    let accent_ink = p.ink(accent_hue);
     let fill = if completed {
         p.panel
             .lerp_to_gamma(theme::GREEN, if dark { 0.045_f32 } else { 0.032_f32 })
     } else {
         p.panel
     };
+    let accent_ink = p.ink_on(accent_hue, fill);
     let border = if completed {
         p.border.lerp_to_gamma(
             if dark { theme::GREEN } else { accent_ink },
@@ -983,7 +983,11 @@ impl App {
         let p = theme::Palette::new(self.library_dark);
         let dark = self.library_dark;
         let accent_hue = if valid { theme::GREEN } else { p.accent };
-        let accent_ink = p.ink(accent_hue);
+        let pill_fill = p.panel.lerp_to_gamma(
+            accent_hue,
+            if dark { 0.20_f32 } else { 0.12_f32 },
+        );
+        let accent_ink = p.ink_on(accent_hue, pill_fill);
         let mut launch = false;
         let mut back = false;
 
@@ -1023,10 +1027,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 8.0_f32;
                             let pill_text = if valid { "READY" } else { "SETUP" };
                             egui::Frame::new()
-                                .fill(p.panel.lerp_to_gamma(
-                                    accent_hue,
-                                    if dark { 0.20_f32 } else { 0.12_f32 },
-                                ))
+                                .fill(pill_fill)
                                 .stroke(egui::Stroke::new(
                                     1.0_f32,
                                     accent_ink.gamma_multiply(if dark { 0.45_f32 } else { 0.32_f32 }),
@@ -1042,8 +1043,8 @@ impl App {
                                             .color(accent_ink),
                                     );
                                 });
-                            // Compact Ensemble Chemistry Preview Strip: live 22px Optical Astrolabe crystals
-                            // for every drafted persona, right in the pinned Atelier Launch Bar.
+                            // Compact ensemble preview strip: live 22px Optical Astrolabe crystals
+                            // for every drafted persona, right in the pinned launch bar.
                             if !self.personas.is_empty() && (wide || ui.available_width() >= 220.0_f32) {
                                 let route_label = match self.provider_route {
                                     0 => {
@@ -1091,7 +1092,7 @@ impl App {
                                             ui.label(
                                                 RichText::new("ENSEMBLE")
                                                     .monospace()
-                                                    .size(9.5_f32)
+                                                    .size(10.5_f32)
                                                     .extra_letter_spacing(0.6_f32)
                                                     .color(p.muted),
                                             );
@@ -1157,7 +1158,7 @@ impl App {
                                                 ui.label(
                                                     RichText::new(format!("+{overflow}"))
                                                         .monospace()
-                                                        .size(10.0_f32)
+                                                        .size(10.5_f32)
                                                         .strong()
                                                         .color(p.muted),
                                                 );
@@ -1250,13 +1251,14 @@ impl App {
         let mut remove = None;
         for (i, persona) in self.personas.iter_mut().enumerate() {
             let color = neural::persona_color(&format!("persona-{}", i + 1));
-            let ink = p.ink(color);
+            let card_fill = p.panel.lerp_to_gamma(
+                color,
+                if dark { 0.085_f32 } else { 0.055_f32 },
+            );
+            let ink = p.ink_on(color, card_fill);
             ui.push_id(i, |ui| {
                 let card = egui::Frame::new()
-                    .fill(p.panel.lerp_to_gamma(
-                        color,
-                        if dark { 0.085_f32 } else { 0.055_f32 },
-                    ))
+                    .fill(card_fill)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         p.border.lerp_to_gamma(
@@ -1354,7 +1356,7 @@ impl App {
                                         ui.label(
                                             RichText::new("Required")
                                                 .size(11.5_f32)
-                                                .color(p.ink(theme::ACCENT)),
+                                                .color(p.ink_on(theme::ACCENT, card_fill)),
                                         );
                                     } else {
                                         let char_noun = if trimmed_len == 1 { "char" } else { "chars" };
@@ -1547,12 +1549,12 @@ impl App {
                 } else {
                     theme::ACCENT
                 };
-                let tint_ink = p.ink(tint);
+                let card_fill = p
+                    .panel
+                    .lerp_to_gamma(tint, if dark { 0.10_f32 } else { 0.09_f32 });
+                let tint_ink = p.ink_on(tint, card_fill);
                 egui::Frame::new()
-                    .fill(
-                        p.panel
-                            .lerp_to_gamma(tint, if dark { 0.10_f32 } else { 0.09_f32 }),
-                    )
+                    .fill(card_fill)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         if dark {
@@ -1804,12 +1806,6 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     } else {
         p.border
     };
-    let state_ink = if step.complete || step.active {
-        p.ink(state_hue)
-    } else {
-        p.muted
-    };
-
     let fill = if step.complete {
         p.panel
             .lerp_to_gamma(theme::GREEN, if dark { 0.06_f32 } else { 0.045_f32 })
@@ -1818,6 +1814,11 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
             .lerp_to_gamma(p.accent, if dark { 0.075_f32 } else { 0.045_f32 })
     } else {
         p.panel
+    };
+    let state_ink = if step.complete || step.active {
+        p.ink_on(state_hue, fill)
+    } else {
+        p.muted
     };
     let border = if step.complete {
         if dark {
@@ -1877,6 +1878,13 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     } else {
         p.header
     };
+    let badge_ink = if step.complete {
+        p.ink_on(theme::GREEN, badge_fill)
+    } else if step.active {
+        p.ink_on(p.accent, badge_fill)
+    } else {
+        p.muted
+    };
     let badge_border = if step.complete || step.active {
         border
     } else {
@@ -1897,7 +1905,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
                 egui::Pos2::new(c.x - 1.5_f32, c.y + 4.0_f32),
                 egui::Pos2::new(c.x + 5.5_f32, c.y - 3.5_f32),
             ],
-            egui::Stroke::new(1.8_f32, state_ink),
+            egui::Stroke::new(1.8_f32, badge_ink),
         ));
     } else {
         painter.text(
@@ -1905,7 +1913,7 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
             egui::Align2::CENTER_CENTER,
             step.number,
             egui::FontId::monospace(11.5_f32),
-            state_ink,
+            badge_ink,
         );
     }
 
@@ -1913,7 +1921,10 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
     let text_right = r.right() - 12.0_f32;
     let total_text_w = (text_right - text_left).max(1.0_f32);
 
-    let pill_ink = p.ink(step.status_color);
+    let pill_fill = p
+        .panel
+        .lerp_to_gamma(step.status_color, if dark { 0.18_f32 } else { 0.11_f32 });
+    let pill_ink = p.ink_on(step.status_color, pill_fill);
     let pill_galley = egui::WidgetText::from(
         RichText::new(step.status_text)
             .size(11.0_f32)
@@ -1956,9 +1967,6 @@ fn paint_onboarding_step_cell(ui: &mut egui::Ui, step: &OnboardingStepSpec<'_>) 
             egui::Pos2::new(text_right - pill_w, pill_cy - pill_h * 0.5_f32),
             egui::Pos2::new(text_right, pill_cy + pill_h * 0.5_f32),
         );
-        let pill_fill = p
-            .panel
-            .lerp_to_gamma(step.status_color, if dark { 0.18_f32 } else { 0.11_f32 });
         let pill_border = if dark {
             step.status_color.gamma_multiply(0.38_f32)
         } else {
@@ -2037,7 +2045,7 @@ impl eframe::App for App {
                 self.create_mode=false;
                 self.error=None;
                 self.library_dark = ctx.style().visuals.dark_mode;
-                theme::apply(ctx, self.library_dark, 1.0_f32);
+                theme::apply(ctx, self.library_dark, ctx.zoom_factor());
             }
             return;
         }
@@ -2051,12 +2059,13 @@ impl App {
         let dark = ui.visuals().dark_mode;
         if let Some(error) = &self.error {
             let err_hue = Color32::from_rgb(237, 133, 130);
-            let err_ink = p.ink(err_hue);
+            let err_fill = p.panel.lerp_to_gamma(
+                err_hue,
+                if dark { 0.14_f32 } else { 0.09_f32 },
+            );
+            let err_ink = p.ink_on(err_hue, err_fill);
             egui::Frame::new()
-                .fill(p.panel.lerp_to_gamma(
-                    err_hue,
-                    if dark { 0.14_f32 } else { 0.09_f32 },
-                ))
+                .fill(err_fill)
                 .stroke(egui::Stroke::new(
                     1.0_f32,
                     if dark {

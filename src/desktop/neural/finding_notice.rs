@@ -25,11 +25,11 @@ impl Place {
     fn showing(&self, app: &App) -> bool {
         match self {
             Self::Choice { reference, .. } => {
-                app.layout.editor == Editor::Studio && app.live_board.holding_choice(reference)
+                app.tool == Some(Tool::Activity) && app.live_board.holding_choice(reference)
             }
-            Self::Edition(r) => app.layout.editor == Editor::Delivery && &app.layout.delivery == r,
+            Self::Edition(r) => app.tool == Some(Tool::Delivery) && &app.layout.delivery == r,
             Self::Preview(serial) => {
-                app.layout.editor == Editor::Artifacts
+                app.tool == Some(Tool::Artifacts)
                     && app.artifact_mode == ArtifactView::Retained
                     && app.preview_generation == *serial
             }
@@ -538,7 +538,7 @@ impl App {
                         self.open_choice_or_record(ctx, r.clone());
                         if self.preview_generation != prior {
                             reader.back = Some(Place::Preview(self.preview_generation));
-                        } else if self.layout.editor == Editor::Studio && self.live_board.holding_choice(&r) {
+                        } else if self.tool == Some(Tool::Activity) && self.live_board.holding_choice(&r) {
                             let issued = reader.report.as_ref().and_then(|f| f.as_ref().ok())
                                 .and_then(FindingNotice::issuing_decision).as_ref() == Some(&r);
                             reader.back = Some(Place::Choice { reference: r, issued });

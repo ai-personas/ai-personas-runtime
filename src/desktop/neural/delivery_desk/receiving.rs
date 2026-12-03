@@ -105,7 +105,7 @@ fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
     let accent = if passed {
         theme::GREEN
     } else {
-        deliveries_hub::PEER_CONCERN_COLOR
+        widgets::PEER_CONCERN_COLOR
     };
     let ink = p.ink(accent);
     let verdict_label = if passed {
@@ -135,8 +135,8 @@ fn receipt_status_bar(ui: &mut Ui, check: &Value, meta: Option<&ReceiptMeta>) {
         .map(format_elapsed_secs);
 
     let resp = egui::Frame::new()
-        .fill(deliveries_hub::dual_wash(p, dark, accent))
-        .stroke(Stroke::new(0.85_f32, deliveries_hub::dual_border(p, dark, accent)))
+        .fill(widgets::dual_wash(p, dark, accent))
+        .stroke(Stroke::new(0.85_f32, widgets::dual_border(p, dark, accent)))
         .corner_radius(5)
         .inner_margin(egui::Margin {
             left: 10,
@@ -301,7 +301,7 @@ fn observed(check: &Value) -> (String, Color32) {
         if passed {
             theme::GREEN
         } else {
-            deliveries_hub::PEER_CONCERN_COLOR
+            widgets::PEER_CONCERN_COLOR
         },
     )
 }
@@ -366,7 +366,7 @@ fn prior_file_checks(ui: &mut Ui, app: &App, package: &Package) -> Option<String
             ui.weak(if file.is_empty() { "These exact files were staged together. The earlier edition had its own instructions." }
                 else { "This file revision was staged. Other files and instructions may differ; staging does not prove the file was opened or tested." });
             let previous = page;
-            home::pager(ui, &mut page, count, 1, "earlier runs");
+            widgets::pager(ui, &mut page, count, 1, "earlier runs");
             ui.data_mut(|d| d.insert_temp(page_id, page));
             if page != previous { return; }
             let row = &report["items"][0];
@@ -432,7 +432,7 @@ impl App {
                 return;
             }
             ui.separator();
-            home::pager(ui, &mut page, events.len(), 1, "checks");
+            widgets::pager(ui, &mut page, events.len(), 1, "checks");
             let seq = events[events.len() - 1 - page.min(events.len() - 1)];
             let Ok(index) = self
                 .events

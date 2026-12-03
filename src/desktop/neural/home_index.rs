@@ -8,7 +8,6 @@ pub(super) struct HumanRole {
     pub label: &'static str,
     pub note: String,
     pub reference: String,
-    pub brief: String,
 }
 
 pub(super) struct Activity {
@@ -17,11 +16,8 @@ pub(super) struct Activity {
     pub kind: String,
     pub phase: String,
     pub members: Vec<String>,
-    pub brief: String,
     pub roles: Vec<HumanRole>,
     pub deliveries: Vec<usize>,
-    pub latest_utc: Option<String>,
-    pub open_requests: usize,
 }
 
 /// Index the committed snapshot once. Repainting a streaming call only reads
@@ -36,9 +32,7 @@ pub(super) struct Index {
     pub deliveries: Vec<usize>,
     pub persona_labels: BTreeMap<String, String>,
     positions: BTreeMap<String, usize>,
-    roles_by_operator: BTreeMap<String, Vec<(usize, usize)>>,
-    steps_by_holder: BTreeMap<String, Vec<usize>>,
-    last_event: BTreeMap<String, (i64, Option<String>)>,
+    last_event: BTreeMap<String, i64>,
     tool_results: BTreeMap<String, BTreeMap<String, i64>>,
     issued: BTreeMap<String, Option<i64>>,
     receiving_checks: BTreeMap<String, Vec<i64>>,
@@ -69,19 +63,11 @@ impl Index {
     }
 
     pub(super) fn latest_event(&self, work: &str) -> Option<i64> {
-        self.last_event.get(work).map(|(seq, _)| *seq)
+        self.last_event.get(work).copied()
     }
 
     pub(super) fn latest_tool_event(&self, work: &str, person: &str) -> Option<i64> {
         self.tool_results.get(work)?.get(person).copied()
-    }
-
-    pub fn roles_for(&self, operator: &str) -> &[(usize, usize)] {
-        self.roles_by_operator.get(operator).map(Vec::as_slice).unwrap_or_default()
-    }
-
-    pub fn steps_for(&self, operator: &str) -> &[usize] {
-        self.steps_by_holder.get(operator).map(Vec::as_slice).unwrap_or_default()
     }
 
     pub fn activity(&self, id: &str) -> Option<&Activity> {
@@ -117,10 +103,7 @@ impl Index {
             let (Some(work), Some(seq)) = (event["work"].as_str(), event["event"].as_i64()) else {
                 continue;
             };
-            self.last_event.insert(
-                work.to_owned(),
-                (seq, event["created_utc"].as_str().map(str::to_owned)),
-            );
+            self.last_event.insert(work.to_owned(), seq);
             let body = &event["body"];
             // Synchronous operation receipts declare whether the decision
             // initialized the persona. External effects require an ordinary
@@ -186,12 +169,11 @@ impl Index {
                 .push(index);
             members.entry(work).or_default().push(person.to_owned());
         }
-        let recency = |work: &str| self.last_event.get(work).map(|(seq, _)| *seq);
+        let recency = |work: &str| self.last_event.get(work).copied();
         for list in self.participations.values_mut() {
             list.sort_by_key(|i| Reverse(parts[*i]["write_order"].as_i64()));
         }
         let requests = rows("human_requests");
-        let mut counts = BTreeMap::<&str, usize>::new();
         self.requests = requests
             .iter()
             .enumerate()
@@ -200,7 +182,6 @@ impl Index {
                 if !matches!(s(body, "state"), "open" | "in_progress") {
                     return None;
                 }
-                *counts.entry(s(body, "work")).or_default() += 1;
                 Some(i)
             })
             .collect();
@@ -211,15 +192,6 @@ impl Index {
                 self.request_events.get(&inbox::handle(r)).copied(),
             ))
         });
-        self.steps_by_holder.clear();
-        for &i in &self.requests {
-            let b = &requests[i]["body"];
-            if b["state"] == "in_progress" {
-                if let Some(holder) = b["claimed_by"].as_str() {
-                    self.steps_by_holder.entry(holder.into()).or_default().push(i);
-                }
-            }
-        }
         let deliveries = rows("deliveries");
         self.deliveries = (0..deliveries.len()).collect();
         self.deliveries.sort_by_cached_key(|i| {
@@ -248,7 +220,6 @@ impl Index {
                 label,
                 note: s(b, "note").into(),
                 reference: inbox::handle(record),
-                brief: s(b, "brief").into(),
             });
         }
         self.activities = rows("work")
@@ -266,25 +237,16 @@ impl Index {
                 });
                 Activity {
                     id: id.into(),
-                    brief: inbox::handle(r),
                     roles: people,
                     deliveries: by_work.remove(id).unwrap_or_default(),
                     title: activity_title(body).into(),
                     kind: body["kind"].as_str().unwrap_or("task").into(),
                     phase: s(body, "phase").into(),
                     members: members.remove(id).unwrap_or_default(),
-                    latest_utc: self.last_event.get(id).and_then(|(_, utc)| utc.clone()),
-                    open_requests: counts.get(id).copied().unwrap_or(0),
                 }
             })
             .collect();
         self.activities.sort_by_key(|row| Reverse(recency(&row.id)));
-        self.roles_by_operator.clear();
-        for (i, activity) in self.activities.iter().enumerate() {
-            for (j, role) in activity.roles.iter().enumerate() {
-                self.roles_by_operator.entry(role.operator.clone()).or_default().push((i, j));
-            }
-        }
         self.positions = self
             .activities
             .iter()

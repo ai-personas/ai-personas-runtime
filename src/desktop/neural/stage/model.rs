@@ -1,0 +1,2014 @@
+//! The Stage read model: one connected projection of personas → what they are
+//! doing now → the work they share → outcomes & what they deliver. It is built
+//! on the monitor thread from each workspace refresh, so the UI thread only
+//! paints an `Arc<StageModel>` and stays at 0 Hz while the workspace is quiet.
+use super::super::{data, s, title, widgets};
+use ai_personas::{
+    neural::live::{Progress, RunnerObservation},
+    persona_model::{Evaluation, FeatureContract},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
+
+fn standard_contract() -> &'static FeatureContract {
+    static CONTRACT: OnceLock<FeatureContract> = OnceLock::new();
+    CONTRACT.get_or_init(FeatureContract::standard)
+}
+
+/// A node on the Stage graph. Every link in the model resolves to one of these.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) enum Node {
+    Persona(String),
+    Work(String),
+    /// Exact delivery edition, `delivery:<id>@<revision>`.
+    Delivery(String),
+    /// Exact outcome edition, `outcome:<id>@<revision>`.
+    Outcome(String),
+    /// The workspace operator (briefs, replies, requests).
+    User,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NowState {
+    /// A model call is in flight (possibly streaming a reply draft).
+    Thinking,
+    /// A tool or background job is running.
+    Acting,
+    /// Scheduled by the runner but not yet in a call.
+    Ready,
+    /// Chose to wait; see `waiting_on`.
+    Waiting,
+    /// A control (global, admission, persona or work) holds scheduling.
+    Paused,
+    Invited,
+    Stopped,
+    /// Nothing open, ended or left.
+    Idle,
+}
+
+impl NowState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => "Thinking",
+            Self::Acting => "Acting",
+            Self::Ready => "Ready",
+            Self::Waiting => "Waiting",
+            Self::Paused => "Paused",
+            Self::Invited => "Invited",
+            Self::Stopped => "Stopped",
+            Self::Idle => "Idle",
+        }
+    }
+    pub(crate) fn is_live(self) -> bool {
+        matches!(self, Self::Thinking | Self::Acting)
+    }
+}
+
+/// Bidirectional communication summary with one peer persona.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerLink {
+    pub peer: String,
+    pub count: u32,
+    pub last_seq: i64,
+    pub last_snippet: Option<String>,
+}
+
+/// One top character drive axis with its contextual shift from baseline.
+#[derive(Clone, Debug)]
+pub(crate) struct DriveChip {
+    pub id: String,
+    pub label: String,
+    pub value: f32,
+    pub delta: f32,
+}
+
+/// What one persona is doing right now, and why.
+#[derive(Clone, Debug)]
+pub(crate) struct PersonaNow {
+    pub id: String,
+    pub label: String,
+    pub epoch: u64,
+    /// Provider model id (e.g. `gpt-6.1-sol`), empty when unknown.
+    pub model: String,
+    pub state: NowState,
+    /// One line, present tense: the streaming draft tail, the tool, the intent or wait.
+    pub doing: String,
+    /// The work `doing` refers to.
+    pub work: Option<String>,
+    /// The persona's own stated reason for waiting.
+    pub waiting_on: Option<String>,
+    /// First remaining item from its last self-judgment.
+    pub next_step: Option<String>,
+    /// Full remaining list from its last self-judgment.
+    pub remaining: Vec<String>,
+    /// Live reply draft from the in-flight call (tail, plain text).
+    pub draft: Option<String>,
+    /// Tool or program in flight.
+    pub tool: Option<String>,
+    /// Runner worker, active call or active tool right now.
+    pub live: bool,
+    /// Latest turn count on the active (or most recent) participation.
+    pub turn: u64,
+    /// Open works this persona has accepted, most recent first.
+    pub works: Vec<String>,
+    /// Outcome editions this persona owns.
+    pub outcomes: Vec<String>,
+    /// Delivery editions this persona owns, newest first.
+    pub deliveries: Vec<String>,
+    /// Direct peer links, strongest / most recent first.
+    pub peers: Vec<PeerLink>,
+    /// Latest appraisal reason or self-judgment reasoning.
+    pub stance: Option<String>,
+    /// Top 4 character inclination axes.
+    pub top_drives: Vec<DriveChip>,
+    /// Contextual modeled affect `[valence, arousal, dominance]`.
+    pub vad: Option<[f32; 3]>,
+    /// 12-axis live radar points `(short_label, value)` in contract order.
+    pub radar_live: Vec<(String, f32)>,
+    /// 12-axis baseline radar points `(short_label, value)` in contract order.
+    pub radar_base: Vec<(String, f32)>,
+    /// `"Contextual"`, `"Baseline"`, or `"Pending"`.
+    pub eval_basis: String,
+    /// Latest event this persona authored.
+    #[allow(dead_code)]
+    pub last_seq: Option<i64>,
+    /// Unix timestamp of that event.
+    pub last_created: Option<i64>,
+    /// Summary of that event.
+    pub last_line: Option<String>,
+    /// Number of events authored (turn activity).
+    #[allow(dead_code)]
+    pub events: usize,
+}
+
+/// One authored outcome edition and its ownership posture.
+#[derive(Clone, Debug)]
+pub(crate) struct OutcomeNode {
+    /// `outcome:<id>@<revision>`.
+    pub reference: String,
+    pub id: String,
+    pub work: String,
+    pub owner: String,
+    pub short_title: String,
+    pub description: String,
+    pub state: String,
+    pub ownership_state: String,
+    pub remaining: Vec<String>,
+    pub artifacts: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkNode {
+    pub id: String,
+    /// Stable short title derived from the brief (≤ 72 chars).
+    pub title: String,
+    /// Full original need.
+    pub need: String,
+    /// `task` or `social`.
+    #[allow(dead_code)]
+    pub kind: String,
+    /// `open` or `dissolved`.
+    pub phase: String,
+    /// Exact brief edition, `work:<id>@<revision>`.
+    pub brief: String,
+    #[allow(dead_code)]
+    pub requester: String,
+    pub members: Vec<String>,
+    /// Outcome editions for this work.
+    pub outcomes: Vec<String>,
+    /// Delivery editions for this work, newest first.
+    pub deliveries: Vec<String>,
+    pub deliveries_verified: usize,
+    pub deliveries_issues: usize,
+    pub deliveries_accepted: usize,
+    pub outcomes_complete: usize,
+    pub open_requests: usize,
+    #[allow(dead_code)]
+    pub events: usize,
+    pub last_seq: Option<i64>,
+    #[allow(dead_code)]
+    pub last_created: Option<i64>,
+}
+
+impl WorkNode {
+    pub(crate) fn is_open(&self) -> bool {
+        self.phase == "open"
+    }
+}
+
+/// One resolved artifact inside a delivery package.
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveryArtifact {
+    pub reference: String,
+    pub name: String,
+    pub path: String,
+    pub badge: &'static str,
+    pub color: [u8; 3],
+}
+
+/// One receiving verification run recorded against a delivery edition.
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveryCheck {
+    pub seq: i64,
+    pub passed: bool,
+    pub purpose: String,
+    pub program: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveryNode {
+    /// `delivery:<id>@<revision>`.
+    pub reference: String,
+    pub work: String,
+    pub owner: String,
+    pub title: String,
+    /// `partial`, `complete`, `claimed_complete`, …
+    pub scope: String,
+    pub supported_use: String,
+    pub mandate: String,
+    pub artifacts: Vec<DeliveryArtifact>,
+    pub remaining: Vec<String>,
+    /// Operator verdict: `Some(true)` accepted, `Some(false)` returned.
+    pub accepted: Option<bool>,
+    /// Any operator review decision recorded.
+    pub reviewed: bool,
+    pub checks: usize,
+    pub checks_passed: usize,
+    pub checks_failed: usize,
+    pub checks_list: Vec<DeliveryCheck>,
+    pub issued_seq: Option<i64>,
+    pub issued_created: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EdgeKind {
+    /// persona → work (accepted participation).
+    Participates,
+    /// persona → persona / user, user → persona (messages, replies, briefs).
+    Message,
+    /// persona → persona handoff record.
+    Handoff,
+    /// persona → delivery (owner).
+    Owns,
+    /// work → delivery.
+    Delivers,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Edge {
+    pub from: Node,
+    pub to: Node,
+    pub kind: EdgeKind,
+    #[allow(dead_code)]
+    pub count: u32,
+    #[allow(dead_code)]
+    pub last_seq: i64,
+    #[allow(dead_code)]
+    pub latest_snippet: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NeedKind {
+    /// Open human request addressed to the operator.
+    Request,
+    /// A scheduling control is not running.
+    Paused,
+    /// Delivery edition without an operator review.
+    Review,
+}
+
+/// Something only the operator can unblock.
+#[derive(Clone, Debug)]
+pub(crate) struct Need {
+    pub kind: NeedKind,
+    /// True for requests, paused controls, and complete deliveries awaiting review.
+    pub urgent: bool,
+    /// `human_request:<id>@<rev>`, control scope, or delivery edition.
+    pub reference: String,
+    pub work: Option<String>,
+    pub persona: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub seq: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Dialogue,
+    Delivery,
+    Tool,
+    Outcome,
+    System,
+}
+
+/// One unified timeline row with resolved links.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub seq: i64,
+    pub created: i64,
+    pub work: String,
+    pub actor: String,
+    pub target: String,
+    pub kind: String,
+    pub kind_group: EntryKind,
+    /// Plain one-line summary (≤ 200 chars).
+    pub summary: String,
+    /// Paragraph-preserving body text (≤ 1800 chars).
+    pub full_text: String,
+    /// Delivery editions, outcomes, and personas this event points at.
+    pub links: Vec<Node>,
+}
+
+impl Entry {
+    pub(crate) fn touches(&self, node: &Node) -> bool {
+        match node {
+            Node::Persona(id) => self.actor == *id || self.target == *id || self.links.contains(node),
+            Node::Work(id) => self.work == *id,
+            Node::Delivery(_) => self.links.contains(node),
+            Node::Outcome(r) => {
+                self.links.contains(node)
+                    || self.summary.contains(r.as_str())
+                    || (!self.links.is_empty()
+                        && r.strip_prefix("outcome:")
+                            .and_then(|rest| rest.rsplit_once('@').map(|(id, _)| id))
+                            .is_some_and(|oid| {
+                                self.links.iter().any(|l| {
+                                    matches!(
+                                        l,
+                                        Node::Outcome(lr)
+                                            if lr
+                                                .strip_prefix("outcome:")
+                                                .and_then(|s| s.strip_prefix(oid))
+                                                .is_some_and(|s| s.starts_with('@'))
+                                    )
+                                })
+                            }))
+            }
+            Node::User => {
+                self.actor.eq_ignore_ascii_case("user")
+                    || self.target.eq_ignore_ascii_case("user")
+                    || self.kind == "user_message"
+            }
+        }
+    }
+    /// Model-internal bookkeeping a person rarely wants on the timeline.
+    pub(crate) fn is_quiet(&self) -> bool {
+        matches!(self.kind.as_str(), "appraisal_selected" | "room_quiescent_wake")
+            || (self.kind == "tool_result" && self.summary.starts_with("persona."))
+    }
+}
+
+/// Ensemble pulse for the top bar.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pulse {
+    pub live: usize,
+    pub calls: usize,
+    pub tools: usize,
+    pub waiting: usize,
+    pub ready: usize,
+    pub stopped: usize,
+    pub paused: usize,
+    pub runner: bool,
+    pub finishing: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StageModel {
+    /// Bumps on every rebuild; use it as a cache key.
+    pub generation: u64,
+    #[allow(dead_code)]
+    pub cursor: i64,
+    pub personas: Vec<PersonaNow>,
+    /// Open works first, then most recent activity.
+    pub works: Vec<WorkNode>,
+    /// Authored outcome editions.
+    pub outcomes: Vec<OutcomeNode>,
+    /// Newest first.
+    pub deliveries: Vec<DeliveryNode>,
+    pub edges: Vec<Edge>,
+    pub needs: Vec<Need>,
+    /// Whole workspace timeline, oldest first.
+    pub timeline: Arc<Vec<Entry>>,
+    pub pulse: Pulse,
+    persona_idx: BTreeMap<String, usize>,
+    work_idx: BTreeMap<String, usize>,
+    outcome_idx: BTreeMap<String, usize>,
+    delivery_idx: BTreeMap<String, usize>,
+    need_idx: BTreeMap<String, usize>,
+}
+
+impl StageModel {
+    pub(crate) fn persona(&self, id: &str) -> Option<&PersonaNow> {
+        self.persona_idx.get(id).and_then(|&i| self.personas.get(i))
+    }
+    pub(crate) fn work(&self, id: &str) -> Option<&WorkNode> {
+        self.work_idx.get(id).and_then(|&i| self.works.get(i))
+    }
+    pub(crate) fn outcome(&self, reference: &str) -> Option<&OutcomeNode> {
+        self.outcome_idx.get(reference).and_then(|&i| self.outcomes.get(i))
+    }
+    pub(crate) fn delivery(&self, reference: &str) -> Option<&DeliveryNode> {
+        self.delivery_idx.get(reference).and_then(|&i| self.deliveries.get(i))
+    }
+    pub(crate) fn entry(&self, seq: i64) -> Option<&Entry> {
+        self.timeline
+            .binary_search_by_key(&seq, |e| e.seq)
+            .ok()
+            .map(|i| &self.timeline[i])
+    }
+    pub(crate) fn need(&self, reference: &str) -> Option<&Need> {
+        self.need_idx.get(reference).and_then(|&i| self.needs.get(i))
+    }
+    pub(crate) fn label<'a>(&'a self, id: &'a str) -> &'a str {
+        match id {
+            "user" | "User" => "You",
+            "*" => "Everyone",
+            _ => self.persona(id).map_or(id, |p| p.label.as_str()),
+        }
+    }
+    pub(crate) fn work_title<'a>(&'a self, id: &'a str) -> &'a str {
+        self.work(id).map_or(id, |w| w.title.as_str())
+    }
+    /// Nodes one hop from `node`, plus each connected work/persona/outcome's
+    /// related deliveries and outcomes, so a focus lights up its whole strand.
+    pub(crate) fn neighbors(&self, node: &Node) -> BTreeSet<Node> {
+        let mut out = BTreeSet::new();
+        out.insert(node.clone());
+        for e in &self.edges {
+            if e.from == *node {
+                out.insert(e.to.clone());
+            } else if e.to == *node {
+                out.insert(e.from.clone());
+            }
+        }
+        match node {
+            Node::Work(w) => {
+                if let Some(work) = self.work(w) {
+                    out.extend(work.deliveries.iter().cloned().map(Node::Delivery));
+                    out.extend(work.outcomes.iter().cloned().map(Node::Outcome));
+                }
+            }
+            Node::Persona(id) => {
+                if let Some(person) = self.persona(id) {
+                    out.extend(person.outcomes.iter().cloned().map(Node::Outcome));
+                }
+            }
+            Node::Delivery(r) => {
+                if let Some(d) = self.delivery(r) {
+                    for o in &self.outcomes {
+                        if o.work == d.work && !d.owner.is_empty() && o.owner == d.owner {
+                            out.insert(Node::Outcome(o.reference.clone()));
+                        }
+                    }
+                }
+            }
+            Node::Outcome(r) => {
+                if let Some(o) = self.outcome(r) {
+                    if !o.owner.is_empty() {
+                        out.insert(Node::Persona(o.owner.clone()));
+                    }
+                    if !o.work.is_empty() {
+                        out.insert(Node::Work(o.work.clone()));
+                    }
+                    for d in &self.deliveries {
+                        if d.work == o.work && (o.owner.is_empty() || d.owner == o.owner) {
+                            out.insert(Node::Delivery(d.reference.clone()));
+                        }
+                    }
+                }
+            }
+            Node::User => {}
+        }
+        out
+    }
+    /// Timeline rows touching `node`, newest first.
+    pub(crate) fn timeline_for<'a>(&'a self, node: &'a Node) -> impl Iterator<Item = &'a Entry> + 'a {
+        self.timeline.iter().rev().filter(move |e| e.touches(node))
+    }
+    /// Operator items requiring immediate attention (requests, pauses, complete deliveries).
+    pub(crate) fn urgent_needs(&self) -> impl Iterator<Item = &Need> {
+        self.needs.iter().filter(|n| n.urgent)
+    }
+    /// Unreviewed partial deliveries held out of the urgent strip.
+    pub(crate) fn unreviewed_partial_count(&self) -> usize {
+        self.needs
+            .iter()
+            .filter(|n| n.kind == NeedKind::Review && !n.urgent)
+            .count()
+    }
+}
+
+/// `delivery:<id>@<rev>` style handle of a status record.
+fn handle(record: &Value) -> String {
+    let r = &record["reference"];
+    format!("{}:{}@{}", s(r, "kind"), s(r, "id"), r["revision"])
+}
+
+fn outcome_is_complete(o: &OutcomeNode) -> bool {
+    matches!(o.state.as_str(), "complete" | "done" | "claimed_complete")
+        || o.ownership_state == "claimed_complete"
+}
+
+fn outcome_short_title(description: &str) -> String {
+    let line = description
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '>' | '-' | '`')))
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return "Untitled outcome".into();
+    }
+    let mut text = line.to_owned();
+    if let Some(end) = text
+        .char_indices()
+        .find(|&(i, c)| {
+            i >= 12
+                && match c {
+                    '?' | '!' | ';' => true,
+                    '.' => text[i + 1..].chars().next().is_none_or(char::is_whitespace),
+                    _ => false,
+                }
+        })
+        .map(|(i, _)| i)
+    {
+        text.truncate(end);
+    }
+    clip(text.trim(), 68)
+}
+
+/// Stable short title for a brief: first sentence of the need, without
+/// request boilerplate, at most 72 characters on a word boundary.
+pub(crate) fn short_title(need: &str, kind: &str) -> String {
+    let line = need
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '>' | '-' | '`')))
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return if kind == "social" {
+            "Open conversation".into()
+        } else {
+            "Untitled work".into()
+        };
+    }
+    let mut text = line.replace(['*', '`', '_'], "");
+    for prefix in [
+        "i would like to ",
+        "i would like ",
+        "i'd like to ",
+        "i'd like ",
+        "i want to ",
+        "i want ",
+        "i need to ",
+        "i need ",
+        "we need to ",
+        "we need ",
+        "please ",
+        "can you ",
+        "could you ",
+    ] {
+        if text.len() > prefix.len()
+            && text
+                .get(..prefix.len())
+                .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+        {
+            text = text[prefix.len()..].to_owned();
+            break;
+        }
+    }
+    if let Some(end) = text
+        .char_indices()
+        .find(|&(i, c)| {
+            i >= 16
+                && match c {
+                    '?' | '!' | ';' => true,
+                    '.' => text[i + 1..].chars().next().is_none_or(char::is_whitespace),
+                    _ => false,
+                }
+        })
+        .map(|(i, _)| i)
+    {
+        text.truncate(end);
+    }
+    let mut out = clip(text.trim(), 72);
+    if let Some(first) = out.chars().next() {
+        let upper = first.to_uppercase().to_string();
+        out.replace_range(..first.len_utf8(), &upper);
+    }
+    out
+}
+
+/// Collapse whitespace, drop markdown link targets and clip on a word boundary.
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    let mut plain = String::with_capacity(text.len().min(max * 2));
+    let mut chars = text.chars().peekable();
+    let mut space = false;
+    while let Some(c) = chars.next() {
+        if c == ']' && chars.peek() == Some(&'(') {
+            for d in chars.by_ref() {
+                if d == ')' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if matches!(c, '[' | '*' | '`' | '#') {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = !plain.is_empty();
+            continue;
+        }
+        if space {
+            plain.push(' ');
+            space = false;
+        }
+        plain.push(c);
+        if plain.len() > max * 4 {
+            break;
+        }
+    }
+    if plain.chars().count() <= max {
+        return plain;
+    }
+    let cut: String = plain.chars().take(max).collect();
+    let cut = cut
+        .rsplit_once(' ')
+        .filter(|(a, _)| a.len() > max / 2)
+        .map_or(cut.as_str(), |(a, _)| a);
+    format!("{}…", cut.trim_end_matches([',', ';', ':', '.', ' ']))
+}
+
+/// Preserve paragraph breaks up to `max` characters on a word boundary.
+fn clip_paragraphs(text: &str, max: usize) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len().min(max + 8));
+    let mut blank_run = 0usize;
+    let mut chars_written = 0usize;
+    let mut truncated = false;
+    for raw_line in normalized.split('\n') {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            if !out.is_empty() && blank_run == 0 {
+                if chars_written + 1 > max {
+                    truncated = true;
+                    break;
+                }
+                out.push('\n');
+                chars_written += 1;
+                blank_run = 1;
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            if chars_written + 1 > max {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            chars_written += 1;
+        }
+        blank_run = 0;
+        let line_chars = line.chars().count();
+        if chars_written + line_chars <= max {
+            out.push_str(line);
+            chars_written += line_chars;
+        } else {
+            let room = max.saturating_sub(chars_written);
+            let cut: String = line.chars().take(room).collect();
+            let cut = cut
+                .rsplit_once(' ')
+                .filter(|(a, _)| a.chars().count() > room / 2)
+                .map_or(cut.as_str(), |(a, _)| a);
+            out.push_str(cut.trim_end_matches([',', ';', ':', '.', ' ']));
+            truncated = true;
+            break;
+        }
+    }
+    let trimmed = out.trim_end();
+    if truncated {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn tail(text: &str, max: usize) -> String {
+    let plain = clip(text, usize::MAX / 8);
+    let n = plain.chars().count();
+    if n <= max {
+        return plain;
+    }
+    let start = plain.char_indices().nth(n - max).map_or(0, |(i, _)| i);
+    let cut = &plain[start..];
+    format!("…{}", cut.split_once(' ').map_or(cut, |(_, rest)| rest))
+}
+
+fn classify_kind(kind: &str) -> EntryKind {
+    match kind {
+        "message" | "reply" | "user_message" | "invitation" | "invitation_response" => EntryKind::Dialogue,
+        "delivery" | "delivery_check" | "package_review" => EntryKind::Delivery,
+        "tool_result" => EntryKind::Tool,
+        "outcome_changed" | "agreement_proposed" | "agreement_response" => EntryKind::Outcome,
+        _ => EntryKind::System,
+    }
+}
+
+fn check_passed(body: &Value) -> bool {
+    if body["process_started"].is_boolean() {
+        widgets::classify_receiving_check(body).1
+    } else {
+        body["success"] == true
+    }
+}
+
+/// One readable line per event kind.
+fn summarize(event: &Value) -> String {
+    let body = &event["body"];
+    let text = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| body[*k].as_str().filter(|t| !t.trim().is_empty()))
+            .unwrap_or("")
+    };
+    let kind = s(event, "kind");
+    let line = match kind {
+        "message" | "reply" | "user_message" => text(&["text", "message", "summary"]).to_owned(),
+        "tool_result" => {
+            let tool = s(body, "tool");
+            match event["tool_outcome"]["program"].as_str() {
+                Some(program) => format!("{tool} · {program}"),
+                None => tool.to_owned(),
+            }
+        }
+        "delivery" => {
+            let rec = &body["record"];
+            let title_str = body["title"]
+                .as_str()
+                .or(rec["title"].as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("");
+            let scope = body["scope"]
+                .as_str()
+                .or(rec["scope"].as_str())
+                .unwrap_or("")
+                .replace('_', " ");
+            if title_str.is_empty() {
+                format!("Delivery record · {scope}")
+            } else {
+                format!("Delivered “{title_str}” · {scope}")
+            }
+        }
+        "delivery_check" => {
+            let verdict = if check_passed(body) {
+                "Check passed"
+            } else {
+                "Check failed"
+            };
+            format!("{verdict} · {}", text(&["purpose", "program"]))
+        }
+        "outcome_changed" => format!(
+            "Outcome {} · {}",
+            s(body, "state").replace('_', " "),
+            text(&["description"])
+        ),
+        "invitation" => format!("Invited · {}", text(&["contribution", "text"])),
+        "invitation_response" => {
+            let verdict = if body["accept"] == true { "Joined" } else { "Declined" };
+            format!("{verdict} · {}", text(&["commitment", "reason"]))
+        }
+        "package_review" => format!("Review {} · {}", s(body, "verdict"), text(&["criterion"])),
+        "agreement_proposed" | "agreement_response" => {
+            format!("Agreement {} · {}", s(body, "position"), text(&["title", "reason"]))
+        }
+        "model_changed" => format!("Character changed · epoch {}", body["epoch"]),
+        "appraisal_selected" => format!("Felt · {}", text(&["reason"])),
+        "decision_rejected" => format!("Decision rejected · {}", text(&["reason"])),
+        "provider_failure" => format!("Provider failure · {}", text(&["summary", "reason", "error"])),
+        "explicit_resume" => "Resume requested".to_owned(),
+        _ => {
+            let detail = text(&["text", "summary", "title", "reason", "description", "question"]);
+            let name = kind.replace('_', " ");
+            if detail.is_empty() {
+                name
+            } else {
+                format!("{name} · {detail}")
+            }
+        }
+    };
+    clip(&line, 200)
+}
+
+/// Paragraph-preserving full body text for drawer & event inspection (≤ 1800 chars).
+fn full_text(event: &Value) -> String {
+    let body = &event["body"];
+    let text = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| body[*k].as_str().filter(|t| !t.trim().is_empty()))
+            .unwrap_or("")
+    };
+    let kind = s(event, "kind");
+    let raw = match kind {
+        "message" | "reply" | "user_message" => text(&["text", "message", "summary"]).to_owned(),
+        "delivery" => {
+            let rec = &body["record"];
+            let title_str = body["title"]
+                .as_str()
+                .or(rec["title"].as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("");
+            let scope = body["scope"]
+                .as_str()
+                .or(rec["scope"].as_str())
+                .unwrap_or("")
+                .replace('_', " ");
+            let supported_use = body["supported_use"]
+                .as_str()
+                .or(rec["supported_use"].as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("");
+            let mut parts = Vec::new();
+            if !title_str.is_empty() {
+                if scope.is_empty() {
+                    parts.push(title_str.to_owned());
+                } else {
+                    parts.push(format!("{title_str} ({scope})"));
+                }
+            } else if !scope.is_empty() {
+                parts.push(format!("Delivery record ({scope})"));
+            }
+            if !supported_use.is_empty() {
+                parts.push(supported_use.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "delivery_check" => {
+            let verdict = if check_passed(body) {
+                "Check passed"
+            } else {
+                "Check failed"
+            };
+            let program = s(body, "program");
+            let purpose = text(&["purpose"]);
+            let err = text(&["error"]);
+            let mut parts = Vec::new();
+            if program.is_empty() {
+                parts.push(verdict.to_owned());
+            } else {
+                parts.push(format!("{verdict} · {program}"));
+            }
+            if !purpose.is_empty() {
+                parts.push(purpose.to_owned());
+            }
+            if !err.is_empty() {
+                parts.push(err.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "outcome_changed" => {
+            let state = s(body, "state").replace('_', " ");
+            let desc = text(&["description"]);
+            if desc.is_empty() {
+                format!("Outcome {state}")
+            } else if state.is_empty() {
+                desc.to_owned()
+            } else {
+                format!("Outcome {state}\n\n{desc}")
+            }
+        }
+        "invitation" => text(&["contribution", "text"]).to_owned(),
+        "invitation_response" => {
+            let verdict = if body["accept"] == true { "Joined" } else { "Declined" };
+            let commitment = text(&["commitment"]);
+            let reason = text(&["reason"]);
+            let mut parts = vec![verdict.to_owned()];
+            if !commitment.is_empty() {
+                parts.push(commitment.to_owned());
+            }
+            if !reason.is_empty() && reason != commitment {
+                parts.push(reason.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "package_review" => {
+            let verdict = s(body, "verdict");
+            let criterion = text(&["criterion"]);
+            let detail = text(&["findings", "detail", "summary", "reason", "notes"]);
+            let mut parts = Vec::new();
+            if !verdict.is_empty() || !criterion.is_empty() {
+                let head = format!("Review {verdict} · {criterion}");
+                parts.push(head.trim_matches([' ', '·']).to_owned());
+            }
+            if !detail.is_empty() {
+                parts.push(detail.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "agreement_proposed" | "agreement_response" => {
+            let pos = s(body, "position");
+            let title_str = text(&["title"]);
+            let detail = text(&["terms", "text", "reason", "summary"]);
+            let mut parts = Vec::new();
+            if !title_str.is_empty() {
+                if pos.is_empty() {
+                    parts.push(title_str.to_owned());
+                } else {
+                    parts.push(format!("{title_str} ({pos})"));
+                }
+            } else if !pos.is_empty() {
+                parts.push(format!("Agreement {pos}"));
+            }
+            if !detail.is_empty() && detail != title_str {
+                parts.push(detail.to_owned());
+            }
+            parts.join("\n\n")
+        }
+        "appraisal_selected" => text(&["reason"]).to_owned(),
+        "tool_result" => {
+            let tool = s(body, "tool");
+            let program = event["tool_outcome"]["program"].as_str().unwrap_or("");
+            let head = if program.is_empty() {
+                tool.to_owned()
+            } else {
+                format!("{tool} · {program}")
+            };
+            let detail = event["tool_outcome"]["summary"]
+                .as_str()
+                .or(event["tool_outcome"]["error"].as_str())
+                .or(body["summary"].as_str())
+                .or(body["error"].as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or("");
+            if detail.is_empty() {
+                head
+            } else {
+                format!("{head}\n\n{detail}")
+            }
+        }
+        _ => text(&[
+            "text",
+            "message",
+            "description",
+            "reason",
+            "summary",
+            "title",
+            "question",
+            "error",
+        ])
+        .to_owned(),
+    };
+    let clipped = clip_paragraphs(&raw, 1800);
+    if clipped.is_empty() {
+        summarize(event)
+    } else {
+        clipped
+    }
+}
+
+fn links(event: &Value) -> Vec<Node> {
+    let mut out = Vec::new();
+    let body = &event["body"];
+    for key in ["reference", "delivery", "outcome", "supersedes", "reviewed_delivery"] {
+        if let Some(r) = body[key].as_str() {
+            let node = if r.starts_with("delivery:") {
+                Some(Node::Delivery(r.to_owned()))
+            } else if r.starts_with("outcome:") {
+                Some(Node::Outcome(r.to_owned()))
+            } else {
+                None
+            };
+            if let Some(node) = node {
+                if !out.contains(&node) {
+                    out.push(node);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn radar_points(eval: &Evaluation) -> Vec<(String, f32)> {
+    standard_contract()
+        .outputs
+        .iter()
+        .map(|axis| {
+            let label = widgets::radar_axis_label(&axis.id).to_owned();
+            let val = eval
+                .outputs
+                .get(&axis.id)
+                .map(|o| o.value)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0) as f32;
+            (label, val.clamp(-1.0_f32, 1.0_f32))
+        })
+        .collect()
+}
+
+fn eval_vad(eval: &Evaluation) -> Option<[f32; 3]> {
+    let read = |key: &str| {
+        eval.appraisal
+            .features
+            .get(key)
+            .and_then(|f| f.value)
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(-1.0_f32, 1.0_f32))
+    };
+    Some([read("valence")?, read("arousal")?, read("dominance")?])
+}
+
+/// Accumulates the event-derived parts across incremental refreshes and caches
+/// the record-derived parts of the last snapshot, so a stream-only change only
+/// re-derives `PersonaNow`.
+#[derive(Default)]
+pub(crate) struct Builder {
+    generation: u64,
+    cursor: i64,
+    timeline: Arc<Vec<Entry>>,
+    authored: BTreeMap<String, (usize, i64, i64, String)>,
+    work_events: BTreeMap<String, (usize, i64, i64)>,
+    talk: BTreeMap<(Node, Node), (u32, i64)>,
+    talk_snippet: BTreeMap<(Node, Node), (i64, String)>,
+    checks: BTreeMap<String, Vec<DeliveryCheck>>,
+    issued: BTreeMap<String, (i64, i64)>,
+    appraisal_reason_by_work: BTreeMap<(String, String), String>,
+    appraisal_reason: BTreeMap<String, String>,
+    // Record-derived, refreshed with each snapshot.
+    people: Vec<(String, String, u64, String)>,
+    parts_by_persona: BTreeMap<String, Vec<Value>>,
+    controls: Vec<Value>,
+    recovery: BTreeMap<String, Value>,
+    active: Vec<Value>,
+    effects: Vec<Value>,
+    baselines: BTreeMap<String, Evaluation>,
+    evaluations: BTreeMap<String, Evaluation>,
+    appraisal_provenance: BTreeMap<(String, String), Value>,
+    works: Vec<WorkNode>,
+    outcomes: Vec<OutcomeNode>,
+    deliveries: Vec<DeliveryNode>,
+    edges: Vec<Edge>,
+    needs: Vec<Need>,
+    work_idx: BTreeMap<String, usize>,
+    outcome_idx: BTreeMap<String, usize>,
+    delivery_idx: BTreeMap<String, usize>,
+    need_idx: BTreeMap<String, usize>,
+    outcomes_by_owner: BTreeMap<String, Vec<String>>,
+    deliveries_by_owner: BTreeMap<String, Vec<String>>,
+    peers_by_persona: BTreeMap<String, Vec<PeerLink>>,
+    work_last_seq: BTreeMap<String, Option<i64>>,
+    open_works_by_persona: BTreeMap<String, Vec<String>>,
+}
+
+impl Builder {
+    /// Fold one refresh in and return the new model. `snapshot` is `None` when
+    /// only the runner or the live streams changed.
+    pub(crate) fn build(
+        &mut self,
+        snapshot: Option<&data::Snapshot>,
+        runner: &RunnerObservation,
+        streams: &BTreeMap<String, Progress>,
+    ) -> Arc<StageModel> {
+        if let Some(snap) = snapshot {
+            self.ingest_events(&snap.events);
+            self.ingest_records(snap);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let personas = self.personas(runner, streams);
+        let mut pulse = Pulse {
+            runner: matches!(runner, RunnerObservation::Observed { .. }),
+            finishing: matches!(
+                runner,
+                RunnerObservation::Observed {
+                    finish_requested_by: Some(_),
+                    ..
+                }
+            ),
+            paused: self.needs.iter().filter(|n| n.kind == NeedKind::Paused).count(),
+            ..Default::default()
+        };
+        for p in &personas {
+            match p.state {
+                NowState::Thinking => pulse.calls += 1,
+                NowState::Acting => pulse.tools += 1,
+                NowState::Waiting => pulse.waiting += 1,
+                NowState::Ready => pulse.ready += 1,
+                NowState::Stopped => pulse.stopped += 1,
+                _ => {}
+            }
+            pulse.live += usize::from(p.live);
+        }
+        let mut persona_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, p) in personas.iter().enumerate() {
+            persona_idx.entry(p.id.clone()).or_insert(i);
+        }
+        Arc::new(StageModel {
+            generation: self.generation,
+            cursor: self.cursor,
+            personas,
+            works: self.works.clone(),
+            outcomes: self.outcomes.clone(),
+            deliveries: self.deliveries.clone(),
+            edges: self.edges.clone(),
+            needs: self.needs.clone(),
+            timeline: self.timeline.clone(),
+            pulse,
+            persona_idx,
+            work_idx: self.work_idx.clone(),
+            outcome_idx: self.outcome_idx.clone(),
+            delivery_idx: self.delivery_idx.clone(),
+            need_idx: self.need_idx.clone(),
+        })
+    }
+
+    fn ingest_events(&mut self, events: &[Value]) {
+        if events.is_empty() {
+            return;
+        }
+        let timeline = Arc::make_mut(&mut self.timeline);
+        let last = timeline.last().map_or(i64::MIN, |e| e.seq);
+        for event in events {
+            let Some(seq) = event["event"].as_i64().filter(|&q| q > last) else {
+                continue;
+            };
+            let (work, actor, kind) = (s(event, "work"), s(event, "actor"), s(event, "kind"));
+            let target = match kind {
+                "request_message_sent" | "request_review_sent" => s(&event["body"], "to"),
+                _ => s(event, "target"),
+            };
+            let created = event["created"].as_i64().unwrap_or(0);
+            let entry = Entry {
+                seq,
+                created,
+                work: work.to_owned(),
+                actor: actor.to_owned(),
+                target: target.to_owned(),
+                kind: kind.to_owned(),
+                kind_group: classify_kind(kind),
+                summary: summarize(event),
+                full_text: full_text(event),
+                links: links(event),
+            };
+            let w = self.work_events.entry(entry.work.clone()).or_insert((0, seq, created));
+            *w = (w.0 + 1, seq, created);
+            if !event["invocation"].is_null() && kind != "appraisal_selected" {
+                let a = self
+                    .authored
+                    .entry(entry.actor.clone())
+                    .or_insert((0, seq, created, String::new()));
+                *a = (a.0 + 1, seq, created, entry.summary.clone());
+            }
+            if kind == "appraisal_selected" {
+                if let Some(reason) = event["body"]["reason"]
+                    .as_str()
+                    .filter(|r| !r.trim().is_empty())
+                {
+                    let clipped = clip(reason, 240);
+                    if !work.is_empty() && !actor.is_empty() {
+                        self.appraisal_reason_by_work
+                            .insert((work.to_owned(), actor.to_owned()), clipped.clone());
+                    }
+                    if !actor.is_empty() {
+                        self.appraisal_reason.insert(actor.to_owned(), clipped);
+                    }
+                }
+            }
+            let from = if actor.eq_ignore_ascii_case("user")
+                || (event["invocation"].is_null() && kind == "user_message")
+            {
+                Some(Node::User)
+            } else if !event["invocation"].is_null() {
+                Some(Node::Persona(actor.to_owned()))
+            } else {
+                None
+            };
+            let to = match target {
+                t if t.eq_ignore_ascii_case("user") => Some(Node::User),
+                "" | "*" => None,
+                t if t == actor => None,
+                t => Some(Node::Persona(t.to_owned())),
+            };
+            if matches!(
+                kind,
+                "message" | "reply" | "user_message" | "invitation" | "delivery" | "asset_feedback"
+            ) {
+                if let (Some(from), Some(to)) = (from, to) {
+                    let key = (from, to);
+                    let t = self.talk.entry(key.clone()).or_insert((0, seq));
+                    *t = (t.0 + 1, seq);
+                    if matches!(kind, "message" | "reply" | "user_message") && !entry.summary.is_empty() {
+                        self.talk_snippet.insert(key, (seq, clip(&entry.summary, 160)));
+                    }
+                }
+            }
+            if kind == "delivery_check" {
+                let body = &event["body"];
+                if let Some(d) = body["delivery"].as_str() {
+                    self.checks
+                        .entry(d.to_owned())
+                        .or_default()
+                        .push(DeliveryCheck {
+                            seq,
+                            passed: check_passed(body),
+                            purpose: clip(s(body, "purpose"), 180),
+                            program: s(body, "program").to_owned(),
+                        });
+                }
+            }
+            if kind == "delivery" {
+                if let Some(r) = event["body"]["reference"].as_str() {
+                    self.issued.entry(r.to_owned()).or_insert((seq, created));
+                }
+            }
+            timeline.push(entry);
+        }
+    }
+
+    fn ingest_records(&mut self, snap: &data::Snapshot) {
+        let status = &snap.status;
+        self.cursor = snap.cursor;
+        let rows = |key: &str| status[key].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        self.people = rows("personas")
+            .iter()
+            .map(|p| &p["body"])
+            .filter(|b| !s(b, "id").is_empty())
+            .map(|b| {
+                let id = s(b, "id");
+                let label = b["label"]
+                    .as_str()
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or(id);
+                let model = b["provider"]["model"]
+                    .as_str()
+                    .or(b["model"].as_str())
+                    .unwrap_or("");
+                (
+                    id.to_owned(),
+                    label.to_owned(),
+                    b["epoch"].as_u64().unwrap_or(0),
+                    model.to_owned(),
+                )
+            })
+            .collect();
+        let mut parts_by_persona: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for r in rows("participation") {
+            let b = &r["body"];
+            let persona = s(b, "persona");
+            if b["accepted"] == true && b["declined"] != true && b["departure"].is_null() {
+                members
+                    .entry(s(b, "work"))
+                    .or_default()
+                    .push(persona.to_owned());
+            }
+            if !persona.is_empty() {
+                parts_by_persona
+                    .entry(persona.to_owned())
+                    .or_default()
+                    .push(b.clone());
+            }
+        }
+        self.parts_by_persona = parts_by_persona;
+        self.controls = rows("controls")
+            .iter()
+            .filter(|c| c["state"] != "running" && !s(c, "scope").starts_with("job:"))
+            .cloned()
+            .collect();
+        self.recovery = snap.inference_recovery.clone();
+        self.active = snap.active.clone();
+        self.effects = snap.active_effects.clone();
+        self.baselines = snap
+            .characters
+            .iter()
+            .map(|(id, ch)| (id.clone(), ch.baseline.clone()))
+            .collect();
+        self.evaluations = snap.evaluations.clone();
+        self.appraisal_provenance = snap.appraisal_provenance.clone();
+
+        // Outcomes.
+        let ownership = &status["outcome_ownership"];
+        let mut outcomes: Vec<OutcomeNode> = rows("outcomes")
+            .iter()
+            .map(|r| {
+                let b = &r["body"];
+                let reference = handle(r);
+                let id = s(&r["reference"], "id").to_owned();
+                let description = s(b, "description").to_owned();
+                let ownership_state = s(&ownership[&reference], "state").to_owned();
+                OutcomeNode {
+                    short_title: outcome_short_title(&description),
+                    reference,
+                    id,
+                    work: s(b, "work").to_owned(),
+                    owner: s(b, "owner").to_owned(),
+                    description,
+                    state: s(b, "state").to_owned(),
+                    ownership_state,
+                    remaining: b["remaining"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|t| clip(t, 160))
+                        .collect(),
+                    artifacts: b["artifacts"].as_array().map_or(0, Vec::len),
+                }
+            })
+            .filter(|o| !o.id.is_empty())
+            .collect();
+        outcomes.sort_by(|a, b| {
+            outcome_is_complete(a)
+                .cmp(&outcome_is_complete(b))
+                .then_with(|| a.work.cmp(&b.work))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        // Asset lookup for delivery artifact resolution.
+        let asset_paths: BTreeMap<&str, &str> = snap
+            .assets
+            .iter()
+            .filter_map(|a| {
+                let r = s(a, "reference");
+                (!r.is_empty()).then(|| (r, s(&a["body"], "path")))
+            })
+            .collect();
+
+        // Deliveries.
+        let reviews = &status["delivery_reviews"];
+        let mandates = &status["delivery_mandates"];
+        let mut deliveries: Vec<DeliveryNode> = rows("deliveries")
+            .iter()
+            .map(|r| {
+                let b = &r["body"];
+                let reference = handle(r);
+                let review = &reviews[&reference];
+                let checks_list = self.checks.get(&reference).cloned().unwrap_or_default();
+                let checks = checks_list.len();
+                let checks_passed = checks_list.iter().filter(|c| c.passed).count();
+                let checks_failed = checks_list.iter().filter(|c| !c.passed).count();
+                let (issued_seq, issued_created) = self
+                    .issued
+                    .get(&reference)
+                    .map_or((None, None), |&(q, c)| (Some(q), Some(c)));
+                let accepted = review["accepted"]
+                    .as_bool()
+                    .or_else(|| (b["user_accepted"] == true).then_some(true));
+                let reviewed = review["decision_count"].as_u64().unwrap_or(0) > 0 || accepted.is_some();
+                let mandate = b["mandate"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| mandates[&reference]["delivered_under"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let artifacts: Vec<DeliveryArtifact> = b["artifacts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|href| {
+                        let resolved_path = asset_paths.get(href).copied().filter(|p| !p.is_empty());
+                        let path = resolved_path.unwrap_or(href);
+                        let name = match resolved_path {
+                            Some(p) => p.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(p),
+                            None => href.strip_prefix("asset:").unwrap_or(href),
+                        };
+                        let (badge, col) = widgets::format_pill(path);
+                        DeliveryArtifact {
+                            reference: href.to_owned(),
+                            name: name.to_owned(),
+                            path: path.to_owned(),
+                            badge,
+                            color: [col.r(), col.g(), col.b()],
+                        }
+                    })
+                    .collect();
+                DeliveryNode {
+                    work: s(b, "work").to_owned(),
+                    owner: s(b, "owner").to_owned(),
+                    title: clip(b["title"].as_str().unwrap_or("Untitled delivery"), 80),
+                    scope: s(b, "scope").to_owned(),
+                    supported_use: clip(s(b, "supported_use"), 400),
+                    mandate,
+                    artifacts,
+                    remaining: b["remaining"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|t| clip(t, 160))
+                        .collect(),
+                    accepted,
+                    reviewed,
+                    checks,
+                    checks_passed,
+                    checks_failed,
+                    checks_list,
+                    issued_seq,
+                    issued_created,
+                    reference,
+                }
+            })
+            .collect();
+        deliveries.sort_by_key(|d| std::cmp::Reverse(d.issued_seq));
+
+        // Needs.
+        let mut requests_by_work: BTreeMap<String, usize> = BTreeMap::new();
+        let mut needs = Vec::new();
+        for r in rows("human_requests") {
+            let b = &r["body"];
+            if !matches!(s(b, "state"), "open" | "in_progress") {
+                continue;
+            }
+            let work = s(b, "work");
+            *requests_by_work.entry(work.to_owned()).or_default() += 1;
+            let persona = ["requester", "persona", "author", "from", "owner"]
+                .iter()
+                .map(|k| s(b, k))
+                .find(|v| !v.is_empty())
+                .map(str::to_owned);
+            let title_str = ["title", "summary", "question", "request", "text", "need"]
+                .iter()
+                .find_map(|k| b[*k].as_str().filter(|t| !t.trim().is_empty()))
+                .unwrap_or("Request for you");
+            let detail = ["detail", "reason", "context", "description"]
+                .iter()
+                .find_map(|k| b[*k].as_str().filter(|t| !t.trim().is_empty()))
+                .unwrap_or("");
+            needs.push(Need {
+                kind: NeedKind::Request,
+                urgent: true,
+                reference: handle(r),
+                work: (!work.is_empty()).then(|| work.to_owned()),
+                persona,
+                title: clip(title_str, 120),
+                detail: clip(detail, 200),
+                seq: b["updated"].as_i64(),
+            });
+        }
+        for c in &self.controls {
+            let scope = s(c, "scope");
+            let summary = c["last_failed_call"]["summary"]
+                .as_str()
+                .unwrap_or(s(c, "reason"));
+            needs.push(Need {
+                kind: NeedKind::Paused,
+                urgent: true,
+                reference: scope.to_owned(),
+                work: scope.strip_prefix("work:").map(str::to_owned),
+                persona: scope.strip_prefix("persona:").map(str::to_owned),
+                title: format!("{} {}", scope.replace(':', " "), s(c, "state")),
+                detail: clip(summary, 200),
+                seq: None,
+            });
+        }
+        for d in deliveries.iter().filter(|d| !d.reviewed && d.accepted.is_none()) {
+            let urgent = matches!(d.scope.as_str(), "complete" | "claimed_complete");
+            needs.push(Need {
+                kind: NeedKind::Review,
+                urgent,
+                reference: d.reference.clone(),
+                work: Some(d.work.clone()),
+                persona: Some(d.owner.clone()),
+                title: d.title.clone(),
+                detail: format!(
+                    "{} · {} artifacts · {} remaining",
+                    d.scope.replace('_', " "),
+                    d.artifacts.len(),
+                    d.remaining.len()
+                ),
+                seq: d.issued_seq,
+            });
+        }
+        needs.sort_by_key(|n| (!n.urgent, n.kind, std::cmp::Reverse(n.seq)));
+        let mut need_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, n) in needs.iter().enumerate() {
+            need_idx.entry(n.reference.clone()).or_insert(i);
+        }
+
+        // Single-pass outcome and delivery grouping for works, owners, and indices.
+        let mut outcomes_by_work: BTreeMap<&str, (Vec<String>, usize)> = BTreeMap::new();
+        let mut outcomes_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut outcome_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, o) in outcomes.iter().enumerate() {
+            outcome_idx.entry(o.reference.clone()).or_insert(i);
+            outcome_idx.entry(o.id.clone()).or_insert(i);
+            let slot = outcomes_by_work.entry(o.work.as_str()).or_default();
+            slot.0.push(o.reference.clone());
+            if outcome_is_complete(o) {
+                slot.1 += 1;
+            }
+            if !o.owner.is_empty() {
+                outcomes_by_owner
+                    .entry(o.owner.clone())
+                    .or_default()
+                    .push(o.reference.clone());
+            }
+        }
+        let mut deliveries_by_work: BTreeMap<&str, (Vec<String>, usize, usize, usize)> =
+            BTreeMap::new();
+        let mut deliveries_by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut delivery_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, d) in deliveries.iter().enumerate() {
+            delivery_idx.entry(d.reference.clone()).or_insert(i);
+            let slot = deliveries_by_work.entry(d.work.as_str()).or_default();
+            slot.0.push(d.reference.clone());
+            if d.checks > 0 && d.checks_failed == 0 {
+                slot.1 += 1;
+            }
+            if d.checks_failed > 0 {
+                slot.2 += 1;
+            }
+            if d.accepted == Some(true) {
+                slot.3 += 1;
+            }
+            if !d.owner.is_empty() {
+                deliveries_by_owner
+                    .entry(d.owner.clone())
+                    .or_default()
+                    .push(d.reference.clone());
+            }
+        }
+
+        // Works.
+        let mut works: Vec<WorkNode> = rows("work")
+            .iter()
+            .filter_map(|r| {
+                let b = &r["body"];
+                let id = s(b, "id");
+                if id.is_empty() {
+                    return None;
+                }
+                let kind = b["kind"].as_str().unwrap_or("task");
+                let need = s(b, "original_need");
+                let (events, last_seq, last_created) = self
+                    .work_events
+                    .get(id)
+                    .map_or((0, None, None), |&(n, q, c)| (n, Some(q), Some(c)));
+                let (work_outcomes, outcomes_complete) =
+                    outcomes_by_work.remove(id).unwrap_or_default();
+                let (
+                    work_deliveries,
+                    deliveries_verified,
+                    deliveries_issues,
+                    deliveries_accepted,
+                ) = deliveries_by_work.remove(id).unwrap_or_default();
+                Some(WorkNode {
+                    id: id.to_owned(),
+                    title: short_title(need, kind),
+                    need: need.to_owned(),
+                    kind: kind.to_owned(),
+                    phase: s(b, "phase").to_owned(),
+                    brief: handle(r),
+                    requester: s(b, "requester").to_owned(),
+                    members: members.remove(id).unwrap_or_default(),
+                    outcomes: work_outcomes,
+                    deliveries: work_deliveries,
+                    deliveries_verified,
+                    deliveries_issues,
+                    deliveries_accepted,
+                    outcomes_complete,
+                    open_requests: requests_by_work.get(id).copied().unwrap_or(0),
+                    events,
+                    last_seq,
+                    last_created,
+                })
+            })
+            .collect();
+        drop(outcomes_by_work);
+        drop(deliveries_by_work);
+        works.sort_by_key(|w| (!w.is_open(), std::cmp::Reverse(w.last_seq)));
+        let mut work_idx: BTreeMap<String, usize> = BTreeMap::new();
+        let mut work_last_seq: BTreeMap<String, Option<i64>> = BTreeMap::new();
+        let mut open_works_by_persona: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (i, w) in works.iter().enumerate() {
+            work_idx.entry(w.id.clone()).or_insert(i);
+            work_last_seq.entry(w.id.clone()).or_insert(w.last_seq);
+            if w.is_open() {
+                for m in &w.members {
+                    let list = open_works_by_persona.entry(m.clone()).or_default();
+                    if list.last() != Some(&w.id) {
+                        list.push(w.id.clone());
+                    }
+                }
+            }
+        }
+
+        // Edges & bidirectional persona peer links.
+        let mut edges = Vec::new();
+        for w in &works {
+            for m in &w.members {
+                edges.push(Edge {
+                    from: Node::Persona(m.clone()),
+                    to: Node::Work(w.id.clone()),
+                    kind: EdgeKind::Participates,
+                    count: 1,
+                    last_seq: w.last_seq.unwrap_or(0),
+                    latest_snippet: None,
+                });
+            }
+        }
+        let mut peer_acc: BTreeMap<&str, BTreeMap<&str, (u32, i64, Option<(i64, &str)>)>> =
+            BTreeMap::new();
+        for (key, &(count, last_seq)) in &self.talk {
+            let (from, to) = key;
+            let snippet = self.talk_snippet.get(key);
+            edges.push(Edge {
+                from: from.clone(),
+                to: to.clone(),
+                kind: EdgeKind::Message,
+                count,
+                last_seq,
+                latest_snippet: snippet.map(|(_, snip)| snip.clone()),
+            });
+            if let (Node::Persona(a), Node::Persona(b)) = (from, to) {
+                if a != b {
+                    let snip = snippet.map(|(seq, s)| (*seq, s.as_str()));
+                    for (me, other) in [(a.as_str(), b.as_str()), (b.as_str(), a.as_str())] {
+                        let slot = peer_acc
+                            .entry(me)
+                            .or_default()
+                            .entry(other)
+                            .or_insert((0, i64::MIN, None));
+                        slot.0 = slot.0.saturating_add(count);
+                        if last_seq > slot.1 {
+                            slot.1 = last_seq;
+                        }
+                        if let Some((snip_seq, text)) = snip {
+                            if slot.2.is_none_or(|(prev_seq, _)| snip_seq >= prev_seq) {
+                                slot.2 = Some((snip_seq, text));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let peers_by_persona: BTreeMap<String, Vec<PeerLink>> = peer_acc
+            .into_iter()
+            .map(|(me, map)| {
+                let mut peers: Vec<PeerLink> = map
+                    .into_iter()
+                    .map(|(peer, (count, last_seq, snippet))| PeerLink {
+                        peer: peer.to_owned(),
+                        count,
+                        last_seq,
+                        last_snippet: snippet.map(|(_, s)| s.to_owned()),
+                    })
+                    .collect();
+                peers.sort_by(|a, b| {
+                    b.count
+                        .cmp(&a.count)
+                        .then_with(|| b.last_seq.cmp(&a.last_seq))
+                        .then_with(|| a.peer.cmp(&b.peer))
+                });
+                (me.to_owned(), peers)
+            })
+            .collect();
+        for h in rows("handoffs") {
+            let b = if h["body"].is_object() { &h["body"] } else { h };
+            let (from, to) = (s(b, "from"), s(b, "to"));
+            if !from.is_empty() && !to.is_empty() {
+                edges.push(Edge {
+                    from: Node::Persona(from.to_owned()),
+                    to: Node::Persona(to.to_owned()),
+                    kind: EdgeKind::Handoff,
+                    count: 1,
+                    last_seq: 0,
+                    latest_snippet: b["reason"]
+                        .as_str()
+                        .filter(|r| !r.trim().is_empty())
+                        .map(|r| clip(r, 160)),
+                });
+            }
+        }
+        for d in &deliveries {
+            let seq = d.issued_seq.unwrap_or(0);
+            if !d.owner.is_empty() {
+                edges.push(Edge {
+                    from: Node::Persona(d.owner.clone()),
+                    to: Node::Delivery(d.reference.clone()),
+                    kind: EdgeKind::Owns,
+                    count: 1,
+                    last_seq: seq,
+                    latest_snippet: None,
+                });
+            }
+            edges.push(Edge {
+                from: Node::Work(d.work.clone()),
+                to: Node::Delivery(d.reference.clone()),
+                kind: EdgeKind::Delivers,
+                count: 1,
+                last_seq: seq,
+                latest_snippet: None,
+            });
+        }
+        self.works = works;
+        self.outcomes = outcomes;
+        self.deliveries = deliveries;
+        self.edges = edges;
+        self.needs = needs;
+        self.work_idx = work_idx;
+        self.outcome_idx = outcome_idx;
+        self.delivery_idx = delivery_idx;
+        self.need_idx = need_idx;
+        self.outcomes_by_owner = outcomes_by_owner;
+        self.deliveries_by_owner = deliveries_by_owner;
+        self.peers_by_persona = peers_by_persona;
+        self.work_last_seq = work_last_seq;
+        self.open_works_by_persona = open_works_by_persona;
+    }
+
+    fn personas(&self, runner: &RunnerObservation, streams: &BTreeMap<String, Progress>) -> Vec<PersonaNow> {
+        let workers = match runner {
+            RunnerObservation::Observed { workers, .. } => Some(workers),
+            _ => None,
+        };
+        let has_worker = |work: &str, id: &str| workers.is_some_and(|w| w.get(id).is_some_and(|x| x == work));
+        let open: BTreeSet<&str> = self
+            .works
+            .iter()
+            .filter(|w| w.is_open())
+            .map(|w| w.id.as_str())
+            .collect();
+        let held = |id: &str, work: &str| {
+            self.controls.iter().any(|c| {
+                let scope = s(c, "scope");
+                matches!(scope, "global" | "admission")
+                    || scope.strip_prefix("persona:") == Some(id)
+                    || scope.strip_prefix("work:") == Some(work)
+            })
+        };
+        self.people
+            .iter()
+            .map(|(id, label, epoch, model)| {
+                let mine: &[Value] = self
+                    .parts_by_persona
+                    .get(id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let works: &[String] = self
+                    .open_works_by_persona
+                    .get(id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let call = self.active.iter().find(|c| {
+                    c["actor"] == id.as_str()
+                        && has_worker(s(c, "work"), id)
+                        && matches!(
+                            s(c, "state"),
+                            "dispatched" | "probe_dispatched" | "prepared" | "probe_prepared" | "responded"
+                        )
+                });
+                let effect = self.effects.iter().find(|e| {
+                    e["actor"] == id.as_str()
+                        && e["state"] == "dispatched"
+                        && has_worker(s(e, "work"), id)
+                });
+                let worker_work = workers.and_then(|w| w.get(id)).cloned();
+                let work = call
+                    .map(|c| s(c, "work").to_owned())
+                    .or_else(|| effect.map(|e| s(e, "work").to_owned()))
+                    .or(worker_work.clone())
+                    .or_else(|| works.first().cloned());
+                let part = work
+                    .as_deref()
+                    .and_then(|w| mine.iter().find(|p| p["work"] == w));
+                let remaining: Vec<String> = part
+                    .and_then(|p| p["last_judgment"]["remaining"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| clip(t, 160))
+                    .collect();
+                let next_step = remaining.first().cloned();
+                let turn = part
+                    .and_then(|p| p["turn"].as_u64())
+                    .or_else(|| mine.iter().filter_map(|p| p["turn"].as_u64()).max())
+                    .unwrap_or(0);
+                let mut waiting_on = None;
+                let mut draft = None;
+                let mut tool = None;
+                let (state, doing) = if let Some(c) = call {
+                    draft = streams
+                        .get(s(c, "id"))
+                        .and_then(|p| p.reply_draft.as_ref())
+                        .map(|d| tail(&d.text, 220))
+                        .filter(|t| !t.is_empty());
+                    let doing = draft.clone().unwrap_or_else(|| match s(c, "stage") {
+                        "initialization" => "Initializing character".into(),
+                        "assessment" => "Assessing a decision".into(),
+                        "appraisal" => "Appraising the moment".into(),
+                        "context_recovery" => "Recovering context".into(),
+                        _ if streams.get(s(c, "id")).is_some_and(|p| p.stream_bytes > 0) => {
+                            "Composing a decision…".into()
+                        }
+                        _ => "Deciding what to do".into(),
+                    });
+                    (NowState::Thinking, doing)
+                } else if let Some(e) = effect {
+                    let name = e["foreground"]["program"]
+                        .as_str()
+                        .map(|p| format!("{} · {p}", s(e, "tool")))
+                        .unwrap_or_else(|| s(e, "tool").to_owned());
+                    tool = Some(name.clone());
+                    (NowState::Acting, format!("Running {name}"))
+                } else if let Some(p) = part {
+                    let purpose = p["continuation"]["purpose"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    let reason = p["continuation"]["reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty());
+                    let intent = purpose.or(reason);
+                    if p["pending_resume"].is_object() {
+                        (
+                            NowState::Ready,
+                            purpose.map_or_else(|| "Resume requested".into(), |r| clip(r, 200)),
+                        )
+                    } else if p["accepted"] != true {
+                        (NowState::Invited, "Invited, not yet answered".into())
+                    } else if held(id, s(p, "work")) {
+                        (NowState::Paused, "Scheduling paused".into())
+                    } else if worker_work.as_deref() == Some(s(p, "work")) {
+                        (
+                            NowState::Ready,
+                            intent.map_or_else(|| "Scheduled for its next turn".into(), |r| clip(r, 200)),
+                        )
+                    } else {
+                        match s(&p["continuation"], "kind") {
+                            "wait" | "waiting" => {
+                                waiting_on = reason.or(purpose).map(|r| clip(r, 200));
+                                let line = waiting_on.clone().unwrap_or_else(|| "Chose to wait".into());
+                                (NowState::Waiting, line)
+                            }
+                            "ready" => (
+                                NowState::Ready,
+                                intent.map_or_else(|| "Ready to continue".into(), |r| clip(r, 200)),
+                            ),
+                            "stop" | "stopped" => (
+                                NowState::Stopped,
+                                reason
+                                    .or(purpose)
+                                    .map_or_else(|| "Stopped on this work".into(), |r| clip(r, 200)),
+                            ),
+                            _ => (
+                                NowState::Idle,
+                                intent.map_or_else(|| "Participating".into(), |r| clip(r, 200)),
+                            ),
+                        }
+                    }
+                } else {
+                    let ended = mine.iter().any(|p| !open.contains(s(p, "work")));
+                    (
+                        NowState::Idle,
+                        if ended {
+                            "No open work".into()
+                        } else {
+                            "Not on any work yet".into()
+                        },
+                    )
+                };
+                let doing = match self
+                    .recovery
+                    .get(id)
+                    .filter(|_| matches!(state, NowState::Ready | NowState::Waiting))
+                {
+                    Some(r) if r["cause"] == "provider_overload" => format!("Provider busy · {doing}"),
+                    _ => doing,
+                };
+
+                // Character / Mind projection (primary work first, then other open/recent works).
+                let mut ordered_parts: Vec<&Value> = mine.iter().collect();
+                ordered_parts.sort_by_key(|p| {
+                    let w = s(p, "work");
+                    let is_primary = work.as_deref() == Some(w);
+                    let is_open = open.contains(w);
+                    let last_seq = self.work_last_seq.get(w).copied().flatten();
+                    (
+                        !is_primary,
+                        !is_open,
+                        std::cmp::Reverse(last_seq),
+                        std::cmp::Reverse(p["turn"].as_u64().unwrap_or(0)),
+                    )
+                });
+                let baseline = self.baselines.get(id);
+                let contextual_eval: Option<&Evaluation> = ordered_parts.iter().find_map(|p| {
+                    let w = s(p, "work");
+                    let eval_ref = p["last_evaluation"].as_str()?;
+                    let eval = self.evaluations.get(eval_ref)?;
+                    let prov = self.appraisal_provenance.get(&(w.to_owned(), id.clone()));
+                    let is_ctx = match prov.and_then(|v| v["basis"].as_str()) {
+                        Some("contextual") => true,
+                        Some(_) => false,
+                        None => !eval.appraisal.features.is_empty(),
+                    };
+                    is_ctx.then_some(eval)
+                });
+                let (live_eval, eval_basis) = match (contextual_eval, baseline) {
+                    (Some(ev), _) => (Some(ev), "Contextual".to_owned()),
+                    (None, Some(base)) => (Some(base), "Baseline".to_owned()),
+                    (None, None) => (None, "Pending".to_owned()),
+                };
+                let radar_base = baseline.map(radar_points).unwrap_or_default();
+                let radar_live = live_eval.map(radar_points).unwrap_or_default();
+                let top_drives: Vec<DriveChip> = live_eval
+                    .map(|ev| {
+                        widgets::top_drives(ev, 4)
+                            .into_iter()
+                            .map(|(axis_id, val)| {
+                                let base_val = baseline
+                                    .and_then(|b| b.outputs.get(&axis_id))
+                                    .map(|o| o.value)
+                                    .unwrap_or(val);
+                                let delta = if contextual_eval.is_some() {
+                                    (val - base_val) as f32
+                                } else {
+                                    0.0_f32
+                                };
+                                DriveChip {
+                                    label: title(&axis_id),
+                                    id: axis_id,
+                                    value: (val as f32).clamp(-1.0_f32, 1.0_f32),
+                                    delta,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let vad = contextual_eval.and_then(eval_vad);
+                let stance = work
+                    .as_deref()
+                    .and_then(|w| self.appraisal_reason_by_work.get(&(w.to_owned(), id.clone())).cloned())
+                    .or_else(|| self.appraisal_reason.get(id).cloned())
+                    .or_else(|| {
+                        ordered_parts.iter().find_map(|p| {
+                            p["appraisal_use"]["reason"]
+                                .as_str()
+                                .filter(|r| !r.trim().is_empty())
+                                .map(|r| clip(r, 240))
+                        })
+                    })
+                    .or_else(|| {
+                        ordered_parts.iter().find_map(|p| {
+                            p["last_judgment"]["reason"]
+                                .as_str()
+                                .filter(|r| !r.trim().is_empty())
+                                .map(|r| clip(r, 240))
+                        })
+                    });
+
+                let (events, last_seq, last_created, last_line) = self
+                    .authored
+                    .get(id)
+                    .map_or((0, None, None, None), |(n, q, c, l)| {
+                        (*n, Some(*q), Some(*c), Some(l.clone()))
+                    });
+                PersonaNow {
+                    id: id.clone(),
+                    label: label.clone(),
+                    epoch: *epoch,
+                    model: model.clone(),
+                    live: state.is_live() || worker_work.is_some(),
+                    state,
+                    doing,
+                    work,
+                    waiting_on,
+                    next_step,
+                    remaining,
+                    draft,
+                    tool,
+                    turn,
+                    works: works.to_vec(),
+                    outcomes: self
+                        .outcomes_by_owner
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    deliveries: self
+                        .deliveries_by_owner
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    peers: self
+                        .peers_by_persona
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    stance,
+                    top_drives,
+                    vad,
+                    radar_live,
+                    radar_base,
+                    eval_basis,
+                    last_seq,
+                    last_created,
+                    last_line,
+                    events,
+                }
+            })
+            .collect()
+    }
+}

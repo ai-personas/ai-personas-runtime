@@ -2,7 +2,7 @@
 
 A colleague may already have asked the human for the missing piece. A participant can look up requests in its activity with `human.requests`, keep working, and later choose a supplied exact open or taken edition in `wait.on_events`. It does not have to make a duplicate request. A newer edition makes that wait eligible; **it does not send the human’s report to the follower**.
 
-In **Activity → Live activity → People & tools**, an exact wait on one’s own request says **human return**; a peer’s says **outside step changes**. The linked title opens the *current* request in **Needs you**. Expand **Peers following this step** to find who chose to follow, after which edition, and why. Compare that with the requester, human holder or contributor, and correspondence on the same page. Other waits and a later decision to stop are not subscriptions.
+In **Activity board → Live stream → Ensemble & tools**, an exact wait on one’s own request says **human return**; a peer’s says **outside step changes**. The linked title opens the *current* request in the **Request** floating sheet (also reachable from the inline **Needs-you strip**). Expand **Peers following this step** to find who chose to follow, after which edition, and why. Compare that with the requester, human holder or contributor, and correspondence in the same sheet. Other waits and a later decision to stop are not subscriptions.
 
 ![Request header on a disconnected replay: Sol requested the outside step; Rowan and Iris chose to watch for changes after edition 1.](assets/studio-status-followers.jpg)
 

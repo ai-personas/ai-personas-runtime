@@ -1,0 +1,1544 @@
+//! Persona Studio's single screen. There are no pages: a calm single top bar,
+//! the central Stage (personas → doing now → work → outcomes → deliveries), a
+//! Focus drawer on the right, an inline Needs-you strip and the unified
+//! timeline at the bottom. Every region reads the same `StageModel` and
+//! selection only ever changes `Focus`; deep tools open in a floating sheet
+//! over the Stage, never instead of it.
+use super::*;
+pub(super) mod model;
+mod canvas;
+mod drawer;
+mod needs;
+mod palette;
+mod timeline;
+pub(super) use model::{Builder, Node, StageModel};
+
+const CORAL: Color32 = Color32::from_rgb(237, 133, 130);
+const TOOL_SCRIM_ID: &str = "stage-tool-scrim";
+const TOOL_SHEET_ID: &str = "stage-tool-sheet";
+
+/// What the operator is looking at. Persisted in `desktop-layout.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Focus {
+    #[default]
+    None,
+    Persona(String),
+    Work(String),
+    /// Outcome reference, `outcome:<id>@<revision>`.
+    Outcome(String),
+    /// Exact delivery edition, `delivery:<id>@<revision>`.
+    Delivery(String),
+    /// Timeline event sequence.
+    Event(i64),
+    /// Human request edition, `human_request:<id>@<revision>`.
+    Request(String),
+}
+
+impl Focus {
+    /// Whether the entity this focus references still exists in `model`.
+    pub(crate) fn exists(&self, model: &StageModel) -> bool {
+        match self {
+            Self::None => true,
+            Self::Persona(id) => model.persona(id).is_some(),
+            Self::Work(id) => model.work(id).is_some(),
+            Self::Outcome(r) => model.outcome(r).is_some(),
+            Self::Delivery(r) => model.delivery(r).is_some(),
+            Self::Event(seq) => model.entry(*seq).is_some(),
+            Self::Request(r) => model
+                .need(r)
+                .is_some_and(|n| n.kind == model::NeedKind::Request),
+        }
+    }
+    /// The Stage node this focus highlights.
+    pub(crate) fn node(&self, model: &StageModel) -> Option<Node> {
+        match self {
+            Self::None => None,
+            Self::Persona(id) => Some(Node::Persona(id.clone())),
+            Self::Work(id) => Some(Node::Work(id.clone())),
+            Self::Outcome(r) => Some(Node::Outcome(r.clone())),
+            Self::Delivery(r) => Some(Node::Delivery(r.clone())),
+            Self::Event(seq) => model.entry(*seq).map(|e| {
+                if model.persona(&e.actor).is_some() {
+                    Node::Persona(e.actor.clone())
+                } else {
+                    Node::Work(e.work.clone())
+                }
+            }),
+            Self::Request(r) => model.need(r).and_then(|n| n.work.clone()).map(Node::Work),
+        }
+    }
+    /// The work this focus belongs to, if any.
+    pub(crate) fn work<'a>(&'a self, model: &'a StageModel) -> Option<&'a str> {
+        match self {
+            Self::None => None,
+            Self::Persona(id) => model.persona(id).and_then(|p| p.work.as_deref()),
+            Self::Work(id) => Some(id),
+            Self::Outcome(r) => model.outcome(r).map(|o| o.work.as_str()),
+            Self::Delivery(r) => model.delivery(r).map(|d| d.work.as_str()),
+            Self::Event(seq) => model.entry(*seq).map(|e| e.work.as_str()),
+            Self::Request(r) => model.need(r).and_then(|n| n.work.as_deref()),
+        }
+    }
+}
+
+/// Deep tools. They open in one floating sheet over the Stage for the current
+/// focus; closing it returns to exactly the same Stage and Focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tool {
+    /// Live board of one work: stream, brief & files, journal, status, composer.
+    Activity,
+    /// Delivery desk for the focused edition: preview, checks, accept/return.
+    Delivery,
+    /// Persona profile: packages, briefs, images, files, connections.
+    Profile,
+    /// Human request detail and response.
+    Inbox,
+    Responsibilities,
+    Agreements,
+    Artifacts,
+    Character,
+    Atlas,
+    Usage,
+}
+
+impl Tool {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Activity => "Activity board",
+            Self::Delivery => "Delivery desk",
+            Self::Profile => "Persona profile",
+            Self::Inbox => "Request",
+            Self::Responsibilities => "Responsibilities",
+            Self::Agreements => "Agreement book",
+            Self::Artifacts => "Files",
+            Self::Character => "Character Lab",
+            Self::Atlas => "Character Atlas",
+            Self::Usage => "Usage",
+        }
+    }
+}
+
+/// Intents the regions emit; `App` executes them after painting.
+#[derive(Clone, Debug)]
+pub(crate) enum Action {
+    /// Open a deep tool for the current focus.
+    OpenTool(Tool),
+    /// Open an asset/record reference in the file sheet.
+    OpenResource(String),
+    /// Start following the workspace.
+    Run,
+    /// Ask the active run to finish.
+    FinishRun,
+    /// Pause global scheduling.
+    Pause,
+    /// Pause scheduling for one persona (`persona:<id>`).
+    PausePersona(String),
+    /// Re-enable a paused control scope (`global`, `persona:<id>`, …).
+    Enable(String),
+    /// Review waiting/stopped personas and request fresh decisions.
+    ResumeAll,
+    /// Open single-persona resume dialog for the current selection.
+    ResumePersona,
+    NewBrief,
+    /// Amend the active work's current brief.
+    AmendBrief,
+    NewConversation,
+    NewPersona,
+    /// Address a persona in a work's live composer sheet.
+    Message { work: String, persona: String },
+    /// Send a direct message to a persona inline from the Stage drawer.
+    SendMessage { work: String, persona: String, text: String },
+    /// Accept or return a delivery inline from the Stage drawer.
+    ReviewDelivery { delivery: String, brief: String, reject: bool, reason: String },
+    /// Respond to a human request inline from the Stage drawer.
+    RespondRequest { request: String, note: String },
+    /// Scope the Stage view to one work (`Some(work_id)`) or all works (`None`).
+    SetScope(Option<String>),
+    /// Filter Stage deliveries to those awaiting review.
+    FilterDeliveriesReview,
+    /// Full-text workspace search (⌘F).
+    Find,
+    Settings,
+    Library,
+    FileViewer,
+    OperatorDesk,
+    ToggleTheme,
+    Palette,
+}
+
+#[derive(Default)]
+pub(crate) struct Actions(Vec<Action>);
+
+impl Actions {
+    pub(crate) fn push(&mut self, action: Action) {
+        self.0.push(action);
+    }
+}
+
+/// Read-only context every region paints from.
+pub(crate) struct View<'a> {
+    pub model: &'a StageModel,
+    pub sigils: &'a BTreeMap<String, design::PersonaSigilSpec>,
+    pub busy: bool,
+    pub scope_work: Option<&'a str>,
+}
+
+impl View<'_> {
+    pub(crate) fn paint_sigil(&self, ui: &Ui, rect: egui::Rect, id: &str) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let spec = self.sigils.get(id).copied().unwrap_or_else(|| design::PersonaSigilSpec::seeded(id));
+        design::persona_sigil(ui, rect, self.model.label(id), persona_color(id), &spec);
+    }
+    pub(crate) fn color(&self, id: &str) -> Color32 {
+        persona_color(id)
+    }
+    /// Highlight set for the current focus (empty = nothing dimmed).
+    pub(crate) fn lit(&self, focus: &Focus) -> BTreeSet<Node> {
+        focus.node(self.model).map(|n| self.model.neighbors(&n)).unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Stage {
+    pub model: Arc<StageModel>,
+    sigils: BTreeMap<String, design::PersonaSigilSpec>,
+    sigil_generation: u64,
+    pub scope_work: Option<String>,
+    pub canvas: canvas::State,
+    pub drawer: drawer::State,
+    pub palette: palette::State,
+    pub timeline: timeline::State,
+}
+
+impl App {
+    /// The whole window, every frame.
+    pub(super) fn stage_shell(&mut self, ctx: &egui::Context) {
+        let mut actions = Actions::default();
+        if !self.snapshot.status.is_null()
+            && ctx.input_mut(|i| i.consume_shortcut(&palette::SHORTCUT))
+        {
+            actions.push(Action::Palette);
+        }
+        if self.tool.is_some()
+            && self.can_dismiss_tool_sheet(ctx)
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_tool_sheet(ctx);
+        }
+        if !self.snapshot.status.is_null() {
+            if self
+                .stage
+                .scope_work
+                .as_deref()
+                .is_some_and(|w| self.stage.model.work(w).is_none())
+            {
+                self.stage.scope_work = None;
+            }
+            if !self.focus.exists(&self.stage.model) {
+                self.focus = Focus::None;
+            }
+        }
+        self.stage_top_bar(ctx, &mut actions);
+        if self.snapshot.status.is_null() {
+            self.stage_loading_panel(ctx, &mut actions);
+            self.apply_stage_actions(ctx, actions);
+            return;
+        }
+        if self.stage.sigil_generation != self.stage.model.generation {
+            let ids: Vec<String> = self.stage.model.personas.iter().map(|p| p.id.clone()).collect();
+            let sigils = ids.into_iter().map(|id| {
+                let spec = self.persona_sigil_spec(&id, None);
+                (id, spec)
+            });
+            self.stage.sigils = sigils.collect();
+            self.stage.sigil_generation = self.stage.model.generation;
+        }
+        let model = self.stage.model.clone();
+        let sigils = std::mem::take(&mut self.stage.sigils);
+        let scope_work = self.stage.scope_work.clone();
+        let view = View {
+            model: &model,
+            sigils: &sigils,
+            busy: self.busy,
+            scope_work: scope_work.as_deref(),
+        };
+        let before = self.focus.clone();
+        let mut focus = self.focus.clone();
+        let p = theme::Palette::new(self.layout.dark);
+        let drawer_panel = egui::SidePanel::right("stage-drawer")
+            .resizable(true)
+            .show_separator_line(false)
+            .default_width(390.0_f32)
+            .width_range(310.0_f32..=580.0_f32)
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ctx, |ui| drawer::show(ui, &view, &mut self.stage.drawer, &mut focus, &mut actions));
+        let dr = drawer_panel.response.rect;
+        ctx.layer_painter(drawer_panel.response.layer_id).line_segment(
+            [egui::pos2(dr.left() + 0.5_f32, dr.top()), egui::pos2(dr.left() + 0.5_f32, dr.bottom())],
+            Stroke::new(1.0_f32, p.border),
+        );
+        timeline::show(ctx, &view, &mut self.stage.timeline, &mut focus, &mut actions);
+        needs::show(ctx, &view, &mut focus, &mut actions);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(egui::Margin::symmetric(12, 10)))
+            .show(ctx, |ui| canvas::show(ui, &view, &mut self.stage.canvas, &mut focus, &mut actions));
+        palette::show(ctx, &view, &mut self.stage.palette, &mut focus, &mut actions);
+        self.stage.sigils = sigils;
+        if focus != before {
+            self.set_focus(focus);
+        }
+        self.apply_stage_actions(ctx, actions);
+        self.tool_sheet(ctx);
+    }
+
+    /// Centered editorial card shown while workspace data is loading or unavailable.
+    fn stage_loading_panel(&mut self, ctx: &egui::Context, actions: &mut Actions) {
+        let dark = self.layout.dark;
+        let p = theme::Palette::new(dark);
+        let error = self.error.clone();
+        let ws_name = workspace_name(&self.root);
+        let mut retry = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(24))
+            .show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let card_w = avail.width().min(420.0_f32).max(1.0_f32);
+                let has_error = error.is_some();
+                let height_id = egui::Id::new(("stage-loading-card-h", has_error, card_w as i32));
+                let fallback_h = if has_error { 192.0_f32 } else { 124.0_f32 };
+                let prev_h = ctx
+                    .data(|d| d.get_temp::<f32>(height_id))
+                    .unwrap_or(fallback_h);
+                let top_pad = ((avail.height() - prev_h) * 0.5_f32).max(0.0_f32);
+                let left_pad = ((avail.width() - card_w) * 0.5_f32).max(0.0_f32);
+                let card_rect = egui::Rect::from_min_max(
+                    egui::pos2(avail.left() + left_pad, avail.top() + top_pad),
+                    egui::pos2(
+                        avail.left() + left_pad + card_w,
+                        avail.bottom().max(avail.top() + top_pad + 1.0_f32),
+                    ),
+                );
+                let inner_w = (card_w - 48.0_f32).max(1.0_f32);
+                let card = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt("stage-loading-card")
+                        .max_rect(card_rect),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(egui::CornerRadius::same(12))
+                            .shadow(widgets::folio_shadow(dark))
+                            .inner_margin(egui::Margin::symmetric(24, 22))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                if let Some(err) = error.as_deref() {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 8.0_f32;
+                                        ui.label(
+                                            RichText::new("WORKSPACE UNAVAILABLE")
+                                                .monospace()
+                                                .size(10.0_f32)
+                                                .extra_letter_spacing(1.2_f32)
+                                                .color(p.ink(CORAL)),
+                                        );
+                                        ui.label(
+                                            RichText::new("Workspace data unavailable")
+                                                .size(19.0_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                        if !ws_name.is_empty() {
+                                            ui.label(
+                                                RichText::new(&ws_name)
+                                                    .monospace()
+                                                    .size(11.5_f32)
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                        ui.add_space(2.0_f32);
+                                        egui::Frame::new()
+                                            .fill(p.field)
+                                            .stroke(Stroke::new(0.8_f32, p.border))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::symmetric(12, 10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("stage-loading-error-body")
+                                                    .auto_shrink([false, true])
+                                                    .max_height((avail.height() - 220.0_f32).max(72.0_f32))
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(err)
+                                                                    .size(12.5_f32)
+                                                                    .color(ui.visuals().error_fg_color),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
+                                            });
+                                        ui.add_space(4.0_f32);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+                                            if ui
+                                                .add(theme::primary("Retry"))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Reconnect to workspace data")
+                                                .clicked()
+                                            {
+                                                retry = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Switch workspace")
+                                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Open workspace library")
+                                                .clicked()
+                                            {
+                                                actions.push(Action::Library);
+                                            }
+                                        });
+                                    });
+                                } else {
+                                    ui.vertical_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 8.0_f32;
+                                        ui.add(egui::Spinner::new().size(22.0_f32).color(p.accent));
+                                        ui.add_space(2.0_f32);
+                                        ui.label(
+                                            RichText::new("Opening workspace…")
+                                                .size(18.0_f32)
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                        if !ws_name.is_empty() {
+                                            ui.label(
+                                                RichText::new(&ws_name)
+                                                    .monospace()
+                                                    .size(12.0_f32)
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                    });
+                                }
+                            })
+                    },
+                );
+                let actual_h = card.inner.response.rect.height();
+                if actual_h.is_finite() && (actual_h - prev_h).abs() > 1.0_f32 {
+                    ctx.data_mut(|d| d.insert_temp(height_id, actual_h));
+                    ctx.request_repaint();
+                }
+                ui.expand_to_include_rect(avail);
+            });
+
+        if retry {
+            self.error = None;
+            self.notice.clear();
+            self.polling = true;
+            self.stop_monitor();
+            self.poll(ctx);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Monogram · Workspace · [Scope] | Pulse · Transport | ⌘K · + Brief · Theme.
+    fn stage_top_bar(&mut self, ctx: &egui::Context, actions: &mut Actions) {
+        let dark = self.layout.dark;
+        let p = theme::Palette::new(dark);
+        let bar = egui::TopBottomPanel::top("stage-top")
+            .exact_height(42.0_f32)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(14, 6)))
+            .show(ctx, |ui| {
+                if self.tool.is_none() {
+                    self.board_return(ui);
+                    self.rejection_return(ui);
+                }
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
+                    paint_studio_monogram(ui, p);
+                    let name = workspace_name(&self.root);
+                    let ws_btn = egui::Button::new(
+                        RichText::new(format!("{name} ▾")).strong().size(14.0_f32).color(p.text),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(ws_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Switch workspace")
+                        .clicked()
+                    {
+                        actions.push(Action::Library);
+                    }
+                    if !self.snapshot.status.is_null() {
+                        let model = &self.stage.model;
+                        // Conditional work scope switcher (only when multiple works exist).
+                        if model.works.len() > 1 {
+                            let scoped = self.stage.scope_work.as_deref();
+                            let scope_label = match scoped {
+                                Some(id) => format!("{} ▾", model::clip(model.work_title(id), 24)),
+                                None => format!("All works ({}) ▾", model.works.len()),
+                            };
+                            let (scope_fill, scope_ink, scope_stroke) = if scoped.is_some() {
+                                let fill = p.panel.lerp_to_gamma(p.accent, if dark { 0.14_f32 } else { 0.09_f32 });
+                                (fill, p.ink_on(p.accent, fill), p.ink(p.accent).gamma_multiply(0.45_f32))
+                            } else {
+                                (p.field, p.muted, p.border)
+                            };
+                            ui.scope(|ui| {
+                                let v = &mut ui.visuals_mut().widgets;
+                                v.inactive.weak_bg_fill = scope_fill;
+                                v.inactive.bg_fill = scope_fill;
+                                v.inactive.bg_stroke = Stroke::new(0.8_f32, scope_stroke);
+                                v.inactive.corner_radius = egui::CornerRadius::same(10);
+                                v.hovered.corner_radius = egui::CornerRadius::same(10);
+                                v.open.corner_radius = egui::CornerRadius::same(10);
+                                ui.spacing_mut().button_padding = egui::vec2(9.0_f32, 3.0_f32);
+                                ui.menu_button(
+                                    RichText::new(scope_label).size(12.0_f32).color(scope_ink),
+                                    |ui| {
+                                        ui.set_min_width(220.0_f32);
+                                        let all_prefix = if scoped.is_none() { "✓ " } else { "   " };
+                                        if ui
+                                            .button(format!("{all_prefix}All works ({})", model.works.len()))
+                                            .clicked()
+                                        {
+                                            actions.push(Action::SetScope(None));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        egui::ScrollArea::vertical()
+                                            .max_height(280.0_f32)
+                                            .show(ui, |ui| {
+                                                for w in &model.works {
+                                                    let active = scoped == Some(w.id.as_str());
+                                                    let prefix = if active { "✓ " } else { "   " };
+                                                    let suffix = if w.is_open() { "" } else { " · dissolved" };
+                                                    let title = format!(
+                                                        "{prefix}{}{suffix}",
+                                                        model::clip(&w.title, 38)
+                                                    );
+                                                    if ui.button(title).on_hover_text(&w.need).clicked() {
+                                                        actions.push(Action::SetScope(Some(w.id.clone())));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
+                            });
+                        }
+
+                        top_bar_divider(ui, p);
+
+                        // Unified Ensemble Pulse Pill driven solely from `model.pulse`.
+                        let pulse = &model.pulse;
+                        let (dot, pulse_text, pulse_tone, live_pulse) = if pulse.live > 0 {
+                            let text = if pulse.waiting > 0 {
+                                format!("{} working · {} waiting", pulse.live, pulse.waiting)
+                            } else {
+                                format!("{} working", pulse.live)
+                            };
+                            ("●", text, TEAL, true)
+                        } else if pulse.paused > 0 {
+                            ("⏸", format!("{} paused", pulse.paused), CORAL, false)
+                        } else if pulse.runner || self.running {
+                            let text = if pulse.finishing { "Finishing…" } else { "Running" };
+                            ("●", text.to_owned(), TEAL, false)
+                        } else if pulse.ready > 0 {
+                            let text = if pulse.waiting > 0 {
+                                format!("{} ready · {} waiting", pulse.ready, pulse.waiting)
+                            } else {
+                                format!("{} ready", pulse.ready)
+                            };
+                            ("●", text, theme::GREEN, false)
+                        } else if pulse.waiting > 0 {
+                            ("◐", format!("Quiescent · {} waiting", pulse.waiting), p.amber, false)
+                        } else {
+                            let n = model.personas.len();
+                            let noun = if n == 1 { "persona" } else { "personas" };
+                            ("○", format!("{n} {noun} · Idle"), p.muted, false)
+                        };
+                        let neutral_idle = pulse_tone == p.muted;
+                        let pulse_fill = if neutral_idle {
+                            p.field
+                        } else {
+                            p.panel.lerp_to_gamma(pulse_tone, if dark { 0.13_f32 } else { 0.09_f32 })
+                        };
+                        let pulse_ink = if neutral_idle { p.muted } else { p.ink_on(pulse_tone, pulse_fill) };
+                        let pulse_stroke = if neutral_idle {
+                            p.border
+                        } else {
+                            p.ink(pulse_tone).gamma_multiply(0.40_f32)
+                        };
+                        let dot_color = if live_pulse {
+                            ctx.request_repaint_after(Duration::from_millis(120));
+                            let phase = 0.55_f32 + 0.45_f32 * (ui.input(|i| i.time) * 3.2).sin() as f32;
+                            pulse_ink.gamma_multiply(phase)
+                        } else {
+                            pulse_ink
+                        };
+                        let pulse_tip = format!(
+                            "Live: {} ({} calls, {} tools) · Ready: {} · Waiting: {} · Paused: {} · Stopped: {}",
+                            pulse.live, pulse.calls, pulse.tools, pulse.ready, pulse.waiting, pulse.paused, pulse.stopped
+                        );
+                        egui::Frame::new()
+                            .fill(pulse_fill)
+                            .stroke(Stroke::new(0.8_f32, pulse_stroke))
+                            .corner_radius(11)
+                            .inner_margin(egui::Margin::symmetric(9, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0_f32;
+                                    ui.add(
+                                        egui::Label::new(RichText::new(dot).size(10.5_f32).color(dot_color))
+                                            .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&pulse_text).size(12.0_f32).color(pulse_ink))
+                                            .selectable(false),
+                                    );
+                                });
+                            })
+                            .response
+                            .on_hover_text(pulse_tip);
+
+                        // ONE smart primary transport button next to the pulse pill.
+                        let has_open_work = model.works.iter().any(|w| w.is_open());
+                        if pulse.runner || self.running {
+                            let label = if pulse.finishing { "Finishing…" } else { "Pause" };
+                            let btn = transport_button(label, if pulse.finishing { p.muted } else { CORAL }, p, dark);
+                            if ui
+                                .add_enabled(!self.busy && !pulse.finishing, btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Pause scheduling. Calls already in flight settle.")
+                                .clicked()
+                            {
+                                actions.push(Action::Pause);
+                            }
+                        } else if pulse.paused > 0 {
+                            let scope = model
+                                .needs
+                                .iter()
+                                .find(|n| n.kind == model::NeedKind::Paused)
+                                .map(|n| n.reference.clone())
+                                .unwrap_or_else(|| "global".to_owned());
+                            let btn = transport_button("Resume", CORAL, p, dark);
+                            if ui
+                                .add_enabled(!self.busy, btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("Re-enable scheduling for {scope}"))
+                                .clicked()
+                            {
+                                actions.push(Action::Enable(scope));
+                            }
+                        } else if pulse.ready > 0 && has_open_work && self.can_start_run() {
+                            let btn = transport_button("Run", TEAL, p, dark);
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Start following the workspace")
+                                .clicked()
+                            {
+                                actions.push(Action::Run);
+                            }
+                        } else if pulse.waiting > 0 || pulse.stopped > 0 {
+                            let btn = transport_button("Wake / Resume", p.amber, p, dark);
+                            if ui
+                                .add_enabled(!self.busy, btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Review waiting or stopped personas and request fresh decisions")
+                                .clicked()
+                            {
+                                actions.push(Action::ResumeAll);
+                            }
+                        } else if has_open_work && self.can_start_run() {
+                            let btn = transport_button("Run", TEAL, p, dark);
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Start following the workspace")
+                                .clicked()
+                            {
+                                actions.push(Action::Run);
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+                        let ready = !self.snapshot.status.is_null();
+                        let disabled_tip = if self.error.is_some() {
+                            "Workspace data unavailable."
+                        } else {
+                            "Waiting for workspace data…"
+                        };
+                        let theme_label = if dark { "Graphite" } else { "Paper" };
+                        let theme_btn = egui::Button::new(
+                            RichText::new(theme_label).monospace().size(11.0_f32).color(p.muted),
+                        )
+                        .fill(p.field)
+                        .stroke(Stroke::new(0.8_f32, p.border))
+                        .corner_radius(10)
+                        .min_size(egui::vec2(0.0_f32, 24.0_f32));
+                        if ui
+                            .add(theme_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Switch appearance")
+                            .clicked()
+                        {
+                            actions.push(Action::ToggleTheme);
+                        }
+                        if ui
+                            .add_enabled(ready, theme::primary("+ Brief"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Give the personas new work")
+                            .on_disabled_hover_text(disabled_tip)
+                            .clicked()
+                        {
+                            actions.push(Action::NewBrief);
+                        }
+                        let compact = ui.ctx().content_rect().width() < 960.0_f32;
+                        let shortcut = ctx.format_shortcut(&palette::SHORTCUT);
+                        let (hint, pill_w) = if compact {
+                            (shortcut, 64.0_f32)
+                        } else {
+                            (format!("Jump or command…   {shortcut}"), 205.0_f32)
+                        };
+                        let search = egui::Button::new(RichText::new(hint).size(12.0_f32).color(p.muted))
+                            .fill(p.field)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(8)
+                            .min_size(egui::vec2(pill_w, 26.0_f32))
+                            .wrap_mode(egui::TextWrapMode::Extend);
+                        if ui
+                            .add_enabled(ready, search)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Jump to a persona, work, outcome, delivery, or command")
+                            .on_disabled_hover_text(disabled_tip)
+                            .clicked()
+                        {
+                            actions.push(Action::Palette);
+                        }
+                    });
+                });
+            });
+        let r = bar.response.rect;
+        ctx.layer_painter(bar.response.layer_id).line_segment(
+            [egui::pos2(r.left(), r.bottom() - 0.5_f32), egui::pos2(r.right(), r.bottom() - 0.5_f32)],
+            Stroke::new(1.0_f32, p.border),
+        );
+        let show_error = self.error.is_some() && !self.snapshot.status.is_null();
+        if show_error || !self.notice.is_empty() {
+            egui::TopBottomPanel::top("stage-notice")
+                .frame(egui::Frame::new().fill(p.header).inner_margin(egui::Margin::symmetric(14, 3)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if show_error {
+                            if let Some(error) = self.error.clone() {
+                                ui.colored_label(ui.visuals().error_fg_color, error);
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.error = None;
+                                }
+                            }
+                        } else {
+                            ui.colored_label(p.ink(TEAL), &self.notice);
+                            if ui.small_button("×").clicked() {
+                                self.notice.clear();
+                            }
+                        }
+                    });
+                });
+        }
+    }
+
+    /// Align per-tool selections (`work`, `persona`, `layout.delivery`, inbox)
+    /// to the current Stage `Focus` without opening any floating sheet.
+    fn sync_selection_from_focus(&mut self) {
+        let model = self.stage.model.clone();
+        let focus_work = self
+            .focus
+            .work(&model)
+            .filter(|w| !w.is_empty() && *w != self.work)
+            .map(str::to_owned);
+        if let Some(work) = focus_work {
+            self.select_activity(&work);
+        }
+        match self.focus.clone() {
+            Focus::Persona(id) => self.persona = id,
+            Focus::Outcome(r) => {
+                let owner = model
+                    .outcome(&r)
+                    .map(|o| o.owner.as_str())
+                    .filter(|owner| !owner.is_empty() && model.persona(owner).is_some())
+                    .or_else(|| {
+                        self.records("outcomes")
+                            .iter()
+                            .find(|o| inbox::handle(o) == r)
+                            .map(|o| s(&o["body"], "owner"))
+                            .filter(|owner| !owner.is_empty() && model.persona(owner).is_some())
+                    })
+                    .map(str::to_owned);
+                if let Some(owner) = owner {
+                    self.persona = owner;
+                }
+            }
+            Focus::Delivery(r) => {
+                if let Some(owner) = model
+                    .delivery(&r)
+                    .map(|d| d.owner.as_str())
+                    .filter(|owner| !owner.is_empty() && model.persona(owner).is_some())
+                {
+                    self.persona = owner.to_owned();
+                }
+                self.layout.delivery = r;
+            }
+            Focus::Event(seq) => {
+                if let Some(e) = model.entry(seq).filter(|e| model.persona(&e.actor).is_some()) {
+                    self.persona = e.actor.clone();
+                }
+            }
+            Focus::Request(r) => {
+                if let Some(id) = request_id(&r) {
+                    self.align_human_request(id);
+                }
+            }
+            Focus::None | Focus::Work(_) => {}
+        }
+    }
+
+    fn align_human_request(&mut self, id: &str) {
+        let prev_work = self.work.clone();
+        let prev_persona = self.persona.clone();
+        self.select_human_request(id);
+        if self.work.is_empty() {
+            self.work = prev_work;
+        }
+        if self.persona.is_empty() {
+            self.persona = prev_persona;
+        }
+    }
+
+    /// Change focus and align the per-tool selection (`work`, `persona`,
+    /// delivery, inbox) so any deep tool opens on the same thing.
+    pub(super) fn set_focus(&mut self, focus: Focus) {
+        let out_of_scope = self.stage.scope_work.as_deref().is_some_and(|sw| {
+            focus
+                .work(&self.stage.model)
+                .is_some_and(|fw| !fw.is_empty() && fw != sw)
+        });
+        if out_of_scope {
+            self.stage.scope_work = None;
+        }
+        self.focus = focus;
+        self.sync_selection_from_focus();
+    }
+
+    /// Open a deep tool for the current focus.
+    pub(super) fn open_tool(&mut self, tool: Tool) {
+        self.sync_selection_from_focus();
+        match tool {
+            Tool::Activity if !self.work.is_empty() => {
+                let work = self.work.clone();
+                self.live_board.show_activity(&work);
+                if let Focus::Event(seq) = self.focus {
+                    self.live_board.show_event(&work, seq, self.cursor);
+                }
+            }
+            Tool::Profile if !self.persona.is_empty() => {
+                self.profile_view = people::ProfileView::Overview;
+                self.align_profile_activity();
+            }
+            Tool::Inbox => {
+                let id = match &self.focus {
+                    Focus::Request(r) => request_id(r).map(str::to_owned),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.show_human_request(&id);
+                }
+            }
+            Tool::Agreements if !self.work.is_empty() => {
+                self.show_agreements(None);
+            }
+            _ => {}
+        }
+        self.tool = Some(tool);
+    }
+
+    /// Switch between sibling tools inside an open sheet without snapping
+    /// the sheet's active work/persona back to Stage focus.
+    fn switch_sheet_tool(&mut self, tool: Tool) {
+        match tool {
+            Tool::Activity if !self.work.is_empty() => {
+                let work = self.work.clone();
+                self.live_board.show_activity(&work);
+                self.tool = Some(Tool::Activity);
+            }
+            Tool::Agreements => {
+                self.show_agreements(None);
+            }
+            Tool::Profile => {
+                if !self.persona.is_empty() {
+                    self.profile_view = people::ProfileView::Overview;
+                    self.align_profile_activity();
+                }
+                self.tool = Some(Tool::Profile);
+            }
+            other => self.tool = Some(other),
+        }
+    }
+
+    fn can_dismiss_tool_sheet(&self, ctx: &egui::Context) -> bool {
+        let scrim_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(TOOL_SCRIM_ID));
+        let sheet_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(TOOL_SHEET_ID));
+        !self.stage.palette.open
+            && self.dialog.is_none()
+            && !self.workspace_find.open
+            && self.print_preview.is_none()
+            && self.export_dialog.is_none()
+            && self.intake.is_none()
+            && self.finding_notice.is_none()
+            && self.role_receipts.is_none()
+            && self.rejection.is_none()
+            && !self.requested_activities.is_open()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| {
+                let areas = m.areas();
+                m.top_modal_layer().is_none()
+                    && !areas.visible_layer_ids().into_iter().any(|layer| {
+                        matches!(layer.order, egui::Order::Middle | egui::Order::Foreground)
+                            && layer != scrim_layer
+                            && layer != sheet_layer
+                            && areas.parent_layer(layer) != Some(sheet_layer)
+                    })
+            })
+    }
+
+    fn close_tool_sheet(&mut self, ctx: &egui::Context) {
+        self.tool = None;
+        self.delivery_desk.close_overlay();
+        self.delivery_desk.set_return("", None);
+        self.file_history = Default::default();
+        ctx.request_repaint();
+    }
+
+    fn apply_stage_actions(&mut self, ctx: &egui::Context, actions: Actions) {
+        for action in actions.0 {
+            match action {
+                Action::OpenTool(tool) => self.open_tool(tool),
+                Action::OpenResource(r) => self.open_resource(ctx, r),
+                Action::Run => self.start_follow(ctx, None),
+                Action::FinishRun => match &self.runner_observation {
+                    ai_personas::neural::live::RunnerObservation::Observed { session, .. } => {
+                        let session = session.id.clone();
+                        self.command(ctx, Command::FinishRun { session });
+                    }
+                    _ => self.finish_following(),
+                },
+                Action::Pause => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: "global".into(),
+                        state: "paused".into(),
+                        reason: "Operator paused scheduling from the Stage".into(),
+                    },
+                ),
+                Action::PausePersona(id) => self.command(
+                    ctx,
+                    Command::Control {
+                        scope: format!("persona:{id}"),
+                        state: "paused".into(),
+                        reason: "Operator paused persona from Stage".into(),
+                    },
+                ),
+                Action::Enable(scope) => self.command(
+                    ctx,
+                    Command::Control {
+                        reason: format!("Operator enabled scheduling for {scope} from the Stage"),
+                        scope,
+                        state: "running".into(),
+                    },
+                ),
+                Action::ResumeAll => self.review_resume_all(),
+                Action::ResumePersona => self.dialog = Some(self.resume_dialog()),
+                Action::NewBrief => self.dialog = Some(Dialog::activity(false)),
+                Action::AmendBrief => self.amend_brief(),
+                Action::NewConversation => self.dialog = Some(Dialog::activity(true)),
+                Action::NewPersona => self.dialog = Some(Dialog::persona(&self.persona)),
+                Action::Message { work, persona } => {
+                    self.open_home_message(&work, &persona);
+                }
+                Action::SendMessage { work, persona, text } => {
+                    let text = text.trim().to_owned();
+                    if !text.is_empty() {
+                        if persona.is_empty() || persona == "*" {
+                            let members: Vec<String> = self
+                                .stage
+                                .model
+                                .work(&work)
+                                .map(|w| w.members.clone())
+                                .unwrap_or_default();
+                            if members.is_empty() {
+                                self.error =
+                                    Some("No personas have joined this work yet.".into());
+                            } else if members.len() == 1 {
+                                self.command(
+                                    ctx,
+                                    Command::Message {
+                                        work,
+                                        persona: members[0].clone(),
+                                        text,
+                                        files: Default::default(),
+                                        reply_to: None,
+                                        delivery: None,
+                                    },
+                                );
+                                self.notice = "Sending message…".into();
+                            } else {
+                                let operator = self.operator.trim().to_owned();
+                                self.busy = true;
+                                self.error = None;
+                                self.notice = "Sending message…".into();
+                                let (root, tx, ctx) =
+                                    (self.root.clone(), self.tx.clone(), ctx.clone());
+                                std::thread::spawn(move || {
+                                    let result =
+                                        members.into_iter().try_fold(Value::Null, |_, member| {
+                                            operator_call(
+                                                &root,
+                                                &operator,
+                                                Command::Message {
+                                                    work: work.clone(),
+                                                    persona: member,
+                                                    text: text.clone(),
+                                                    files: Default::default(),
+                                                    reply_to: None,
+                                                    delivery: None,
+                                                },
+                                                None,
+                                            )
+                                        });
+                                    let _ = tx.send(Update::Done {
+                                        result,
+                                        start_workspace: false,
+                                    });
+                                    ctx.request_repaint();
+                                });
+                            }
+                        } else {
+                            self.command(
+                                ctx,
+                                Command::Message {
+                                    work,
+                                    persona,
+                                    text,
+                                    files: Default::default(),
+                                    reply_to: None,
+                                    delivery: None,
+                                },
+                            );
+                            self.notice = "Sending message…".into();
+                        }
+                    }
+                }
+                Action::ReviewDelivery { delivery, brief, reject, reason } => {
+                    let head = self
+                        .stage
+                        .model
+                        .delivery(&delivery)
+                        .and_then(|d| self.stage.model.work(&d.work))
+                        .map(|w| w.brief.clone())
+                        .filter(|b| !b.is_empty());
+                    let brief = if !brief.is_empty() {
+                        brief
+                    } else {
+                        head.clone().unwrap_or_default()
+                    };
+                    if brief.is_empty() {
+                        self.error = Some("Brief reference unavailable for this delivery.".into());
+                        continue;
+                    }
+                    let current_brief = head.filter(|h| h != &brief);
+                    let reason = if reason.trim().is_empty() {
+                        if reject {
+                            "Returned for changes from Stage".to_owned()
+                        } else {
+                            "Accepted from Stage".to_owned()
+                        }
+                    } else {
+                        reason.trim().to_owned()
+                    };
+                    self.command(
+                        ctx,
+                        Command::Accept {
+                            delivery,
+                            brief,
+                            current_brief,
+                            reject,
+                            reason,
+                        },
+                    );
+                    self.notice = "Recording review…".into();
+                }
+                Action::RespondRequest { request, note } => {
+                    let note = note.trim().to_owned();
+                    if !note.is_empty() {
+                        let operator = self.operator.trim();
+                        let claimed_by_other = self
+                            .records("human_requests")
+                            .iter()
+                            .find(|r| inbox::handle(r) == request)
+                            .is_some_and(|r| {
+                                r["body"]["state"] == "in_progress"
+                                    && r["body"]["claimed_by"]
+                                        .as_str()
+                                        .is_some_and(|h| !h.is_empty() && h != operator)
+                            });
+                        let response = if claimed_by_other {
+                            ai_personas::neural::human_requests::Response::Contribute
+                        } else {
+                            ai_personas::neural::human_requests::Response::Complete
+                        };
+                        self.command(
+                            ctx,
+                            Command::HumanRespond {
+                                request,
+                                response,
+                                note,
+                                files: Default::default(),
+                                field_report: Default::default(),
+                            },
+                        );
+                        self.notice = "Sending reply…".into();
+                    }
+                }
+                Action::SetScope(scope) => self.stage.scope_work = scope,
+                Action::FilterDeliveriesReview => {
+                    self.stage.canvas.delivery_filter = canvas::DeliveryFilter::Unreviewed;
+                }
+                Action::Find => self.open_workspace_find(ctx),
+                Action::Settings => self.open_workspace_settings(),
+                Action::Library => self.open_library(),
+                Action::FileViewer => file_desk::request(ctx, false),
+                Action::OperatorDesk => self.operator_desk.open(),
+                Action::ToggleTheme => {
+                    self.layout.dark = !self.layout.dark;
+                    theme::apply(ctx, self.layout.dark, self.layout.scale);
+                    self.save_layout();
+                }
+                Action::Palette => {
+                    self.stage.palette.toggle();
+                    if self.stage.palette.open {
+                        self.workspace_find.close();
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_library(&mut self) {
+        if self.running {
+            if let Err(error) = operator_desk::open_window(None, &self.operator) {
+                self.error = Some(error.to_string());
+            }
+        } else if !self.busy {
+            self.show_library = true;
+        }
+    }
+
+    /// The floating deep-tool sheet. The Stage stays underneath.
+    fn tool_sheet(&mut self, ctx: &egui::Context) {
+        let Some(tool) = self.tool else { return };
+        let mut open = true;
+        let screen = ctx.content_rect();
+        let title = match tool {
+            Tool::Activity | Tool::Responsibilities | Tool::Agreements => {
+                if self.work.is_empty() {
+                    tool.title().to_owned()
+                } else {
+                    format!("{} · {}", tool.title(), self.stage.model.work_title(&self.work))
+                }
+            }
+            Tool::Delivery => match self
+                .stage
+                .model
+                .delivery(&self.layout.delivery)
+                .map(|d| d.title.trim())
+                .filter(|t| !t.is_empty())
+            {
+                Some(name) => format!("Delivery desk · {}", model::clip(name, 64)),
+                None => tool.title().to_owned(),
+            },
+            Tool::Profile | Tool::Character => {
+                if self.persona.is_empty() {
+                    tool.title().to_owned()
+                } else {
+                    format!("{} · {}", tool.title(), self.label(&self.persona))
+                }
+            }
+            Tool::Inbox => {
+                if self.inbox.showing("") {
+                    "Needs you".to_owned()
+                } else {
+                    "Request".to_owned()
+                }
+            }
+            Tool::Usage => {
+                if self.work.is_empty() {
+                    tool.title().to_owned()
+                } else {
+                    format!("Usage · {}", self.stage.model.work_title(&self.work))
+                }
+            }
+            Tool::Artifacts => "Files".to_owned(),
+            Tool::Atlas => tool.title().to_owned(),
+        };
+        let p = theme::Palette::new(self.layout.dark);
+        let dismissable = self.can_dismiss_tool_sheet(ctx);
+        let scrim_id = egui::Id::new(TOOL_SCRIM_ID);
+        let sheet_id = egui::Id::new(TOOL_SHEET_ID);
+        let scrim_layer = egui::LayerId::new(egui::Order::Middle, scrim_id);
+        let sheet_layer = egui::LayerId::new(egui::Order::Middle, sheet_id);
+        let scrim_color = Color32::from_black_alpha(if self.layout.dark { 115 } else { 72 });
+        let scrim_clicked = egui::Area::new(scrim_id)
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .movable(false)
+            .constrain(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (_rect, resp) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0_f32, scrim_color);
+                resp.clicked()
+            })
+            .inner;
+        ctx.set_sublayer(scrim_layer, sheet_layer);
+
+        let min_size = egui::vec2(
+            640.0_f32.min((screen.width() - 32.0_f32).max(1.0_f32)),
+            420.0_f32.min((screen.height() - 32.0_f32).max(1.0_f32)),
+        );
+        let default_size = egui::vec2(
+            (screen.width() * 0.72_f32).min(1180.0_f32).max(min_size.x),
+            (screen.height() * 0.80_f32).max(min_size.y),
+        );
+        egui::Window::new(title)
+            .id(sheet_id)
+            .order(egui::Order::Middle)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .constrain_to(screen.shrink(8.0_f32))
+            .min_size(min_size)
+            .default_size(default_size)
+            .default_pos(screen.center() - default_size * 0.5_f32)
+            .frame(egui::Frame::window(&ctx.style()).fill(p.canvas).inner_margin(14))
+            .show(ctx, |ui| {
+                ui.set_min_size(min_size);
+                let mut active = tool;
+                if let Some(next) = self.tool_sheet_switcher(ui, active, p) {
+                    self.switch_sheet_tool(next);
+                    active = next;
+                }
+                self.file_history_return(ui);
+                self.board_return(ui);
+                self.rejection_return(ui);
+                match active {
+                    Tool::Activity => self.studio(ui),
+                    Tool::Delivery => self.home_package_page(ui),
+                    Tool::Profile => self.people(ui),
+                    Tool::Inbox => self.human_inbox(ui),
+                    Tool::Responsibilities => self.responsibility_board(ui),
+                    Tool::Agreements => self.agreements(ui),
+                    Tool::Artifacts => self.artifacts(ui),
+                    Tool::Character => self.character(ui),
+                    Tool::Atlas => self.character_atlas(ui),
+                    Tool::Usage => self.usage_panel(ui),
+                }
+            });
+        if scrim_clicked && dismissable {
+            open = false;
+        }
+        if !open {
+            self.close_tool_sheet(ctx);
+        } else if self.tool != Some(Tool::Delivery) {
+            self.delivery_desk.close_overlay();
+        }
+    }
+
+    /// Compact inline pill switcher for related deep-tool families inside `tool_sheet`.
+    fn tool_sheet_switcher(&self, ui: &mut Ui, current: Tool, p: theme::Palette) -> Option<Tool> {
+        let (items, tone): (&[(Tool, &str)], Color32) = match current {
+            Tool::Activity | Tool::Responsibilities | Tool::Agreements => (
+                &[
+                    (Tool::Activity, "Activity board"),
+                    (Tool::Responsibilities, "Responsibilities"),
+                    (Tool::Agreements, "Agreements"),
+                ],
+                p.accent,
+            ),
+            Tool::Profile | Tool::Character | Tool::Atlas => {
+                let hue = if !self.persona.is_empty() {
+                    persona_color(&self.persona)
+                } else {
+                    TEAL
+                };
+                (
+                    &[
+                        (Tool::Profile, "Profile"),
+                        (Tool::Character, "Character Lab"),
+                        (Tool::Atlas, "Character Atlas"),
+                    ],
+                    hue,
+                )
+            }
+            _ => return None,
+        };
+        let dark = self.layout.dark;
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0_f32;
+            ui.spacing_mut().button_padding = egui::vec2(10.0_f32, 3.0_f32);
+            for &(target, label) in items {
+                let active = target == current;
+                let (fill, ink, stroke) = if active {
+                    let bg = p.panel.lerp_to_gamma(tone, if dark { 0.20_f32 } else { 0.12_f32 });
+                    let fg = p.ink_on(tone, bg);
+                    (bg, fg, Stroke::new(1.0_f32, fg.gamma_multiply(0.65_f32)))
+                } else {
+                    (p.field, p.muted, Stroke::new(0.8_f32, p.border))
+                };
+                let mut text = RichText::new(label).size(12.0_f32).color(ink);
+                if active {
+                    text = text.strong();
+                }
+                let btn = egui::Button::new(text)
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(7)
+                    .min_size(egui::vec2(0.0_f32, 24.0_f32))
+                    .wrap_mode(egui::TextWrapMode::Extend);
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !active
+                {
+                    chosen = Some(target);
+                }
+            }
+            if ui.available_width() > 145.0_f32 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Esc · return to Stage")
+                            .monospace()
+                            .size(10.0_f32)
+                            .color(p.muted),
+                    );
+                });
+            }
+        });
+        ui.add_space(5.0_f32);
+        let (rule, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0_f32), 1.0_f32),
+            egui::Sense::hover(),
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(rule.left(), rule.center().y),
+                egui::pos2(rule.right(), rule.center().y),
+            ],
+            Stroke::new(1.0_f32, p.hairline),
+        );
+        ui.add_space(6.0_f32);
+        chosen
+    }
+
+    fn responsibility_board(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let cursor = self.home_index.latest_event(&self.work).unwrap_or(0);
+        match self.responsibilities.show(ui, &self.root, &self.work, cursor, self.operator.trim(), self.busy) {
+            Some(responsibilities::Action::SetRole(draft)) => self.save_role_draft(&ctx, draft),
+            Some(responsibilities::Action::BriefSource(link)) => self.open_board_brief_source(&ctx, link),
+            Some(responsibilities::Action::ChangeActivity { reopen, brief }) => {
+                self.dialog = Some(Dialog::ActivityState { work: self.work.clone(), expected: brief, reopen, reason: String::new() })
+            }
+            Some(responsibilities::Action::Inspect(reference)) => self.open_board_source(&ctx, reference),
+            Some(responsibilities::Action::OpenRequest(id)) => self.open_board_request(id),
+            Some(responsibilities::Action::SaveOutside { reference, source, title }) => {
+                self.export_closure_files(reference, source, &title)
+            }
+            Some(responsibilities::Action::RoleReceipts(r)) => self.open_role_receipts(&ctx, r),
+            Some(responsibilities::Action::Message { person, text }) => {
+                self.dialog = Some(Dialog::Participation {
+                    work: self.work.clone(),
+                    title: self.task_title().into(),
+                    action: dialogs::Action::Message,
+                    person,
+                    text,
+                    reply_to: None,
+                    sources: Default::default(),
+                })
+            }
+            Some(responsibilities::Action::Invite(person)) => {
+                self.dialog = Some(Dialog::Participation {
+                    work: self.work.clone(),
+                    title: self.task_title().into(),
+                    action: dialogs::Action::Invite,
+                    person,
+                    text: String::new(),
+                    reply_to: None,
+                    sources: Default::default(),
+                })
+            }
+            None => {}
+        }
+    }
+
+    fn usage_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let activities: Vec<(String, String)> =
+            self.home_index.activities.iter().map(|a| (a.id.clone(), a.title.clone())).collect();
+        let wf = (!self.work.is_empty()).then_some(self.work.as_str());
+        let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
+            .records("personas")
+            .iter()
+            .filter_map(|p| {
+                let id = s(&p["body"], "id");
+                (!id.is_empty()).then(|| (id.to_owned(), self.persona_sigil_spec(id, wf)))
+            })
+            .collect();
+        let assessments = self.snapshot.assessments.len();
+        if let Some(reference) =
+            self.usage.show(ui, &self.root, &mut self.work, &activities, &self.snapshot.status, &sigils, assessments)
+        {
+            self.open_resource(&ctx, reference);
+        }
+    }
+}
+
+/// Hue for a persona's live state.
+pub(crate) fn state_color(state: model::NowState, p: theme::Palette) -> Color32 {
+    use model::NowState::*;
+    match state {
+        Thinking | Acting => TEAL,
+        Ready => theme::GREEN,
+        Waiting | Invited => p.amber,
+        Paused => CORAL,
+        Stopped | Idle => p.muted,
+    }
+}
+
+/// Stylized 16px Persona Studio amber compass-star/diamond monogram.
+fn paint_studio_monogram(ui: &mut Ui, p: theme::Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = 7.2_f32;
+    let w = 2.4_f32;
+    let star_fill = p.amber;
+    let halo_pts = vec![
+        egui::pos2(c.x, c.y - r),
+        egui::pos2(c.x + r, c.y),
+        egui::pos2(c.x, c.y + r),
+        egui::pos2(c.x - r, c.y),
+    ];
+    painter.add(egui::Shape::closed_line(
+        halo_pts,
+        Stroke::new(0.8_f32, star_fill.gamma_multiply(0.32_f32)),
+    ));
+    let vert = vec![
+        egui::pos2(c.x, c.y - r),
+        egui::pos2(c.x + w, c.y),
+        egui::pos2(c.x, c.y + r),
+        egui::pos2(c.x - w, c.y),
+    ];
+    let horiz = vec![
+        egui::pos2(c.x + r, c.y),
+        egui::pos2(c.x, c.y + w),
+        egui::pos2(c.x - r, c.y),
+        egui::pos2(c.x, c.y - w),
+    ];
+    painter.add(egui::Shape::convex_polygon(vert, star_fill, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(horiz, star_fill, Stroke::NONE));
+    painter.circle_filled(c, 1.4_f32, p.panel);
+}
+
+fn top_bar_divider(ui: &mut Ui, p: theme::Palette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(6.0_f32, 18.0_f32), egui::Sense::hover());
+    ui.painter().line_segment(
+        [egui::pos2(rect.center().x, rect.top()), egui::pos2(rect.center().x, rect.bottom())],
+        Stroke::new(1.0_f32, p.hairline),
+    );
+}
+
+fn transport_button(label: &str, tone: Color32, p: theme::Palette, dark: bool) -> egui::Button<'_> {
+    let neutral = tone == p.muted;
+    let fill = if neutral {
+        p.field
+    } else {
+        p.panel.lerp_to_gamma(tone, if dark { 0.16_f32 } else { 0.11_f32 })
+    };
+    let ink = if neutral { p.muted } else { p.ink_on(tone, fill) };
+    let border = if neutral {
+        p.border
+    } else {
+        p.ink(tone).gamma_multiply(0.50_f32)
+    };
+    egui::Button::new(RichText::new(label).size(12.0_f32).strong().color(ink))
+        .fill(fill)
+        .stroke(Stroke::new(0.9_f32, border))
+        .corner_radius(7)
+        .min_size(egui::vec2(0.0_f32, 24.0_f32))
+        .wrap_mode(egui::TextWrapMode::Extend)
+}
+
+/// Small rounded, clickable pill used by every region for nodes and states.
+pub(crate) fn chip(ui: &mut Ui, text: &str, tone: Color32, selected: bool) -> egui::Response {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let fill = if selected { p.selection } else { p.panel.lerp_to_gamma(tone, if dark { 0.10_f32 } else { 0.07_f32 }) };
+    let ink = p.ink_on(tone, fill);
+    let button = egui::Button::new(RichText::new(text).size(12.0_f32).color(if selected { p.text } else { ink }))
+        .fill(fill)
+        .stroke(Stroke::new(if selected { 1.4_f32 } else { 0.8_f32 }, ink.gamma_multiply(if selected { 0.9 } else { 0.45 })))
+        .corner_radius(10)
+        .wrap_mode(egui::TextWrapMode::Truncate);
+    ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `12:04` UTC clock for a unix timestamp.
+pub(crate) fn clock(ts: i64) -> String {
+    format!("{:02}:{:02}", ts.rem_euclid(86400) / 3600, ts.rem_euclid(3600) / 60)
+}
+
+fn request_id(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix("human_request:")
+        .and_then(|rest| rest.rsplit_once('@'))
+        .map(|(id, _)| id)
+}
+
+fn workspace_name(path: &std::path::Path) -> String {
+    let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if leaf == "state" {
+        if let Some(parent) = path.parent().and_then(|p| p.file_name()) {
+            return parent.to_string_lossy().into_owned();
+        }
+    }
+    leaf
+}

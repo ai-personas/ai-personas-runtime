@@ -296,7 +296,7 @@ fn build_assets_index(app: &App) -> AssetsIndexCache {
         let is_3d_cad = is_3d_cad_ext(&ext);
         let is_pcb_cam = is_gerber || is_pcb_cam_ext(&ext);
         let discipline = Discipline::from_ext(&ext);
-        let (format_tag, format_col) = ecosystem::format_pill(path);
+        let (format_tag, format_col) = widgets::format_pill(path);
         let (ext_code, ext_col, ext_desc) =
             specimen_ext_badge_parts(&ext, discipline, format_tag, format_col);
         let cues_lower = if b["cues"].is_null() {
@@ -763,7 +763,7 @@ impl App {
             let work_label = if self.asset_work.is_empty() {
                 "All activities".to_owned()
             } else {
-                home::short_text(&self.work_name(&self.asset_work), 16)
+                widgets::short_text(&self.work_name(&self.asset_work), 16)
             };
             let works: Vec<(String, String)> = self
                 .home_index
@@ -783,13 +783,13 @@ impl App {
                             ui.selectable_value(
                                 &mut self.asset_work,
                                 id,
-                                home::short_text(&title, 40),
+                                widgets::short_text(&title, 40),
                             )
                             .on_hover_text(title);
                         }
                     });
                 egui::ComboBox::from_id_salt("artifact-owner")
-                    .selected_text(home::short_text(&owner_label, 16))
+                    .selected_text(widgets::short_text(&owner_label, 16))
                     .width(col_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.asset_owner, String::new(), "All personas");
@@ -803,7 +803,7 @@ impl App {
                 let work_label = if self.asset_work.is_empty() {
                     "All activities".to_owned()
                 } else {
-                    home::short_text(&self.work_name(&self.asset_work), 28)
+                    widgets::short_text(&self.work_name(&self.asset_work), 28)
                 };
                 let works: Vec<(String, String)> = self
                     .home_index
@@ -820,7 +820,7 @@ impl App {
                             ui.selectable_value(
                                 &mut self.asset_work,
                                 id,
-                                home::short_text(&title, 40),
+                                widgets::short_text(&title, 40),
                             )
                             .on_hover_text(title);
                         }
@@ -1407,7 +1407,7 @@ impl App {
                 if work_id.is_empty() {
                     "Workspace".to_owned()
                 } else {
-                    home::short_text(&self.work_name(work_id), 28)
+                    widgets::short_text(&self.work_name(work_id), 28)
                 }
             } else if folder.is_empty() {
                 "Library root".to_owned()
@@ -2284,7 +2284,7 @@ fn is_gerber_ext(ext: &str) -> bool {
             | "gml"
             | "gm1"
             | "exc"
-    ) || ecosystem::is_numbered_gerber_ext(ext)
+    ) || widgets::is_numbered_gerber_ext(ext)
 }
 
 fn is_pcb_cam_ext(ext: &str) -> bool {
@@ -2586,5 +2586,5 @@ fn format_tag_pill(tag: &str) -> (&'static str, Color32) {
         "ZIP" => "a.zip",
         _ => "a.bin",
     };
-    ecosystem::format_pill(sample)
+    widgets::format_pill(sample)
 }

@@ -59,7 +59,7 @@ pub(super) fn show(
                 bottom: 10,
             }
         })
-        .shadow(deliveries_hub::folio_shadow(dark))
+        .shadow(widgets::folio_shadow(dark))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if compact_desk {

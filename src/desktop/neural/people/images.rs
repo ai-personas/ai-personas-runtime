@@ -189,7 +189,7 @@ fn source_label(ui: &mut Ui, source: &Source) {
         if !detail.is_empty() {
             ui.add(
                 egui::Label::new(
-                    RichText::new(home::short_text(&detail, 64))
+                    RichText::new(widgets::short_text(&detail, 64))
                         .monospace()
                         .size(11.0_f32)
                         .color(p.muted),
@@ -256,7 +256,7 @@ fn appearance(
         let activity = activities
             .activity(&item.work)
             .map_or(item.work.as_str(), |a| &a.title);
-        ui.strong(home::short_text(activity, 76))
+        ui.strong(widgets::short_text(activity, 76))
             .on_hover_text(activity);
     };
     let mut image = if ui.available_width() >= 370.0_f32 {

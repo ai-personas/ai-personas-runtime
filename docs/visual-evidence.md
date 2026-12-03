@@ -1,10 +1,10 @@
 # Which pictures reached this decision?
 
-A picture in a project folder is not necessarily a picture a persona saw. **Personas → Visual history** starts from the other end: an image in the input to an accepted choice. You can open the original, read that choice in the activity journal, or use the image address to find other appearances. None of these actions starts a run.
+A picture in a project folder is not necessarily a picture a persona saw. **Persona profile → Visual history** (opened via **Profile ↗** in the Focus drawer) starts from the other end: an image in the input to an accepted choice. You can open the original, read that choice in the activity journal, or use the image address to find other appearances. None of these actions starts a run.
 
 ## Try it on Noor’s exhibit
 
-1. In the [EC1 exhibit workspace](../examples/ec1-energy-control/exhibit/), open **Personas → Noor → Visual history**. Search `experience:call-774010b7cd594d33c87133f3cef74d88@1`. There are two images, not two decisions. The cycle view came first (82,001 bytes), the discharge view second (82,851 bytes).
+1. In the [EC1 exhibit workspace](../examples/ec1-energy-control/exhibit/), focus Noor on the Stage and open **Persona profile → Visual history** (via **Profile ↗** in the Focus drawer). Search `experience:call-774010b7cd594d33c87133f3cef74d88@1`. There are two images, not two decisions. The cycle view came first (82,001 bytes), the discharge view second (82,851 bytes).
 2. Follow **Receiving decision**. Noor wrote that the active button was distinguishable by its fill, but the intended check mark appeared as a hollow rectangle in both views. **Images at this decision…** returns to just those two images. **Character at this decision…** shows the alternatives Noor weighed. This was the pause; the subsequent decision received the contextual revision inclination and chose the repair.
 3. Open image 2 and use **Save file…** in the viewer. The suggested `object-7c98cee5b78d.png` is the original 960 × 540 PNG, not a thumbnail, a new browser rendering or the final exhibit. Its SHA-256 is `7c98cee5b78d5f960c5f7114786e40d30e9d4cb747d365267ea2739466501701`. The generated name identifies the object; it does not assert that a host path reached the decision.
 

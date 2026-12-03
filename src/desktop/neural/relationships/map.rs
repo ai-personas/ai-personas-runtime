@@ -359,8 +359,8 @@ fn latest_encounters(
             .find_map(|key| body[*key].as_str().filter(|v| !v.trim().is_empty()))
             {
                 let clean = strip_inline_markdown(extract);
-                ui.add(egui::Label::new(home::short_text(&clean, 160)).truncate())
-                    .on_hover_text(home::short_text(&clean, 480));
+                ui.add(egui::Label::new(widgets::short_text(&clean, 160)).truncate())
+                    .on_hover_text(widgets::short_text(&clean, 480));
             }
         }
     }

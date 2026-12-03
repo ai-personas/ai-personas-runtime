@@ -436,7 +436,7 @@ impl App {
                 reference: reference.into(),
                 package,
             },
-            on_desk: self.layout.editor == Editor::Delivery,
+            on_desk: self.tool == Some(Tool::Delivery),
             document: None,
             pages: Default::default(),
             state: State::Cancelled,
@@ -455,11 +455,11 @@ impl App {
         };
         let source = &preview.source;
         let active = if preview.on_desk {
-            self.layout.editor == Editor::Delivery
+            self.tool == Some(Tool::Delivery)
                 && source.package.as_deref() == Some(self.layout.delivery.as_str())
                 && self.delivery_desk.selected_file() == Some(source.reference.as_str())
         } else {
-            self.layout.editor == Editor::Artifacts
+            self.tool == Some(Tool::Artifacts)
                 && self.artifact_mode == ArtifactView::Retained
                 && self.selected_reference == source.reference
         };

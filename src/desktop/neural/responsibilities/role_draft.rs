@@ -81,10 +81,10 @@ impl Draft {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         egui::Frame::new()
-            .fill(deliveries_hub::dual_wash(p, dark, theme::ACCENT))
+            .fill(widgets::dual_wash(p, dark, theme::ACCENT))
             .stroke(Stroke::new(
                 0.85_f32,
-                deliveries_hub::dual_border(p, dark, theme::ACCENT),
+                widgets::dual_border(p, dark, theme::ACCENT),
             ))
             .corner_radius(6)
             .inner_margin(egui::Margin::symmetric(9, 7))
@@ -104,7 +104,7 @@ impl Draft {
                         ui.label(format!(
                             "Latest amendment · {}: {}",
                             s(last, "author"),
-                            home::short_text(s(last, "text"), 220)
+                            widgets::short_text(s(last, "text"), 220)
                         ));
                     }
                     let mut link = None;

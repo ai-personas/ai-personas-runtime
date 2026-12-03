@@ -197,8 +197,8 @@ fn lifecycle_pill(ui: &mut Ui, label: &str, color: Color32, active: bool, hover:
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let (fill, stroke) = if active {
         (
-            deliveries_hub::dual_wash(p, dark, color),
-            Stroke::new(0.8_f32, deliveries_hub::dual_border(p, dark, color)),
+            widgets::dual_wash(p, dark, color),
+            Stroke::new(0.8_f32, widgets::dual_border(p, dark, color)),
         )
     } else {
         (p.field, Stroke::new(0.75_f32, p.border))
@@ -226,7 +226,7 @@ fn compact_check_pill(ui: &mut Ui, tally: ReceivingCheckTally) {
         let col = if tally.passed > 0 {
             theme::ACCENT
         } else {
-            deliveries_hub::PEER_CONCERN_COLOR
+            widgets::PEER_CONCERN_COLOR
         };
         let label = format!("! {}/{} check issue", tally.issues, tally.total);
         lifecycle_pill(
@@ -346,7 +346,7 @@ impl App {
                         if check_tally.passed > 0 {
                             theme::ACCENT
                         } else {
-                            deliveries_hub::PEER_CONCERN_COLOR
+                            widgets::PEER_CONCERN_COLOR
                         },
                         true,
                         "One or more receiving checks recorded an issue on this edition",
@@ -388,7 +388,7 @@ impl App {
                     Some(false) => lifecycle_pill(
                         ui,
                         "REVIEWED · !",
-                        deliveries_hub::PEER_CONCERN_COLOR,
+                        widgets::PEER_CONCERN_COLOR,
                         true,
                         "Operator requested changes on this edition",
                     ),
@@ -421,7 +421,7 @@ impl App {
                     status_pill(
                         ui,
                         &format!("! {}", counted(counts.concerns as u64, "concern", "concerns")),
-                        deliveries_hub::PEER_CONCERN_COLOR,
+                        widgets::PEER_CONCERN_COLOR,
                         &format!("Verification findings flagging a concern {scope_note}"),
                     );
                 }
@@ -519,7 +519,7 @@ impl App {
                         let expanded =
                             self.delivery_desk.updates.expanded.as_ref() == Some(reference);
                         let (verdict_label, verdict_tint) = match verdict {
-                            Verdict::Concern => ("! Concern", deliveries_hub::PEER_CONCERN_COLOR),
+                            Verdict::Concern => ("! Concern", widgets::PEER_CONCERN_COLOR),
                             Verdict::Supported => ("✓ Supported", theme::GREEN),
                             Verdict::Inconclusive => ("? Inconclusive", colors.muted),
                         };
@@ -815,7 +815,7 @@ impl App {
             }
             let page = &mut self.delivery_desk.updates.page;
             *page = (*page).min(report.total_candidates.saturating_sub(1) / PER_PAGE);
-            home::pager(ui, page, report.total_candidates, PER_PAGE, "later records");
+            widgets::pager(ui, page, report.total_candidates, PER_PAGE, "later records");
         });
         if let Some(f) = evidence_file {
             self.save_review_file(f);

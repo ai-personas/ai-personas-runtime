@@ -21,7 +21,7 @@ impl App {
     pub(super) fn browse_editions(&mut self) {
         self.clear_file_preview();
         self.artifact_mode = ArtifactView::Editions;
-        self.layout.editor = Editor::Artifacts;
+        self.tool = Some(Tool::Artifacts);
     }
 
     /// A projected notice for navigation, not the verification done at read/save.
@@ -91,7 +91,7 @@ impl App {
                 ..Default::default()
             };
         }
-        eyebrow(ui, "DELIVERY DESK  /  SELECTED ACTIVITY");
+        eyebrow(ui, "ISSUED EDITIONS  /  SELECTED WORK");
         ui.heading("Issued editions");
         if self.work.is_empty() {
             ui.weak("Select an activity to see its handoffs.");

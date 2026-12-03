@@ -253,7 +253,7 @@ impl Window {
                 });
             });
         }
-        super::super::home::pager(ui, &mut self.page, matching.len(), PAGE, "files");
+        super::super::widgets::pager(ui, &mut self.page, matching.len(), PAGE, "files");
         open
     }
 }

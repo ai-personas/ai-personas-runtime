@@ -84,7 +84,7 @@ impl App {
             });
 
         egui::Window::new("Restore workspace")
-            .id(egui::Id::new("atelier-restore-workspace"))
+            .id(egui::Id::new("restore-workspace"))
             .title_bar(false)
             .frame(modal_frame)
             .collapsible(false)
@@ -97,7 +97,7 @@ impl App {
                 ui.set_width(width);
                 let p = theme::palette(ui);
 
-                // Precision Atelier Header Strip
+                // Header strip
                 let header_resp = egui::Frame::new()
                     .fill(p.header)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
@@ -126,14 +126,16 @@ impl App {
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 7.0_f32;
                                         theme::glyph(ui, theme::Icon::Refresh, accent_ink);
+                                        let badge_fill = p.panel.lerp_to_gamma(
+                                            p.accent,
+                                            if dark { 0.20_f32 } else { 0.12_f32 },
+                                        );
+                                        let badge_ink = p.ink_on(p.accent, badge_fill);
                                         egui::Frame::new()
-                                            .fill(p.panel.lerp_to_gamma(
-                                                p.accent,
-                                                if dark { 0.20_f32 } else { 0.12_f32 },
-                                            ))
+                                            .fill(badge_fill)
                                             .stroke(egui::Stroke::new(
                                                 0.85_f32,
-                                                accent_ink.gamma_multiply(if dark {
+                                                badge_ink.gamma_multiply(if dark {
                                                     0.45_f32
                                                 } else {
                                                     0.30_f32
@@ -145,9 +147,9 @@ impl App {
                                                 ui.label(
                                                     RichText::new("ARCHIVE RESTORE")
                                                         .monospace()
-                                                        .size(10.0_f32)
+                                                        .size(10.5_f32)
                                                         .strong()
-                                                        .color(accent_ink),
+                                                        .color(badge_ink),
                                                 );
                                             });
                                         ui.label(
@@ -162,7 +164,7 @@ impl App {
                     })
                     .response;
 
-                // Subtle copper-to-teal Atelier accent hairline along the top of the header strip
+                // Subtle copper-to-teal accent hairline along the top of the header strip
                 let hr = header_resp.rect;
                 if hr.width() > 36.0_f32 {
                     let mid_x = hr.left() + hr.width() * 0.45_f32;
@@ -285,12 +287,13 @@ impl App {
 
                         if let Some(path) = form.destination() {
                             ui.add_space(8.0_f32);
-                            let green_ink = p.ink(theme::GREEN);
+                            let green_fill = p.panel.lerp_to_gamma(
+                                theme::GREEN,
+                                if dark { 0.14_f32 } else { 0.08_f32 },
+                            );
+                            let green_ink = p.ink_on(theme::GREEN, green_fill);
                             egui::Frame::new()
-                                .fill(p.panel.lerp_to_gamma(
-                                    theme::GREEN,
-                                    if dark { 0.14_f32 } else { 0.08_f32 },
-                                ))
+                                .fill(green_fill)
                                 .stroke(egui::Stroke::new(
                                     0.85_f32,
                                     green_ink.gamma_multiply(if dark { 0.42_f32 } else { 0.30_f32 }),
@@ -302,7 +305,7 @@ impl App {
                                     ui.label(
                                         RichText::new("RESTORE TARGET")
                                             .monospace()
-                                            .size(9.5_f32)
+                                            .size(10.5_f32)
                                             .strong()
                                             .color(green_ink),
                                     );
@@ -320,12 +323,13 @@ impl App {
                         if let Some(error) = &self.error {
                             ui.add_space(8.0_f32);
                             let err_hue = Color32::from_rgb(237, 133, 130);
-                            let err_ink = p.ink(err_hue);
+                            let err_fill = p.panel.lerp_to_gamma(
+                                err_hue,
+                                if dark { 0.16_f32 } else { 0.10_f32 },
+                            );
+                            let err_ink = p.ink_on(err_hue, err_fill);
                             egui::Frame::new()
-                                .fill(p.panel.lerp_to_gamma(
-                                    err_hue,
-                                    if dark { 0.16_f32 } else { 0.10_f32 },
-                                ))
+                                .fill(err_fill)
                                 .stroke(egui::Stroke::new(
                                     0.85_f32,
                                     err_ink.gamma_multiply(0.45_f32),
@@ -351,7 +355,11 @@ impl App {
                 let ready = form.destination().is_some()
                     && (!form.select_project || !form.project.trim().is_empty());
                 let status_hue = if ready { theme::GREEN } else { p.accent };
-                let status_ink = p.ink(status_hue);
+                let status_fill = p.panel.lerp_to_gamma(
+                    status_hue,
+                    if dark { 0.18_f32 } else { 0.11_f32 },
+                );
+                let status_ink = p.ink_on(status_hue, status_fill);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 7.0_f32;
@@ -373,10 +381,7 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             egui::Frame::new()
-                                .fill(p.panel.lerp_to_gamma(
-                                    status_hue,
-                                    if dark { 0.18_f32 } else { 0.11_f32 },
-                                ))
+                                .fill(status_fill)
                                 .stroke(egui::Stroke::new(
                                     0.85_f32,
                                     status_ink.gamma_multiply(if dark { 0.42_f32 } else { 0.30_f32 }),
@@ -387,7 +392,7 @@ impl App {
                                     ui.label(
                                         RichText::new(if ready { "READY" } else { "SETUP" })
                                             .monospace()
-                                            .size(10.0_f32)
+                                            .size(10.5_f32)
                                             .strong()
                                             .color(status_ink),
                                     );

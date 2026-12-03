@@ -76,7 +76,7 @@ impl App {
                         let display = if recipient.is_empty() {
                             "Recipient".to_owned()
                         } else {
-                            home::short_text(recipient, 26)
+                            widgets::short_text(recipient, 26)
                         };
                         let count = strings(&item["artifacts"]).count();
                         let check_mark = match &slip_checks[i] {
@@ -308,7 +308,7 @@ impl App {
                         }
                     }
                 }
-                home::pager(ui, &mut page, addresses.len(), FILES_PER_PAGE, "slip files");
+                widgets::pager(ui, &mut page, addresses.len(), FILES_PER_PAGE, "slip files");
                 ui.add_space(6.0_f32);
                 ui.horizontal_wrapped(|ui| {
                     if ui

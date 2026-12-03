@@ -521,70 +521,7 @@ impl App {
         }
     }
 
-    pub(super) fn address_on_overview(&mut self, work: String, person: &str) {
-        self.live_composer
-            .address(&work, Destination::conversation(person));
-        self.home.message_work = Some(work);
-    }
 
-    pub(super) fn overview_composer(&mut self, ui: &mut Ui) {
-        let Some(work) = self.home.message_work.clone() else {
-            return;
-        };
-        let available = ui.available_height();
-        let title = self.work_name(&work);
-        let mut close = false;
-        let mut open = false;
-        egui::TopBottomPanel::bottom("overview-message-composer")
-            .frame(egui::Frame::new().inner_margin(egui::Margin {
-                top: 8,
-                ..Default::default()
-            }))
-            .default_height(145.0_f32)
-            .resizable(false)
-            .show_separator_line(false)
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui
-                            .small_button("Close message")
-                            .on_hover_text("Hide the composer and keep this draft")
-                            .clicked();
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width().max(1.0_f32), 23.0_f32),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                theme::glyph(ui, Icon::Conversation, theme::palette(ui).muted);
-                                open = ui
-                                    .link(&title)
-                                    .on_hover_text(format!("Open this conversation\n{title}"))
-                                    .clicked();
-                            },
-                        );
-                    });
-                });
-                // Measure the fields independently of last frame's dock height.
-                // A newly attached file or a failed send may add another row.
-                ui.scope(|ui| {
-                    ui.set_max_height((available * 0.48_f32).max(40.0_f32));
-                    egui::ScrollArea::vertical()
-                        .id_salt(("overview-message-fields", &work))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| self.compose_for_work(ui, &work));
-                });
-            });
-        ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
-        if close {
-            self.home.message_work = None;
-        }
-        if open {
-            self.open_home_activity(&work);
-            if let Some(activity) = self.live_composer.activities.get(&work) {
-                self.persona.clone_from(&activity.selected.person);
-            }
-        }
-    }
 
     pub(super) fn open_delivery_feedback(
         &mut self,
@@ -861,7 +798,7 @@ impl App {
                     .iter()
                     .find(|person| person.id == activity.selected.person)?;
                 if operator.is_empty() {
-                    ui.weak("Open a named window from + New → Operator desk… to send.");
+                    ui.weak("Open a named window from the command palette (⌘K → Operator desk…) to send.");
                 }
                 let draft = activity.drafts.entry(activity.selected.clone()).or_default();
                 draft.editor(ui, work, &activity.selected, person, operator)

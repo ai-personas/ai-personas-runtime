@@ -31,10 +31,9 @@ enum Action {
 
 impl App {
     pub(super) fn open_generation(&mut self, ctx: &egui::Context, owner: String, change: String, question: Option<question_history::Return>) {
-        self.compact_browser = false;
         self.persona = owner.clone();
         self.character_tab = 3;
-        self.layout.editor = Editor::Character;
+        self.tool = Some(Tool::Character);
         self.revision_uses.owner = owner;
         self.revision_uses.question = question;
         self.revision_uses.load(ctx, &self.root, Query {
@@ -61,7 +60,7 @@ impl App {
                 }
                 Some(Action::Atlas { decision, owner, epoch }) => {
                     self.atlas.use_decision(decision, owner, epoch);
-                    self.layout.editor = Editor::Atlas;
+                    self.tool = Some(Tool::Atlas);
                 }
                 Some(Action::Paths { query, accepted }) => self.character_paths.open_query(
                     ui.ctx(),

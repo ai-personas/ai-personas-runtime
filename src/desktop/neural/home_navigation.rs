@@ -10,7 +10,6 @@ pub(super) fn event_position(events: &[Value], reference: &str) -> Option<usize>
 impl App {
     pub(super) fn select_activity(&mut self, work: &str) {
         self.work = work.to_owned();
-        self.conversation_page = 0;
         if let Some(activity) = self.home_index.activity(work) {
             if !activity.members.contains(&self.persona) {
                 self.persona = activity.members.first().cloned().unwrap_or_default();
@@ -20,13 +19,13 @@ impl App {
 
     pub(super) fn open_home_activity(&mut self, work: &str) {
         self.select_activity(work);
-        self.layout.editor = Editor::Studio;
+        self.tool = Some(Tool::Activity);
         self.live_board.show_activity(work);
     }
 
     pub(super) fn open_task_board(&mut self, work: &str) {
         self.select_activity(work);
-        self.layout.editor = Editor::Responsibilities;
+        self.tool = Some(Tool::Responsibilities);
     }
 
     pub(super) fn open_home_message(&mut self, work: &str, person: &str) {
@@ -68,7 +67,7 @@ impl App {
     pub(super) fn open_home_delivery(&mut self, reference: &str, work: &str) {
         self.select_activity(work);
         self.layout.delivery = reference.to_owned();
-        self.layout.editor = Editor::Delivery;
+        self.tool = Some(Tool::Delivery);
     }
 
     pub(super) fn open_issued_package(&mut self, _ctx: &egui::Context, reference: &str) {
@@ -192,35 +191,6 @@ impl App {
                 self.command(ui.ctx(), Command::FinishRun { session });
             } else {
                 self.finish_following();
-            }
-        }
-    }
-
-    pub(super) fn workspace_run_controls(&mut self, ui: &mut Ui) {
-        let observed = matches!(self.runner_observation, RunnerObservation::Observed { .. });
-        if observed || self.running {
-            let status = ui.label(self.runner_status_text());
-            if let RunnerObservation::Observed { session, .. } = &self.runner_observation {
-                status.on_hover_text(self.run_scope_name(&session.scope));
-            }
-            self.finish_run_button(ui);
-        } else {
-            let held = self.records("controls").iter().find(|c| {
-                matches!(s(c, "scope"), "global" | "admission") && c["state"] != "running"
-            });
-            if let Some(control) = held {
-                let scope = s(control, "scope").to_owned();
-                let label = if scope == "global" { "Enable scheduling" } else { "Enable new calls" };
-                if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
-                    self.command(ui.ctx(), Command::Control { scope, state: "running".into(), reason: format!("Operator selected {label} in Studio") });
-                }
-            } else if ui.add_enabled(self.can_start_run(), theme::primary("Run workspace"))
-                .on_hover_text("Listen across all activities and let each persona take its own eligible turns.").clicked()
-            {
-                self.start_follow(ui.ctx(), None);
-            }
-            if let RunnerObservation::Unavailable { reason } = &self.runner_observation {
-                ui.weak("Runner status unavailable").on_hover_text(reason);
             }
         }
     }

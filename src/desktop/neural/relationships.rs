@@ -407,9 +407,9 @@ impl Panel {
                                 {
                                     let clean = map::strip_inline_markdown(extract);
                                     ui.add(
-                                        egui::Label::new(home::short_text(&clean, 150)).truncate(),
+                                        egui::Label::new(widgets::short_text(&clean, 150)).truncate(),
                                     )
-                                    .on_hover_text(home::short_text(&clean, 480));
+                                    .on_hover_text(widgets::short_text(&clean, 480));
                                 }
                             }
                             ui.label(
@@ -728,9 +728,9 @@ impl App {
             self.relationships.result = prior;
             self.relationships.seen_cursor = Some(self.cursor);
         }
-        let profile = self.layout.editor == Editor::People
+        let profile = self.tool == Some(Tool::Profile)
             && self.profile_view == people::ProfileView::Connections;
-        let page_scrolls = profile && Self::constrained_activity_layout(&ctx);
+        let page_scrolls = profile && Self::constrained_sheet_layout(ui);
         let on_map = profile && !self.relationships.map.detail;
         let work_filter = (!self.work.is_empty()).then_some(self.work.as_str());
         let mut panel = std::mem::take(&mut self.relationships);

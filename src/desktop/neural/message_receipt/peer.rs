@@ -34,7 +34,7 @@ fn link(ui: &mut Ui, title: &str, reference: &Value, action: &mut Option<Action>
 fn words(ui: &mut Ui, text: &str, id: &str) {
     let long = text.chars().count() > 320 || text.lines().count() > 4;
     if long {
-        ui.label(home::short_text(text, 240));
+        ui.label(widgets::short_text(text, 240));
         egui::CollapsingHeader::new("Full message")
             .id_salt(id)
             .show(ui, |ui| {

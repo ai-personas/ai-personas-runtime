@@ -63,7 +63,7 @@ fn authored_format_pill(path: &str) -> (&'static str, Color32, &'static str) {
         "dsn" | "ses" => ("EDA", EDA_COLOR, "Specctra PCB autorouter file (EDA)"),
         "iges" | "igs" | "3mf" => ("CAD", theme::GREEN, "3D CAD geometry file"),
         _ => {
-            let (tag, color) = ecosystem::format_pill(path);
+            let (tag, color) = widgets::format_pill(path);
             let desc = match tag {
                 "MD" => "Markdown / plain text document",
                 "CODE" => "Source code / script",
@@ -371,7 +371,7 @@ impl AuthoredFiles {
         let Some(page) = &self.page else { return };
         let total = page["total"].as_u64().unwrap_or_default() as usize;
         let mut position = self.offset / PAGE_SIZE;
-        home::pager(ui, &mut position, total, PAGE_SIZE, "authored files");
+        widgets::pager(ui, &mut position, total, PAGE_SIZE, "authored files");
         if position != self.offset / PAGE_SIZE {
             self.offset = position * PAGE_SIZE;
             self.repage();

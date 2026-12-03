@@ -383,7 +383,7 @@ impl App {
             {
                 let path = s(&asset["body"], "path");
                 if !path.is_empty() {
-                    let pill = ecosystem::format_pill(path);
+                    let pill = widgets::format_pill(path);
                     let label = match reference.rsplit_once('@') {
                         Some((_, rev)) => format!("{path} (v{rev})"),
                         None => path.to_owned(),

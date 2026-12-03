@@ -219,7 +219,7 @@ fn paint_human_crest(ui: &Ui, rect: egui::Rect, accent: Color32, active: bool) {
     let center = rect.center();
     let r = size * 0.5_f32;
     let painter = ui.painter();
-    let fill = deliveries_hub::dual_wash(p, dark, accent);
+    let fill = widgets::dual_wash(p, dark, accent);
     painter.circle_filled(center, r, fill);
     let ring_alpha = if active { 0.72_f32 } else { 0.44_f32 };
     painter.circle_stroke(
@@ -531,27 +531,27 @@ impl App {
         let board = &mut self.responsibilities;
         let same_page = match &board.return_from {
             Some(ReturnFrom::Edition(r)) => {
-                self.layout.editor == Editor::Delivery && self.layout.delivery == *r
+                self.tool == Some(Tool::Delivery) && self.layout.delivery == *r
             }
             Some(ReturnFrom::Record(r)) => {
                 self.work == board.work
-                    && self.layout.editor == Editor::Artifacts
+                    && self.tool == Some(Tool::Artifacts)
                     && self.selected_reference == *r
             }
             Some(ReturnFrom::Request(id)) => {
                 self.work == board.work
-                    && self.layout.editor == Editor::Inbox
+                    && self.tool == Some(Tool::Inbox)
                     && self.inbox.showing(id)
             }
             Some(ReturnFrom::Person(id)) => {
-                self.layout.editor == Editor::People && self.persona == *id
+                self.tool == Some(Tool::Profile) && self.persona == *id
             }
             None => return,
         };
         if !same_page {
-            board.return_from = None;
-        } else if ui.link("← Responsibility board").clicked() {
-            board.return_from = None;
+            board.clear_return();
+        } else if ui.link("← Responsibilities").clicked() {
+            board.clear_return();
             let work = board.work.clone();
             self.open_task_board(&work);
         }
@@ -569,7 +569,7 @@ impl App {
                 .home_index
                 .activity(&sent.work)
                 .map_or(sent.work.as_str(), |a| a.title.as_str());
-            format!(" · {}", home::short_text(title, 72))
+            format!(" · {}", widgets::short_text(title, 72))
         };
         match result {
             Ok(receipt) => {
@@ -599,6 +599,9 @@ impl App {
 }
 
 impl Board {
+    pub(super) fn clear_return(&mut self) {
+        self.return_from = None;
+    }
     fn refresh(&mut self, ctx: &egui::Context, root: &Path, work: &str, cursor: i64) {
         if self.work != work {
             self.terms = None;
@@ -703,7 +706,7 @@ impl Board {
         operator: &str,
         busy: bool,
     ) -> Option<Action> {
-        let compact = App::constrained_activity_layout(ui.ctx());
+        let compact = App::constrained_sheet_layout(ui);
         if work.is_empty() {
             if !compact {
                 let p = theme::palette(ui);
@@ -713,7 +716,7 @@ impl Board {
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(9)
                     .inner_margin(16)
-                    .shadow(deliveries_hub::folio_shadow(dark))
+                    .shadow(widgets::folio_shadow(dark))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
@@ -721,7 +724,7 @@ impl Board {
                             egui::Label::new(design::display("Responsibility board", 28.0_f32))
                                 .wrap(),
                         );
-                        ui.weak("Select an activity in the outliner.");
+                        ui.weak("Focus a work on the Stage to view responsibilities.");
                     });
                 design::specimen_card_chrome(
                     ui.painter(),
@@ -732,7 +735,7 @@ impl Board {
                     dark,
                 );
             } else {
-                ui.weak("Select an activity in the outliner.");
+                ui.weak("Focus a work on the Stage to view responsibilities.");
             }
             return None;
         }
@@ -751,7 +754,7 @@ impl Board {
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(9)
                     .inner_margin(16)
-                    .shadow(deliveries_hub::folio_shadow(dark))
+                    .shadow(widgets::folio_shadow(dark))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         eyebrow(ui, "ACTIVITY  /  RESPONSIBILITY BOARD");
@@ -889,7 +892,7 @@ impl Board {
                         .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(9)
                         .inner_margin(egui::Margin::symmetric(12, 8))
-                        .shadow(deliveries_hub::folio_shadow(dark))
+                        .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1027,10 +1030,10 @@ impl Board {
                             };
                             let paint_human_track = |ui: &mut Ui| {
                                 let tile = egui::Frame::new()
-                                    .fill(deliveries_hub::dual_wash(p, dark, human_accent))
+                                    .fill(widgets::dual_wash(p, dark, human_accent))
                                     .stroke(Stroke::new(
                                         0.85_f32,
-                                        deliveries_hub::dual_border(p, dark, human_accent),
+                                        widgets::dual_border(p, dark, human_accent),
                                     ))
                                     .corner_radius(7)
                                     .inner_margin(egui::Margin::symmetric(8, 5))
@@ -1129,10 +1132,10 @@ impl Board {
                             };
                             let paint_persona_track = |ui: &mut Ui| {
                                 let tile = egui::Frame::new()
-                                    .fill(deliveries_hub::dual_wash(p, dark, TEAL))
+                                    .fill(widgets::dual_wash(p, dark, TEAL))
                                     .stroke(Stroke::new(
                                         0.85_f32,
-                                        deliveries_hub::dual_border(p, dark, TEAL),
+                                        widgets::dual_border(p, dark, TEAL),
                                     ))
                                     .corner_radius(7)
                                     .inner_margin(egui::Margin::symmetric(8, 5))
@@ -1376,7 +1379,7 @@ impl Board {
                 for closure in items(report, "dissolutions").iter().rev() {
                     let body = &closure["body"];
                     let closure_card = card(ui)
-                        .shadow(deliveries_hub::folio_shadow(dark))
+                        .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             let edition =
@@ -1469,7 +1472,7 @@ impl Board {
                     let who = s(body, "actor");
                     let who_name = person(members, who);
                     let dep_card = card(ui)
-                        .shadow(deliveries_hub::folio_shadow(dark))
+                        .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -1690,8 +1693,8 @@ fn meta_chip(ui: &mut Ui, text: &str, color: Color32, tooltip: Option<&str>) {
     let ink = p.ink(color);
     let rich = RichText::new(text).size(11.5_f32).color(ink);
     let frame = egui::Frame::new()
-        .fill(deliveries_hub::dual_wash(p, dark, color))
-        .stroke(Stroke::new(0.75_f32, deliveries_hub::dual_border(p, dark, color)))
+        .fill(widgets::dual_wash(p, dark, color))
+        .stroke(Stroke::new(0.75_f32, widgets::dual_border(p, dark, color)))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .corner_radius(5);
     let text_size = egui::WidgetText::from(rich.clone())
@@ -1789,7 +1792,7 @@ fn outcome_card(
             top: 10,
             bottom: 10,
         })
-        .shadow(deliveries_hub::folio_shadow(dark))
+        .shadow(widgets::folio_shadow(dark))
         .show(ui, |ui| {
             let card_width = ui.available_width().max(1.0_f32);
             ui.set_width(card_width);
@@ -2051,10 +2054,10 @@ fn outcome_card(
                                     .color(ink),
                             )
                             .small()
-                            .fill(deliveries_hub::dual_wash(palette, dark, deliv_col))
+                            .fill(widgets::dual_wash(palette, dark, deliv_col))
                             .stroke(Stroke::new(
                                 0.75_f32,
-                                deliveries_hub::dual_border(palette, dark, deliv_col),
+                                widgets::dual_border(palette, dark, deliv_col),
                             ))
                             .corner_radius(5);
                             if ui.add(btn).on_hover_text(tip).clicked() {

@@ -60,6 +60,95 @@ struct SnapshotCache {
     characters: BTreeMap<(String, String), Character>,
     evaluations: BTreeMap<String, Evaluation>,
     assets: BTreeMap<(String, i64), CachedAssetMeta>,
+    asset_heads: BTreeMap<(String, i64, String), Value>,
+    historical_assets: BTreeMap<String, store::Record>,
+    assessments: BTreeMap<(String, i64, String), Value>,
+}
+
+fn decode_verified_json(digest: &str, bytes: Option<Vec<u8>>) -> neural::Result<Value> {
+    let bytes = bytes
+        .ok_or_else(|| neural::failure(format!("Missing retained object: object:{digest}")))?;
+    if ai_personas::store::sha256_bytes(&bytes) != digest {
+        return Err(neural::failure("retained object digest mismatch"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn read_verified_json(db: &Connection, digest: &str) -> neural::Result<Value> {
+    let mut stmt = db.prepare_cached("SELECT bytes FROM objects WHERE digest=?1")?;
+    let bytes: Option<Vec<u8>> = stmt
+        .query_row([digest], |r| r.get::<_, Vec<u8>>(0))
+        .optional()?;
+    decode_verified_json(digest, bytes)
+}
+
+fn read_exact_record(db: &Connection, handle: &str) -> neural::Result<store::Record> {
+    let (kind, rest) = handle
+        .split_once(':')
+        .ok_or_else(|| neural::failure("reference requires kind:id@revision"))?;
+    let (id, revision) = rest
+        .rsplit_once('@')
+        .ok_or_else(|| neural::failure("reference requires an exact revision"))?;
+    let revision: i64 = revision.parse()?;
+    let mut stmt = db.prepare_cached(
+        "SELECT v.digest,o.bytes
+         FROM versions v LEFT JOIN objects o ON o.digest=v.digest
+         WHERE v.kind=?1 AND v.id=?2 AND v.revision=?3",
+    )?;
+    let (digest, bytes) = stmt
+        .query_row(rusqlite::params![kind, id, revision], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+        })
+        .optional()?
+        .ok_or_else(|| {
+            neural::failure(format!(
+                "No retained version matches exact reference {handle}; copy its observed handle or search its path/cues"
+            ))
+        })?;
+    let body = decode_verified_json(&digest, bytes)?;
+    Ok(store::Record {
+        reference: store::Reference {
+            kind: kind.into(),
+            id: id.into(),
+            revision,
+            digest,
+        },
+        body,
+    })
+}
+
+fn read_head_record(
+    db: &Connection,
+    kind: &str,
+    id: &str,
+) -> neural::Result<Option<store::Record>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT h.revision,h.digest,o.bytes
+         FROM heads h LEFT JOIN objects o ON o.digest=h.digest
+         WHERE h.kind=?1 AND h.id=?2",
+    )?;
+    let row = stmt
+        .query_row(rusqlite::params![kind, id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })
+        .optional()?;
+    row.map(|(revision, digest, bytes)| -> neural::Result<store::Record> {
+        let body = decode_verified_json(&digest, bytes)?;
+        Ok(store::Record {
+            reference: store::Reference {
+                kind: kind.into(),
+                id: id.into(),
+                revision,
+                digest,
+            },
+            body,
+        })
+    })
+    .transpose()
 }
 
 fn standard_contract() -> &'static FeatureContract {
@@ -168,6 +257,8 @@ pub(super) struct Refresh {
     pub snapshot: Option<Snapshot>,
     pub streams: BTreeMap<String, neural::live::Progress>,
     pub toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
+    /// Stage projection, filled in by the monitor thread after a change.
+    pub stage: Option<Arc<super::stage::StageModel>>,
 }
 
 impl Monitor {
@@ -245,7 +336,7 @@ impl Monitor {
                 }
                 Some((id.to_owned(), progress))
             }).collect();
-        Ok(Refresh { snapshot, streams, runner, toolchain })
+        Ok(Refresh { snapshot, streams, runner, toolchain, stage: None })
     }
 }
 
@@ -306,48 +397,107 @@ fn snapshot_with_cache(
     let mut events = Vec::new();
     // Each new tool result is verified once, then reduced to outcome metadata.
     // Keep commands, log bodies and provider payloads out of the activity feed.
-    let mut q = db.prepare(
-        "SELECT seq,work,actor,target,kind,digest,created,strftime('%Y-%m-%d %H:%M:%S UTC',created,'unixepoch'),invocation FROM events WHERE seq>?1 ORDER BY seq",
-    )?;
-    let rows = q
-        .query_map([after], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    for (seq, work, actor, target, kind, digest, created, created_utc, invocation) in rows {
-        let body = store::object::<Value>(&db, &digest)?;
-        let outcome = if kind == "tool_result" && body["tool"] == "document.print_html" {
-            print_outcome(&db, seq, &body)
-        } else if kind == "tool_result" && body["tool"] == "human.requests" {
-            super::outside_lookup::outcome(&db, &work, &body)
-        } else if kind == "tool_result" || kind=="operator_render" {
-            tool_outcome(&db, &body)?
-        } else {
-            Value::Null
-        };
-        let mut event = json!({"event":seq,"work":work,"actor":actor,"target":target,"kind":kind,"body":body,"tool_outcome":outcome,"digest":digest,"created":created,"created_utc":created_utc,"invocation":invocation});
-        if kind == "provider_failure" {
-            event["failed_call"] = provider_failures::for_event(&db, &actor, &work, &target, invocation.as_deref(), &body)?;
+    {
+        let mut q = db.prepare(
+            "SELECT e.seq,e.work,e.actor,e.target,e.kind,e.digest,e.created,strftime('%Y-%m-%d %H:%M:%S UTC',e.created,'unixepoch'),e.invocation,o.bytes
+             FROM events e LEFT JOIN objects o ON o.digest=e.digest
+             WHERE e.seq>?1 ORDER BY e.seq",
+        )?;
+        let mut rows = q.query([after])?;
+        while let Some(r) = rows.next()? {
+            let seq: i64 = r.get(0)?;
+            let work: String = r.get(1)?;
+            let actor: String = r.get(2)?;
+            let target: String = r.get(3)?;
+            let kind: String = r.get(4)?;
+            let digest: String = r.get(5)?;
+            let created: i64 = r.get(6)?;
+            let created_utc: Option<String> = r.get(7)?;
+            let invocation: Option<String> = r.get(8)?;
+            let bytes: Option<Vec<u8>> = r.get(9)?;
+            let body = decode_verified_json(&digest, bytes)?;
+            let outcome = if kind == "tool_result" && body["tool"] == "document.print_html" {
+                print_outcome(&db, seq, &body)
+            } else if kind == "tool_result" && body["tool"] == "human.requests" {
+                super::outside_lookup::outcome(&db, &work, &body)
+            } else if kind == "tool_result" || kind == "operator_render" {
+                tool_outcome(&db, &body)?
+            } else {
+                Value::Null
+            };
+            let mut event = json!({"event":seq,"work":work,"actor":actor,"target":target,"kind":kind,"body":body,"tool_outcome":outcome,"digest":digest,"created":created,"created_utc":created_utc,"invocation":invocation});
+            if kind == "provider_failure" {
+                event["failed_call"] = provider_failures::for_event(&db, &actor, &work, &target, invocation.as_deref(), &body)?;
+            }
+            events.push(event);
         }
-        events.push(event);
     }
     let cursor = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
     let mut assets = Vec::new();
-    let heads = store::list(&db, "asset")?;
-    let current: std::collections::BTreeSet<_> =
-        heads.iter().map(|a| a.reference.handle()).collect();
+    let mut heads = Vec::new();
+    let mut active_asset_head_keys = BTreeSet::new();
+    if cache.asset_heads.is_empty() {
+        let mut q = db.prepare(
+            "SELECT h.id,h.revision,h.digest,o.bytes
+             FROM heads h LEFT JOIN objects o ON o.digest=h.digest
+             WHERE h.kind='asset' ORDER BY h.id",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let revision: i64 = r.get(1)?;
+            let digest: String = r.get(2)?;
+            let bytes: Option<Vec<u8>> = r.get(3)?;
+            let body = decode_verified_json(&digest, bytes)?;
+            let key = (id.clone(), revision, digest.clone());
+            cache.asset_heads.insert(key.clone(), body.clone());
+            active_asset_head_keys.insert(key);
+            heads.push(store::Record {
+                reference: store::Reference {
+                    kind: "asset".into(),
+                    id,
+                    revision,
+                    digest,
+                },
+                body,
+            });
+        }
+    } else {
+        let mut q = db.prepare(
+            "SELECT id,revision,digest FROM heads WHERE kind='asset' ORDER BY id",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let revision: i64 = r.get(1)?;
+            let digest: String = r.get(2)?;
+            let key = (id.clone(), revision, digest.clone());
+            let body = if let Some(cached) = cache.asset_heads.get(&key) {
+                cached.clone()
+            } else {
+                let loaded = read_verified_json(&db, &digest)?;
+                cache.asset_heads.insert(key.clone(), loaded.clone());
+                loaded
+            };
+            active_asset_head_keys.insert(key);
+            heads.push(store::Record {
+                reference: store::Reference {
+                    kind: "asset".into(),
+                    id,
+                    revision,
+                    digest,
+                },
+                body,
+            });
+        }
+    }
+    cache
+        .asset_heads
+        .retain(|key, _| active_asset_head_keys.contains(key));
+    let current: BTreeSet<_> = heads.iter().map(|a| a.reference.handle()).collect();
     let mut retained = heads;
     let mut included = current.clone();
+    let mut active_historical_assets = BTreeSet::new();
     for delivery in ["deliveries", "human_requests"].iter().flat_map(|key| status[*key].as_array().into_iter().flatten()) {
         for reference in delivery["body"]["artifacts"]
             .as_array()
@@ -356,10 +506,23 @@ fn snapshot_with_cache(
             .filter_map(Value::as_str)
         {
             if included.insert(reference.to_owned()) {
-                retained.push(store::exact(&db, reference)?);
+                let record = if let Some(cached) = cache.historical_assets.get(reference) {
+                    cached.clone()
+                } else {
+                    let loaded = read_exact_record(&db, reference)?;
+                    cache
+                        .historical_assets
+                        .insert(reference.to_owned(), loaded.clone());
+                    loaded
+                };
+                active_historical_assets.insert(reference.to_owned());
+                retained.push(record);
             }
         }
     }
+    cache
+        .historical_assets
+        .retain(|reference, _| active_historical_assets.contains(reference));
     let mut active_asset_keys = BTreeSet::new();
     let mut asset_queries: Option<(rusqlite::Statement<'_>, rusqlite::Statement<'_>)> = None;
     for asset in retained {
@@ -521,45 +684,60 @@ fn snapshot_with_cache(
         .map(|r| json!({"reference":r.reference.handle(),"body":r.body}))
         .collect();
     let mut assessments = Vec::new();
-    let mut assessment_heads = db.prepare("SELECT h.id,h.revision,h.digest FROM heads h JOIN versions v
-        ON (h.kind,h.id,h.revision)=(v.kind,v.id,v.revision) WHERE h.kind='assessment' ORDER BY v.created DESC,v.rowid DESC")?;
-    for row in assessment_heads.query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))? {
-        let (id,revision,digest) = row?;
-        let body: Value = store::object(&db,&digest)?;
-        let mut cases = Vec::new();
-        let mut max_projection: Option<u64> = None;
-        for case in body["observations"].as_array().into_iter().flatten() {
-            let arms=case["arms"].as_array().into_iter().flatten().map(|arm|{
-                let outputs=arm["evaluation"]["outputs"].as_object().map(|axes|axes.iter()
-                    .map(|(name,axis)|(name.clone(),axis["value"].clone())).collect::<serde_json::Map<_,_>>());
-                json!({"arm":arm["arm"],"response":arm["response"],"state":arm["state"],"error":arm["error"],
-                    "outputs":outputs,"option_inclinations":arm["option_inclinations"],"receipt":arm["receipt"]})
-            }).collect::<Vec<_>>();
-            let case_projection = case["replay_projection"]
-                .as_u64()
-                .or_else(|| case["origin"]["replay_projection"].as_u64())
-                .or_else(|| matched_replay_projection(&db, &case["matched_input"]))
-                .or_else(|| {
-                    case["arms"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find_map(|arm| matched_replay_projection(&db, &arm["matched_input"]))
-                });
-            if let Some(proj) = case_projection {
-                max_projection = Some(max_projection.map_or(proj, |cur| cur.max(proj)));
-            }
-            cases.push(json!({"origin":case["origin"],"situation":case["probe"]["situation"],"matched_input":case["matched_input"],
-                "replay_projection":case_projection,"image_count":case["image_count"],"arms":arms}));
+    let mut active_assessment_keys = BTreeSet::new();
+    {
+        let mut assessment_heads = db.prepare("SELECT h.id,h.revision,h.digest FROM heads h JOIN versions v
+            ON (h.kind,h.id,h.revision)=(v.kind,v.id,v.revision) WHERE h.kind='assessment' ORDER BY v.created DESC,v.rowid DESC")?;
+        for row in assessment_heads.query_map([], |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))? {
+            let (id,revision,digest) = row?;
+            let key = (id.clone(), revision, digest.clone());
+            let entry = if let Some(cached) = cache.assessments.get(&key) {
+                cached.clone()
+            } else {
+                let body = read_verified_json(&db, &digest)?;
+                let mut cases = Vec::new();
+                let mut max_projection: Option<u64> = None;
+                for case in body["observations"].as_array().into_iter().flatten() {
+                    let arms=case["arms"].as_array().into_iter().flatten().map(|arm|{
+                        let outputs=arm["evaluation"]["outputs"].as_object().map(|axes|axes.iter()
+                            .map(|(name,axis)|(name.clone(),axis["value"].clone())).collect::<serde_json::Map<_,_>>());
+                        json!({"arm":arm["arm"],"response":arm["response"],"state":arm["state"],"error":arm["error"],
+                            "outputs":outputs,"option_inclinations":arm["option_inclinations"],"receipt":arm["receipt"]})
+                    }).collect::<Vec<_>>();
+                    let case_projection = case["replay_projection"]
+                        .as_u64()
+                        .or_else(|| case["origin"]["replay_projection"].as_u64())
+                        .or_else(|| matched_replay_projection(&db, &case["matched_input"]))
+                        .or_else(|| {
+                            case["arms"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find_map(|arm| matched_replay_projection(&db, &arm["matched_input"]))
+                        });
+                    if let Some(proj) = case_projection {
+                        max_projection = Some(max_projection.map_or(proj, |cur| cur.max(proj)));
+                    }
+                    cases.push(json!({"origin":case["origin"],"situation":case["probe"]["situation"],"matched_input":case["matched_input"],
+                        "replay_projection":case_projection,"image_count":case["image_count"],"arms":arms}));
+                }
+                let replay_projection = body["replay_projection"]
+                    .as_u64()
+                    .or_else(|| matched_replay_projection(&db, &body["matched_input"]))
+                    .or(max_projection);
+                let built = json!({"reference":format!("assessment:{id}@{revision}"),"owner":body["owner"],"kind":body["comparison_kind"],
+                    "candidate":body["candidate"],"completed":body["completed"],"interruption":body["interruption"],
+                    "replay_projection":replay_projection,"cases":cases});
+                cache.assessments.insert(key.clone(), built.clone());
+                built
+            };
+            active_assessment_keys.insert(key);
+            assessments.push(entry);
         }
-        let replay_projection = body["replay_projection"]
-            .as_u64()
-            .or_else(|| matched_replay_projection(&db, &body["matched_input"]))
-            .or(max_projection);
-        assessments.push(json!({"reference":format!("assessment:{id}@{revision}"),"owner":body["owner"],"kind":body["comparison_kind"],
-            "candidate":body["candidate"],"completed":body["completed"],"interruption":body["interruption"],
-            "replay_projection":replay_projection,"cases":cases}));
     }
+    cache
+        .assessments
+        .retain(|key, _| active_assessment_keys.contains(key));
     // Completion can arrive out of dispatch order, including decisions that
     // emit no events. Inspect accepted headers and project each unseen response
     // once; an event or dispatch cursor would lose late/tool-free decisions.
@@ -575,11 +753,11 @@ fn snapshot_with_cache(
     for row in rows {
         let (invocation, actor, work, response, request, accepted, order, accepted_utc) = row?;
         if known_decisions.contains(&invocation) { continue; }
-        let decision: Value = store::object(&db, &response)?;
+        let decision = read_verified_json(&db, &response)?;
         let operations: Vec<Value> = decision["operations"].as_array().into_iter().flatten()
             .filter(|op| matches!(op["tool"].as_str(), Some("development.update" | "development.close" | "persona.initialize" | "persona.evaluate" | "persona.paths" | "persona.replay_input" | "persona.patch" | "persona.assess")))
             .map(|op| json!({"id":op["id"],"tool":op["tool"]})).collect();
-        let usage = store::head(&db,"character_use",&invocation)?;
+        let usage = read_head_record(&db, "character_use", &invocation)?;
         // Screen on the cheap, already-loaded receipt. Do not identify a
         // follow-up from this pointer alone or assume it is the next row.
         let pre_action = if usage.as_ref().is_some_and(|r| r.body["contextual"]["provenance"]["method"] == "before_action") {
@@ -764,7 +942,7 @@ fn matched_replay_projection(db: &Connection, value: &Value) -> Option<u64> {
         return Some(proj);
     }
     let digest = value.as_str()?.strip_prefix("object:")?;
-    store::object::<Value>(db, digest)
+    read_verified_json(db, digest)
         .ok()
         .and_then(|shared| shared["replay_projection"].as_u64())
 }
@@ -817,7 +995,7 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
     let digest = reference
         .strip_prefix("object:")
         .ok_or_else(|| neural::failure("Tool result reference is not immutable"))?;
-    let stored: Value = store::object(db, digest)?;
+    let stored = read_verified_json(db, digest)?;
     let result=if body["origin"]=="operator" && body["tool"]=="geometry.render" {&stored["result"]} else {&stored};
     let outcome = &result["outcome"];
     let (label, problem) = if result["error"].is_string() {
@@ -940,7 +1118,7 @@ fn tool_outcome(db: &Connection, body: &Value) -> neural::Result<Value> {
         "program":result["program"],"program_format":result["execution"].get("format").or_else(||result.get("format"))});
     if matches!(body["tool"].as_str(), Some("asset.save" | "asset.register" | "asset.import" | "asset.organize")) {
         if let Some(handle) = result["reference"].as_str().filter(|r| r.starts_with("asset:")) {
-            let file = store::exact(db, handle)?;
+            let file = read_exact_record(db, handle)?;
             projection["file_reference"] = json!(file.reference.handle());
             projection["file_path"] = file.body["path"].clone();
         }

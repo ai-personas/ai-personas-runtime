@@ -150,7 +150,7 @@ pub(super) fn open(app: &mut App, reference: &str, work: &str) {
     if let Some(seq) = sequence {
         // Unlike a conversation shortcut, inspecting an event is not a reply.
         app.select_activity(work);
-        app.layout.editor = Editor::Studio;
+        app.tool = Some(Tool::Activity);
         app.live_board.show_event(work, seq, app.cursor);
     } else {
         app.error = Some("This event is no longer in the loaded activity timeline.".into());

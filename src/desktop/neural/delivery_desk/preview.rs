@@ -1176,7 +1176,7 @@ fn text_preview_header(
     copy_body: Option<&str>,
 ) {
     let p = theme::palette(ui);
-    let (tag, col) = ecosystem::format_pill(path);
+    let (tag, col) = widgets::format_pill(path);
     egui::Frame::new()
         .fill(p.header)
         .stroke(Stroke::new(1.0_f32, p.border))

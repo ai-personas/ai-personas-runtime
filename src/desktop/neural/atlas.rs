@@ -59,7 +59,7 @@ impl App {
             })
             .inner;
         match action {
-            Some(Action::Lab) => self.layout.editor = Editor::Character,
+            Some(Action::Lab) => self.tool = Some(Tool::Character),
             Some(Action::Profile(id)) => self.show_person(&id),
             Some(Action::Generation(owner, change)) => {
                 self.open_generation(ui.ctx(), owner, change, None)
@@ -419,8 +419,8 @@ impl Panel {
                 ui.spacing_mut().item_spacing.x = 8.0_f32;
                 ui.spacing_mut().interact_size.y = 22.0_f32;
                 if ui
-                    .small_button("← Lab")
-                    .on_hover_text("Return to Character Lab")
+                    .small_button("Character Lab →")
+                    .on_hover_text("Open Character Lab")
                     .clicked()
                 {
                     action = Some(Action::Lab);
@@ -442,8 +442,8 @@ impl Panel {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0_f32;
                 if ui
-                    .small_button("← Lab")
-                    .on_hover_text("Return to Character Lab")
+                    .small_button("Character Lab →")
+                    .on_hover_text("Open Character Lab")
                     .clicked()
                 {
                     action = Some(Action::Lab);
@@ -543,7 +543,7 @@ impl Panel {
             .collect();
         if visible.is_empty() {
             ui.label(if report.people.is_empty() {
-                "No personas yet. Choose + New → Persona to add a starting profile."
+                "No personas yet. Open the command palette (⌘K → New persona…) to add a starting profile."
             } else {
                 "No portraits selected."
             });

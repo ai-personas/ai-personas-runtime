@@ -35,7 +35,7 @@ fn paint_human_crest(ui: &Ui, rect: egui::Rect, accent: Color32, active: bool) {
     let center = rect.center();
     let r = size * 0.5_f32;
     let painter = ui.painter();
-    painter.circle_filled(center, r, deliveries_hub::dual_wash(p, dark, accent));
+    painter.circle_filled(center, r, widgets::dual_wash(p, dark, accent));
     let ring_alpha = if active { 0.72_f32 } else { 0.44_f32 };
     painter.circle_stroke(
         center,
@@ -122,7 +122,7 @@ fn command_jump_button(
 ) -> bool {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let base_fill = deliveries_hub::dual_wash(p, dark, accent);
+    let base_fill = widgets::dual_wash(p, dark, accent);
     let pill_fill = p
         .plinth
         .lerp_to_gamma(accent, if dark { 0.18_f32 } else { 0.12_f32 });
@@ -180,7 +180,7 @@ fn command_jump_button(
     } else if resp.hovered() {
         (0.95_f32, active_ink.gamma_multiply(0.75_f32))
     } else {
-        (0.85_f32, deliveries_hub::dual_border(p, dark, accent))
+        (0.85_f32, widgets::dual_border(p, dark, accent))
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 6, fill);
@@ -261,7 +261,7 @@ pub(super) fn source_file_link(
     let name = file["name"].as_str()?;
     let reference = file["reference"].as_str()?;
     let p = theme::palette(ui);
-    let (tag, tag_color) = ecosystem::format_pill(name);
+    let (tag, tag_color) = widgets::format_pill(name);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0_f32;
         theme::glyph(ui, Icon::Files, p.ink(tag_color));
@@ -320,12 +320,12 @@ impl App {
                 .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(10)
                 .inner_margin(egui::Margin::symmetric(18, 16))
-                .shadow(deliveries_hub::folio_shadow(dark))
+                .shadow(widgets::folio_shadow(dark))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         theme::glyph(ui, Icon::Task, p.ink(TEAL));
-                        eyebrow(ui, "ACTIVITY OVERVIEW  /  GET STARTED");
+                        eyebrow(ui, "WORK BRIEF  /  GET STARTED");
                     });
                     ui.add_space(4.0_f32);
                     ui.add(
@@ -425,15 +425,20 @@ impl App {
                         .is_some_and(|pid| member_ids.contains(pid))
             })
             .count();
-        let unreviewed_deliveries = deliveries
-            .iter()
-            .filter(|d| {
-                let href = inbox::handle(d);
-                let review = &self.snapshot.status["delivery_reviews"][&href];
-                review["decision_count"].as_u64().unwrap_or(0) == 0
-                    && review["accepted"].as_bool().is_none()
-            })
-            .count();
+        let mut unreviewed_deliveries = 0usize;
+        let mut first_unreviewed_delivery: Option<String> = None;
+        for d in &deliveries {
+            let href = inbox::handle(d);
+            let review = &self.snapshot.status["delivery_reviews"][&href];
+            if review["decision_count"].as_u64().unwrap_or(0) == 0
+                && review["accepted"].as_bool().is_none()
+            {
+                if first_unreviewed_delivery.is_none() {
+                    first_unreviewed_delivery = Some(href);
+                }
+                unreviewed_deliveries += 1;
+            }
+        }
         let urgent_human = open_requests_count + paused_count;
 
         let mut outcomes_gap = 0usize;
@@ -469,6 +474,7 @@ impl App {
         let mut jump_responsibilities = false;
         let mut jump_agreements = false;
         let mut jump_deliveries = false;
+        let mut open_first_unreviewed = false;
         let mut open_first_request = false;
         let mut jump_inbox = false;
 
@@ -489,7 +495,7 @@ impl App {
                 top: 10,
                 bottom: 10,
             })
-            .shadow(deliveries_hub::folio_shadow(dark))
+            .shadow(widgets::folio_shadow(dark))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -534,14 +540,14 @@ impl App {
                             .color(p.ink(theme::ACCENT)),
                         )
                         .small()
-                        .fill(deliveries_hub::dual_wash(p, dark, theme::ACCENT))
+                        .fill(widgets::dual_wash(p, dark, theme::ACCENT))
                         .stroke(Stroke::new(
                             0.75_f32,
-                            deliveries_hub::dual_border(p, dark, theme::ACCENT),
+                            widgets::dual_border(p, dark, theme::ACCENT),
                         ))
                         .corner_radius(5);
                         let tip = format!(
-                            "{} · {} (matches Needs you triage)",
+                            "{} · {}",
                             counted(open_requests_count as u64, "open request", "open requests"),
                             counted(paused_count as u64, "paused hold", "paused holds"),
                         );
@@ -564,18 +570,18 @@ impl App {
                             .color(p.ink(theme::BLUE)),
                         )
                         .small()
-                        .fill(deliveries_hub::dual_wash(p, dark, theme::BLUE))
+                        .fill(widgets::dual_wash(p, dark, theme::BLUE))
                         .stroke(Stroke::new(
                             0.75_f32,
-                            deliveries_hub::dual_border(p, dark, theme::BLUE),
+                            widgets::dual_border(p, dark, theme::BLUE),
                         ))
                         .corner_radius(5);
                         if ui
                             .add(rev_btn)
-                            .on_hover_text("No urgent blockers · Open Deliveries to review issued editions")
+                            .on_hover_text("No urgent blockers · Review unreviewed delivery")
                             .clicked()
                         {
-                            jump_deliveries = true;
+                            open_first_unreviewed = true;
                         }
                     } else if active_human_roles > 0 {
                         paint_human_crest(ui, crest_r, theme::BLUE, true);
@@ -699,7 +705,7 @@ impl App {
                         } else {
                             theme::GREEN
                         },
-                        "Inspect all delivered packages and verification seals",
+                        "Browse issued editions and verification seals",
                     ) {
                         jump_deliveries = true;
                     }
@@ -765,7 +771,7 @@ impl App {
             return;
         }
         if jump_responsibilities {
-            self.layout.editor = Editor::Responsibilities;
+            self.tool = Some(Tool::Responsibilities);
             return;
         }
         if jump_agreements {
@@ -773,7 +779,16 @@ impl App {
             return;
         }
         if jump_deliveries {
-            self.layout.editor = Editor::Deliveries;
+            self.browse_editions();
+            return;
+        }
+        if open_first_unreviewed {
+            if let Some(reference) = first_unreviewed_delivery {
+                let work = self.work.clone();
+                self.open_home_delivery(&reference, &work);
+            } else {
+                self.browse_editions();
+            }
             return;
         }
         if open_first_request {
@@ -783,7 +798,7 @@ impl App {
             }
         }
         if jump_inbox {
-            self.layout.editor = Editor::Inbox;
+            self.tool = Some(Tool::Inbox);
             return;
         }
 
@@ -815,7 +830,7 @@ impl App {
                             top: 10,
                             bottom: 10,
                         })
-                        .shadow(deliveries_hub::folio_shadow(dark))
+                        .shadow(widgets::folio_shadow(dark))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
@@ -975,10 +990,10 @@ impl App {
                             let my_deliveries = owned_deliveries.get(person).copied().unwrap_or(0);
                             let (has_eval, basis_code, basis_label, drives) = {
                                 let (live_eval, base_eval, code, label) =
-                                    ecosystem::persona_live_eval(self, person, Some(&self.work));
+                                    widgets::persona_live_eval(self, person, Some(&self.work));
                                 let top: Vec<(String, f64, Option<f64>)> = live_eval
                                     .map(|ev| {
-                                        ecosystem::top_drives(ev, 3)
+                                        widgets::top_drives(ev, 3)
                                             .into_iter()
                                             .map(|(k, v)| {
                                                 let delta = if code == "contextual" {
@@ -1006,7 +1021,7 @@ impl App {
                                     top: 10,
                                     bottom: 10,
                                 })
-                                .shadow(deliveries_hub::folio_shadow(dark))
+                                .shadow(widgets::folio_shadow(dark))
                                 .show(col, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
@@ -1148,7 +1163,7 @@ impl App {
                                                         })
                                                         .collect::<Vec<_>>()
                                                         .join("\n");
-                                                    deliveries_hub::micro_badge(
+                                                    widgets::micro_badge(
                                                         ui,
                                                         &format!("+{extra}"),
                                                         p.muted,
@@ -1199,7 +1214,7 @@ impl App {
             self.show_person(&person);
         } else if let Some(person) = open_lab_id {
             self.persona = person;
-            self.layout.editor = Editor::Character;
+            self.tool = Some(Tool::Character);
         }
 
         ui.add_space(8.0_f32);
@@ -1211,11 +1226,11 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !deliveries.is_empty()
                     && ui
-                        .link(RichText::new("All deliveries →").size(12.0_f32))
-                        .on_hover_text("Open Deliveries hub")
+                        .link(RichText::new("Issued editions →").size(12.0_f32))
+                        .on_hover_text("Browse issued editions")
                         .clicked()
                 {
-                    self.layout.editor = Editor::Deliveries;
+                    self.browse_editions();
                 }
                 ui.small(counted(deliveries.len() as u64, "package", "packages"));
             });
@@ -1355,7 +1370,7 @@ impl App {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let b = &d["body"];
-        let from_profile = self.layout.editor == Editor::People;
+        let from_profile = self.tool == Some(Tool::Profile);
         let handle = inbox::handle(d);
         let files: Vec<&str> = b["artifacts"]
             .as_array()
@@ -1367,10 +1382,10 @@ impl App {
         let check_summary = self.delivery_check_summary(&handle);
         let check_all_passed = check_summary
             .as_ref()
-            .is_some_and(deliveries_hub::DeliveryCheckSummary::all_passed);
+            .is_some_and(widgets::DeliveryCheckSummary::all_passed);
         let check_has_issues = check_summary
             .as_ref()
-            .is_some_and(deliveries_hub::DeliveryCheckSummary::has_issues);
+            .is_some_and(widgets::DeliveryCheckSummary::has_issues);
         let operator_accepted = self.snapshot.status["delivery_reviews"][&handle]["accepted"].as_bool();
         let seal_via_operator = check_summary.is_none() && operator_accepted == Some(true);
         let issue_col = check_summary
@@ -1380,7 +1395,7 @@ impl App {
                 if sum.passed > 0 {
                     theme::ACCENT
                 } else {
-                    deliveries_hub::PEER_CONCERN_COLOR
+                    widgets::PEER_CONCERN_COLOR
                 }
             });
         let seal_accent = if check_all_passed || seal_via_operator {
@@ -1399,7 +1414,7 @@ impl App {
                 .map(|a| s(&a["body"], "path"))
                 .filter(|path| !path.is_empty())
                 .unwrap_or(*f);
-            let (tag, col) = ecosystem::format_pill(path);
+            let (tag, col) = widgets::format_pill(path);
             format_counts.entry(tag).or_insert((0, col)).0 += 1;
         }
         let card_resp = egui::Frame::new()
@@ -1407,7 +1422,7 @@ impl App {
             .stroke(Stroke::new(1.0_f32, p.border))
             .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(14, 11))
-            .shadow(deliveries_hub::folio_shadow(dark))
+            .shadow(widgets::folio_shadow(dark))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_top(|ui| {
@@ -1422,7 +1437,7 @@ impl App {
                             egui::vec2(16.0_f32, 22.0_f32),
                             egui::Sense::hover(),
                         );
-                        deliveries_hub::paint_seal_medallion(
+                        widgets::paint_seal_medallion(
                             ui.painter(),
                             med_rect.center(),
                             14.0_f32,
@@ -1435,13 +1450,13 @@ impl App {
                     } else if let Some(col) = issue_col {
                         let hover = check_summary
                             .as_ref()
-                            .map(deliveries_hub::DeliveryCheckSummary::hover_text)
+                            .map(widgets::DeliveryCheckSummary::hover_text)
                             .unwrap_or_default();
                         let (med_rect, med_resp) = ui.allocate_exact_size(
                             egui::vec2(16.0_f32, 22.0_f32),
                             egui::Sense::hover(),
                         );
-                        deliveries_hub::paint_seal_medallion(
+                        widgets::paint_seal_medallion(
                             ui.painter(),
                             med_rect.center(),
                             14.0_f32,
@@ -1480,7 +1495,7 @@ impl App {
                         "claimed_complete" => ("Author claims complete", TEAL),
                         _ => ("Delivered", TEAL),
                     };
-                    deliveries_hub::micro_badge(
+                    widgets::micro_badge(
                         ui,
                         label,
                         c,
@@ -1488,33 +1503,33 @@ impl App {
                     );
                     if let Some(ref sum) = check_summary {
                         if check_has_issues {
-                            let col = issue_col.unwrap_or(deliveries_hub::PEER_CONCERN_COLOR);
+                            let col = issue_col.unwrap_or(widgets::PEER_CONCERN_COLOR);
                             let issue_lbl = if sum.total > 1 {
                                 format!("! CHECK ISSUE · {}/{}", sum.issues, sum.total)
                             } else {
                                 "! CHECK ISSUE".to_owned()
                             };
-                            deliveries_hub::micro_badge(ui, &issue_lbl, col, &sum.hover_text());
+                            widgets::micro_badge(ui, &issue_lbl, col, &sum.hover_text());
                         } else if check_all_passed {
                             let ok_lbl = format!(
                                 "✓ {} passed",
                                 counted(sum.total as u64, "receiving check", "receiving checks")
                             );
-                            deliveries_hub::micro_badge(
+                            widgets::micro_badge(
                                 ui,
                                 &ok_lbl,
                                 theme::GREEN,
                                 &sum.hover_text(),
                             );
                         } else if sum.is_partially_resolved() {
-                            deliveries_hub::micro_badge(
+                            widgets::micro_badge(
                                 ui,
                                 &format!("{}/{} checks passed", sum.passed, sum.total),
                                 p.muted,
                                 &sum.hover_text(),
                             );
                         } else {
-                            deliveries_hub::micro_badge(
+                            widgets::micro_badge(
                                 ui,
                                 &counted(sum.total as u64, "receiving check", "receiving checks"),
                                 p.muted,
@@ -1522,7 +1537,7 @@ impl App {
                             );
                         }
                     } else if seal_via_operator {
-                        deliveries_hub::micro_badge(
+                        widgets::micro_badge(
                             ui,
                             "✓ Verified · Accepted",
                             theme::GREEN,
@@ -1562,7 +1577,7 @@ impl App {
                             } else {
                                 (*tag).to_owned()
                             };
-                            deliveries_hub::micro_badge(ui, &label, *col, "");
+                            widgets::micro_badge(ui, &label, *col, "");
                         }
                     });
                 }
@@ -1621,7 +1636,7 @@ impl App {
                         contents.push_str(&format!("  ·  {} open at issue", gaps.len()));
                     }
                     egui::CollapsingHeader::new(contents)
-                        .default_open(self.layout.editor == Editor::Delivery)
+                        .default_open(self.tool == Some(Tool::Delivery))
                         .show(ui, |ui| {
                             let prev_wrap = ui.style().wrap_mode;
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -1641,9 +1656,8 @@ impl App {
             p,
             dark,
         );
-        if from_profile && self.layout.editor == Editor::Artifacts {
+        if from_profile && self.tool == Some(Tool::Artifacts) {
             self.work = s(b, "work").into();
-            self.conversation_page = 0;
         }
     }
 }
@@ -1651,11 +1665,11 @@ impl App {
 fn compact_pill(ui: &mut Ui, text: &str, color: Color32, monospace: bool, hint: &str) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let fill = deliveries_hub::dual_wash(p, dark, color);
+    let fill = widgets::dual_wash(p, dark, color);
     let ink = p.ink_on(color, fill);
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(0.75_f32, deliveries_hub::dual_border(p, dark, color)))
+        .stroke(Stroke::new(0.75_f32, widgets::dual_border(p, dark, color)))
         .inner_margin(egui::Margin::symmetric(5, 1))
         .corner_radius(5)
         .show(ui, |ui| {
@@ -1689,7 +1703,7 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
     } else {
         p.muted
     };
-    let chip_bg = deliveries_hub::dual_wash(p, dark, tint);
+    let chip_bg = widgets::dual_wash(p, dark, tint);
     let ink = p.ink_on(tint, chip_bg);
     let pad = egui::vec2(6.0_f32, 3.0_f32);
     let gap = 5.0_f32;
@@ -1742,7 +1756,7 @@ fn bipolar_stance_chip(ui: &mut Ui, axis: &str, value: f64, delta: Option<f64>) 
         rect,
         5,
         chip_bg,
-        Stroke::new(0.75_f32, deliveries_hub::dual_border(p, dark, tint)),
+        Stroke::new(0.75_f32, widgets::dual_border(p, dark, tint)),
         egui::StrokeKind::Inside,
     );
 

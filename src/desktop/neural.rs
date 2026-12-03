@@ -24,14 +24,11 @@ mod revision_uses;
 mod comparisons;
 mod explorer;
 mod data;
-mod home;
-mod ecosystem;
-mod deliveries_hub;
 mod home_index;
+mod widgets;
+mod overview;
 mod home_live;
-mod society;
 mod home_navigation;
-mod home_updates;
 mod delivery_desk;
 mod pdf_pages;
 mod print_preview;
@@ -55,7 +52,6 @@ mod outside_lookup;
 mod input_files;
 mod operator_desk;
 mod intake;
-mod overview;
 mod live_board;
 mod live_composer;
 mod message_links;
@@ -74,69 +70,24 @@ mod responsibilities;
 mod agreements;
 mod render;
 mod command_bench;
+mod stage;
+use stage::{Focus, Tool};
 
 const TEAL: Color32 = Color32::from_rgb(103, 198, 185);
 const PURPLE: Color32 = Color32::from_rgb(172, 150, 221);
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
-enum Editor {
-    #[default]
-    Home,
-    Studio,
-    Deliveries,
-    Delivery,
-    People,
-    Inbox,
-    Responsibilities,
-    Agreements,
-    Conversations,
-    Artifacts,
-    Character,
-    Atlas,
-    Usage,
-}
-impl Editor {
-    fn is_workspace_view(self) -> bool {
-        matches!(
-            self,
-            Self::Home
-                | Self::Deliveries
-                | Self::Delivery
-                | Self::People
-                | Self::Inbox
-                | Self::Artifacts
-                | Self::Character
-                | Self::Atlas
-                | Self::Usage
-        )
-    }
-}
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Layout {
-    editor: Editor,
+    focus: Focus,
     delivery: String,
-    #[allow(dead_code)]
-    outliner: bool,
-    inspector: bool,
-    activity: bool,
-    #[allow(dead_code)]
-    left_width: f32,
-    right_width: f32,
-    bottom_height: f32,
     dark: bool,
     scale: f32,
 }
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            editor: Editor::Home,
+            focus: Focus::None,
             delivery: String::new(),
-            outliner: false,
-            inspector: false,
-            activity: false,
-            left_width: 210.0_f32,
-            right_width: 310.0_f32,
-            bottom_height: 180.0_f32,
             dark: true,
             scale: 1.0_f32,
         }
@@ -215,13 +166,8 @@ pub struct App {
     root: PathBuf,
     snapshot: data::Snapshot,
     events: Vec<Value>,
-    program_runs: BTreeMap<String, Vec<usize>>,
-    model_renders: BTreeMap<String, Vec<usize>>,
     home_index: home_index::Index,
-    home: home::Home,
-    home_updates: home_updates::Updates,
     workspace_find: workspace_find::Finder,
-    deliveries_hub: deliveries_hub::Hub,
     delivery_desk: delivery_desk::Desk,
     file_history: file_history::History,
     delivery_followups: delivery_followups::Panel,
@@ -236,7 +182,6 @@ pub struct App {
     poll_tx: Option<mpsc::Sender<PollSignal>>,
     last_poll: Instant,
     last_poll_sent: Instant,
-    cadence_cache: Option<workspace::CadenceCache>,
     running: bool,
     following: Option<(Option<String>, Arc<std::sync::atomic::AtomicBool>)>,
     busy: bool,
@@ -244,6 +189,9 @@ pub struct App {
     error: Option<String>,
     notice: String,
     layout: Layout,
+    stage: stage::Stage,
+    focus: Focus,
+    tool: Option<Tool>,
     work: String,
     persona: String,
     profile_view: people::ProfileView,
@@ -257,15 +205,9 @@ pub struct App {
     rejection: Option<rejection::Reader>,
     activity_sources: activity_sources::Window,
     intake: Option<intake::Window>,
-    activity_filter_text: String,
     dialog: Option<Dialog>,
     dialog_scroll_identity: Option<egui::Id>,
     submitting_dialog: bool,
-    conversation_filter: String,
-    conversation_persona: String,
-    conversation_channel: usize,
-    conversation_page: usize,
-    activity_filter: usize,
     asset_filter: String,
     asset_owner: String,
     asset_work: String,
@@ -312,9 +254,6 @@ pub struct App {
     character_input: character::InputView,
     parameter_filter: String,
     tensor_filter: String,
-    inspector_window: bool,
-    #[allow(dead_code)]
-    compact_browser: bool,
     export_dialog: Option<export::Dialog>,
     export_generation: u64,
 }
@@ -337,7 +276,11 @@ impl App {
         let layout = std::fs::read(root.join("desktop-layout.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Layout>(&b).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| Layout {
+                dark: ctx.style().visuals.dark_mode,
+                scale: ctx.zoom_factor().clamp(0.8_f32, 1.5_f32),
+                ..Layout::default()
+            });
         theme::apply(ctx, layout.dark, layout.scale);
         let (tx, rx) = mpsc::channel();
         let initial_poll = Instant::now();
@@ -348,13 +291,8 @@ impl App {
             root,
             snapshot: Default::default(),
             events: vec![],
-            program_runs: BTreeMap::new(),
-            model_renders: BTreeMap::new(),
             home_index: Default::default(),
-            home: Default::default(),
-            home_updates: Default::default(),
             workspace_find: Default::default(),
-            deliveries_hub: Default::default(),
             delivery_desk: delivery_desk::Desk::new(gl),
             file_history: Default::default(),
             delivery_followups: Default::default(),
@@ -369,14 +307,16 @@ impl App {
             poll_tx: None,
             last_poll: initial_poll,
             last_poll_sent: initial_poll,
-            cadence_cache: None,
             running: false,
             following: None,
             busy: false,
             closing: false,
             error: None,
             notice: String::new(),
+            focus: layout.focus.clone(),
             layout,
+            stage: Default::default(),
+            tool: None,
             work: String::new(),
             persona: String::new(),
             profile_view: Default::default(),
@@ -390,15 +330,9 @@ impl App {
             rejection: None,
             activity_sources: Default::default(),
             intake: None,
-            activity_filter_text: String::new(),
             dialog: None,
             dialog_scroll_identity: None,
             submitting_dialog: false,
-            conversation_filter: String::new(),
-            conversation_persona: String::new(),
-            conversation_channel: 0,
-            conversation_page: 0,
-            activity_filter: 0,
             asset_filter: String::new(),
             asset_owner: String::new(),
             asset_work: String::new(),
@@ -445,8 +379,6 @@ impl App {
             character_input: Default::default(),
             parameter_filter: String::new(),
             tensor_filter: String::new(),
-            inspector_window: false,
-            compact_browser: false,
             export_dialog: None,
             export_generation: 0,
         }
@@ -465,6 +397,7 @@ impl App {
             // toolchain, or error state) changes — achieving true 0.0 Hz UI idle on static workspaces.
             std::thread::spawn(move || {
                 let mut monitor = data::Monitor::default();
+                let mut stage_builder = stage::Builder::default();
                 let mut after: i64 = 0;
                 let mut known_decisions: BTreeSet<String> = BTreeSet::new();
                 let mut active: Vec<Value> = Vec::new();
@@ -520,6 +453,7 @@ impl App {
                                 delivered_once = true;
                                 last_runner = Some(runner_sig);
                                 last_streams = streams_sig;
+                                fresh.stage = Some(stage_builder.build(fresh.snapshot.as_ref(), &fresh.runner, &fresh.streams));
                                 if tx.send(Update::Status(Ok(fresh))).is_err() {
                                     break;
                                 }
@@ -643,7 +577,7 @@ impl App {
     }
     fn open_named_resource(&mut self, ctx: &egui::Context, reference: String, output: Option<(String,String)>) {
         self.print_preview = None;
-        self.delivery_desk.record_origin(self.layout.editor == Editor::Delivery, &self.layout.delivery, &self.work, &reference);
+        self.delivery_desk.record_origin(self.tool == Some(Tool::Delivery), &self.layout.delivery, &self.work, &reference);
         self.preview_package = output.as_ref().filter(|(source, _)| reference.starts_with("asset:")
             && (source.starts_with("delivery:") || source.starts_with("human_request:"))).map(|(source, _)| source.clone());
         if let Some(asset) = self.snapshot.assets.iter().find(|a| a["reference"] == reference) {
@@ -651,7 +585,7 @@ impl App {
         }
         self.selected_reference = reference.clone();
         self.reference_input = reference.clone();
-        self.layout.editor = Editor::Artifacts;
+        self.tool = Some(Tool::Artifacts);
         self.artifact_mode = ArtifactView::Retained;
         self.preview_generation += 1;
         self.preview_member = None;
@@ -674,22 +608,6 @@ impl App {
     fn apply_snapshot(&mut self, mut snapshot: data::Snapshot) {
         self.cursor = snapshot.cursor;
         self.home_index.refresh(&snapshot.status, &snapshot.events);
-        self.home_updates.observe(&snapshot.events, self.events.len());
-        self.home.loom.observe(&snapshot.events, self.events.len());
-        self.home.society.observe(&snapshot.status, &snapshot.events, self.events.len());
-        for (offset,event) in snapshot.events.iter().enumerate() {
-            if event["body"]["tool"]=="compute.run" {
-                if let Some(program)=event["tool_outcome"]["program"].as_str() {
-                    self.program_runs.entry(program.to_owned()).or_default().push(self.events.len()+offset);
-                }
-            } else if event["body"]["tool"]=="geometry.render" {
-                for key in ["source","mesh","result"] {
-                    if let Some(reference)=event["tool_outcome"][key].as_str() {
-                        self.model_renders.entry(reference.to_owned()).or_default().push(self.events.len()+offset);
-                    }
-                }
-            }
-        }
         self.events.append(&mut snapshot.events);
         if !snapshot.character_decisions.is_empty() {
             for decision in snapshot.character_decisions.drain(..) {
@@ -699,8 +617,11 @@ impl App {
             self.character_decisions.sort_by_key(|d| (d["accepted"].as_i64().unwrap_or(0), d["order"].as_i64().unwrap_or(0)));
         }
         self.snapshot = snapshot;
+        if self.focus != Focus::None {
+            self.align_focus_selection();
+        }
         if self.work.is_empty() {
-            self.work = (self.layout.editor == Editor::Delivery).then(|| self.selected_home_package()).flatten()
+            self.work = (self.tool == Some(Tool::Delivery)).then(|| self.selected_home_package()).flatten()
                 .and_then(|d| d["body"]["work"].as_str().map(str::to_owned))
                 .or_else(||self.home_index.activities.first().map(|a|a.id.clone()))
                 .unwrap_or_default();
@@ -710,8 +631,80 @@ impl App {
                 .map(|r|s(&r["body"],"persona").into()).or_else(||self.records("personas").first().map(|r|s(&r["body"],"id").into()))
                 .unwrap_or_default();
         }
-        if self.layout.editor == Editor::People {
+        if self.tool == Some(Tool::Profile) {
             self.align_profile_activity();
+        }
+    }
+
+    fn align_focus_selection(&mut self) {
+        if self.focus == Focus::None || self.tool.is_some() {
+            return;
+        }
+        let focus = self.focus.clone();
+        let model = self.stage.model.clone();
+        if let Some(work) = focus
+            .work(&model)
+            .filter(|&w| !w.is_empty() && w != self.work.as_str() && model.work(w).is_some())
+        {
+            self.select_activity(work);
+        }
+        match &focus {
+            Focus::None | Focus::Work(_) => {}
+            Focus::Persona(id) => {
+                if model.persona(id).is_some() {
+                    self.persona = id.clone();
+                }
+            }
+            Focus::Outcome(r) => {
+                if let Some(owner) = model
+                    .outcome(r)
+                    .map(|o| o.owner.as_str())
+                    .filter(|&owner| !owner.is_empty() && model.persona(owner).is_some())
+                {
+                    self.persona = owner.to_owned();
+                }
+            }
+            Focus::Delivery(r) => {
+                if let Some(d) = model.delivery(r) {
+                    self.layout.delivery = r.clone();
+                    if !d.owner.is_empty() && model.persona(&d.owner).is_some() {
+                        self.persona = d.owner.clone();
+                    }
+                }
+            }
+            Focus::Event(seq) => {
+                if let Some(e) = model
+                    .entry(*seq)
+                    .filter(|e| model.persona(&e.actor).is_some())
+                {
+                    self.persona = e.actor.clone();
+                }
+            }
+            Focus::Request(r) => {
+                if let Some(need) = model.need(r) {
+                    if let Some(id) = r
+                        .strip_prefix("human_request:")
+                        .and_then(|rest| rest.rsplit_once('@'))
+                        .map(|(id, _)| id)
+                    {
+                        self.select_human_request(id);
+                    }
+                    if let Some(work) = need
+                        .work
+                        .as_deref()
+                        .filter(|&w| !w.is_empty() && w != self.work.as_str() && model.work(w).is_some())
+                    {
+                        self.select_activity(work);
+                    }
+                    if let Some(persona) = need
+                        .persona
+                        .as_deref()
+                        .filter(|&p| !p.is_empty() && model.persona(p).is_some())
+                    {
+                        self.persona = persona.to_owned();
+                    }
+                }
+            }
         }
     }
 
@@ -723,10 +716,20 @@ impl App {
                     match result {
                         Ok(fresh) => {
                             self.runner_observation = fresh.runner;
+                            let stage_updated = if let Some(model) = fresh.stage {
+                                self.stage.model = model;
+                                true
+                            } else {
+                                false
+                            };
                             if let Some(toolchain) = fresh.toolchain {
                                 self.toolchain = toolchain;
                             }
-                            if let Some(snapshot) = fresh.snapshot { self.apply_snapshot(snapshot); }
+                            if let Some(snapshot) = fresh.snapshot {
+                                self.apply_snapshot(snapshot);
+                            } else if stage_updated && self.focus != Focus::None {
+                                self.align_focus_selection();
+                            }
                             for call in &mut self.snapshot.active {
                                 if let Some(fields) = call.as_object_mut() {
                                     fields.remove("reply_draft");
@@ -844,7 +847,7 @@ impl App {
                 } else if v["reference"].as_str().is_some_and(|r| r.starts_with("agreement:") || r.starts_with("agreement_position:")) {
                     let position = v["agreement"].as_str();
                     let edition = position.or(v["reference"].as_str());
-                    if self.layout.editor == Editor::Agreements && v["work"] == self.work {
+                    if self.tool == Some(Tool::Agreements) && v["work"] == self.work {
                         self.show_agreements(edition.map(str::to_owned));
                         self.agreement_book.request_refresh();
                     }
@@ -877,7 +880,7 @@ impl App {
                 } else if let (Some(work), Some(event), Some(brief)) = (v["work"].as_str(), v["event"].as_i64(),
                     v["reference"].as_str().filter(|r| r.starts_with("work:") && v["prior_brief"].is_string())) {
                     self.select_activity(work);
-                    self.layout.editor = Editor::Studio;
+                    self.tool = Some(Tool::Activity);
                     self.live_board.show_event(work, event, self.cursor);
                     format!("Amendment saved · brief {}", brief_terms::revision(brief))
                 } else if let Some(state) = v["state"].as_str() {
@@ -941,7 +944,7 @@ impl App {
             (count > 0).then_some(out)
         };
         let (live_eval, baseline_eval, basis_code, _) =
-            ecosystem::persona_live_eval(self, id, work_filter);
+            widgets::persona_live_eval(self, id, work_filter);
         let contextual = basis_code == "contextual";
         let inclinations = live_eval.and_then(eval_axes);
         let baseline = baseline_eval.and_then(eval_axes);
@@ -1078,116 +1081,9 @@ impl eframe::App for App {
         if self.closing && !self.running && !self.command_bench.executing() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.wide_navigation(ctx) { self.navigation_rail(ctx); }
-        self.header(ctx);
-        self.status_bar(ctx);
-        let has_snapshot = !self.snapshot.status.is_null();
-        if has_snapshot && self.layout.activity {
-            self.activity_dock(ctx);
-        }
-        let wide = ctx.content_rect().width() > 1100.0_f32;
-        let workspace_view = self.layout.editor.is_workspace_view();
-        if has_snapshot && self.layout.inspector && wide && !workspace_view {
-            self.inspector_panel(ctx);
-        }
-        // Single unified Left Studio Rail across 100% of views — no redundant secondary WORKSPACE BROWSER.
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::Palette::new(self.layout.dark).canvas)
-                    .inner_margin(if Self::constrained_activity_layout(ctx) { 4 } else { 16 }),
-            )
-            .show(ctx, |ui| {
-                // An unread workspace is not an empty workspace or a persona without a model.
-                if !has_snapshot {
-                    ui.horizontal_wrapped(|ui| {
-                        if self.error.is_some() {
-                            ui.heading("Workspace data unavailable");
-                        } else {
-                            ui.spinner();
-                            ui.heading("Opening workspace…");
-                        }
-                    });
-                    ui.weak("Saved personas, activities and files will appear once the workspace has been read.");
-                    return;
-                }
-                self.file_history_return(ui);
-                self.society_return(ui);
-                self.board_return(ui);
-                self.rejection_return(ui);
-                match self.layout.editor {
-                Editor::Home => self.workspace_home(ui),
-                Editor::Studio => self.studio(ui),
-                Editor::Deliveries => self.deliveries_hub(ui),
-                Editor::Delivery => self.home_package_page(ui),
-                Editor::People => self.people(ui),
-                Editor::Inbox => self.human_inbox(ui),
-                Editor::Agreements => self.agreements(ui),
-                Editor::Responsibilities => {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("← Activity").clicked(){self.layout.editor=Editor::Studio;}
-                        if !self.work.is_empty() && ui.small_button("Agreement book").clicked(){self.show_agreements(None);}
-                    });
-                    let cursor = self.home_index.latest_event(&self.work).unwrap_or(0);
-                    match self.responsibilities.show(ui,&self.root,&self.work,cursor,self.operator.trim(),self.busy){
-                        Some(responsibilities::Action::SetRole(draft)) => self.save_role_draft(ctx, draft),
-                        Some(responsibilities::Action::BriefSource(link)) => self.open_board_brief_source(ctx, link),
-                        Some(responsibilities::Action::ChangeActivity{reopen,brief})=>self.dialog=Some(Dialog::ActivityState{
-                            work:self.work.clone(),expected:brief,reopen,reason:String::new()}),
-                        Some(responsibilities::Action::Inspect(reference))=>self.open_board_source(ctx,reference),
-                        Some(responsibilities::Action::OpenRequest(id))=>self.open_board_request(id),
-                        Some(responsibilities::Action::SaveOutside{reference,source,title})=>self.export_closure_files(reference,source,&title),
-                        Some(responsibilities::Action::RoleReceipts(r))=>self.open_role_receipts(ctx,r),
-                        Some(responsibilities::Action::Message{person,text})=>self.dialog=Some(Dialog::Participation{
-                            work:self.work.clone(),title:self.task_title().into(),action:dialogs::Action::Message,person,text,reply_to:None,sources:Default::default()}),
-                        Some(responsibilities::Action::Invite(person))=>self.dialog=Some(Dialog::Participation{
-                            work:self.work.clone(),title:self.task_title().into(),action:dialogs::Action::Invite,person,text:String::new(),reply_to:None,sources:Default::default()}),
-                        None=>{}
-                    }
-                },
-                Editor::Conversations => self.conversations(ui),
-                Editor::Artifacts => self.artifacts(ui),
-                Editor::Character => self.character(ui),
-                Editor::Atlas => self.character_atlas(ui),
-                Editor::Usage => {
-                    let activities: Vec<(String, String)> = self
-                        .home_index
-                        .activities
-                        .iter()
-                        .map(|a| (a.id.clone(), a.title.clone()))
-                        .collect();
-                    let wf = (!self.work.is_empty()).then_some(self.work.as_str());
-                    let sigils: BTreeMap<String, design::PersonaSigilSpec> = self
-                        .records("personas")
-                        .iter()
-                        .filter_map(|p| {
-                            let id = s(&p["body"], "id");
-                            (!id.is_empty()).then(|| (id.to_owned(), self.persona_sigil_spec(id, wf)))
-                        })
-                        .collect();
-                    let workspace_assessments = self.snapshot.assessments.len();
-                    let prev_work = self.work.clone();
-                    if let Some(reference) = self.usage.show(
-                        ui,
-                        &self.root,
-                        &mut self.work,
-                        &activities,
-                        &self.snapshot.status,
-                        &sigils,
-                        workspace_assessments,
-                    ) {
-                        self.open_resource(ctx, reference);
-                    }
-                    if self.work != prev_work {
-                        self.conversation_page = 0;
-                    }
-                },
-                }
-            });
-        if self.layout.editor != Editor::Delivery || !has_snapshot { self.delivery_desk.close_overlay(); }
+        self.stage_shell(ctx);
         self.file_history_window(ctx);
         self.print_preview_window(ctx);
-        self.show_inspector_window(ctx);
         let mut bench = std::mem::take(&mut self.command_bench);
         bench.window(ctx,self);
         self.command_bench = bench;
@@ -1271,6 +1167,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_monitor();
         self.finish_following();
+        self.layout.focus = self.focus.clone();
         self.print_preview = None;
         self.print_worker.shutdown();
         self.save_layout();

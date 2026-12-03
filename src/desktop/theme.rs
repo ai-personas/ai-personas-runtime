@@ -70,42 +70,61 @@ impl Palette {
         }
     }
 
-    /// Preserve each status or persona's hue while keeping small labels legible.
+    fn relative_luminance(rgb: egui::Rgba) -> f32 {
+        0.2126_f32 * rgb.r() + 0.7152_f32 * rgb.g() + 0.0722_f32 * rgb.b()
+    }
+
+    fn contrast_ratio(a: f32, b: f32) -> f32 {
+        (a.max(b) + 0.05_f32) / (a.min(b) + 0.05_f32)
+    }
+
+    /// Preserve each status or persona's hue while guaranteeing WCAG AA (`>= 4.5:1`)
+    /// across `panel`, `field`, `canvas`, `header`, `hover`, and `selection` surfaces
+    /// by targeting whichever of `self.header` and `self.selection` is tighter.
     pub fn ink(self, color: Color32) -> Color32 {
-        self.ink_on(color, self.header)
+        let text_lum = Self::relative_luminance(egui::Rgba::from(self.text));
+        let header_contrast = Self::contrast_ratio(
+            Self::relative_luminance(egui::Rgba::from(self.header)),
+            text_lum,
+        );
+        let selection_contrast = Self::contrast_ratio(
+            Self::relative_luminance(egui::Rgba::from(self.selection)),
+            text_lum,
+        );
+        let tighter = if selection_contrast < header_contrast {
+            self.selection
+        } else {
+            self.header
+        };
+        self.ink_on(color, tighter)
     }
 
     /// Preserve a status or persona's hue while guaranteeing WCAG AA (`>= 4.5:1`,
     /// targeting `5.5:1` for anti-aliased glyph headroom) against an arbitrary
     /// background fill `bg` (opaque or semi-transparent tinted chip fill).
     pub fn ink_on(&self, color: Color32, bg: Color32) -> Color32 {
-        let luminance = |rgb: egui::Rgba| -> f32 {
-            0.2126_f32 * rgb.r() + 0.7152_f32 * rgb.g() + 0.0722_f32 * rgb.b()
-        };
-        let ratio = |a: f32, b: f32| -> f32 { (a.max(b) + 0.05_f32) / (a.min(b) + 0.05_f32) };
-
-        // Composite semi-transparent tinted fills over `self.header` (our tightest studio
+        // Composite semi-transparent tinted fills over `self.header` (our tightest structural
         // surface in both Graphite Dark and Paper Light) so resolved ink stays legible on
-        // `panel`, `field`, `canvas`, and `header` alike.
+        // `panel`, `field`, `canvas`, and `header` alike without washing out badge hues.
         let opaque_bg = if bg.a() == 255 {
             bg
         } else {
             self.header.blend(bg)
         };
-        let surface = luminance(egui::Rgba::from(opaque_bg));
+        let surface = Self::relative_luminance(egui::Rgba::from(opaque_bg));
         let fg_opaque = if color.a() == 255 {
             color
         } else {
             color.to_opaque()
         };
         let foreground = egui::Rgba::from(fg_opaque);
-        let value = luminance(foreground);
+        let value = Self::relative_luminance(foreground);
         let target_contrast = 5.5_f32;
-        if ratio(value, surface) >= target_contrast {
+        if Self::contrast_ratio(value, surface) >= target_contrast {
             return fg_opaque;
         }
 
-        let text_lum = luminance(egui::Rgba::from(self.text));
+        let text_lum = Self::relative_luminance(egui::Rgba::from(self.text));
         let alt_text = if text_lum > 0.5_f32 {
             Color32::from_rgb(34, 35, 32)
         } else {
@@ -119,20 +138,29 @@ impl Palette {
         let anchor_c32 = ordered
             .iter()
             .copied()
-            .find(|&cand| ratio(luminance(egui::Rgba::from(cand)), surface) >= target_contrast)
+            .find(|&cand| {
+                Self::contrast_ratio(Self::relative_luminance(egui::Rgba::from(cand)), surface)
+                    >= target_contrast
+            })
             .unwrap_or_else(|| {
                 ordered
                     .into_iter()
                     .max_by(|&a, &b| {
-                        let ra = ratio(luminance(egui::Rgba::from(a)), surface);
-                        let rb = ratio(luminance(egui::Rgba::from(b)), surface);
+                        let ra = Self::contrast_ratio(
+                            Self::relative_luminance(egui::Rgba::from(a)),
+                            surface,
+                        );
+                        let rb = Self::contrast_ratio(
+                            Self::relative_luminance(egui::Rgba::from(b)),
+                            surface,
+                        );
                         ra.total_cmp(&rb)
                     })
                     .unwrap_or(self.text)
             });
 
         let anchor = egui::Rgba::from(anchor_c32);
-        let anchor_lum = luminance(anchor);
+        let anchor_lum = Self::relative_luminance(anchor);
         let desired_lum = if anchor_lum > surface {
             (target_contrast * (surface + 0.05_f32) - 0.05_f32).min(anchor_lum)
         } else {
@@ -153,7 +181,10 @@ impl Palette {
         };
         let mut out = mix_with(mix);
         // Guard against 8-bit sRGB quantization dipping below WCAG AA on tight fills.
-        while ratio(luminance(egui::Rgba::from(out)), surface) < 4.55_f32 && mix < 1.0_f32 {
+        while Self::contrast_ratio(Self::relative_luminance(egui::Rgba::from(out)), surface)
+            < 4.55_f32
+            && mix < 1.0_f32
+        {
             mix = (mix + 0.04_f32).min(1.0_f32);
             out = mix_with(mix);
         }
@@ -226,7 +257,6 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
         (egui::TextStyle::Body, BODY_TEXT),
         (egui::TextStyle::Button, 15.0),
         (egui::TextStyle::Small, SMALL_TEXT),
-        (egui::TextStyle::Heading, 25.0),
     ] {
         style.text_styles.insert(text, FontId::proportional(size));
     }
@@ -351,9 +381,11 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
         },
     );
 }
+/// High-emphasis primary action button.
+///
+/// Deliberately omits an explicit `.stroke(...)` so `egui::Button` inherits
+/// `visuals.bg_stroke` for hover, active, and keyboard Tab focus rings.
 pub fn primary(label: &str) -> egui::Button<'_> {
-    // Inherit widget `bg_stroke` (subtle border at rest, crisp high-contrast `strong`
-    // keyboard focus ring on Tab focus / active press).
     egui::Button::new(RichText::new(label).color(Color32::from_rgb(35, 29, 26)).strong())
         .fill(Color32::from_rgb(235, 155, 111))
         .wrap_mode(egui::TextWrapMode::Extend)
@@ -371,7 +403,6 @@ pub fn property(ui: &mut Ui, label: &str, value: &str) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Search,
-    Map,
     Workspaces,
     Folder,
     Task,
@@ -411,11 +442,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         );
     };
     match icon {
-        Icon::Map => {
-            line(&[(0.08,0.22), (0.35,0.12), (0.65,0.26), (0.92,0.15), (0.92,0.8), (0.65,0.91), (0.35,0.77), (0.08,0.88), (0.08,0.22)]);
-            line(&[(0.35,0.12), (0.35,0.77)]);
-            line(&[(0.65,0.26), (0.65,0.91)]);
-        }
         Icon::Search => {
             painter.circle_stroke(at(0.43, 0.42), rect.width() * 0.28, stroke);
             line(&[(0.63, 0.63), (0.91, 0.91)]);

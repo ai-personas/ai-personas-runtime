@@ -79,7 +79,8 @@ impl eframe::App for Host {
         let window = egui::ViewportBuilder::default()
             .with_title(desk.desired_title())
             .with_inner_size([1100.0_f32, 740.0_f32])
-            .with_min_inner_size([460.0_f32, 330.0_f32]);
+            .with_min_inner_size([460.0_f32, 330.0_f32])
+            .with_app_id("org.ai-personas.desktop");
         let close = ctx.show_viewport_immediate(id, window, |ctx, _| {
             if reveal {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

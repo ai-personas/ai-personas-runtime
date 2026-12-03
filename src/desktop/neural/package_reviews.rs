@@ -103,11 +103,6 @@ impl Desk {
             self.load(ctx, root, 0);
         }
     }
-    pub(super) fn write_for(&mut self, ctx: &egui::Context, root: &Path, work: &str, edition: &str) {
-        self.open(ctx, root, work, Some(edition));
-        // Opening another entry point must never re-address an existing draft.
-        if !self.publishing { self.draft.get_or_insert_with(Draft::default); }
-    }
     fn reset(&mut self) {
         self.page = None;
         self.pending = None;

@@ -246,8 +246,7 @@ impl Window {
         }
         if let Some(id) = origin {
             app.work = id;
-            app.conversation_page = 0;
-            app.layout.editor = Editor::Studio;
+            app.tool = Some(Tool::Activity);
             self.work.clear();
             return;
         }

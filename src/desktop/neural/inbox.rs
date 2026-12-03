@@ -507,12 +507,11 @@ impl Attempt {
 
 impl Inbox {
     pub(super) fn showing(&self, id: &str) -> bool {
-        self.selected == id
+        self.selected_id() == id
     }
 
-    pub(super) fn active_list(&mut self) {
-        self.tab = InboxTab::Active;
-        self.list();
+    pub(super) fn selected_id(&self) -> &str {
+        &self.selected
     }
 
     pub(super) fn list(&mut self) {
@@ -561,7 +560,7 @@ pub(super) fn phase(state: &str) -> (&'static str, Color32) {
 }
 
 impl App {
-    pub(super) fn show_human_request(&mut self, id: &str) {
+    pub(super) fn select_human_request(&mut self, id: &str) {
         if self.inbox.selected != id {
             self.inbox.detail_tab = None;
         }
@@ -573,14 +572,21 @@ impl App {
         {
             self.work = s(&body, "work").into();
             self.persona = s(&body, "requester").into();
-            self.conversation_page = 0;
             let state = s(&body, "state");
             if !self.inbox.tab.includes(state) {
-                self.inbox.tab = if InboxTab::Closed.includes(state) { InboxTab::Closed } else { InboxTab::Active };
+                self.inbox.tab = if InboxTab::Closed.includes(state) {
+                    InboxTab::Closed
+                } else {
+                    InboxTab::Active
+                };
             }
         }
         self.inbox.selected = id.into();
-        self.layout.editor = Editor::Inbox;
+    }
+
+    pub(super) fn show_human_request(&mut self, id: &str) {
+        self.select_human_request(id);
+        self.tool = Some(Tool::Inbox);
     }
 
     pub(super) fn work_name(&self, work: &str) -> String {
@@ -1013,10 +1019,11 @@ impl App {
                                             .small()
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                     )
-                                    .on_hover_text("Open the Engineering Folios showcase")
+                                    .on_hover_text("Browse issued editions")
                                     .clicked()
                             {
-                                self.layout.editor = Editor::Deliveries;
+                                self.tool = Some(Tool::Artifacts);
+                                self.artifact_mode = ArtifactView::Editions;
                             }
                         });
                     });
@@ -1043,7 +1050,7 @@ impl App {
                             InboxTab::Active,
                             "Action required",
                             urgent_count,
-                            "Urgent blockers (paused personas & scheduling holds) plus open/in-progress operator requests — matches left rail Needs you count",
+                            "Open requests, paused controls, and deliveries awaiting your review",
                         ),
                         (
                             InboxTab::Deliveries,
@@ -1097,13 +1104,14 @@ impl App {
                         );
                         if ui
                             .add(
-                                egui::Button::new("Open Deliveries showcase →")
+                                egui::Button::new("Open issued editions →")
                                     .small()
                                     .wrap_mode(egui::TextWrapMode::Extend),
                             )
                             .clicked()
                         {
-                            self.layout.editor = Editor::Deliveries;
+                            self.tool = Some(Tool::Artifacts);
+                            self.artifact_mode = ArtifactView::Editions;
                         }
                     });
                     ui.add_space(8.0_f32);
@@ -1130,7 +1138,7 @@ impl App {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(
-                                            "Open the Deliveries hub to browse all packages across the workspace.",
+                                            "Browse issued editions in Files or inspect deliveries directly on the Stage.",
                                         )
                                         .color(palette.muted),
                                     )
@@ -1139,12 +1147,13 @@ impl App {
                                 ui.add_space(4.0_f32);
                                 if ui
                                     .add(
-                                        egui::Button::new("Open Deliveries showcase →")
+                                        egui::Button::new("Open issued editions →")
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                     )
                                     .clicked()
                                 {
-                                    self.layout.editor = Editor::Deliveries;
+                                    self.tool = Some(Tool::Artifacts);
+                                    self.artifact_mode = ArtifactView::Editions;
                                 }
                             }
                         });
@@ -1466,12 +1475,13 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new("Open Deliveries showcase →")
+                                        egui::Button::new("Open issued editions →")
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                     )
                                     .clicked()
                                 {
-                                    self.layout.editor = Editor::Deliveries;
+                                    self.tool = Some(Tool::Artifacts);
+                                    self.artifact_mode = ArtifactView::Editions;
                                 }
                                 if closed > 0
                                     && ui
@@ -1577,8 +1587,8 @@ impl App {
         });
         let top_drives_text = persona_id.and_then(|pid| {
             let (live_eval, _, _, _) =
-                ecosystem::persona_live_eval(self, pid, associated_work.as_deref());
-            let drives = ecosystem::top_drives(live_eval?, 2)
+                widgets::persona_live_eval(self, pid, associated_work.as_deref());
+            let drives = widgets::top_drives(live_eval?, 2)
                 .into_iter()
                 .map(|(k, v)| format!("{} {:+.2}", title(&k), v))
                 .collect::<Vec<_>>()
@@ -1972,7 +1982,7 @@ impl App {
                     .map(|a| s(&a["body"], "path"))
                     .filter(|p| !p.is_empty())
                     .unwrap_or(f);
-                let (tag, col) = ecosystem::format_pill(path);
+                let (tag, col) = widgets::format_pill(path);
                 format_counts.entry(tag).or_insert((0, col)).0 += 1;
                 (f.to_owned(), path.to_owned())
             })
@@ -2072,7 +2082,7 @@ impl App {
                                 egui::Vec2::splat(18.0_f32),
                                 egui::Sense::hover(),
                             );
-                            deliveries_hub::paint_seal_medallion(
+                            widgets::paint_seal_medallion(
                                 ui.painter(),
                                 seal_r.center(),
                                 17.0_f32,
@@ -2407,7 +2417,7 @@ impl App {
             (false, 0)
         };
         let work_title = (!work_id.is_empty()).then(|| self.work_name(work_id));
-        let from_people = self.layout.editor == Editor::People;
+        let from_people = self.tool == Some(Tool::Profile);
         let linked_delivery = body["field_packet"]["delivery"]
             .as_str()
             .or_else(|| {
@@ -2438,7 +2448,7 @@ impl App {
                 .map(|a| s(&a["body"], "path"))
                 .filter(|p| !p.is_empty())
                 .unwrap_or(f);
-            let (tag, col) = ecosystem::format_pill(path);
+            let (tag, col) = widgets::format_pill(path);
             req_format_counts.entry(tag).or_insert((0, col)).0 += 1;
         }
         let claimed_by = body["claimed_by"].as_str().map(str::to_owned);
@@ -2990,7 +3000,7 @@ impl App {
         let limit = if ui.available_width() < 520.0_f32 { 48 } else { 74 };
         ui.add(
             egui::Label::new(
-                RichText::new(home::short_text(&activity, limit)).color(theme::palette(ui).muted),
+                RichText::new(widgets::short_text(&activity, limit)).color(theme::palette(ui).muted),
             )
             .truncate(),
         )
