@@ -55,6 +55,16 @@ struct Options {
 }
 pub fn run() -> eframe::Result {
     let mut options = Options::parse();
+    if options.progress.is_none() && options.files.is_empty() && options.paths.len() == 1 {
+        let candidate = journal::expand(&options.paths[0]);
+        if candidate.is_dir()
+            && (candidate.join("neural.sqlite").is_file()
+                || candidate.join("progress.json").is_file())
+        {
+            options.progress = Some(candidate);
+            options.paths.clear();
+        }
+    }
     options.progress = options.progress.map(|p| journal::expand(&p));
     options.files.append(&mut options.paths);
     let native = eframe::NativeOptions {
