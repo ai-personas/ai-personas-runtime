@@ -1075,84 +1075,30 @@ impl Overlay {
                                 l.info.bounds.map_or_else(|| "No geometry".into(), extent),
                                 l.hash
                             );
-                            let hue_ink = p.ink(l.color);
-                            egui::Frame::new()
-                                .fill(if l.visible { p.panel } else { p.field })
-                                .stroke(Stroke::new(
-                                    if l.visible { 0.85_f32 } else { 0.5_f32 },
-                                    if l.visible {
-                                        hue_ink.gamma_multiply(0.45_f32)
-                                    } else {
-                                        p.border.gamma_multiply(0.55_f32)
-                                    },
-                                ))
-                                .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 1.0_f32;
-                                    ui.spacing_mut().interact_size.y = 18.0_f32;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                        ui.checkbox(&mut l.visible, "")
-                                            .on_hover_text(&hover);
-                                        if layer_swatch(
-                                            ui,
-                                            l.color,
-                                            l.kind,
-                                            l.info.polarity == "Negative",
-                                            l.visible,
-                                            &hover,
-                                        ) {
-                                            l.visible = !l.visible;
-                                        }
-                                        let label_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(short_name)
-                                                        .monospace()
-                                                        .size(11.5_f32)
-                                                        .color(if l.visible {
-                                                            p.text
-                                                        } else {
-                                                            p.muted
-                                                        }),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(&hover);
-                                        if label_resp.clicked() {
-                                            l.visible = !l.visible;
-                                        }
-                                    });
-                                    let detail = if l.info.round_hits.is_empty() {
-                                        format!(
-                                            "{desc} · {}",
-                                            counted(l.info.objects as u64, "obj", "objs")
-                                        )
-                                    } else {
-                                        format!("Round hits: {}", round_drills(&l.info))
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(22.0_f32);
-                                        let line = if let Some(dir) = parent_dir {
-                                            format!("{detail} · {dir}/")
-                                        } else {
-                                            detail
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(line)
-                                                    .size(10.5_f32)
-                                                    .color(p.muted),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&hover);
-                                    });
-                                });
+                            let detail = if l.info.round_hits.is_empty() {
+                                format!(
+                                    "{desc} · {}",
+                                    counted(l.info.objects as u64, "obj", "objs")
+                                )
+                            } else {
+                                format!("Round hits: {}", round_drills(&l.info))
+                            };
+                            let detail_line = if let Some(dir) = parent_dir {
+                                format!("{detail} · {dir}/")
+                            } else {
+                                detail
+                            };
+                            cam_drawer_layer_toggle(
+                                ui,
+                                &mut l.visible,
+                                short_name,
+                                &desc,
+                                &detail_line,
+                                l.color,
+                                l.kind,
+                                l.info.polarity == "Negative",
+                                &hover,
+                            );
                         }
                         ui.add_space(6.0_f32);
                     });
@@ -1371,47 +1317,7 @@ impl Window {
                         {
                             let (_, swatch_color) = layer_style(*kind, i);
                             let role_label = layer_short_role(*kind);
-                            let hue_ink = p.ink(swatch_color);
-                            egui::Frame::new()
-                                .fill(if *on { p.selection } else { p.panel })
-                                .stroke(Stroke::new(
-                                    if *on { 0.85_f32 } else { 0.5_f32 },
-                                    if *on {
-                                        hue_ink.gamma_multiply(0.45_f32)
-                                    } else {
-                                        p.border.gamma_multiply(0.6_f32)
-                                    },
-                                ))
-                                .corner_radius(5)
-                                .inner_margin(egui::Margin::symmetric(7, 4))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0_f32;
-                                        ui.checkbox(on, "");
-                                        if layer_swatch(ui, swatch_color, *kind, false, *on, role_label) {
-                                            *on = !*on;
-                                        }
-                                        let row_bg = if *on { p.selection } else { p.panel };
-                                        cam_pill_on(ui, role_label, swatch_color, row_bg, true);
-                                        let label_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(path)
-                                                        .monospace()
-                                                        .size(12.5_f32)
-                                                        .color(if *on { p.text } else { p.muted }),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(path);
-                                        if label_resp.clicked() {
-                                            *on = !*on;
-                                        }
-                                    });
-                                });
+                            cam_picker_layer_toggle(ui, on, path, role_label, swatch_color, *kind);
                             ui.add_space(3.0_f32);
                         }
                     });
@@ -1927,39 +1833,278 @@ fn paint_layer_swatch_glyph(
     }
 }
 
-fn layer_swatch(
+fn paint_layer_checkbox(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    checked: bool,
+    accent: Color32,
+    surface: Color32,
+    p: theme::Palette,
+    dark: bool,
+) {
+    let radius = egui::CornerRadius::same(3);
+    if checked {
+        let fill = surface.lerp_to_gamma(accent, if dark { 0.24_f32 } else { 0.16_f32 });
+        let ink = p.ink_on(accent, fill);
+        painter.rect(
+            rect,
+            radius,
+            fill,
+            Stroke::new(1.1_f32, ink),
+            egui::StrokeKind::Inside,
+        );
+        let c = rect.center();
+        let s = rect.width() * 0.28_f32;
+        let check = vec![
+            egui::pos2(c.x - s * 0.95_f32, c.y + s * 0.05_f32),
+            egui::pos2(c.x - s * 0.20_f32, c.y + s * 0.85_f32),
+            egui::pos2(c.x + s * 1.05_f32, c.y - s * 0.72_f32),
+        ];
+        painter.add(egui::Shape::line(check, Stroke::new(1.5_f32, ink)));
+    } else {
+        painter.rect(
+            rect,
+            radius,
+            p.field,
+            Stroke::new(1.0_f32, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cam_drawer_layer_toggle(
     ui: &mut Ui,
+    visible: &mut bool,
+    short_name: &str,
+    desc: &str,
+    detail_line: &str,
     color: Color32,
     kind: LayerKind,
     negative: bool,
-    active: bool,
-    tooltip: &str,
-) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(14.0_f32, 14.0_f32), egui::Sense::click());
-    paint_layer_swatch_glyph(
-        ui.painter(),
-        rect,
-        color,
-        kind,
-        negative,
-        active,
-        ui.visuals().dark_mode,
+    hover: &str,
+) {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let avail_w = ui.available_width().max(120.0_f32);
+    let pad_x = 6.0_f32;
+    let pad_y = 3.0_f32;
+    let box_d = 14.0_f32;
+    let sw_d = 14.0_f32;
+    let gap = 5.0_f32;
+    let name_max_w = (avail_w - pad_x * 2.0_f32 - box_d - gap - sw_d - gap).max(40.0_f32);
+    let detail_indent = box_d + gap;
+    let detail_max_w = (avail_w - pad_x * 2.0_f32 - detail_indent).max(40.0_f32);
+
+    let name_galley = egui::WidgetText::from(RichText::new(short_name).monospace().size(11.5_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            name_max_w,
+            egui::TextStyle::Monospace,
+        );
+    let detail_galley = egui::WidgetText::from(RichText::new(detail_line).size(10.5_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            detail_max_w,
+            egui::TextStyle::Small,
+        );
+    let line1_h = box_d.max(name_galley.size().y);
+    let line2_h = detail_galley.size().y;
+    let card_h = pad_y * 2.0_f32 + line1_h + 1.5_f32 + line2_h;
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, card_h), egui::Sense::click());
+    if resp.clicked() {
+        *visible = !*visible;
+    }
+    let name_color = if *visible { p.text } else { p.muted };
+    let accessible_name = format!("{short_name} — {desc}");
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            *visible,
+            &accessible_name,
+        )
+    });
+
+    let base_fill = if *visible { p.panel } else { p.field };
+    let fill = if resp.hovered() {
+        base_fill.lerp_to_gamma(p.hover, 0.45_f32)
+    } else {
+        base_fill
+    };
+    let hue_ink = p.ink_on(color, fill);
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.5_f32, p.accent)
+    } else if *visible {
+        Stroke::new(0.85_f32, hue_ink.gamma_multiply(0.45_f32))
+    } else {
+        Stroke::new(0.5_f32, p.border.gamma_multiply(0.55_f32))
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 5, fill, stroke, egui::StrokeKind::Inside);
+
+    let line1_cy = rect.top() + pad_y + line1_h * 0.5_f32;
+    let check_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + pad_x + box_d * 0.5_f32, line1_cy),
+        egui::vec2(box_d, box_d),
     );
+    paint_layer_checkbox(painter, check_rect, *visible, color, fill, p, dark);
+
+    let sw_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            check_rect.right() + gap + sw_d * 0.5_f32,
+            line1_cy,
+        ),
+        egui::vec2(sw_d, sw_d),
+    );
+    paint_layer_swatch_glyph(painter, sw_rect, color, kind, negative, *visible, dark);
+
+    painter.galley(
+        egui::pos2(
+            sw_rect.right() + gap,
+            line1_cy - name_galley.size().y * 0.5_f32,
+        ),
+        name_galley,
+        name_color,
+    );
+    painter.galley(
+        egui::pos2(
+            rect.left() + pad_x + detail_indent,
+            rect.top() + pad_y + line1_h + 1.5_f32,
+        ),
+        detail_galley,
+        p.muted,
+    );
+
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
-        .clicked()
+        .on_hover_text(hover);
 }
 
-fn cam_pill_on(
+fn cam_picker_layer_toggle(
     ui: &mut Ui,
-    text: &str,
-    color: Color32,
-    surface: Color32,
-    mono: bool,
-) -> egui::Response {
+    selected: &mut bool,
+    path: &str,
+    role_label: &str,
+    swatch_color: Color32,
+    kind: LayerKind,
+) {
     let p = theme::palette(ui);
-    let fill = surface.lerp_to_gamma(
+    let dark = ui.visuals().dark_mode;
+    let avail_w = ui.available_width().max(160.0_f32);
+    let pad_x = 7.0_f32;
+    let pad_y = 4.0_f32;
+    let box_d = 14.0_f32;
+    let sw_d = 14.0_f32;
+    let gap = 6.0_f32;
+
+    let role_galley = egui::WidgetText::from(RichText::new(role_label).monospace().size(10.5_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Monospace,
+        );
+    let pill_pad = egui::vec2(5.0_f32, 1.0_f32);
+    let pill_w = role_galley.size().x + pill_pad.x * 2.0_f32;
+    let pill_h = role_galley.size().y + pill_pad.y * 2.0_f32;
+
+    let path_max_w =
+        (avail_w - pad_x * 2.0_f32 - box_d - gap - sw_d - gap - pill_w - gap).max(40.0_f32);
+    let path_galley = egui::WidgetText::from(RichText::new(path).monospace().size(12.5_f32))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            path_max_w,
+            egui::TextStyle::Monospace,
+        );
+
+    let row_h = pad_y * 2.0_f32 + box_d.max(pill_h).max(path_galley.size().y);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, row_h), egui::Sense::click());
+    if resp.clicked() {
+        *selected = !*selected;
+    }
+    let path_color = if *selected { p.text } else { p.muted };
+    let accessible_name = format!("{path} ({role_label})");
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            *selected,
+            &accessible_name,
+        )
+    });
+
+    let base_bg = if *selected { p.selection } else { p.panel };
+    let row_bg = if resp.hovered() {
+        base_bg.lerp_to_gamma(p.hover, 0.35_f32)
+    } else {
+        base_bg
+    };
+    let hue_ink = p.ink_on(swatch_color, row_bg);
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.5_f32, p.accent)
+    } else if *selected {
+        Stroke::new(0.85_f32, hue_ink.gamma_multiply(0.45_f32))
+    } else {
+        Stroke::new(0.5_f32, p.border.gamma_multiply(0.60_f32))
+    };
+    let painter = ui.painter();
+    painter.rect(rect, 5, row_bg, stroke, egui::StrokeKind::Inside);
+
+    let cy = rect.center().y;
+    let check_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + pad_x + box_d * 0.5_f32, cy),
+        egui::vec2(box_d, box_d),
+    );
+    paint_layer_checkbox(painter, check_rect, *selected, swatch_color, row_bg, p, dark);
+
+    let sw_rect = egui::Rect::from_center_size(
+        egui::pos2(check_rect.right() + gap + sw_d * 0.5_f32, cy),
+        egui::vec2(sw_d, sw_d),
+    );
+    paint_layer_swatch_glyph(painter, sw_rect, swatch_color, kind, false, *selected, dark);
+
+    let pill_rect = egui::Rect::from_center_size(
+        egui::pos2(sw_rect.right() + gap + pill_w * 0.5_f32, cy),
+        egui::vec2(pill_w, pill_h),
+    );
+    let pill_fill = row_bg.lerp_to_gamma(swatch_color, if dark { 0.14_f32 } else { 0.10_f32 });
+    let pill_ink = p.ink_on(swatch_color, pill_fill);
+    painter.rect(
+        pill_rect,
+        4,
+        pill_fill,
+        Stroke::new(0.75_f32, pill_ink.gamma_multiply(0.36_f32)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            pill_rect.left() + pill_pad.x,
+            cy - role_galley.size().y * 0.5_f32,
+        ),
+        role_galley,
+        pill_ink,
+    );
+
+    painter.galley(
+        egui::pos2(
+            pill_rect.right() + gap,
+            cy - path_galley.size().y * 0.5_f32,
+        ),
+        path_galley,
+        path_color,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(path);
+}
+
+fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) -> egui::Response {
+    let p = theme::palette(ui);
+    let fill = p.panel.lerp_to_gamma(
         color,
         if ui.visuals().dark_mode { 0.14_f32 } else { 0.10_f32 },
     );
@@ -1983,11 +2128,6 @@ fn cam_pill_on(
             ui.label(rt);
         })
         .response
-}
-
-fn cam_pill(ui: &mut Ui, text: &str, color: Color32, mono: bool) -> egui::Response {
-    let surface = theme::palette(ui).panel;
-    cam_pill_on(ui, text, color, surface, mono)
 }
 
 impl App {

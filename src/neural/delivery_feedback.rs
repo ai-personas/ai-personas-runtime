@@ -163,8 +163,12 @@ pub fn history(db: &Connection, reference: &str, offset: usize, limit: usize) ->
         return Err(failure("Use a positive feedback page size"));
     }
     let issue = issued(db, reference)?;
-    let owner = issue.record.body["owner"].as_str().unwrap();
-    let work = issue.record.body["work"].as_str().unwrap();
+    let owner = issue.record.body["owner"]
+        .as_str()
+        .ok_or_else(|| failure("Delivery edition lacks an owner"))?;
+    let work = issue.record.body["work"]
+        .as_str()
+        .ok_or_else(|| failure("Delivery edition lacks an activity"))?;
     let filter = "FROM events e JOIN objects o ON o.digest=e.digest
         WHERE e.work=?1 AND e.target=?2 AND e.kind='user_message' AND e.invocation IS NULL
         AND json_extract(CAST(o.bytes AS TEXT),'$.delivery')=?3";
@@ -215,11 +219,16 @@ pub fn history(db: &Connection, reference: &str, offset: usize, limit: usize) ->
                 continue;
             };
             let seq: i64 = row.get(0)?;
-            if seq <= messages[index]["event"].as_i64().unwrap() {
+            let parent_seq = messages[index]["event"]
+                .as_i64()
+                .ok_or_else(|| failure("Feedback entry lacks an event sequence"))?;
+            if seq <= parent_seq {
                 return Err(failure("Reply precedes its package feedback"));
             }
-            messages[index]["replies"].as_array_mut().unwrap().push(json!({"event":seq,
-                "sender":row.get::<_,String>(1)?,"utc":row.get::<_,String>(3)?,"text":body["text"]}));
+            if let Some(replies) = messages[index]["replies"].as_array_mut() {
+                replies.push(json!({"event":seq,
+                    "sender":row.get::<_,String>(1)?,"utc":row.get::<_,String>(3)?,"text":body["text"]}));
+            }
         }
     }
     Ok(

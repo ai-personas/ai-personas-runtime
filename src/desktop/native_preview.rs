@@ -233,16 +233,22 @@ fn run(
             .unwrap_or_else(|error| error.into_inner());
         // Closing the viewer must not race a converter starting after cancellation.
         cancelled(cancel)?;
+        let mut cmd = Command::new(executable);
+        cmd.args(arguments)
+            .current_dir(folder)
+            .env_clear()
+            .env("HOME", folder)
+            .env("TMPDIR", folder)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(|e| e.to_string())?)
+            .stderr(log.try_clone().map_err(|e| e.to_string())?)
+            .process_group(0);
+        if let Some(path) = std::env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
         *process = Some(
-            Command::new(executable)
-                .args(arguments)
-                .current_dir(folder)
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().map_err(|e| e.to_string())?)
-                .stderr(log.try_clone().map_err(|e| e.to_string())?)
-                .process_group(0)
-                .spawn()
+            cmd.spawn()
                 .map_err(|e| format!("Could not start {name}: {e}"))?,
         );
     }
@@ -275,7 +281,11 @@ fn run(
     };
     log.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    log.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    log.by_ref()
+        .take(MAX_LOG_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     let output = String::from_utf8_lossy(&bytes).into_owned();
     if !status.success() {
         return Err(format!("{name} failed ({status}).\n{output}"));

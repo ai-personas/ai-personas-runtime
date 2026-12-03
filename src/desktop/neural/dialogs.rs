@@ -368,10 +368,12 @@ fn human_crest(ui: &mut Ui, size: f32) {
 fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(tone);
+    let tint = p.ink(tone);
+    let fill = tint.gamma_multiply(if dark { 0.12_f32 } else { 0.09_f32 });
+    let ink = p.ink_on(tone, fill);
     egui::Frame::new()
-        .fill(ink.gamma_multiply(if dark { 0.12_f32 } else { 0.09_f32 }))
-        .stroke(Stroke::new(0.75_f32, ink.gamma_multiply(0.36_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.75_f32, tint.gamma_multiply(0.36_f32)))
         .inner_margin(egui::Margin::symmetric(5, 1))
         .corner_radius(4)
         .show(ui, |ui| {
@@ -383,6 +385,55 @@ fn modal_pill(ui: &mut Ui, text: &str, tone: Color32) {
                     .color(ink),
             );
         });
+}
+
+/// Tactile modal close button with `>= 3:1` boundary, explicit accessible name,
+/// and high-contrast inset keyboard focus ring inside its existing bounds.
+fn modal_close_button(ui: &mut Ui, label: &str) -> bool {
+    let p = theme::palette(ui);
+    let dark = ui.visuals().dark_mode;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(24.0_f32, 22.0_f32), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let focused = response.has_focus();
+        let fill = if pressed {
+            p.selection
+        } else if hovered || focused {
+            p.hover
+        } else {
+            p.field
+        };
+        let border = if focused || pressed {
+            Stroke::new(1.5_f32, p.accent)
+        } else if hovered {
+            Stroke::new(1.0_f32, p.muted)
+        } else {
+            Stroke::new(
+                1.0_f32,
+                p.border
+                    .lerp_to_gamma(p.muted, if dark { 0.55_f32 } else { 0.65_f32 }),
+            )
+        };
+        ui.painter().rect_filled(rect, 5, fill);
+        ui.painter()
+            .rect_stroke(rect, 5, border, egui::StrokeKind::Inside);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(15.0_f32),
+            p.text,
+        );
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{label} (Esc)"))
+        .clicked()
 }
 
 /// Recessed Blender Studio section plate with subtle specular sheen and optional accent hairline.
@@ -405,10 +456,12 @@ fn modal_plate(ui: &mut Ui, accent: Option<Color32>, body: impl FnOnce(&mut Ui))
 fn modal_notice(ui: &mut Ui, tone: Color32, text: &str) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(tone);
+    let tint = p.ink(tone);
+    let fill = tint.gamma_multiply(if dark { 0.11_f32 } else { 0.08_f32 });
+    let ink = p.ink_on(tone, fill);
     egui::Frame::new()
-        .fill(ink.gamma_multiply(if dark { 0.11_f32 } else { 0.08_f32 }))
-        .stroke(Stroke::new(0.8_f32, ink.gamma_multiply(0.42_f32)))
+        .fill(fill)
+        .stroke(Stroke::new(0.8_f32, tint.gamma_multiply(0.42_f32)))
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(9, 6))
         .show(ui, |ui| {
@@ -727,22 +780,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let close_btn = egui::Button::new(
-                                        RichText::new("×")
-                                            .size(15.0_f32)
-                                            .strong()
-                                            .color(p.text),
-                                    )
-                                    .fill(p.field)
-                                    .stroke(Stroke::new(0.85_f32, p.border))
-                                    .corner_radius(5)
-                                    .small();
-                                    if ui
-                                        .add(close_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!("Close {} (Esc)", title))
-                                        .clicked()
-                                    {
+                                    if modal_close_button(ui, &format!("Close {title}")) {
                                         close_clicked = true;
                                     }
                                     if show_badge {
@@ -778,7 +816,10 @@ impl App {
                 ui.add_space(8.0_f32);
 
                 dialog_contents(ui, scroll, scroll_identity, fresh, scroll_max_h, |ui| {
-                    ui.add_enabled_ui(!self.busy, |ui| match &mut draft {
+                    if let Dialog::Settings(form) = &mut draft {
+                        command = self.workspace_settings(ui, ctx, form);
+                    } else {
+                        ui.add_enabled_ui(!self.busy, |ui| match &mut draft {
                         Dialog::Activity {
                             social,
                             text,
@@ -1294,9 +1335,10 @@ impl App {
                         Dialog::Resume(form) => command = form.show(ui, self),
                         Dialog::ResumeAll(form) => command = form.show(ui, self),
                         Dialog::Agreement(form) => command = form.show(ui, self),
-                        Dialog::Settings(form) => command = self.workspace_settings(ui, ctx, form),
+                        Dialog::Settings(_) => {}
                         Dialog::Render(form) => command = form.show(ui, self),
-                    });
+                        });
+                    }
                     if self.submitting_dialog {
                         ui.add_space(6.0_f32);
                         ui.horizontal(|ui| {
@@ -1515,19 +1557,20 @@ impl App {
                     graphite || paper
                 })
                 .inner;
-            let zoom = ui
-                .add(
-                    egui::Slider::new(&mut self.layout.scale, theme::MIN_ZOOM..=theme::MAX_ZOOM)
-                        .text(if ui.available_width() < 360.0_f32 {
-                            "Scale"
-                        } else {
-                            "Interface scale"
-                        })
-                        .step_by(0.05_f64),
-                )
-                .changed();
-            if dark || zoom {
+            let zoom_resp = ui.add(
+                egui::Slider::new(&mut self.layout.scale, theme::MIN_ZOOM..=theme::MAX_ZOOM)
+                    .text(if ui.available_width() < 360.0_f32 {
+                        "Scale"
+                    } else {
+                        "Interface scale"
+                    })
+                    .step_by(0.05_f64),
+            );
+            let zoom_changed = zoom_resp.changed();
+            if dark || zoom_changed {
                 theme::apply(ctx, self.layout.dark, self.layout.scale);
+            }
+            if dark || zoom_resp.drag_stopped() || (zoom_changed && !zoom_resp.dragged()) {
                 self.save_layout();
             }
             ui.add_space(4.0_f32);

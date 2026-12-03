@@ -143,8 +143,63 @@ impl Default for Layout {
     }
 }
 use dialogs::Dialog;
+enum PollSignal {
+    WakeNow,
+    Stop,
+}
+#[derive(PartialEq, Eq)]
+enum RunnerSig {
+    Unobserved,
+    Observed {
+        id: String,
+        watch: bool,
+        started_at: i64,
+        process_id: u32,
+        workers: BTreeMap<String, String>,
+        finish_requested_by: Option<String>,
+    },
+    Unavailable(String),
+}
+impl RunnerSig {
+    fn from_obs(obs: &ai_personas::neural::live::RunnerObservation) -> Self {
+        match obs {
+            ai_personas::neural::live::RunnerObservation::Unobserved => Self::Unobserved,
+            ai_personas::neural::live::RunnerObservation::Observed {
+                session,
+                workers,
+                finish_requested_by,
+            } => Self::Observed {
+                id: session.id.clone(),
+                watch: session.watch,
+                started_at: session.started_at,
+                process_id: session.process_id,
+                workers: workers.clone(),
+                finish_requested_by: finish_requested_by.clone(),
+            },
+            ai_personas::neural::live::RunnerObservation::Unavailable { reason } => {
+                Self::Unavailable(reason.clone())
+            }
+        }
+    }
+}
+type StreamSig = Vec<(String, u64, i64, Option<(String, bool)>)>;
+fn stream_sigs(streams: &BTreeMap<String, ai_personas::neural::live::Progress>) -> StreamSig {
+    streams
+        .iter()
+        .map(|(id, p)| {
+            (
+                id.clone(),
+                p.stream_bytes,
+                p.observed_at,
+                p.reply_draft
+                    .as_ref()
+                    .map(|d| (d.text.clone(), d.truncated)),
+            )
+        })
+        .collect()
+}
 enum Update {
-    Status(data::Monitor, Result<data::Refresh, String>),
+    Status(Result<data::Refresh, String>),
     Done { result: Result<Value, String>, start_workspace: bool },
     BenchDone(Result<Value, String>),
     RoleDone(String, Result<Value, String>),
@@ -178,8 +233,10 @@ pub struct App {
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
     polling: bool,
-    monitor: data::Monitor,
+    poll_tx: Option<mpsc::Sender<PollSignal>>,
     last_poll: Instant,
+    last_poll_sent: Instant,
+    cadence_cache: Option<workspace::CadenceCache>,
     running: bool,
     following: Option<(Option<String>, Arc<std::sync::atomic::AtomicBool>)>,
     busy: bool,
@@ -283,6 +340,7 @@ impl App {
             .unwrap_or_default();
         theme::apply(ctx, layout.dark, layout.scale);
         let (tx, rx) = mpsc::channel();
+        let initial_poll = Instant::now();
         Self {
             show_library: false,
             operator,
@@ -307,9 +365,11 @@ impl App {
             cursor: 0,
             tx,
             rx,
-            polling: false,
-            monitor: Default::default(),
-            last_poll: Instant::now() - Duration::from_secs(5),
+            polling: true,
+            poll_tx: None,
+            last_poll: initial_poll,
+            last_poll_sent: initial_poll,
+            cadence_cache: None,
             running: false,
             following: None,
             busy: false,
@@ -391,28 +451,127 @@ impl App {
             export_generation: 0,
         }
     }
-    fn poll_interval(&self) -> Duration {
-        let receiving = self.snapshot.active.iter().any(|call| {
-            call["state"] == "dispatched" && call["stage"] == "ordinary"
-                && self.runner_observation.has_worker(s(call, "work"), s(call, "actor"))
-        });
-        Duration::from_millis(if receiving { 120 } else { 450 })
-    }
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.polling || self.last_poll.elapsed() < self.poll_interval() {
+        if self.poll_tx.is_none() {
+            let (poll_tx, signal_rx) = mpsc::channel::<PollSignal>();
+            let (root, tx, ctx) = (self.root.clone(), self.tx.clone(), ctx.clone());
+            self.polling = true;
+            let now = Instant::now();
+            self.last_poll = now;
+            self.last_poll_sent = now;
+            self.poll_tx = Some(poll_tx);
+            // Persistent off-thread DB & runner monitor: wakes `egui` ONLY when observable
+            // workspace state (`data_version`/cursor/controls, runner observation, live streams,
+            // toolchain, or error state) changes — achieving true 0.0 Hz UI idle on static workspaces.
+            std::thread::spawn(move || {
+                let mut monitor = data::Monitor::default();
+                let mut after: i64 = 0;
+                let mut known_decisions: BTreeSet<String> = BTreeSet::new();
+                let mut active: Vec<Value> = Vec::new();
+                let mut delivered_once = false;
+                let mut last_runner: Option<RunnerSig> = None;
+                let mut last_streams: StreamSig = Vec::new();
+                let mut last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain> =
+                    None;
+                let mut last_error: Option<String> = None;
+
+                loop {
+                    let result = monitor
+                        .refresh(&root, after, &known_decisions, &active)
+                        .map_err(|e| e.to_string());
+                    let sleep_dur = match result {
+                        Ok(mut fresh) => {
+                            if let Some(snap) = fresh.snapshot.as_ref() {
+                                after = snap.cursor;
+                                active = snap.active.clone();
+                                for decision in &snap.character_decisions {
+                                    let inv = s(decision, "invocation");
+                                    if !inv.is_empty() {
+                                        known_decisions.insert(inv.to_owned());
+                                    }
+                                }
+                            }
+                            let runner_sig = RunnerSig::from_obs(&fresh.runner);
+                            let streams_sig = stream_sigs(&fresh.streams);
+                            let toolchain_changed = match fresh.toolchain.as_ref() {
+                                Some(tc) if last_toolchain.as_ref() == Some(tc) => {
+                                    fresh.toolchain = None;
+                                    false
+                                }
+                                Some(tc) => {
+                                    last_toolchain = Some(tc.clone());
+                                    true
+                                }
+                                None => false,
+                            };
+                            let receiving = active.iter().any(|call| {
+                                call["state"] == "dispatched"
+                                    && call["stage"] == "ordinary"
+                                    && fresh.runner.has_worker(s(call, "work"), s(call, "actor"))
+                            });
+                            let err_cleared = last_error.take().is_some();
+                            let changed = !delivered_once
+                                || err_cleared
+                                || fresh.snapshot.is_some()
+                                || last_runner.as_ref() != Some(&runner_sig)
+                                || last_streams != streams_sig
+                                || toolchain_changed;
+                            if changed {
+                                delivered_once = true;
+                                last_runner = Some(runner_sig);
+                                last_streams = streams_sig;
+                                if tx.send(Update::Status(Ok(fresh))).is_err() {
+                                    break;
+                                }
+                                ctx.request_repaint();
+                            }
+                            Duration::from_millis(if receiving { 120 } else { 450 })
+                        }
+                        Err(e) => {
+                            let changed =
+                                !delivered_once || last_error.as_deref() != Some(e.as_str());
+                            if changed {
+                                delivered_once = true;
+                                last_error = Some(e.clone());
+                                last_runner = Some(RunnerSig::Unavailable(e.clone()));
+                                last_streams.clear();
+                                if tx.send(Update::Status(Err(e))).is_err() {
+                                    break;
+                                }
+                                ctx.request_repaint();
+                            }
+                            Duration::from_millis(450)
+                        }
+                    };
+                    match signal_rx.recv_timeout(sleep_dur) {
+                        Ok(PollSignal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(PollSignal::WakeNow) => {
+                            while let Ok(sig) = signal_rx.try_recv() {
+                                if matches!(sig, PollSignal::Stop) {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            });
             return;
         }
-        self.polling = true;
-        self.last_poll = Instant::now();
-        let (root, after, tx, ctx) = (self.root.clone(), self.cursor, self.tx.clone(), ctx.clone());
-        let known_decisions = self.known_decisions.clone();
-        let active = self.snapshot.active.clone();
-        let mut monitor = std::mem::take(&mut self.monitor);
-        std::thread::spawn(move || {
-            let result = monitor.refresh(&root, after, &known_decisions, &active).map_err(|e| e.to_string());
-            let _ = tx.send(Update::Status(monitor, result));
-            ctx.request_repaint();
-        });
+        self.nudge_monitor_if_requested();
+    }
+    fn nudge_monitor_if_requested(&mut self) {
+        if self.last_poll != self.last_poll_sent {
+            self.last_poll_sent = self.last_poll;
+            if let Some(tx) = &self.poll_tx {
+                let _ = tx.send(PollSignal::WakeNow);
+            }
+        }
+    }
+    fn stop_monitor(&mut self) {
+        if let Some(tx) = self.poll_tx.take() {
+            let _ = tx.send(PollSignal::Stop);
+        }
     }
     fn follow_activity(&mut self, ctx: &egui::Context) {
         if !self.work.is_empty() { self.start_follow(ctx, Some(self.work.clone())); }
@@ -559,8 +718,7 @@ impl App {
     fn drain(&mut self,ctx:&egui::Context) {
         while let Ok(update) = self.rx.try_recv() {
             match update {
-                Update::Status(monitor, result) => {
-                    self.monitor = monitor;
+                Update::Status(result) => {
                     self.polling = false;
                     match result {
                         Ok(fresh) => {
@@ -857,6 +1015,9 @@ impl App {
         id: &str,
         work_filter: Option<&str>,
     ) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         let spec = self.persona_sigil_spec(id, work_filter);
         design::persona_sigil(ui, rect, self.label(id), persona_color(id), &spec);
     }
@@ -888,13 +1049,17 @@ impl App {
         }
     }
 }
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_monitor();
+    }
+}
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _timing = super::timings::frame(ctx, frame);
         self.drain(ctx);
         self.poll(ctx);
         self.find_shortcut(ctx);
-        ctx.request_repaint_after(self.poll_interval());
         if ctx.input(|i| i.viewport().close_requested()) && (self.running || self.command_bench.executing()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
@@ -1101,8 +1266,10 @@ impl eframe::App for App {
         if let Some(name) = self.operator_desk.show(ctx, &self.root, &self.operator) {
             self.notice = format!("Starting another desk · {name}");
         }
+        self.nudge_monitor_if_requested();
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_monitor();
         self.finish_following();
         self.print_preview = None;
         self.print_worker.shutdown();

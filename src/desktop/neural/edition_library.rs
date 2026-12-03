@@ -162,9 +162,10 @@ impl App {
                     let reference = inbox::handle(record);
                     ui.push_id(&reference, |ui| {
                         card(ui).show(ui, |ui| {
+                            let p = theme::palette(ui);
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                theme::glyph(ui, Icon::Files, TEAL);
+                                theme::glyph(ui, Icon::Files, p.ink_on(TEAL, p.panel));
                                 if ui
                                     .link(RichText::new(s(b, "title")).strong())
                                     .on_hover_text(&reference)
@@ -189,7 +190,7 @@ impl App {
                                     ui.small(format!("Notice #{seq}"));
                                 } else {
                                     ui.colored_label(
-                                        theme::ACCENT,
+                                        p.ink_on(theme::ACCENT, p.panel),
                                         "No matching public notice indexed",
                                     );
                                 }

@@ -156,6 +156,77 @@ impl Filter {
     }
 }
 
+#[derive(Default)]
+struct SwimlaneCache {
+    work: String,
+    cursor: i64,
+    events_len: usize,
+    dialogue_n: u64,
+    tool_n: u64,
+    challenge_n: u64,
+    agreement_n: u64,
+    recent_indices: Vec<usize>,
+}
+
+impl SwimlaneCache {
+    fn sync(&mut self, work: &str, cursor: i64, events: &[Value]) {
+        if self.work == work && self.cursor == cursor && self.events_len == events.len() {
+            return;
+        }
+        if self.work == work
+            && self.events_len > 0
+            && events.len() > self.events_len
+            && cursor >= self.cursor
+        {
+            for (idx, ev) in events.iter().enumerate().skip(self.events_len) {
+                if ev["work"] != work {
+                    continue;
+                }
+                match TurnVoice::classify(ev) {
+                    TurnVoice::Dialogue => self.dialogue_n += 1,
+                    TurnVoice::ToolAction => self.tool_n += 1,
+                    TurnVoice::Challenge => self.challenge_n += 1,
+                    TurnVoice::Agreement => self.agreement_n += 1,
+                    TurnVoice::System => {}
+                }
+                self.recent_indices.push(idx);
+            }
+            if self.recent_indices.len() > 48 {
+                let excess = self.recent_indices.len() - 48;
+                self.recent_indices.drain(..excess);
+            }
+            self.cursor = cursor;
+            self.events_len = events.len();
+            return;
+        }
+        self.work.clear();
+        self.work.push_str(work);
+        self.cursor = cursor;
+        self.events_len = events.len();
+        self.dialogue_n = 0;
+        self.tool_n = 0;
+        self.challenge_n = 0;
+        self.agreement_n = 0;
+        self.recent_indices.clear();
+        for (idx, ev) in events.iter().enumerate().rev() {
+            if ev["work"] != work {
+                continue;
+            }
+            match TurnVoice::classify(ev) {
+                TurnVoice::Dialogue => self.dialogue_n += 1,
+                TurnVoice::ToolAction => self.tool_n += 1,
+                TurnVoice::Challenge => self.challenge_n += 1,
+                TurnVoice::Agreement => self.agreement_n += 1,
+                TurnVoice::System => {}
+            }
+            if self.recent_indices.len() < 48 {
+                self.recent_indices.push(idx);
+            }
+        }
+        self.recent_indices.reverse();
+    }
+}
+
 pub(super) struct Board {
     view: View,
     scope: String,
@@ -172,6 +243,7 @@ pub(super) struct Board {
     message_count: usize,
     file_count: usize,
     problem_count: usize,
+    swimlane: SwimlaneCache,
     hold: Option<Hold>,
     limit: usize,
     jump_to_latest: bool,
@@ -200,6 +272,7 @@ impl Default for Board {
             message_count: 0,
             file_count: 0,
             problem_count: 0,
+            swimlane: SwimlaneCache::default(),
             hold: None,
             limit: PAGE,
             jump_to_latest: true,
@@ -966,7 +1039,7 @@ fn is_display_safe(text: &str) -> bool {
         c.is_ascii()
             || matches!(
                 c,
-                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·'
+                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '×' | '•' | '°'
                     | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
             )
     })
@@ -1024,28 +1097,15 @@ impl App {
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
         let held_seq = self.live_board.hold.map(|h| h.at);
         let focused_person = self.live_board.person.as_str();
-
-        let mut dialogue_n = 0_u64;
-        let mut tool_n = 0_u64;
-        let mut challenge_n = 0_u64;
-        let mut agreement_n = 0_u64;
-        let mut recent: Vec<&Value> = Vec::with_capacity(50);
-        for ev in self.events.iter().rev() {
-            if ev["work"] != self.work {
-                continue;
-            }
-            match TurnVoice::classify(ev) {
-                TurnVoice::Dialogue => dialogue_n += 1,
-                TurnVoice::ToolAction => tool_n += 1,
-                TurnVoice::Challenge => challenge_n += 1,
-                TurnVoice::Agreement => agreement_n += 1,
-                TurnVoice::System => {}
-            }
-            if recent.len() < 48 {
-                recent.push(ev);
-            }
-        }
-        recent.reverse();
+        let cache = &self.live_board.swimlane;
+        let dialogue_n = cache.dialogue_n;
+        let tool_n = cache.tool_n;
+        let challenge_n = cache.challenge_n;
+        let agreement_n = cache.agreement_n;
+        let recent_indices = cache.recent_indices.as_slice();
+        let event_at = |i: usize| -> Option<&Value> {
+            recent_indices.get(i).and_then(|&ei| self.events.get(ei))
+        };
 
         let has_kbd_focus = response.has_focus();
         let border_col = if has_kbd_focus {
@@ -1078,7 +1138,7 @@ impl App {
 
         let live_tail_w = if has_live_stream { 12.0_f32 } else { 0.0_f32 };
         let track_w = (inner.width() - live_tail_w).max(12.0_f32);
-        let count = recent.len();
+        let count = recent_indices.len();
         let slot_w = if count > 0 {
             (track_w / count as f32).clamp(3.0_f32, 6.8_f32)
         } else {
@@ -1104,7 +1164,10 @@ impl App {
             None
         };
 
-        for (idx, ev) in recent.iter().enumerate() {
+        for (idx, &ev_idx) in recent_indices.iter().enumerate() {
+            let Some(ev) = self.events.get(ev_idx) else {
+                continue;
+            };
             let x = start_x + idx as f32 * slot_w + slot_w * 0.5_f32;
             let seq = ev["event"].as_i64().unwrap_or(0);
             let is_hovered = hovered_idx == Some(idx);
@@ -1255,25 +1318,35 @@ impl App {
         if can_step_keys {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
                 let target_idx = match held_seq {
-                    Some(h) => recent
+                    Some(h) => recent_indices
                         .iter()
-                        .position(|e| e["event"].as_i64().unwrap_or(0) >= h)
+                        .position(|&ei| {
+                            self.events
+                                .get(ei)
+                                .and_then(|e| e["event"].as_i64())
+                                .unwrap_or(0)
+                                >= h
+                        })
                         .unwrap_or(count.saturating_sub(1))
                         .saturating_sub(1),
                     None => count.saturating_sub(2),
                 };
-                if let Some(seq) = recent.get(target_idx).and_then(|e| e["event"].as_i64()) {
+                if let Some(seq) = event_at(target_idx).and_then(|e| e["event"].as_i64()) {
                     action = Some(SwimlaneAction::FocusEvent(seq));
                 }
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
             {
                 if let Some(h) = held_seq {
-                    let cur_idx = recent
-                        .iter()
-                        .rposition(|e| e["event"].as_i64().unwrap_or(0) <= h);
+                    let cur_idx = recent_indices.iter().rposition(|&ei| {
+                        self.events
+                            .get(ei)
+                            .and_then(|e| e["event"].as_i64())
+                            .unwrap_or(0)
+                            <= h
+                    });
                     match cur_idx {
                         Some(idx) if idx + 1 < count => {
-                            if let Some(seq) = recent[idx + 1]["event"].as_i64() {
+                            if let Some(seq) = event_at(idx + 1).and_then(|e| e["event"].as_i64()) {
                                 action = Some(SwimlaneAction::FocusEvent(seq));
                             }
                         }
@@ -1289,8 +1362,7 @@ impl App {
                 action = Some(SwimlaneAction::ReleaseHold);
             }
         }
-        if let Some(idx) = hovered_idx {
-            let ev = recent[idx];
+        if let Some(ev) = hovered_idx.and_then(event_at) {
             let seq = ev["event"].as_i64().unwrap_or(0);
             let actor = s(ev, "actor");
             let is_persona = ev["invocation"].is_string()
@@ -1333,14 +1405,15 @@ impl App {
             }
             resp.on_hover_text(tip);
         } else {
-            let latest_seq = recent
-                .last()
+            let latest_seq = count
+                .checked_sub(1)
+                .and_then(event_at)
                 .and_then(|e| e["event"].as_i64())
                 .map(|s| format!(" · latest #{s}"))
                 .unwrap_or_default();
             resp.on_hover_text(format!(
                 "Causal turn scrub-bar (last {} recorded events{})\n{} dialogue · {} tools · {} challenges · {} agreements\nHover to inspect · Click to jump · ←/→ step turns",
-                recent.len(),
+                count,
                 latest_seq,
                 dialogue_n,
                 tool_n,
@@ -1510,6 +1583,9 @@ impl App {
     }
 
     fn live_heading(&mut self, ui: &mut Ui, people: &[String], now: i64) {
+        self.live_board
+            .swimlane
+            .sync(&self.work, self.cursor, &self.events);
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let ended = self
@@ -2802,13 +2878,13 @@ fn filter_chip(
         Stroke::new(0.75_f32, p.border.gamma_multiply(0.65_f32))
     };
     let text_color = if active {
-        ink
+        p.ink_on(accent, fill)
     } else if has_items {
         p.text
     } else {
         p.muted
     };
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
         .inner_margin(egui::Margin::symmetric(7, 2))
@@ -2835,7 +2911,7 @@ fn filter_chip(
                             let mut pill = RichText::new(count.to_string())
                                 .monospace()
                                 .size(11.0_f32)
-                                .color(ink);
+                                .color(p.ink_on(accent, p.panel));
                             if active {
                                 pill = pill.strong();
                             }
@@ -2845,8 +2921,24 @@ fn filter_chip(
             });
         })
         .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .interact(egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            active,
+            label,
+        )
+    });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.shrink(0.5_f32),
+            egui::CornerRadius::same(6),
+            Stroke::new(1.5_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tooltip)
 }
 

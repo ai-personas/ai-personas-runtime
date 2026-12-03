@@ -12,7 +12,7 @@ fn is_display_safe(text: &str) -> bool {
         c.is_ascii()
             || matches!(
                 c,
-                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·'
+                '“' | '”' | '‘' | '’' | '—' | '–' | '…' | '·' | '×' | '•' | '°'
                     | 'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ'
             )
     })
@@ -39,7 +39,7 @@ fn clickable_triage_pill(
 ) -> egui::Response {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let ink = p.ink(color);
+    let base_ink = p.ink(color);
     let max_text_w = (ui.max_rect().width() - 18.0_f32).max(48.0_f32);
     let mut rt = RichText::new(text).size(12.0_f32);
     if selected {
@@ -57,24 +57,41 @@ fn clickable_triage_pill(
         galley.size().y + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            text,
+        )
+    });
     let fill = if selected {
-        ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
-    } else if resp.hovered() {
-        ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
+        base_ink.gamma_multiply(if dark { 0.22_f32 } else { 0.16_f32 })
+    } else if resp.hovered() || resp.has_focus() {
+        base_ink.gamma_multiply(if dark { 0.16_f32 } else { 0.12_f32 })
     } else {
-        ink.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 })
+        base_ink.gamma_multiply(if dark { 0.10_f32 } else { 0.08_f32 })
     };
+    let text_ink = p.ink_on(color, fill);
     let stroke_w = if selected { 1.1_f32 } else { 0.8_f32 };
-    let stroke_col = ink.gamma_multiply(if selected { 0.72_f32 } else { 0.38_f32 });
+    let stroke_col = base_ink.gamma_multiply(if selected { 0.72_f32 } else { 0.38_f32 });
     ui.painter()
         .rect(rect, 6, fill, Stroke::new(stroke_w, stroke_col), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(0.5_f32),
+            egui::CornerRadius::same(6),
+            Stroke::new(1.5_f32, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().galley(
         egui::pos2(
             rect.left() + pad.x,
             rect.center().y - galley.size().y * 0.5_f32,
         ),
         galley,
-        ink,
+        text_ink,
     );
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !hover.is_empty() {
@@ -162,7 +179,7 @@ fn short_utc(utc: &str) -> String {
 /// Atomic self-measured pill badge so `horizontal_wrapped` wraps cleanly with zero overflow.
 fn pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
     let p = theme::palette(ui);
-    let ink = p.ink(color);
+    let base_ink = p.ink(color);
     let max_text_w = (ui.max_rect().width() - 16.0_f32).max(40.0_f32);
     let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32)).into_galley(
         ui,
@@ -176,11 +193,13 @@ fn pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
         galley.size().y + pad.y * 2.0_f32,
     );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let fill = base_ink.gamma_multiply(0.11_f32);
+    let text_ink = p.ink_on(color, fill);
     ui.painter().rect(
         rect,
         5,
-        ink.gamma_multiply(0.11_f32),
-        Stroke::new(0.8_f32, ink.gamma_multiply(0.36_f32)),
+        fill,
+        Stroke::new(0.8_f32, base_ink.gamma_multiply(0.36_f32)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -189,7 +208,7 @@ fn pill_badge(ui: &mut Ui, text: &str, color: Color32, hover: &str) {
             rect.center().y - galley.size().y * 0.5_f32,
         ),
         galley,
-        ink,
+        text_ink,
     );
     if !hover.is_empty() {
         resp.on_hover_text(hover);
@@ -2697,7 +2716,7 @@ impl App {
     fn request_detail(&mut self, ui: &mut Ui, record: &Value) {
         let body = &record["body"];
         let reference = handle(record);
-        let (key, revision) = reference.rsplit_once('@').unwrap();
+        let (key, revision) = reference.rsplit_once('@').unwrap_or((reference.as_str(), "?"));
         let requester = s(body, "requester");
         let work = s(body, "work");
         let state = s(body, "state");
@@ -3201,7 +3220,10 @@ impl App {
     }
 
     fn human_response_form(&mut self, ui: &mut Ui, reference: &str, body: &Value) {
-        let key = reference.rsplit_once('@').unwrap().0.to_owned();
+        let key = reference
+            .rsplit_once('@')
+            .map_or(reference, |(k, _)| k)
+            .to_owned();
         let operator = self.operator.trim().to_owned();
         let draft = self
             .inbox

@@ -307,7 +307,10 @@ fn file_write_mode(bytes: &[u8], existing_mode: Option<u32>) -> u32 {
     if is_shebang_script(bytes) {
         match existing_mode {
             Some(mode) if mode & 0o111 != 0 => mode,
-            _ => 0o755,
+            // Grant +x only to classes that already have read access (plus owner)
+            // so adding a `#!` header never widens a private `0o600` file to `0o755`.
+            Some(mode) => mode | ((mode & 0o444) >> 2) | 0o100,
+            None => 0o755,
         }
     } else {
         existing_mode.unwrap_or(0o644)
@@ -738,7 +741,12 @@ pub(super) async fn compute(
     let executable = std::path::PathBuf::from("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe()?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut command = tokio::process::Command::new(executable);
+    command.env_clear().env("LC_ALL", "C");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .arg("compute-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

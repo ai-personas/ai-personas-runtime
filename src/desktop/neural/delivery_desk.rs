@@ -22,6 +22,17 @@ enum DetailTab {
 }
 
 #[derive(Default)]
+struct CitedReviewCache {
+    populated: bool,
+    generation: u64,
+    cursor: i64,
+    events_len: usize,
+    work: String,
+    /// Maps each cited `package_review` `body["reference"]` to its highest-priority index in `App::events`.
+    index_by_ref: BTreeMap<String, usize>,
+}
+
+#[derive(Default)]
 pub(super) struct Desk {
     package: String,
     generation: Option<u64>,
@@ -42,6 +53,7 @@ pub(super) struct Desk {
     brief_page: usize,
     check_page: usize,
     updates: updates::Updates,
+    cited_reviews: CitedReviewCache,
     origins: Option<origins::Window>,
     compare: Option<compare::Window>,
     lookup_return: Option<compare::Return>,
@@ -1934,6 +1946,7 @@ impl App {
             &p.reference,
             self.home_index.generation,
         );
+        self.ensure_cited_review_index();
 
         let avail_w = ui.available_width();
         let wide_workbench = !compact && !p.files.is_empty() && avail_w >= 880.0_f32;
@@ -3326,28 +3339,66 @@ impl App {
         }
     }
 
+    fn ensure_cited_review_index(&mut self) {
+        let generation = self.home_index.generation;
+        let cursor = self.cursor;
+        let events_len = self.events.len();
+        let cache = &mut self.delivery_desk.cited_reviews;
+        if cache.populated
+            && cache.generation == generation
+            && cache.cursor == cursor
+            && cache.events_len == events_len
+            && cache.work == self.work
+        {
+            return;
+        }
+        cache.populated = true;
+        cache.generation = generation;
+        cache.cursor = cursor;
+        cache.events_len = events_len;
+        cache.work.clone_from(&self.work);
+        cache.index_by_ref.clear();
+
+        let active_work = self.work.as_str();
+        let mut best_rank: BTreeMap<&str, u8> = BTreeMap::new();
+        for (idx, ev) in self.events.iter().enumerate() {
+            if ev["kind"] != "package_review" {
+                continue;
+            }
+            let Some(reference) = ev["body"]["reference"].as_str() else {
+                continue;
+            };
+            if reference.is_empty() {
+                continue;
+            }
+            let in_work = ev["work"].as_str() == Some(active_work);
+            let is_broadcast = ev["target"] == "*";
+            let rank = match (in_work, is_broadcast) {
+                (true, true) => 0_u8,
+                (true, false) => 1_u8,
+                (false, true) => 2_u8,
+                (false, false) => 3_u8,
+            };
+            let replace = match best_rank.get(reference) {
+                None => true,
+                Some(&prev) => rank < prev,
+            };
+            if replace {
+                best_rank.insert(reference, rank);
+                cache.index_by_ref.insert(reference.to_owned(), idx);
+            }
+        }
+    }
+
     fn find_cited_review_event<'a>(&'a self, reference: &str) -> Option<&'a Value> {
-        let matches_ref = |e: &&Value| {
-            e["kind"] == "package_review" && e["body"]["reference"].as_str() == Some(reference)
-        };
-        self.events
-            .iter()
-            .find(|e| {
-                matches_ref(e)
-                    && e["work"].as_str() == Some(self.work.as_str())
-                    && e["target"] == "*"
-            })
-            .or_else(|| {
-                self.events
-                    .iter()
-                    .find(|e| matches_ref(e) && e["work"].as_str() == Some(self.work.as_str()))
-            })
-            .or_else(|| {
-                self.events
-                    .iter()
-                    .find(|e| matches_ref(e) && e["target"] == "*")
-            })
-            .or_else(|| self.events.iter().find(matches_ref))
+        let idx = *self
+            .delivery_desk
+            .cited_reviews
+            .index_by_ref
+            .get(reference)?;
+        let ev = self.events.get(idx)?;
+        (ev["kind"] == "package_review" && ev["body"]["reference"].as_str() == Some(reference))
+            .then_some(ev)
     }
 
     fn pre_issue_cited_reviews(&mut self, ui: &mut Ui, p: &Package) {

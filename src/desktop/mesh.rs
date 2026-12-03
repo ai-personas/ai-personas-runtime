@@ -119,14 +119,36 @@ pub fn load(bytes: &[u8], extension: &str, path: Option<&Path>) -> Result<Arc<Me
                             .map_err(|e| e.to_string())?
                     }
                     gltf::buffer::Source::Uri(uri) => {
-                        if uri.contains(":") {
+                        if uri.contains(':') || uri.contains('\0') || uri.contains('\\') {
                             return Err(
-                                "Remote glTF buffers are not loaded. Use a self-contained GLB."
+                                "Remote or unsafe glTF buffers are not loaded. Use a self-contained GLB."
+                                    .into(),
+                            );
+                        }
+                        let rel = Path::new(uri);
+                        if rel.is_absolute()
+                            || rel.as_os_str().is_empty()
+                            || !rel
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        {
+                            return Err(
+                                "glTF external buffers must use a clean relative path inside the model folder. Use a self-contained GLB."
                                     .into(),
                             );
                         }
                         let base = path.and_then(Path::parent).ok_or("This glTF has external buffers. Preview a self-contained GLB or the extracted model.")?;
-                        super::artifacts::read_file(&base.join(uri))?
+                        let base_canon = std::fs::canonicalize(base)
+                            .map_err(|e| format!("Could not resolve glTF model folder: {e}"))?;
+                        let target_canon = std::fs::canonicalize(base.join(rel))
+                            .map_err(|e| format!("Could not resolve glTF buffer: {e}"))?;
+                        if !target_canon.starts_with(&base_canon) {
+                            return Err(
+                                "glTF external buffer escapes the model folder. Use a self-contained GLB."
+                                    .into(),
+                            );
+                        }
+                        super::artifacts::read_file(&target_canon)?
                     }
                 };
                 buffers.push(data);
@@ -262,8 +284,9 @@ impl Viewport {
     }
     pub fn destroy(&mut self) {
         if let Some(g) = self.gpu.take() {
+            let mut guard = g.lock().unwrap_or_else(|error| error.into_inner());
             unsafe {
-                g.lock().unwrap().destroy();
+                guard.destroy();
             }
         }
     }

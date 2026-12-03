@@ -3,20 +3,71 @@ use ai_personas::neural::{
     live::RunnerObservation, membership::ResumePlan, protocol::Continuation,
 };
 
+enum PlanState {
+    Loading,
+    Loaded(Result<ResumePlan, String>),
+}
+
 pub(in crate::desktop::neural) struct Form {
+    root: std::path::PathBuf,
     work: String,
     title: String,
-    plan: Result<ResumePlan, String>,
+    plan: PlanState,
+    generation: u64,
+    needs_inspect: bool,
+    rx: Option<std::sync::mpsc::Receiver<(u64, Result<ResumePlan, String>)>>,
     reason: String,
 }
 
 impl Form {
     pub(super) fn open(app: &App) -> Self {
         Self {
+            root: app.root.clone(),
             work: app.work.clone(),
             title: app.work_name(&app.work),
-            plan: ResumePlan::inspect(&app.root, &app.work).map_err(|e| e.to_string()),
+            plan: PlanState::Loading,
+            generation: 1,
+            needs_inspect: true,
+            rx: None,
             reason: "Operator selected Resume all.".into(),
+        }
+    }
+
+    fn start_inspect(&mut self, ctx: &egui::Context) {
+        self.needs_inspect = false;
+        let generation = self.generation;
+        let root = self.root.clone();
+        let work = self.work.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = ResumePlan::inspect(&root, &work).map_err(|e| e.to_string());
+            let _ = tx.send((generation, result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_plan(&mut self, ctx: &egui::Context) {
+        if self.needs_inspect {
+            self.start_inspect(ctx);
+        }
+        let received = self.rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok((generation, result))) => {
+                if generation == self.generation {
+                    self.plan = PlanState::Loaded(result);
+                    self.rx = None;
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.plan = PlanState::Loaded(Err(
+                    "Participant verification stopped unexpectedly. Use Refresh list to try again."
+                        .into(),
+                ));
+                self.rx = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
         }
     }
 
@@ -35,11 +86,20 @@ impl Form {
             );
             return None;
         }
+        self.poll_plan(ui.ctx());
+        let loading = self.rx.is_some();
+        let mut refresh_clicked = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh list").clicked() {
-                    self.plan = ResumePlan::inspect(&app.root, &self.work).map_err(|e| e.to_string());
-                    app.error = None;
+                if ui
+                    .add_enabled(
+                        !loading,
+                        egui::Button::new(if loading { "Checking…" } else { "Refresh list" })
+                            .small(),
+                    )
+                    .clicked()
+                {
+                    refresh_clicked = true;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
@@ -54,9 +114,27 @@ impl Form {
                 });
             });
         });
+        if refresh_clicked {
+            self.generation = self.generation.wrapping_add(1);
+            self.plan = PlanState::Loading;
+            app.error = None;
+            self.start_inspect(ui.ctx());
+        }
         let plan = match &self.plan {
-            Ok(plan) => plan,
-            Err(e) => {
+            PlanState::Loading => {
+                ui.add_space(6.0_f32);
+                modal_plate(ui, Some(p.amber), |ui| {
+                    let pal = theme::palette(ui);
+                    ui.label(
+                        RichText::new("Checking waiting and stopped participants…")
+                            .size(theme::SMALL_TEXT)
+                            .color(pal.muted),
+                    );
+                });
+                return None;
+            }
+            PlanState::Loaded(Ok(plan)) => plan,
+            PlanState::Loaded(Err(e)) => {
                 ui.add_space(6.0_f32);
                 modal_notice(
                     ui,

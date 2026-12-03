@@ -893,23 +893,23 @@ fn paint_card_pole_pills(
                 }
             ),
         };
-        let base_col = if chip.dominant {
-            p.ink(TEAL)
+        let raw_col = if chip.dominant {
+            TEAL
         } else {
-            p.ink(theme::ACCENT)
+            theme::ACCENT
         };
+        let base_col = p.ink(raw_col);
+        let bg = p.panel.lerp_to_gamma(
+            base_col,
+            if dimmed { 0.05_f32 } else { 0.13_f32 },
+        );
         let fg = if dimmed {
-            p.muted.gamma_multiply(0.75_f32)
+            p.ink_on(p.muted, bg)
         } else {
-            base_col
-        };
-        let bg = if dimmed {
-            base_col.gamma_multiply(0.05_f32)
-        } else {
-            base_col.gamma_multiply(0.13_f32)
+            p.ink_on(raw_col, bg)
         };
         let border = if dimmed {
-            base_col.gamma_multiply(0.16_f32)
+            base_col.gamma_multiply(0.18_f32)
         } else {
             base_col.gamma_multiply(0.36_f32)
         };
@@ -1028,7 +1028,7 @@ fn paint_empty_lane_card(
         RichText::new(eyebrow_txt).monospace().size(9.5_f32),
         max_w,
         egui::TextStyle::Small,
-        p.muted.gamma_multiply(0.85_f32),
+        p.muted,
     );
     painter.galley(
         pos2(card_rect.left() + 11.0_f32, card_rect.top() + 26.0_f32),
@@ -2602,8 +2602,13 @@ fn paint_arc_count_pill(
     let cx = apex.x.max(min_cx);
     let pill_rect = Rect::from_center_size(pos2(cx, apex.y), vec2(pill_w, pill_h));
     let bg = p.panel.lerp_to_gamma(tint, 0.14_f32 * alpha.clamp(0.2_f32, 1.0_f32));
-    let border_col = tint.gamma_multiply((alpha * 0.80_f32).clamp(0.18_f32, 0.90_f32));
-    let text_col = tint.gamma_multiply(alpha.clamp(0.36_f32, 1.0_f32));
+    let border_col = tint.gamma_multiply((alpha * 0.80_f32).clamp(0.24_f32, 0.90_f32));
+    // Keep count text fully opaque and WCAG-resolved against the actual pill background.
+    let text_col = if alpha >= 0.65_f32 {
+        p.ink_on(tint, bg)
+    } else {
+        p.ink_on(p.muted, bg)
+    };
     painter.rect_filled(pill_rect, 4.0_f32, bg);
     painter.rect_stroke(
         pill_rect,
@@ -3077,13 +3082,26 @@ fn focal_tab_chip(
     );
     let hovered = resp.hovered() || resp.has_focus();
     let (bg, border, text_col) = if selected {
+        let sel_bg = p.field.lerp_to_gamma(ink, 0.16_f32);
         (
-            p.field.lerp_to_gamma(ink, 0.16_f32),
-            ink.gamma_multiply(0.55_f32),
-            ink,
+            sel_bg,
+            if resp.has_focus() {
+                p.ink_on(tint, sel_bg)
+            } else {
+                ink.gamma_multiply(0.55_f32)
+            },
+            p.ink_on(tint, sel_bg),
         )
     } else if hovered {
-        (p.hover, p.border.lerp_to_gamma(p.muted, 0.45_f32), p.text)
+        (
+            p.hover,
+            if resp.has_focus() {
+                p.accent
+            } else {
+                p.border.lerp_to_gamma(p.muted, 0.45_f32)
+            },
+            p.text,
+        )
     } else {
         (p.field, p.border, p.muted)
     };
@@ -3091,7 +3109,7 @@ fn focal_tab_chip(
         r,
         5,
         bg,
-        Stroke::new(0.9_f32, border),
+        Stroke::new(if resp.has_focus() { 1.4_f32 } else { 0.9_f32 }, border),
         egui::StrokeKind::Inside,
     );
     if selected {
@@ -3149,27 +3167,29 @@ fn telemetry_chip(
     };
     let (r, resp) = ui.allocate_exact_size(size, sense);
     let hovered = target.is_some() && (resp.hovered() || resp.has_focus());
-    let bg = if hovered {
-        ink.gamma_multiply(0.18_f32)
-    } else {
-        ink.gamma_multiply(0.08_f32)
-    };
-    let border = if hovered {
+    let bg = p.panel.lerp_to_gamma(
+        ink,
+        if hovered { 0.18_f32 } else { 0.08_f32 },
+    );
+    let text_col = p.ink_on(tint, bg);
+    let border = if resp.has_focus() {
+        text_col
+    } else if hovered {
         ink.gamma_multiply(0.55_f32)
     } else {
-        ink.gamma_multiply(0.24_f32)
+        ink.gamma_multiply(0.26_f32)
     };
     ui.painter().rect(
         r,
         5,
         bg,
-        Stroke::new(0.8_f32, border),
+        Stroke::new(if resp.has_focus() { 1.4_f32 } else { 0.8_f32 }, border),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
         pos2(r.left() + pad.x, r.center().y - galley.size().y * 0.5_f32),
         galley,
-        ink,
+        text_col,
     );
     let resp = if target.is_some() {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3989,14 +4009,15 @@ impl App {
             .map(|(href, _)| self.ecosystem_delivery_checks(href))
             .collect();
 
-        let mut folder_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut folder_counts: BTreeMap<String, (usize, BTreeMap<String, usize>)> = BTreeMap::new();
         for a in &self.snapshot.assets {
             if a["current"] == false || a["body"]["retired"] == true {
                 continue;
             }
+            let asset_work = s(&a["body"], "work");
             if scope
                 .as_deref()
-                .is_some_and(|w| s(&a["body"], "work") != w)
+                .is_some_and(|w| asset_work != w)
             {
                 continue;
             }
@@ -4005,9 +4026,16 @@ impl App {
                 .split_once('/')
                 .map(|(dir, _)| format!("{dir}/"))
                 .unwrap_or_else(|| "root/".into());
-            *folder_counts.entry(folder).or_default() += 1;
+            let entry = folder_counts.entry(folder).or_default();
+            entry.0 += 1;
+            if !asset_work.is_empty() {
+                *entry.1.entry(asset_work.to_owned()).or_default() += 1;
+            }
         }
-        let mut folders: Vec<(String, usize)> = folder_counts.into_iter().collect();
+        let mut folders: Vec<(String, usize, BTreeMap<String, usize>)> = folder_counts
+            .into_iter()
+            .map(|(dir, (cnt, works))| (dir, cnt, works))
+            .collect();
         folders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         folders.truncate(3);
 
@@ -4016,6 +4044,7 @@ impl App {
         struct PeerLink {
             direct: usize,
             broadcast: usize,
+            preview_ev: Option<usize>,
             preview: String,
         }
         impl PeerLink {
@@ -4026,8 +4055,13 @@ impl App {
                 self.direct == 0 && self.broadcast > 0
             }
         }
+        let persona_idx_by_id: BTreeMap<&str, usize> = personas
+            .iter()
+            .enumerate()
+            .map(|(idx, pr)| (s(&pr["body"], "id"), idx))
+            .collect();
         let mut peer_links: BTreeMap<(usize, usize), PeerLink> = BTreeMap::new();
-        for ev in &self.events {
+        for (ev_idx, ev) in self.events.iter().enumerate() {
             let ev_work = s(ev, "work");
             if scope.as_deref().is_some_and(|w| ev_work != w) {
                 continue;
@@ -4036,13 +4070,10 @@ impl App {
             if !matches!(kind, "message" | "invitation" | "package_review") {
                 continue;
             }
-            let Some(a) = personas
-                .iter()
-                .position(|pr| s(&pr["body"], "id") == s(ev, "actor"))
-            else {
+            let Some(&a) = persona_idx_by_id.get(s(ev, "actor")) else {
                 continue;
             };
-            let preview = home::short_text(live_board::event_text(ev), 90);
+            let has_text = !live_board::event_text(ev).is_empty();
             if is_room_broadcast_message(ev) {
                 let room_members = (!ev_work.is_empty())
                     .then(|| self.home_index.activity(ev_work))
@@ -4061,21 +4092,23 @@ impl App {
                     }
                     let entry = peer_links.entry((a, b)).or_default();
                     entry.broadcast += 1;
-                    if !preview.is_empty() {
-                        entry.preview = preview.clone();
+                    if has_text {
+                        entry.preview_ev = Some(ev_idx);
                     }
                 }
-            } else if let Some(b) = personas
-                .iter()
-                .position(|pr| s(&pr["body"], "id") == s(ev, "target"))
-            {
+            } else if let Some(&b) = persona_idx_by_id.get(s(ev, "target")) {
                 if a != b {
                     let entry = peer_links.entry((a, b)).or_default();
                     entry.direct += 1;
-                    if !preview.is_empty() {
-                        entry.preview = preview;
+                    if has_text {
+                        entry.preview_ev = Some(ev_idx);
                     }
                 }
+            }
+        }
+        for link in peer_links.values_mut() {
+            if let Some(ev_idx) = link.preview_ev {
+                link.preview = home::short_text(live_board::event_text(&self.events[ev_idx]), 90);
             }
         }
 
@@ -4204,6 +4237,17 @@ impl App {
                                     TEAL
                                 };
                                 let chip_ink = p.ink(chip_tint);
+                                let chip_bg = p.panel.lerp_to_gamma(
+                                    chip_ink,
+                                    if is_pinned {
+                                        if dark { 0.22_f32 } else { 0.16_f32 }
+                                    } else if dark {
+                                        0.11_f32
+                                    } else {
+                                        0.08_f32
+                                    },
+                                );
+                                let chip_text = p.ink_on(chip_tint, chip_bg);
                                 let chip_lbl = format!(
                                     "◆ Δ{:.2} {} ↔ {}",
                                     rp.mean_l1,
@@ -4214,15 +4258,9 @@ impl App {
                                     RichText::new(chip_lbl)
                                         .monospace()
                                         .size(10.0_f32)
-                                        .color(chip_ink),
+                                        .color(chip_text),
                                 )
-                                .fill(chip_ink.gamma_multiply(if is_pinned {
-                                    if dark { 0.22_f32 } else { 0.16_f32 }
-                                } else if dark {
-                                    0.11_f32
-                                } else {
-                                    0.08_f32
-                                }))
+                                .fill(chip_bg)
                                 .stroke(Stroke::new(
                                     if is_pinned { 1.1_f32 } else { 0.8_f32 },
                                     chip_ink.gamma_multiply(if is_pinned {
@@ -4606,9 +4644,15 @@ impl App {
                     );
                 }
 
-                // Track active flows so idle canvases stay strictly 0Hz
+                // Track active flows so idle canvases stay strictly 0Hz (zero `i.time` read when idle)
                 let mut has_active_synapse = false;
-                let bead_phase = ((ui.input(|i| i.time) * 0.42_f64) % 1.0_f64) as f32;
+                let has_any_live_worker = activities.iter().any(|act| {
+                    act.members
+                        .iter()
+                        .any(|pid| self.runner_observation.has_worker(&act.id, pid))
+                });
+                let bead_phase = has_any_live_worker
+                    .then(|| ((ui.input(|i| i.time) * 0.42_f64) % 1.0_f64) as f32);
 
                 // A) Paint Clean, Non-Overlapping Peer-Harmony Arcs (zero 5-persona spaghetti!)
                 if personas.len() <= 2 {
@@ -5122,7 +5166,7 @@ impl App {
                                     bloom_alpha,
                                     dashed: false,
                                     chevron: true,
-                                    active_phase: active_here.then_some(bead_phase),
+                                    active_phase: if active_here { bead_phase } else { None },
                                     dark,
                                     port_bg: stage_floor,
                                 },
@@ -5202,20 +5246,24 @@ impl App {
                     }
                 }
                 let shown_folders = output_total.saturating_sub(deliveries.len());
-                let folder_alpha = match focus {
-                    CanvasFocus::None => 0.44_f32,
-                    CanvasFocus::Activity(0) => 0.62_f32,
-                    _ => 0.16_f32,
-                };
                 for fi in 0..shown_folders {
                     let oi = deliveries.len() + fi;
-                    if let Some(first_act) = activity_rects.first() {
-                        let act_hue = if act_live_flags.first().copied().unwrap_or(false) {
+                    let work_counts = &folders[fi].2;
+                    for (ai, act) in activities.iter().enumerate() {
+                        if !work_counts.contains_key(&act.id) {
+                            continue;
+                        }
+                        let (folder_alpha, folder_w) = match focus {
+                            CanvasFocus::None => (0.48_f32, 1.15_f32),
+                            CanvasFocus::Activity(fa) if fa == ai => (0.72_f32, 1.55_f32),
+                            _ => (0.16_f32, 1.0_f32),
+                        };
+                        let act_hue = if act_live_flags[ai] {
                             p.ink(TEAL)
                         } else {
                             p.muted
                         };
-                        let p0 = pos2(first_act.right(), first_act.center().y);
+                        let p0 = pos2(activity_rects[ai].right(), activity_rects[ai].center().y);
                         let p3 = pos2(output_rects[oi].left(), output_rects[oi].center().y + 5.0_f32);
                         let mid_x = (p0.x + p3.x) * 0.5_f32;
                         let ctrl = [p0, pos2(mid_x, p0.y), pos2(mid_x, p3.y), p3];
@@ -5225,7 +5273,7 @@ impl App {
                             SynapticStyle {
                                 src_color: act_hue,
                                 dst_color: p.ink(theme::BLUE),
-                                width: 1.15_f32,
+                                width: folder_w,
                                 alpha: folder_alpha,
                                 bloom_alpha: 0.0_f32,
                                 dashed: true,
@@ -5466,22 +5514,30 @@ impl App {
                             .interact(brect, ui.id().with(("eco-inline-act", pid)), Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(btn_tip);
-                        let bfill = btn_ink.gamma_multiply(if bresp.hovered() {
-                            0.24_f32
-                        } else {
-                            0.13_f32
-                        });
+                        let bfill = bg.lerp_to_gamma(
+                            btn_ink,
+                            if bresp.hovered() || bresp.has_focus() {
+                                0.24_f32
+                            } else {
+                                0.13_f32
+                            },
+                        );
+                        let btext = p.ink_on(btn_tint, bfill);
                         painter.rect_filled(brect, 4.0_f32, bfill);
                         painter.rect_stroke(
                             brect,
                             4.0_f32,
                             Stroke::new(
-                                0.85_f32,
-                                btn_ink.gamma_multiply(if bresp.hovered() {
-                                    0.80_f32
+                                if bresp.has_focus() { 1.3_f32 } else { 0.85_f32 },
+                                if bresp.has_focus() {
+                                    btext
                                 } else {
-                                    0.46_f32
-                                }),
+                                    btn_ink.gamma_multiply(if bresp.hovered() {
+                                        0.80_f32
+                                    } else {
+                                        0.46_f32
+                                    })
+                                },
                             ),
                             egui::StrokeKind::Inside,
                         );
@@ -5491,7 +5547,7 @@ impl App {
                                 brect.center().y - bgal.size().y * 0.5_f32,
                             ),
                             bgal,
-                            btn_ink,
+                            btext,
                         );
                         if bresp.clicked() {
                             inline_action_clicked = true;
@@ -5504,7 +5560,7 @@ impl App {
                             egui::Align2::RIGHT_TOP,
                             "MEMBER",
                             FontId::monospace(9.0_f32),
-                            ink,
+                            p.ink_on(hue, bg),
                         );
                         right_reserve = 48.0_f32;
                     }
@@ -5546,21 +5602,29 @@ impl App {
                         if dimmed_by_activity { p.muted } else { p.text },
                     );
                     if let Some(eg) = epoch_galley {
-                        let ep_tint = if epoch > 1 { p.amber } else { ink };
+                        let ep_tint = if epoch > 1 { p.amber } else { hue };
+                        let ep_ink = p.ink(ep_tint);
+                        let ep_bg = bg.lerp_to_gamma(
+                            ep_ink,
+                            if dimmed_by_activity { 0.06_f32 } else { 0.13_f32 },
+                        );
                         let ep_fg = if dimmed_by_activity {
-                            p.muted.gamma_multiply(0.75_f32)
+                            p.ink_on(p.muted, ep_bg)
                         } else {
-                            p.ink(ep_tint)
+                            p.ink_on(ep_tint, ep_bg)
                         };
                         let ep_rect = Rect::from_min_size(
                             pos2(tx + name_rendered_w + 5.0_f32, name_y + 1.5_f32),
                             vec2(epoch_pill_w, 13.5_f32),
                         );
-                        painter.rect_filled(ep_rect, 4.0_f32, ep_fg.gamma_multiply(0.13_f32));
+                        painter.rect_filled(ep_rect, 4.0_f32, ep_bg);
                         painter.rect_stroke(
                             ep_rect,
                             4.0_f32,
-                            Stroke::new(0.75_f32, ep_fg.gamma_multiply(0.36_f32)),
+                            Stroke::new(
+                                0.75_f32,
+                                ep_ink.gamma_multiply(if dimmed_by_activity { 0.22_f32 } else { 0.36_f32 }),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                         painter.galley(
@@ -5630,9 +5694,9 @@ impl App {
                         ),
                     };
                     let status_col = if dimmed_by_activity {
-                        p.muted.gamma_multiply(0.75_f32)
+                        p.ink_on(p.muted, bg)
                     } else {
-                        status_col
+                        p.ink_on(status_col, bg)
                     };
                     let status_galley =
                         egui::WidgetText::from(RichText::new(&status_txt).size(10.5_f32))
@@ -5674,11 +5738,7 @@ impl App {
                         painter.galley(
                             pos2(tx, pills_y + 1.0_f32),
                             dg,
-                            if dimmed_by_activity {
-                                p.muted.gamma_multiply(0.7_f32)
-                            } else {
-                                p.muted
-                            },
+                            p.ink_on(p.muted, bg),
                         );
                     }
 
@@ -5686,13 +5746,18 @@ impl App {
                     if has_quote {
                         if let Some(effect) = stance_effect {
                             let emphasized = selected || resp.hovered();
-                            let strip_bg = if dimmed_by_activity {
-                                ink.gamma_multiply(0.04_f32)
-                            } else if emphasized {
-                                ink.gamma_multiply(if dark { 0.13_f32 } else { 0.10_f32 })
-                            } else {
-                                ink.gamma_multiply(if dark { 0.08_f32 } else { 0.06_f32 })
-                            };
+                            let strip_bg = bg.lerp_to_gamma(
+                                ink,
+                                if dimmed_by_activity {
+                                    0.04_f32
+                                } else if emphasized {
+                                    if dark { 0.13_f32 } else { 0.10_f32 }
+                                } else if dark {
+                                    0.08_f32
+                                } else {
+                                    0.06_f32
+                                },
+                            );
                             let bar_col = if dimmed_by_activity {
                                 ink.gamma_multiply(0.32_f32)
                             } else if emphasized {
@@ -5701,11 +5766,11 @@ impl App {
                                 ink.gamma_multiply(0.68_f32)
                             };
                             let quote_col = if dimmed_by_activity {
-                                p.muted.gamma_multiply(0.78_f32)
+                                p.ink_on(p.muted, strip_bg)
                             } else if emphasized {
-                                p.text.lerp_to_gamma(ink, 0.14_f32)
+                                p.ink_on(p.text.lerp_to_gamma(ink, 0.14_f32), strip_bg)
                             } else {
-                                p.text.lerp_to_gamma(p.muted, 0.16_f32)
+                                p.ink_on(p.text.lerp_to_gamma(p.muted, 0.16_f32), strip_bg)
                             };
                             let strip = Rect::from_min_max(
                                 pos2(r.left() + 9.0_f32, r.bottom() - quote_h - 4.0_f32),
@@ -6280,7 +6345,7 @@ impl App {
 
                 // Archival Folder Tab Silhouettes on Output Folders
                 for fi in 0..shown_folders {
-                    let (folder, count) = &folders[fi];
+                    let (folder, count, _) = &folders[fi];
                     let oi = deliveries.len() + fi;
                     let r = output_rects[oi];
                     let resp = ui.interact(r, ui.id().with(("eco-folder", folder)), Sense::click());
@@ -6612,12 +6677,13 @@ impl App {
                                 if basis_code == "contextual" { TEAL } else { p.muted },
                             );
                             if previewing {
+                                let preview_bg = p.panel.lerp_to_gamma(p.ink(PURPLE), 0.12_f32);
                                 ui_atomic_pill(
                                     ui,
                                     "PREVIEW",
-                                    p.ink(PURPLE),
-                                    p.ink(PURPLE).gamma_multiply(0.12_f32),
-                                    p.ink(PURPLE).gamma_multiply(0.32_f32),
+                                    p.ink_on(PURPLE, preview_bg),
+                                    preview_bg,
+                                    p.ink(PURPLE).gamma_multiply(0.36_f32),
                                     9.0_f32,
                                     Some("Hovering on observatory stage · click to pin"),
                                 );

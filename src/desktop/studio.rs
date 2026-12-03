@@ -13,7 +13,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
-                    theme::glyph(ui, Icon::People, theme::ACCENT);
+                    theme::glyph(ui, Icon::People, p.ink_on(theme::ACCENT, p.field));
                     ui.label(RichText::new("PERSONAS").size(theme::BODY_TEXT).strong());
                     ui.add_space(10.0_f32);
                     ui.menu_button("Workspaces", |ui| {
@@ -182,9 +182,9 @@ impl App {
                         rect.center(),
                         3.0_f32,
                         if busy || self.view.running.is_some() {
-                            theme::ACCENT
+                            p.ink_on(theme::ACCENT, p.field)
                         } else {
-                            theme::GREEN
+                            p.ink_on(theme::GREEN, p.field)
                         },
                     );
                     let status = if self.closing {
@@ -292,7 +292,8 @@ impl App {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    theme::glyph(ui, Icon::Folder, theme::ACCENT);
+                    let p = theme::palette(ui);
+                    theme::glyph(ui, Icon::Folder, p.ink_on(theme::ACCENT, p.panel));
                     ui.add(
                         egui::Label::new(
                             RichText::new(
@@ -390,6 +391,7 @@ impl App {
             "Personas",
             &participants.len().to_string(),
         );
+        let colors = theme::palette(ui);
         egui::ScrollArea::vertical()
             .id_salt("persona-outliner")
             .max_height(175.0_f32)
@@ -399,9 +401,9 @@ impl App {
                     let color = if call_in_progress(p) || attempt_in_progress(&p["other_work_attempt"])
                         || !models_at(p, "pending_host_commands").is_empty()
                         || !models_at(p, "other_work_host_commands").is_empty() {
-                        theme::GREEN
+                        colors.ink_on(theme::GREEN, colors.panel)
                     } else {
-                        theme::palette(ui).muted
+                        colors.muted
                     };
                     ui.horizontal(|ui| {
                         let (r, _) =
@@ -470,7 +472,10 @@ impl App {
                             theme::property(ui, "Call", s(&persona["active_invocation"], "state"));
                         }
                         if let Some(held) = persona["failed_attempt_hold"].as_str() {
-                            ui.colored_label(theme::ACCENT, format!("Needs attention: {held}"));
+                            ui.colored_label(
+                                colors.ink_on(theme::ACCENT, colors.panel),
+                                format!("Needs attention: {held}"),
+                            );
                         }
                         for command in models_at(persona, "pending_host_commands") {
                             theme::property(ui, s(command, "operation"), s(command, "state"));
@@ -554,7 +559,7 @@ impl App {
                         } else {
                             Icon::Task
                         },
-                        theme::ACCENT,
+                        p.ink_on(theme::ACCENT, p.panel),
                     );
                     ui.label(
                         RichText::new(if work["optional_activity"] == true {

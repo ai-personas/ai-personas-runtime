@@ -9,7 +9,14 @@ use ai_personas::{
 };
 use eframe::egui::{self, Color32, RichText};
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, sync::mpsc};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+};
 
 #[derive(Clone)]
 struct PersonaDraft {
@@ -25,7 +32,9 @@ enum Update {
 }
 
 pub struct App {
-    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+    _signals: Option<tokio::runtime::Runtime>,
+    signal_close: Arc<AtomicBool>,
+    gl: Option<Arc<eframe::glow::Context>>,
     workspace: Option<neural::App>,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<Update>,
@@ -386,6 +395,51 @@ impl App {
         theme::install_fonts(ctx);
         egui_extras::install_image_loaders(ctx);
         theme::apply(ctx, true, 1.0_f32);
+        // Terminal SIGINT/SIGTERM routes through the same graceful pause-and-close
+        // path as clicking the window close button (0Hz idle overhead).
+        let signal_close = Arc::new(AtomicBool::new(false));
+        let signals = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .ok();
+        if let Some(runtime) = &signals {
+            let signal_close = Arc::clone(&signal_close);
+            let wake_ctx = ctx.clone();
+            runtime.spawn(async move {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    if let (Ok(mut interrupt), Ok(mut terminate)) = (
+                        signal(SignalKind::interrupt()),
+                        signal(SignalKind::terminate()),
+                    ) {
+                        tokio::select! {
+                            _ = interrupt.recv() => {},
+                            _ = terminate.recv() => {},
+                        }
+                        signal_close.store(true, Ordering::Release);
+                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        let second = tokio::select! {
+                            Some(()) = interrupt.recv() => 130_i32,
+                            Some(()) = terminate.recv() => 143_i32,
+                            else => return,
+                        };
+                        std::process::exit(second);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        signal_close.store(true, Ordering::Release);
+                        wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            std::process::exit(130);
+                        }
+                    }
+                }
+            });
+        }
         let (tx, rx) = mpsc::channel();
         let base = base_directory("XDG_STATE_HOME", ".local/state")
             .join("ai-personas/editable-workspaces");
@@ -407,6 +461,8 @@ impl App {
             .join("ai-personas/workspaces")
             .join(name.as_deref().unwrap_or("new-workspace"));
         let mut app=Self {
+            _signals: signals,
+            signal_close,
             gl: cc.gl.clone(),
             workspace: None,
             tx,
@@ -555,18 +611,21 @@ impl App {
         self.cancellable = false;
         self.error = None;
         let operator = self.operator.trim().to_owned();
-        let root = journal::expand(&PathBuf::from(&self.state_root));
-        let directory = journal::expand(&PathBuf::from(&self.working_directory));
+        let root = journal::expand(&PathBuf::from(self.state_root.trim()));
+        let directory = journal::expand(&PathBuf::from(self.working_directory.trim()));
         let seeds = json!({"personas":self.personas.iter().enumerate().map(|(i,p)| {
-            json!({"id":format!("persona-{}",i+1),"label":p.name,"seed":p.profile})
+            json!({"id":format!("persona-{}",i+1),"label":p.name.trim(),"seed":p.profile})
         }).collect::<Vec<_>>()});
-        let c = self.codex.clone();
-        let model = self.model.clone();
-        let effort = self.effort.clone();
-        let platform_key_file =
-            (self.provider_route == 1).then(|| journal::expand(&PathBuf::from(&self.platform_key)));
+        let mut c = self.codex.clone();
+        c.executable = c.executable.trim().to_owned();
+        c.host_home = c.host_home.trim().to_owned();
+        c.codex_home = c.codex_home.trim().to_owned();
+        let model = self.model.trim().to_owned();
+        let effort = self.effort.trim().to_owned();
+        let platform_key_file = (self.provider_route == 1)
+            .then(|| journal::expand(&PathBuf::from(self.platform_key.trim())));
         let provider = (self.provider_route == 2)
-            .then(|| journal::expand(&PathBuf::from(&self.provider_file)));
+            .then(|| journal::expand(&PathBuf::from(self.provider_file.trim())));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1956,6 +2015,10 @@ impl eframe::App for App {
         }
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.signal_close.swap(false, Ordering::AcqRel) {
+            self.cancellation.cancel();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.drain(ctx);
         if let Some(reader) = &self.library_read {
             match reader.try_recv() {

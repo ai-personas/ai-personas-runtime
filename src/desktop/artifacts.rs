@@ -5,10 +5,7 @@ use eframe::{egui, glow};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, OnceLock,
-    },
+    sync::{mpsc, Arc, OnceLock},
 };
 
 #[path = "artifact_load.rs"]
@@ -76,8 +73,6 @@ struct ArchiveEntry {
     size: u64,
     note: Option<String>,
 }
-static LOCAL_MARKDOWN_IMAGES_CACHED: AtomicBool = AtomicBool::new(false);
-
 struct SupportRoute {
     label: &'static str,
     extensions: String,
@@ -525,12 +520,13 @@ impl Viewer {
                                 self.table = data_view::TableView::with_header(Some(true));
                             }
                             // Only workspace Markdown renders local `file://` images via egui's
-                            // global image cache; drop stale cached bytes before re-rendering it.
-                            if matches!(&body, Body::Text(_, true))
-                                && matches!(&self.source, Some(Source::File(_)))
-                                && LOCAL_MARKDOWN_IMAGES_CACHED.swap(false, Ordering::AcqRel)
+                            // image cache; invalidate only the URIs referenced by this document.
+                            if let (Body::Text(text, true), Some(Source::File(path))) =
+                                (&body, &self.source)
                             {
-                                ctx.forget_all_images();
+                                if let Some(parent) = path.parent() {
+                                    document::forget_local_images_for(ctx, text, parent);
+                                }
                             }
                             let body = match body {
                                 Body::Image(image, info) => {
@@ -664,9 +660,7 @@ impl Viewer {
             });
         }
         if !self.initialized {
-            if LOCAL_MARKDOWN_IMAGES_CACHED.swap(false, Ordering::AcqRel) {
-                ui.ctx().forget_all_images();
-            }
+            document::forget_local_images(ui.ctx());
             self.scan(root, recorded);
         }
         ui.add(egui::Label::new(egui::RichText::new(&self.catalog.note).small().weak()).truncate())
@@ -703,9 +697,10 @@ impl Viewer {
             }
             egui::ScrollArea::vertical().id_salt("artifact-list").show(ui,|ui|{
                 if folders.is_empty() && entries.is_empty() && !self.catalog.files.is_empty() { ui.weak("No files match the current search, format, and citation filters."); }
+                let folder_ink = theme::palette(ui).ink(theme::ACCENT);
                 for folder in folders {
                     ui.horizontal(|ui|{
-                        theme::glyph(ui,theme::Icon::Folder,theme::ACCENT);
+                        theme::glyph(ui,theme::Icon::Folder,folder_ink);
                         let name=folder.file_name().unwrap_or_default().to_string_lossy();
                         if ui.add_sized([ui.available_width(), 22.0_f32], egui::Button::new(name).right_text("").frame(false).truncate()).clicked(){self.folder=folder;}
                     });
@@ -1154,10 +1149,6 @@ impl Viewer {
                                         Some(Source::File(path)) => path.parent(),
                                         _ => None,
                                     };
-                                    if base.is_some() && shown.contains("![") {
-                                        LOCAL_MARKDOWN_IMAGES_CACHED
-                                            .store(true, Ordering::Relaxed);
-                                    }
                                     document::markdown_at(ui, shown, base);
                                     ui.add_space(8.0_f32);
                                 });

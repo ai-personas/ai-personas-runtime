@@ -91,6 +91,7 @@ pub(super) struct Body {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_REDIRECTS: usize = 15;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub(super) async fn fetch(
@@ -142,8 +143,25 @@ pub(super) async fn fetch(
         receipt["http_success"] = json!(status.is_success());
         receipt["content_type"] = json!(field(header::CONTENT_TYPE));
         receipt["content_encoding"] = json!(encoding);
+        if let Some(declared) = response
+            .content_length()
+            .filter(|&len| len > MAX_BODY_BYTES as u64)
+        {
+            return Err(failure(format!(
+                "Response Content-Length ({declared} bytes) exceeds the {} MiB retrieval cap",
+                MAX_BODY_BYTES / (1024 * 1024)
+            )));
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
+            let next_len = bytes.len().saturating_add(chunk.len());
+            if next_len > MAX_BODY_BYTES {
+                return Err(failure(format!(
+                    "Response body exceeds the {} MiB retrieval cap (received {} bytes so far)",
+                    MAX_BODY_BYTES / (1024 * 1024),
+                    next_len
+                )));
+            }
             bytes.try_reserve(chunk.len())?;
             bytes.extend_from_slice(&chunk);
             receipt["received_bytes"] = json!(bytes.len());

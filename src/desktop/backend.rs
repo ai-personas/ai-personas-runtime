@@ -1338,9 +1338,17 @@ impl Controller {
                 .into_owned(),
         ];
         if s.route["kind"] == "native_siwc" {
-            args.extend(["--vault".into(), s.route["vault"].as_str().unwrap().into()]);
+            let vault = s.route["vault"]
+                .as_str()
+                .ok_or_else(|| "The native SIWC route is missing its vault path.".to_owned())?;
+            args.extend(["--vault".into(), vault.into()]);
         } else if s.route["kind"] == "codex_auth_only" {
-            args.extend(helpers::codex_args(self.view.codex.as_ref().unwrap()));
+            let codex = self
+                .view
+                .codex
+                .as_ref()
+                .ok_or_else(|| "Codex connection details are unavailable for this session.".to_owned())?;
+            args.extend(helpers::codex_args(codex));
         }
         let args = self.session_args(args)?;
         let token = helpers::cancel();

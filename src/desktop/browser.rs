@@ -99,8 +99,9 @@ impl App {
                 egui::ScrollArea::vertical()
                     .id_salt("workspace-properties")
                     .show(ui, |ui| {
+                        let p = theme::palette(ui);
                         ui.add_space(10.0);
-                        theme::glyph(ui, Icon::Folder, theme::ACCENT);
+                        theme::glyph(ui, Icon::Folder, p.ink_on(theme::ACCENT, p.panel));
                         ui.add(
                             egui::Label::new(RichText::new(&w.title).size(18.0).strong()).wrap(),
                         );
@@ -137,7 +138,7 @@ impl App {
                         ui.label(RichText::new("LATEST TASK").small().weak());
                         ui.add(egui::Label::new(&w.summary).wrap().selectable(true));
                         if let Some(issue) = &w.issue {
-                            ui.colored_label(theme::ACCENT, issue);
+                            ui.colored_label(p.ink_on(theme::ACCENT, p.panel), issue);
                         }
                         ui.add_space(8.0);
                         ui.collapsing("Storage location", |ui| {
@@ -313,7 +314,7 @@ impl App {
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
                             0,
-                            theme::BLUE,
+                            p.ink_on(theme::BLUE, p.selection),
                         );
                     }
                     let icon_rect = egui::Rect::from_center_size(
@@ -324,7 +325,11 @@ impl App {
                         ui.painter(),
                         icon_rect,
                         Icon::Folder,
-                        if w.ready { theme::ACCENT } else { p.muted },
+                        if w.ready {
+                            p.ink_on(theme::ACCENT, fill)
+                        } else {
+                            p.muted
+                        },
                     );
                     let text_rect = egui::Rect::from_min_max(
                         rect.min + egui::vec2(30.0, 0.0),

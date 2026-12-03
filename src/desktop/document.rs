@@ -4,15 +4,213 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, Stroke, Ui,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) mod edition_links;
 mod issued_text;
 pub(crate) use issued_text::Files;
 use issued_text::Runs;
 
-/// A short reading preview, with Markdown formatting removed before truncation.
-/// The full source and formatted message remain available in the conversation.
-pub fn excerpt(text: &str, limit: usize) -> String {
+const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
+const MAX_EXCERPT_CACHE_ENTRIES: usize = 512;
+const MAX_PARSED_MARKDOWN_ENTRIES: usize = 128;
+const MAX_TRACKED_LOCAL_IMAGE_URIS: usize = 512;
+
+type ParsedEvents = Arc<[(Event<'static>, std::ops::Range<usize>)]>;
+
+struct ExcerptEntry {
+    source: Arc<str>,
+    limit: usize,
+    output: String,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct ExcerptCache {
+    clock: u64,
+    entries: HashMap<(u64, usize, usize), ExcerptEntry>,
+}
+
+struct ParsedEntry {
+    source: Arc<str>,
+    events: ParsedEvents,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct ParsedMarkdownCache {
+    clock: u64,
+    entries: HashMap<(u64, usize), ParsedEntry>,
+}
+
+fn content_digest(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn evict_oldest_entries<K: Eq + std::hash::Hash + Copy, V>(
+    entries: &mut HashMap<K, V>,
+    stamp_of: impl Fn(&V) -> u64,
+    keep_at_most: usize,
+) {
+    if entries.len() <= keep_at_most {
+        return;
+    }
+    let mut ranked: Vec<(u64, K)> = entries
+        .iter()
+        .map(|(&k, v)| (stamp_of(v), k))
+        .collect();
+    ranked.sort_unstable_by_key(|&(stamp, _)| stamp);
+    let drop_count = entries.len().saturating_sub(keep_at_most);
+    for (_, key) in ranked.into_iter().take(drop_count) {
+        entries.remove(&key);
+    }
+}
+
+fn excerpt_cache() -> &'static Mutex<ExcerptCache> {
+    static CACHE: OnceLock<Mutex<ExcerptCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ExcerptCache::default()))
+}
+
+fn parsed_markdown_cache() -> &'static Mutex<ParsedMarkdownCache> {
+    static CACHE: OnceLock<Mutex<ParsedMarkdownCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ParsedMarkdownCache::default()))
+}
+
+fn parse_markdown_events(text: &str) -> ParsedEvents {
+    Parser::new_ext(
+        text,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+    .into_offset_iter()
+    .map(|(event, span)| (event.into_static(), span))
+    .collect::<Vec<_>>()
+    .into()
+}
+
+fn cached_markdown_events(text: &str) -> ParsedEvents {
+    if text.len() > MAX_CACHED_MARKDOWN_BYTES {
+        return parse_markdown_events(text);
+    }
+    let key = (content_digest(text), text.len());
+    {
+        let mut guard = parsed_markdown_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = &mut *guard;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            if entry.source.as_ref() == text {
+                cache.clock = cache.clock.wrapping_add(1);
+                entry.stamp = cache.clock;
+                return Arc::clone(&entry.events);
+            }
+        }
+    }
+    let events = parse_markdown_events(text);
+    let mut guard = parsed_markdown_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = &mut *guard;
+    if cache.entries.len() >= MAX_PARSED_MARKDOWN_ENTRIES && !cache.entries.contains_key(&key) {
+        evict_oldest_entries(
+            &mut cache.entries,
+            |entry| entry.stamp,
+            MAX_PARSED_MARKDOWN_ENTRIES * 3 / 4,
+        );
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let stamp = cache.clock;
+    cache.entries.insert(
+        key,
+        ParsedEntry {
+            source: Arc::from(text),
+            events: Arc::clone(&events),
+            stamp,
+        },
+    );
+    events
+}
+
+fn local_image_uris() -> &'static Mutex<BTreeSet<String>> {
+    static URIS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    URIS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn resolve_local_image_uri(base: &std::path::Path, target: &str) -> Option<String> {
+    let path = url::Url::from_directory_path(base)
+        .ok()
+        .and_then(|b| b.join(target).ok())
+        .and_then(|u| u.to_file_path().ok())?;
+    Some(format!("file://{}", path.display()))
+}
+
+fn record_local_image_uri(uri: &str) {
+    let mut guard = local_image_uris()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= MAX_TRACKED_LOCAL_IMAGE_URIS && !guard.contains(uri) {
+        if let Some(oldest) = guard.iter().next().cloned() {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(uri.to_owned());
+}
+
+/// Invalidate only the local `file://` images referenced by one workspace Markdown
+/// document, leaving every other cached image across Studio untouched.
+pub(super) fn forget_local_images_for(
+    ctx: &egui::Context,
+    text: &str,
+    base: &std::path::Path,
+) {
+    if !text.contains("![") {
+        return;
+    }
+    let events = cached_markdown_events(text);
+    let mut uris = Vec::new();
+    for (event, _) in events.iter() {
+        if let Event::Start(Tag::Image { dest_url, .. }) = event {
+            if let Some(uri) = resolve_local_image_uri(base, dest_url.as_ref()) {
+                uris.push(uri);
+            }
+        }
+    }
+    if uris.is_empty() {
+        return;
+    }
+    {
+        let mut guard = local_image_uris()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for uri in &uris {
+            guard.remove(uri);
+        }
+    }
+    for uri in uris {
+        ctx.forget_image(&uri);
+    }
+}
+
+/// Invalidate only the local `file://` images previously loaded by workspace
+/// Markdown previews, leaving every other cached image across Studio untouched.
+pub(super) fn forget_local_images(ctx: &egui::Context) {
+    let uris: Vec<String> = {
+        let mut guard = local_image_uris()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *guard).into_iter().collect()
+    };
+    for uri in uris {
+        ctx.forget_image(&uri);
+    }
+}
+
+fn compute_excerpt(text: &str, limit: usize) -> String {
     let mut plain = String::new();
     for event in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
         match event {
@@ -32,6 +230,52 @@ pub fn excerpt(text: &str, limit: usize) -> String {
     }
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_words(&plain, limit)
+}
+
+/// A short reading preview, with Markdown formatting removed before truncation.
+/// The full source and formatted message remain available in the conversation.
+pub fn excerpt(text: &str, limit: usize) -> String {
+    if text.len() > MAX_CACHED_MARKDOWN_BYTES {
+        return compute_excerpt(text, limit);
+    }
+    let key = (content_digest(text), text.len(), limit);
+    {
+        let mut guard = excerpt_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = &mut *guard;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            if entry.source.as_ref() == text && entry.limit == limit {
+                cache.clock = cache.clock.wrapping_add(1);
+                entry.stamp = cache.clock;
+                return entry.output.clone();
+            }
+        }
+    }
+    let output = compute_excerpt(text, limit);
+    let mut guard = excerpt_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = &mut *guard;
+    if cache.entries.len() >= MAX_EXCERPT_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
+        evict_oldest_entries(
+            &mut cache.entries,
+            |entry| entry.stamp,
+            MAX_EXCERPT_CACHE_ENTRIES * 3 / 4,
+        );
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let stamp = cache.clock;
+    cache.entries.insert(
+        key,
+        ExcerptEntry {
+            source: Arc::from(text),
+            limit,
+            output: output.clone(),
+            stamp,
+        },
+    );
+    output
 }
 
 /// Truncate `text` to at most `limit` characters on a clean word boundary,
@@ -1116,16 +1360,12 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
         }
     };
 
-    for (event, span) in Parser::new_ext(
-        text,
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
-    )
-    .into_offset_iter()
-    {
+    let parsed_events = cached_markdown_events(text);
+    for (event, span) in parsed_events.iter() {
         if matches!(&reading, Reading::Issued(section, _) if !section.contains(&span.start)) {
             continue;
         }
-        let Some(mark) = cursor.mark(&event, span.start, issued) else {
+        let Some(mark) = cursor.mark(event, span.start, issued) else {
             continue;
         };
         let bound = mark.file;
@@ -1255,7 +1495,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                     ui.add_space(5.0_f32);
                     code_block = None;
                 }
-                Event::Text(t) => source.push_str(&t),
+                Event::Text(t) => source.push_str(t.as_ref()),
                 _ => {}
             }
             continue;
@@ -1270,7 +1510,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 }
                 Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => {
                     if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                        cell.part(bound).push_str(&t);
+                        cell.part(bound).push_str(t.as_ref());
                     }
                 }
                 Event::SoftBreak | Event::HardBreak => {
@@ -1522,6 +1762,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 table = Some(vec![]);
             }
             Event::Start(Tag::Heading { level, .. }) => {
+                let level = *level;
                 flush(ui, &mut job, &mut links, quote);
                 heading = Some(level);
                 ui.add_space(match level {
@@ -1533,7 +1774,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             Event::End(TagEnd::Heading(level)) => {
                 flush(ui, &mut job, &mut links, quote);
                 heading = None;
-                if matches!(level, HeadingLevel::H1) && !preserve_lines && quote == 0 {
+                if matches!(*level, HeadingLevel::H1) && !preserve_lines && quote == 0 {
                     paint_heading_underline(ui, p);
                 }
                 ui.add_space(4.0_f32);
@@ -1606,7 +1847,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             }
             Event::Start(Tag::List(start)) => {
                 flush(ui, &mut job, &mut links, quote);
-                lists.push(start);
+                lists.push(*start);
             }
             Event::End(TagEnd::List(_)) => {
                 flush(ui, &mut job, &mut links, quote);
@@ -1643,18 +1884,15 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 );
             }
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                link = Some((String::new(), dest_url.into_string()));
+                link = Some((String::new(), dest_url.as_ref().to_owned()));
             }
             Event::End(TagEnd::Image) => {
                 if let Some((label, target)) = link.take() {
-                    let local = base
-                        .and_then(|b| url::Url::from_directory_path(b).ok())
-                        .and_then(|b| b.join(&target).ok())
-                        .and_then(|u| u.to_file_path().ok());
-                    if let Some(path) = local {
+                    if let Some(uri) = base.and_then(|b| resolve_local_image_uri(b, &target)) {
+                        record_local_image_uri(&uri);
                         flush(ui, &mut job, &mut links, quote);
                         ui.add(
-                            egui::Image::new(format!("file://{}", path.display()))
+                            egui::Image::new(uri)
                                 .max_width(ui.available_width().max(1.0_f32))
                                 .alt_text(label),
                         );
@@ -1675,13 +1913,15 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
                 }
             }
             Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
-                job.part(bound).append(&t, 0.0_f32, format_for(false, &t));
+                let t = t.as_ref();
+                job.part(bound).append(t, 0.0_f32, format_for(false, t));
                 if let Some((label, _)) = &mut link {
-                    label.push_str(&t);
+                    label.push_str(t);
                 }
             }
             Event::Code(t) => {
-                job.part(bound).append(&t, 0.0_f32, format_for(true, &t));
+                let t = t.as_ref();
+                job.part(bound).append(t, 0.0_f32, format_for(true, t));
             }
             Event::SoftBreak => job.part(bound).append(
                 if preserve_lines { "\n" } else { " " },
@@ -1690,6 +1930,7 @@ fn render_markdown(ui: &mut Ui, text: &str, reading: Reading<'_>) -> Option<usiz
             ),
             Event::HardBreak => job.part(bound).append("\n", 0.0_f32, format_for(false, " ")),
             Event::TaskListMarker(done) => {
+                let done = *done;
                 let marker_fmt = egui::TextFormat {
                     font_id: FontId::monospace(13.5_f32),
                     color: if done { p.ink(theme::GREEN) } else { p.muted },

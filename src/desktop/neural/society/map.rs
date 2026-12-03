@@ -485,6 +485,7 @@ impl View {
             return false;
         }
 
+        let is_live_cursor = self.held.is_none() && end >= history.time.entries.len();
         let nodes: Vec<OrbitalNode> = ring_ids
             .iter()
             .map(|&n| {
@@ -493,7 +494,7 @@ impl View {
                     history,
                     n,
                     end,
-                    self.held.is_none(),
+                    is_live_cursor,
                     self.activity.as_deref(),
                 )
             })
@@ -800,7 +801,10 @@ impl View {
             let r = ui.interact(union_rect, ui.id().with(("orbital-node", n.node)), Sense::click());
             node_resps.push(r);
         }
-        let hovered_node_idx: Option<usize> = node_resps.iter().position(|r| r.hovered());
+        let hovered_node_idx: Option<usize> = node_resps
+            .iter()
+            .position(|r| r.hovered() || r.has_focus());
+        let is_live_cursor = self.held.is_none() && end >= h.time.entries.len();
 
         // Build all active directional harmonic chords between ring members
         let mut chords: Vec<Chord> = Vec::new();
@@ -846,7 +850,7 @@ impl View {
                     count: visible.len(),
                     broadcast_messages,
                     is_broadcast: is_bcast,
-                    sender_live: src.status == NodeStatus::Live,
+                    sender_live: is_live_cursor && src.status == NodeStatus::Live,
                     points,
                 });
             }
@@ -972,7 +976,7 @@ impl View {
                 .filter(|c| c.is_broadcast)
                 .map(|c| c.count)
                 .sum(),
-            any_live: chords.iter().any(|c| c.sender_live),
+            any_live: is_live_cursor && chords.iter().any(|c| c.sender_live),
         };
         let explicit_focus =
             hovered_node_idx.is_some() || hovered_chord_idx.is_some() || self.scope != Scope::default();
@@ -994,7 +998,9 @@ impl View {
         };
 
         let mut has_live_pulse = false;
-        let pulse_phase = ((ui.input(|i| i.time) * 0.40_f64) % 1.0_f64) as f32;
+        // Zero `i.time` reads when idle or scrubbing historical snapshots (strict 0Hz static frames!)
+        let pulse_phase = (is_live_cursor && legend_stats.any_live)
+            .then(|| ((ui.input(|i| i.time) * 0.40_f64) % 1.0_f64) as f32);
         let mut lit_pills: Vec<(Pos2, usize, Color32)> = Vec::new();
 
         // Paint chords in 2 crisp tiers: serene background filaments first, luminous focused chords on top!
@@ -1115,20 +1121,22 @@ impl View {
                     }
                 }
 
-                // Animated live flow bead STRICTLY ONLY when sender has an active worker (0Hz idle!)
-                if ch.sender_live && (lit || !any_focus) && ch.points.len() >= 8 {
-                    has_live_pulse = true;
-                    let f_idx = ((pulse_phase * (ch.points.len() - 1) as f32) as usize)
-                        .min(ch.points.len() - 1);
-                    let bp = ch.points[f_idx];
-                    let bead_col = base_src.lerp_to_gamma(base_dst, pulse_phase);
-                    painter.circle_filled(bp, 5.2_f32, bead_col.gamma_multiply(0.26_f32));
-                    painter.circle_filled(bp, 2.5_f32, bead_col);
-                    painter.circle_filled(
-                        bp,
-                        1.0_f32,
-                        if dark { p.text } else { Color32::WHITE },
-                    );
+                // Animated live flow bead STRICTLY ONLY when following live head AND sender has an active worker (0Hz idle & paused while scrubbing history!)
+                if let Some(phase) = pulse_phase {
+                    if ch.sender_live && (lit || !any_focus) && ch.points.len() >= 8 {
+                        has_live_pulse = true;
+                        let f_idx = ((phase * (ch.points.len() - 1) as f32) as usize)
+                            .min(ch.points.len() - 1);
+                        let bp = ch.points[f_idx];
+                        let bead_col = base_src.lerp_to_gamma(base_dst, phase);
+                        painter.circle_filled(bp, 5.2_f32, bead_col.gamma_multiply(0.26_f32));
+                        painter.circle_filled(bp, 2.5_f32, bead_col);
+                        painter.circle_filled(
+                            bp,
+                            1.0_f32,
+                            if dark { p.text } else { Color32::WHITE },
+                        );
+                    }
                 }
 
                 if lit && explicit_focus {
@@ -1339,7 +1347,7 @@ impl View {
             let pos = node_centers[i];
             let theta = node_angles[i];
             let selected = self.selected_node(h, row.node);
-            let hovered = resp.hovered();
+            let hovered = resp.hovered() || resp.has_focus();
             let connected_to_hover = hovered_node_idx.is_some_and(|hi| {
                 hi == i
                     || chords
@@ -1406,18 +1414,23 @@ impl View {
 
             // Outer Identity Plate (quadrant-aligned, guaranteed zero overlap!)
             let lrect = label_rects[i];
+            let plate_bg = if selected {
+                p.panel.lerp_to_gamma(node_ink, 0.14_f32)
+            } else if hovered {
+                p.panel.lerp_to_gamma(p.hover, 0.70_f32)
+            } else {
+                stage_floor
+            };
             if selected || hovered {
                 painter.rect(
                     lrect.expand2(vec2(4.0_f32, 2.0_f32)),
                     6,
-                    if selected {
-                        p.panel.lerp_to_gamma(node_ink, 0.14_f32)
-                    } else {
-                        p.panel.lerp_to_gamma(p.hover, 0.70_f32)
-                    },
+                    plate_bg,
                     Stroke::new(
-                        1.0_f32,
-                        if selected {
+                        if resp.has_focus() { 1.4_f32 } else { 1.0_f32 },
+                        if resp.has_focus() {
+                            p.ink_on(node_ink, plate_bg)
+                        } else if selected {
                             node_ink.gamma_multiply(0.65_f32)
                         } else {
                             p.border
@@ -1444,12 +1457,14 @@ impl View {
             } else {
                 display_name.to_owned()
             };
+            // Keep all text opaque and WCAG-resolved against the actual plate/stage background;
+            // dim only backing plates, wires, and sigil scrims.
             let name_col = if dimmed {
-                p.muted.gamma_multiply(0.75_f32)
+                p.ink_on(p.muted, plate_bg)
             } else if matches!(identity, Identity::Persona(_)) {
-                p.text
+                p.ink_on(p.text, plate_bg)
             } else {
-                p.text.lerp_to_gamma(p.muted, 0.15_f32)
+                p.ink_on(p.text.lerp_to_gamma(p.muted, 0.15_f32), plate_bg)
             };
             let name_galley = egui::WidgetText::from(
                 RichText::new(&name_txt).size(12.5_f32).strong(),
@@ -1462,18 +1477,18 @@ impl View {
             );
 
             let (state_dot, state_col) = match row.status {
-                NodeStatus::Live => ("● ", p.ink(TEAL)),
-                NodeStatus::Paused => ("▪ ", p.ink(CORAL_PAUSED)),
-                NodeStatus::Waiting => ("○ ", p.ink(p.amber)),
-                NodeStatus::Idle => ("", p.muted),
-                NodeStatus::Anchor => ("", p.muted),
+                NodeStatus::Live => ("● ", p.ink_on(TEAL, plate_bg)),
+                NodeStatus::Paused => ("▪ ", p.ink_on(CORAL_PAUSED, plate_bg)),
+                NodeStatus::Waiting => ("○ ", p.ink_on(p.amber, plate_bg)),
+                NodeStatus::Idle => ("", p.ink_on(p.muted, plate_bg)),
+                NodeStatus::Anchor => ("", p.ink_on(p.muted, plate_bg)),
             };
             let sub_txt = format!(
                 "{state_dot}{} · ↑{} ↓{}",
                 row.short_state, row.sent, row.received
             );
             let sub_col = if dimmed {
-                p.muted.gamma_multiply(0.60_f32)
+                p.ink_on(p.muted, plate_bg)
             } else {
                 state_col
             };
@@ -1504,6 +1519,21 @@ impl View {
             painter.galley(pos2(line1_x, line1_y), name_galley, name_col);
             painter.galley(pos2(line2_x, line2_y), sub_galley, sub_col);
 
+            resp.widget_info(|| {
+                let state_desc = if row.short_state.is_empty() {
+                    identity.role()
+                } else {
+                    row.short_state.as_str()
+                };
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!(
+                        "{name_txt}, {state_desc}, {} sent, {} received",
+                        row.sent, row.received
+                    ),
+                )
+            });
             if resp.clicked() {
                 self.toggle_orbital_node(row.node, row.sent > 0, shift_held);
             }
@@ -1672,16 +1702,25 @@ fn paint_chord_legend_chip(
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, total_h), sense);
     let painter = ui.painter();
+    let interactive = !matches!(swatch, LegendSwatch::Live);
     let fill = if active {
-        tint.gamma_multiply(if dark { 0.20_f32 } else { 0.14_f32 })
-    } else if resp.hovered() && !matches!(swatch, LegendSwatch::Live) {
+        p.panel
+            .lerp_to_gamma(tint, if dark { 0.20_f32 } else { 0.14_f32 })
+    } else if interactive && (resp.hovered() || resp.has_focus()) {
         p.hover
     } else {
         p.field
     };
-    let border = if active {
+    let text_col = if active || (interactive && (resp.hovered() || resp.has_focus())) {
+        p.ink_on(tint, fill)
+    } else {
+        p.ink_on(p.text, fill)
+    };
+    let border = if interactive && resp.has_focus() {
+        text_col
+    } else if active {
         tint.gamma_multiply(0.75_f32)
-    } else if resp.hovered() && !matches!(swatch, LegendSwatch::Live) {
+    } else if interactive && resp.hovered() {
         p.border.lerp_to_gamma(tint, 0.45_f32)
     } else {
         p.border.gamma_multiply(0.75_f32)
@@ -1690,7 +1729,16 @@ fn paint_chord_legend_chip(
         rect,
         5,
         fill,
-        Stroke::new(if active { 1.0_f32 } else { 0.8_f32 }, border),
+        Stroke::new(
+            if interactive && resp.has_focus() {
+                1.4_f32
+            } else if active {
+                1.0_f32
+            } else {
+                0.8_f32
+            },
+            border,
+        ),
         egui::StrokeKind::Inside,
     );
 
@@ -1726,7 +1774,6 @@ fn paint_chord_legend_chip(
             painter.circle_filled(bc, 2.2_f32, tint);
         }
     }
-    let text_col = if active || resp.hovered() { tint } else { p.text };
     painter.galley(
         pos2(sx + swatch_w + gap, cy - galley.size().y * 0.5_f32),
         galley,

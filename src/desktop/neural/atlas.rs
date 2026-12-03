@@ -791,7 +791,13 @@ impl Panel {
                             paint_observatory_identity_chip(ui, s, member_state);
                         }
                         if !report.inputs.is_empty() {
-                            theme::badge(ui, "Contextual probe", TEAL);
+                            if let Some(auto_label) =
+                                self.auto_preset_label.filter(|_| report.source.is_none())
+                            {
+                                paint_auto_probe_badge(ui, auto_label);
+                            } else {
+                                theme::badge(ui, "Contextual probe", TEAL);
+                            }
                             let active_inputs = input_label(&report.inputs).replace("  ·  ", " · ");
                             ui.add(
                                 egui::Label::new(
@@ -1019,7 +1025,6 @@ impl Panel {
                                 }
                             });
                             let teal_ink = p.ink(TEAL);
-                            let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
                             let accent_ink = p.ink(theme::ACCENT);
                             for spread_row in spreads.iter().take(4) {
                                 let axis_idx = spread_row.axis_idx;
@@ -1036,6 +1041,12 @@ impl Panel {
                                     } else {
                                         p.field
                                     };
+                                    let row_title_col = if selected {
+                                        p.ink_on(TEAL, fill)
+                                    } else {
+                                        p.ink_on(p.text, fill)
+                                    };
+                                    let row_gold_ink = p.ink_on(EVOLUTION_REVERSAL_GOLD, fill);
                                     let edge = if selected {
                                         teal_ink.gamma_multiply(0.65_f32)
                                     } else {
@@ -1064,11 +1075,7 @@ impl Panel {
                                                         RichText::new(title(ax))
                                                             .size(12.5_f32)
                                                             .strong()
-                                                            .color(if selected {
-                                                                teal_ink
-                                                            } else {
-                                                                p.text
-                                                            }),
+                                                            .color(row_title_col),
                                                     )
                                                     .wrap_mode(egui::TextWrapMode::Extend)
                                                     .selectable(false),
@@ -1080,15 +1087,21 @@ impl Panel {
                                                                 .monospace()
                                                                 .size(11.0_f32)
                                                                 .strong()
-                                                                .color(gold_ink),
+                                                                .color(row_gold_ink),
                                                         )
                                                         .wrap_mode(egui::TextWrapMode::Extend)
                                                         .selectable(false),
                                                     );
                                                 }
                                                 if selected {
+                                                    let spot_fill =
+                                                        accent_ink.gamma_multiply(0.12_f32);
+                                                    let spot_ink = p.ink_on(
+                                                        theme::ACCENT,
+                                                        fill.blend(spot_fill),
+                                                    );
                                                     egui::Frame::new()
-                                                        .fill(accent_ink.gamma_multiply(0.12_f32))
+                                                        .fill(spot_fill)
                                                         .stroke(Stroke::new(
                                                             0.75_f32,
                                                             accent_ink.gamma_multiply(0.35_f32),
@@ -1102,7 +1115,7 @@ impl Panel {
                                                                         .monospace()
                                                                         .size(9.5_f32)
                                                                         .strong()
-                                                                        .color(accent_ink),
+                                                                        .color(spot_ink),
                                                                 )
                                                                 .wrap_mode(
                                                                     egui::TextWrapMode::Extend,
@@ -1116,10 +1129,14 @@ impl Panel {
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
+                                                        let delta_fill =
+                                                            teal_ink.gamma_multiply(0.10_f32);
+                                                        let delta_ink = p.ink_on(
+                                                            TEAL,
+                                                            fill.blend(delta_fill),
+                                                        );
                                                         egui::Frame::new()
-                                                            .fill(
-                                                                teal_ink.gamma_multiply(0.10_f32),
-                                                            )
+                                                            .fill(delta_fill)
                                                             .stroke(Stroke::new(
                                                                 0.75_f32,
                                                                 teal_ink.gamma_multiply(0.28_f32),
@@ -1137,7 +1154,7 @@ impl Panel {
                                                                         .monospace()
                                                                         .size(11.0_f32)
                                                                         .strong()
-                                                                        .color(teal_ink),
+                                                                        .color(delta_ink),
                                                                     )
                                                                     .wrap_mode(
                                                                         egui::TextWrapMode::Extend,
@@ -1149,8 +1166,8 @@ impl Panel {
                                                 );
                                             });
 
-                                            let lo_ink = p.ink(spread_row.lo_hue);
-                                            let hi_ink = p.ink(spread_row.hi_hue);
+                                            let lo_ink = p.ink_on(spread_row.lo_hue, fill);
+                                            let hi_ink = p.ink_on(spread_row.hi_hue, fill);
                                             if row_w >= 330.0_f32 {
                                                 let side_w = (row_w * 0.25_f32)
                                                     .clamp(86.0_f32, 148.0_f32);
@@ -1473,6 +1490,13 @@ impl Panel {
             ui.small(
                 "Hollow marks: first model   ·   Solid stems & marks: chosen epoch   ·   Scale: −1 to +1",
             );
+            if constellation.len() < 2 && !report.inputs.is_empty() {
+                if let Some(auto_label) =
+                    self.auto_preset_label.filter(|_| report.source.is_none())
+                {
+                    paint_auto_probe_badge(ui, auto_label);
+                }
+            }
             if let Some((ref a, ref b)) = self.spotlight_pair {
                 let name_a = visible
                     .iter()
@@ -1906,20 +1930,26 @@ fn draw_evolution_callout(
     };
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let gold_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
-    let teal_ink = p.ink(TEAL);
+    let tint_base = p.ink(if lead.total_reversals > 0 {
+        EVOLUTION_REVERSAL_GOLD
+    } else {
+        TEAL
+    });
+    let has_shifts = !lead.shifts.is_empty();
+    let fill = if has_shifts {
+        p.panel
+            .lerp_to_gamma(tint_base, if dark { 0.10_f32 } else { 0.06_f32 })
+    } else {
+        p.field
+    };
+    let gold_ink = p.ink_on(EVOLUTION_REVERSAL_GOLD, fill);
+    let teal_ink = p.ink_on(TEAL, fill);
     let accent_ink = if lead.total_reversals > 0 {
         gold_ink
     } else {
         teal_ink
     };
-    let has_shifts = !lead.shifts.is_empty();
-    let fill = if has_shifts {
-        p.panel
-            .lerp_to_gamma(accent_ink, if dark { 0.10_f32 } else { 0.06_f32 })
-    } else {
-        p.field
-    };
+    let card_muted = p.ink_on(p.muted, fill);
     let border = if has_shifts {
         accent_ink.gamma_multiply(if dark { 0.44_f32 } else { 0.38_f32 })
     } else {
@@ -1954,7 +1984,7 @@ fn draw_evolution_callout(
                                 RichText::new(display_name.as_str())
                                     .size(11.5_f32)
                                     .strong()
-                                    .color(p.ink(lead.hue)),
+                                    .color(p.ink_on(lead.hue, fill)),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .selectable(false),
@@ -1980,7 +2010,7 @@ fn draw_evolution_callout(
                             egui::Label::new(
                                 RichText::new("on this situation")
                                     .size(11.0_f32)
-                                    .color(p.muted),
+                                    .color(card_muted),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .selectable(false),
@@ -2035,7 +2065,7 @@ fn draw_evolution_callout(
                                             RichText::new(format!("+{}", others.len()))
                                                 .monospace()
                                                 .size(10.0_f32)
-                                                .color(p.muted),
+                                                .color(card_muted),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend)
                                         .selectable(false),
@@ -2092,7 +2122,7 @@ fn draw_evolution_callout(
                             "No output shift on this situation · Δ 0.00"
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(note).size(11.0_f32).color(p.muted))
+                            egui::Label::new(RichText::new(note).size(11.0_f32).color(card_muted))
                                 .wrap_mode(egui::TextWrapMode::Truncate)
                                 .selectable(false),
                         )
@@ -2129,7 +2159,7 @@ fn draw_evolution_callout(
                             } else if shift.delta >= 0.0_f64 {
                                 teal_ink
                             } else {
-                                p.ink(theme::ACCENT)
+                                p.ink_on(theme::ACCENT, fill)
                             };
                             let name_rt = RichText::new(title(shift.id))
                                 .size(11.0_f32)
@@ -2172,7 +2202,7 @@ fn draw_evolution_callout(
                     let item_gap = 4.0_f32;
                     let sep_rt = RichText::new("·")
                         .size(11.0_f32)
-                        .color(p.muted);
+                        .color(card_muted);
                     let sep_total = measure(ui, &sep_rt).x + item_gap * 2.0_f32;
 
                     let visible_count = if candidates.len() >= 3 {
@@ -2191,7 +2221,7 @@ fn draw_evolution_callout(
                         RichText::new(format!("+{remaining}"))
                             .monospace()
                             .size(10.0_f32)
-                            .color(p.muted)
+                            .color(card_muted)
                     });
                     let more_w = more_rt
                         .as_ref()
@@ -2487,6 +2517,51 @@ fn paint_dashed_circle(
     }
 }
 
+/// Atomic high-contrast pill labelling an auto-selected high-divergence probe
+/// directly at the point of reading without altering Situation preset labels.
+fn paint_auto_probe_badge(ui: &mut Ui, preset_label: &str) {
+    let p = theme::palette(ui);
+    let tint = p.ink(EVOLUTION_REVERSAL_GOLD);
+    let fill = tint.gamma_multiply(0.12_f32);
+    let ink = p.ink_on(EVOLUTION_REVERSAL_GOLD, fill);
+    let galley = egui::WidgetText::from(
+        RichText::new("Auto-selected probe")
+            .size(12.0_f32)
+            .strong()
+            .color(ink),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(6.0_f32, 2.0_f32);
+    let size = egui::vec2(
+        galley.size().x.ceil() + pad.x * 2.0_f32,
+        galley.size().y.ceil() + pad.y * 2.0_f32,
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        6.0_f32,
+        fill,
+        Stroke::new(0.75_f32, tint.gamma_multiply(0.36_f32)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x,
+            rect.center().y - galley.size().y * 0.5_f32,
+        ),
+        galley,
+        ink,
+    );
+    resp.on_hover_text(format!(
+        "Auto-selected high-divergence probe ({preset_label})\nPicked on open because the All unknown baseline had Δ 0.00 for evolved models.\nClick All unknown in the Situation bar anytime to inspect the baseline."
+    ));
+}
+
 /// Painted Observatory Identity Chip showing each persona's constellation sigil,
 /// epoch state, and polarity-reversal count with zero fabrication.
 fn paint_observatory_identity_chip(
@@ -2499,12 +2574,6 @@ fn paint_observatory_identity_chip(
     let dimmed = pair_member == Some(false);
     let highlighted = pair_member == Some(true);
     let raw_ink = p.ink(s.hue);
-    let ink = if dimmed {
-        raw_ink.gamma_multiply(0.55_f32)
-    } else {
-        raw_ink
-    };
-    let rev_ink = p.ink(EVOLUTION_REVERSAL_GOLD);
     let rev_count = s.shifts.iter().filter(|sh| sh.reversed).count();
     let has_ghost = s.e1_ghost.is_some();
 
@@ -2520,6 +2589,17 @@ fn paint_observatory_identity_chip(
             0.065_f32
         },
     );
+    let ink = if dimmed {
+        p.ink_on(p.muted, fill)
+    } else {
+        p.ink_on(s.hue, fill)
+    };
+    let tag_ink = p.ink_on(p.muted, fill);
+    let rev_ink = if dimmed {
+        p.ink_on(p.muted, fill)
+    } else {
+        p.ink_on(EVOLUTION_REVERSAL_GOLD, fill)
+    };
     let edge = if highlighted {
         raw_ink.gamma_multiply(if dark { 0.80_f32 } else { 0.70_f32 })
     } else if dimmed {
@@ -2613,7 +2693,7 @@ fn paint_observatory_identity_chip(
                         RichText::new(epoch_tag)
                             .monospace()
                             .size(10.0_f32)
-                            .color(p.muted),
+                            .color(tag_ink),
                     )
                     .wrap_mode(egui::TextWrapMode::Extend)
                     .selectable(false),
@@ -3410,11 +3490,7 @@ fn tension_heat_colors(
     let border = p
         .border
         .lerp_to_gamma(heat_hue, if dark { 0.30_f32 + 0.42_f32 * t } else { 0.26_f32 + 0.40_f32 * t });
-    let text = if t >= 0.42_f32 {
-        p.text
-    } else {
-        p.text.gamma_multiply(if dark { 0.90_f32 } else { 0.88_f32 })
-    };
+    let text = p.ink_on(p.text, fill);
     (fill, border, text)
 }
 
@@ -3652,7 +3728,7 @@ fn paint_tension_matrix_panel(
                     egui::Align2::LEFT_CENTER,
                     "L1",
                     FontId::monospace(8.5_f32),
-                    p.muted,
+                    p.ink_on(p.muted, plate_fill),
                 );
 
                 let max_col_chars = if cell_w >= 76.0_f32 {
@@ -3667,7 +3743,7 @@ fn paint_tension_matrix_panel(
                 // Column headers
                 for (c, &ci) in matrix_indices.iter().enumerate() {
                     let s = &constellation[ci];
-                    let ink = p.ink(s.hue);
+                    let ink = p.ink_on(s.hue, plate_fill);
                     let cx = grid_x0 + (c as f32) * (cell_w + cell_gap) + cell_w * 0.5_f32;
                     let cy = rect.top() + col_hdr_h * 0.5_f32;
                     let is_pair_col = active_pair_indices.is_some_and(|(a, b)| ci == a || ci == b);
@@ -3684,7 +3760,7 @@ fn paint_tension_matrix_panel(
                 // Rows & Cells
                 for (r, &ri) in matrix_indices.iter().enumerate() {
                     let sr = &constellation[ri];
-                    let row_ink = p.ink(sr.hue);
+                    let row_ink = p.ink_on(sr.hue, plate_fill);
                     let ry = grid_y0 + (r as f32) * (cell_h + cell_gap) + cell_h * 0.5_f32;
                     painter.text(
                         egui::pos2(grid_x0 - 5.0_f32, ry),
@@ -3716,17 +3792,21 @@ fn paint_tension_matrix_panel(
                                 painter.circle_filled(
                                     egui::pos2(dot_x, cr.center().y),
                                     2.5_f32,
-                                    row_ink,
+                                    p.ink_on(sr.hue, dial_well),
                                 );
                                 painter.text(
                                     egui::pos2(dot_x + 5.5_f32, cr.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     format!("E{}", sr.epoch),
                                     FontId::monospace(9.0_f32),
-                                    p.muted,
+                                    p.ink_on(p.muted, dial_well),
                                 );
                             } else {
-                                painter.circle_filled(cr.center(), 2.6_f32, row_ink);
+                                painter.circle_filled(
+                                    cr.center(),
+                                    2.6_f32,
+                                    p.ink_on(sr.hue, dial_well),
+                                );
                             }
                             continue;
                         }
@@ -3740,7 +3820,7 @@ fn paint_tension_matrix_panel(
                                 let (f, b, t) = tension_heat_colors(l1, dial_well, p, dark);
                                 (f, b, t, format!("{l1:.2}"))
                             }
-                            None => (dial_well, p.border, p.muted, "—".to_owned()),
+                            None => (dial_well, p.border, p.ink_on(p.muted, dial_well), "—".to_owned()),
                         };
                         let is_selected = active_pair_indices == Some(key_pair);
                         let is_hovered = hovered_pair == Some(key_pair);
@@ -3770,7 +3850,7 @@ fn paint_tension_matrix_panel(
                                 egui::Align2::RIGHT_TOP,
                                 format!("↔{}", pt.opposing_count),
                                 FontId::monospace(8.5_f32),
-                                text_col,
+                                p.ink_on(EVOLUTION_REVERSAL_GOLD, fill),
                             );
                         }
                     }
@@ -3841,6 +3921,11 @@ fn paint_tension_matrix_panel(
             } else {
                 p.field
             };
+            let card_gold = p.ink_on(EVOLUTION_REVERSAL_GOLD, card_fill);
+            let card_teal = p.ink_on(TEAL, card_fill);
+            let card_accent = p.ink_on(theme::ACCENT, card_fill);
+            let card_text = p.ink_on(p.text, card_fill);
+            let card_muted = p.ink_on(p.muted, card_fill);
             egui::Frame::new()
                 .fill(card_fill)
                 .stroke(Stroke::new(1.0_f32, card_edge))
@@ -3858,7 +3943,7 @@ fn paint_tension_matrix_panel(
                                         .monospace()
                                         .size(9.0_f32)
                                         .strong()
-                                        .color(if is_active { gold_ink } else { p.muted }),
+                                        .color(if is_active { card_gold } else { card_muted }),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
@@ -3868,14 +3953,14 @@ fn paint_tension_matrix_panel(
                                     RichText::new(excerpt(sa.name, 10))
                                         .size(11.0_f32)
                                         .strong()
-                                        .color(p.ink(sa.hue)),
+                                        .color(p.ink_on(sa.hue, card_fill)),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("↔").size(10.5_f32).color(p.muted),
+                                    RichText::new("↔").size(10.5_f32).color(card_muted),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
@@ -3885,7 +3970,7 @@ fn paint_tension_matrix_panel(
                                     RichText::new(excerpt(sb.name, 10))
                                         .size(11.0_f32)
                                         .strong()
-                                        .color(p.ink(sb.hue)),
+                                        .color(p.ink_on(sb.hue, card_fill)),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
@@ -3904,11 +3989,11 @@ fn paint_tension_matrix_panel(
                                                 .size(10.5_f32)
                                                 .strong()
                                                 .color(if is_active {
-                                                    gold_ink
+                                                    card_gold
                                                 } else if pt.mean_l1.is_some() {
-                                                    p.ink(TEAL)
+                                                    card_teal
                                                 } else {
-                                                    p.muted
+                                                    card_muted
                                                 }),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend)
@@ -3951,7 +4036,11 @@ fn paint_tension_matrix_panel(
                                     egui::Label::new(
                                         RichText::new(title(ax_id))
                                             .size(10.5_f32)
-                                            .color(if is_ax_focus { accent_ink } else { p.text }),
+                                            .color(if is_ax_focus {
+                                                card_accent
+                                            } else {
+                                                card_text
+                                            }),
                                     )
                                     .truncate()
                                     .selectable(false),
@@ -3967,9 +4056,9 @@ fn paint_tension_matrix_panel(
                                                     .size(10.0_f32)
                                                     .strong()
                                                     .color(if va * vb < 0.0_f64 {
-                                                        gold_ink
+                                                        card_gold
                                                     } else {
-                                                        p.ink(TEAL)
+                                                        card_teal
                                                     }),
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend)
@@ -3980,7 +4069,7 @@ fn paint_tension_matrix_panel(
                                                 RichText::new(format!("{va:+.2} / {vb:+.2}"))
                                                     .monospace()
                                                     .size(9.5_f32)
-                                                    .color(p.muted),
+                                                    .color(card_muted),
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend)
                                             .selectable(false),

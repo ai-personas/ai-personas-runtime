@@ -159,6 +159,8 @@ pub(super) struct Monitor {
     cache: SnapshotCache,
     working_directory: PathBuf,
     last_toolchain_scan: Option<std::time::Instant>,
+    last_toolchain: Option<ai_personas::neural::context::WorkspaceToolchain>,
+    toolchain_dirty: bool,
 }
 
 pub(super) struct Refresh {
@@ -176,9 +178,10 @@ impl Monitor {
             self.connection = Some(db);
         }
         let version = self.connection.as_ref().unwrap().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        let version_changed = self.version != Some(version);
         let deadline_reached = self.appraisal_deadline.is_some_and(|time| neural::now() >= time);
         let mut dir_changed = false;
-        let snapshot = if self.version == Some(version) && !deadline_reached {
+        let snapshot = if !version_changed && !deadline_reached {
             None
         } else {
             let fresh = snapshot_with_cache(root, after, known, &mut self.cache)?;
@@ -194,19 +197,33 @@ impl Monitor {
             }
             Some(fresh)
         };
-        let toolchain = if dir_changed
-            || self
-                .last_toolchain_scan
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3))
-        {
+        if version_changed || dir_changed {
+            self.toolchain_dirty = true;
+        }
+        let should_scan_toolchain = dir_changed
+            || match self.last_toolchain_scan {
+                None => true,
+                Some(last) => {
+                    let elapsed = last.elapsed();
+                    (self.toolchain_dirty && elapsed >= std::time::Duration::from_secs(3))
+                        || elapsed >= std::time::Duration::from_secs(30)
+                }
+            };
+        let toolchain = if should_scan_toolchain {
             self.last_toolchain_scan = Some(std::time::Instant::now());
+            self.toolchain_dirty = false;
             let scanned = if self.working_directory.as_os_str().is_empty() {
                 ai_personas::neural::context::WorkspaceToolchain::default()
             } else {
                 ai_personas::neural::context::scan_workspace_toolchain(&self.working_directory)
                     .unwrap_or_default()
             };
-            Some(scanned)
+            if dir_changed || self.last_toolchain.as_ref() != Some(&scanned) {
+                self.last_toolchain = Some(scanned.clone());
+                Some(scanned)
+            } else {
+                None
+            }
         } else {
             None
         };

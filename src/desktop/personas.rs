@@ -142,8 +142,9 @@ impl App {
                         _ => self.persona_work(ui, &v),
                     }
                     if v["truncated"] == true {
+                        let p = theme::palette(ui);
                         ui.colored_label(
-                            theme::ACCENT,
+                            p.ink_on(theme::ACCENT, p.canvas),
                             "This inspection contains a subset of retained revisions.",
                         );
                     }
@@ -155,7 +156,11 @@ impl App {
 
     fn persona_character(&mut self, ui: &mut Ui, v: &Value) {
         if v["lifecycle"]["quarantined"] == true {
-            ui.colored_label(theme::ACCENT, "This identity is quarantined.");
+            let p = theme::palette(ui);
+            ui.colored_label(
+                p.ink_on(theme::ACCENT, p.canvas),
+                "This identity is quarantined.",
+            );
         }
         if v["character"].is_null() {
             ui.label("No accepted character account is available in this inspection.");

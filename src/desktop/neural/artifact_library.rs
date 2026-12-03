@@ -10,6 +10,9 @@ const ARCHIVE_COLOR: Color32 = Color32::from_rgb(230, 180, 96);
 const OTHER_COLOR: Color32 = Color32::from_rgb(160, 166, 172);
 const CARD_PADDING_V: i8 = 6;
 const CARD_GAP: f32 = 5.0_f32;
+const ASSETS_INDEX_CACHE_ID: &str = "artifact-library-assets-index";
+const SCOPE_SUMMARY_CACHE_ID: &str = "artifact-library-scope-summary";
+const VIEW_ROWS_CACHE_ID: &str = "artifact-library-view-rows";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Discipline {
@@ -24,21 +27,31 @@ enum Discipline {
 }
 
 impl Discipline {
-    fn from_path(path: &str) -> Self {
-        let ext = path_ext_lower(path);
-        if is_gerber_ext(&ext) || is_pcb_cam_ext(&ext) || is_3d_cad_ext(&ext) {
+    const ALL: [Self; 8] = [
+        Self::CadPcb,
+        Self::Schematics,
+        Self::Data,
+        Self::Media,
+        Self::Docs,
+        Self::Code,
+        Self::Packages,
+        Self::Other,
+    ];
+
+    fn from_ext(ext: &str) -> Self {
+        if is_gerber_ext(ext) || is_pcb_cam_ext(ext) || is_3d_cad_ext(ext) {
             Self::CadPcb
-        } else if is_schematic_ext(&ext) {
+        } else if is_schematic_ext(ext) {
             Self::Schematics
-        } else if is_data_ext(&ext) {
+        } else if is_data_ext(ext) {
             Self::Data
-        } else if is_media_ext(&ext) {
+        } else if is_media_ext(ext) {
             Self::Media
-        } else if is_doc_ext(&ext) {
+        } else if is_doc_ext(ext) {
             Self::Docs
-        } else if is_code_ext(&ext) {
+        } else if is_code_ext(ext) {
             Self::Code
-        } else if is_archive_ext(&ext) {
+        } else if is_archive_ext(ext) {
             Self::Packages
         } else {
             Self::Other
@@ -117,6 +130,149 @@ impl Discipline {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct AssetsGen {
+    root: PathBuf,
+    generation: u64,
+    cursor: i64,
+    len: usize,
+    ptr: usize,
+    first_ref: String,
+    last_ref: String,
+}
+
+impl AssetsGen {
+    fn from_app(app: &App) -> Self {
+        Self {
+            root: app.root.clone(),
+            generation: app.home_index.generation,
+            cursor: app.snapshot.cursor,
+            len: app.snapshot.assets.len(),
+            ptr: app.snapshot.assets.as_ptr() as usize,
+            first_ref: app
+                .snapshot
+                .assets
+                .first()
+                .map_or_else(String::new, |a| s(a, "reference").to_owned()),
+            last_ref: app
+                .snapshot
+                .assets
+                .last()
+                .map_or_else(String::new, |a| s(a, "reference").to_owned()),
+        }
+    }
+
+    fn matches(&self, app: &App) -> bool {
+        let first = app
+            .snapshot
+            .assets
+            .first()
+            .map_or("", |a| s(a, "reference"));
+        let last = app
+            .snapshot
+            .assets
+            .last()
+            .map_or("", |a| s(a, "reference"));
+        self.generation == app.home_index.generation
+            && self.cursor == app.snapshot.cursor
+            && self.len == app.snapshot.assets.len()
+            && self.ptr == app.snapshot.assets.as_ptr() as usize
+            && self.root == app.root
+            && self.first_ref == first
+            && self.last_ref == last
+    }
+}
+
+struct IndexedAsset {
+    index: usize,
+    is_retired: bool,
+    is_current: bool,
+    owner: String,
+    work: String,
+    path: String,
+    path_lower: String,
+    cues_lower: String,
+    is_3d_cad: bool,
+    is_pcb_cam: bool,
+    is_gerber: bool,
+    discipline: Discipline,
+    format_tag: &'static str,
+    format_col: Color32,
+    ext_code: String,
+    ext_col: Color32,
+    ext_desc: &'static str,
+    size_bytes: u64,
+}
+
+impl IndexedAsset {
+    fn matches_format_tag(&self, tag: &str) -> bool {
+        if tag.eq_ignore_ascii_case("gerber") {
+            self.is_gerber
+        } else {
+            self.format_tag.eq_ignore_ascii_case(tag)
+        }
+    }
+}
+
+struct AssetsIndexCache {
+    assets_gen: AssetsGen,
+    items: Vec<IndexedAsset>,
+}
+
+struct CachedScopeSummary {
+    assets_gen: AssetsGen,
+    retired: bool,
+    owner: String,
+    work: String,
+    active_disc: Option<Discipline>,
+    active_tag: Option<String>,
+    summary: ScopeSummary,
+    search_tooltip: String,
+}
+
+impl CachedScopeSummary {
+    fn matches(
+        &self,
+        app: &App,
+        active_disc: Option<Discipline>,
+        active_tag: Option<&str>,
+    ) -> bool {
+        self.assets_gen.matches(app)
+            && self.retired == app.retired_assets
+            && self.owner == app.asset_owner
+            && self.work == app.asset_work
+            && self.active_disc == active_disc
+            && self.active_tag.as_deref() == active_tag
+    }
+}
+
+struct CachedLibraryView {
+    assets_gen: AssetsGen,
+    retired: bool,
+    owner: String,
+    work: String,
+    directory: String,
+    raw_filter: String,
+    query: String,
+    total: usize,
+    rows: Vec<Entry>,
+    folder_discs: BTreeMap<String, Vec<Discipline>>,
+    ext_summary: Vec<(String, usize, Color32)>,
+    ext_hover: String,
+    browse_count_text: String,
+}
+
+impl CachedLibraryView {
+    fn matches(&self, app: &App) -> bool {
+        self.assets_gen.matches(app)
+            && self.retired == app.retired_assets
+            && self.owner == app.asset_owner
+            && self.work == app.asset_work
+            && self.directory == app.artifact_folders.directory
+            && self.raw_filter == app.asset_filter
+    }
+}
+
 struct ScopeSummary {
     current_count: usize,
     retired_count: usize,
@@ -126,6 +282,340 @@ struct ScopeSummary {
     disciplines: Vec<(Discipline, usize, &'static str, Color32)>,
     format_tags: Vec<(&'static str, usize, Color32)>,
     discipline_formats: BTreeMap<Discipline, Vec<(&'static str, usize, Color32)>>,
+}
+
+fn build_assets_index(app: &App) -> AssetsIndexCache {
+    let mut items = Vec::with_capacity(app.snapshot.assets.len());
+    for (index, asset) in app.snapshot.assets.iter().enumerate() {
+        let b = &asset["body"];
+        let is_retired = b["retired"] == true;
+        let is_current = !is_retired && asset["current"] != false;
+        let path = s(b, "path");
+        let ext = path_ext_lower(path);
+        let is_gerber = is_gerber_ext(&ext);
+        let is_3d_cad = is_3d_cad_ext(&ext);
+        let is_pcb_cam = is_gerber || is_pcb_cam_ext(&ext);
+        let discipline = Discipline::from_ext(&ext);
+        let (format_tag, format_col) = ecosystem::format_pill(path);
+        let (ext_code, ext_col, ext_desc) =
+            specimen_ext_badge_parts(&ext, discipline, format_tag, format_col);
+        let cues_lower = if b["cues"].is_null() {
+            String::new()
+        } else {
+            b["cues"].to_string().to_lowercase()
+        };
+        items.push(IndexedAsset {
+            index,
+            is_retired,
+            is_current,
+            owner: s(b, "owner").to_owned(),
+            work: s(b, "work").to_owned(),
+            path: path.to_owned(),
+            path_lower: path.to_lowercase(),
+            cues_lower,
+            is_3d_cad,
+            is_pcb_cam,
+            is_gerber,
+            discipline,
+            format_tag,
+            format_col,
+            ext_code,
+            ext_col,
+            ext_desc,
+            size_bytes: asset["size"].as_u64().unwrap_or(0),
+        });
+    }
+    AssetsIndexCache {
+        assets_gen: AssetsGen::from_app(app),
+        items,
+    }
+}
+
+fn build_scope_summary(
+    app: &App,
+    assets_idx: &AssetsIndexCache,
+    active_disc: Option<Discipline>,
+    active_tag: Option<&str>,
+) -> CachedScopeSummary {
+    let mut current_count = 0usize;
+    let mut retired_count = 0usize;
+    let mut total_in_scope = 0usize;
+    let mut has_3d_cad = false;
+    let mut has_pcb_cam = false;
+    let mut disc_counts: BTreeMap<Discipline, usize> = BTreeMap::new();
+    let mut tag_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
+    let mut disc_tag_counts: BTreeMap<Discipline, BTreeMap<&'static str, (usize, Color32)>> =
+        BTreeMap::new();
+    let mut gerber_count = 0usize;
+
+    for item in &assets_idx.items {
+        if (!app.asset_owner.is_empty() && item.owner != app.asset_owner)
+            || (!app.asset_work.is_empty() && item.work != app.asset_work)
+        {
+            continue;
+        }
+        if item.is_retired {
+            retired_count += 1;
+        } else if item.is_current {
+            current_count += 1;
+        }
+        let in_scope = if app.retired_assets {
+            item.is_retired
+        } else {
+            item.is_current
+        };
+        if !in_scope {
+            continue;
+        }
+        total_in_scope += 1;
+        if item.is_3d_cad {
+            has_3d_cad = true;
+        }
+        if item.is_pcb_cam {
+            has_pcb_cam = true;
+        }
+        *disc_counts.entry(item.discipline).or_insert(0) += 1;
+        tag_counts
+            .entry(item.format_tag)
+            .or_insert((0, item.format_col))
+            .0 += 1;
+        disc_tag_counts
+            .entry(item.discipline)
+            .or_default()
+            .entry(item.format_tag)
+            .or_insert((0, item.format_col))
+            .0 += 1;
+        if item.is_gerber {
+            gerber_count += 1;
+            disc_tag_counts
+                .entry(item.discipline)
+                .or_default()
+                .entry("GERBER")
+                .or_insert((0, GERBER_COLOR))
+                .0 += 1;
+        }
+    }
+
+    if let Some(d) = active_disc {
+        disc_counts.entry(d).or_insert(0);
+    }
+    let mut disciplines: Vec<(Discipline, usize, &'static str, Color32)> = disc_counts
+        .into_iter()
+        .map(|(d, count)| (d, count, d.label(has_3d_cad, has_pcb_cam), d.color()))
+        .collect();
+    disciplines.sort_by_key(|&(d, count, _, _)| (std::cmp::Reverse(count), d.rank()));
+
+    let mut format_tags: Vec<(&'static str, usize, Color32)> = tag_counts
+        .into_iter()
+        .map(|(tag, (count, col))| (tag, count, col))
+        .collect();
+    if gerber_count > 0 || active_tag.is_some_and(|t| t.eq_ignore_ascii_case("gerber")) {
+        format_tags.push(("GERBER", gerber_count, GERBER_COLOR));
+    }
+    if let Some(tag_query) = active_tag {
+        let (canonical, col) = format_tag_pill(tag_query);
+        if !format_tags
+            .iter()
+            .any(|(t, _, _)| t.eq_ignore_ascii_case(canonical))
+        {
+            format_tags.push((canonical, 0, col));
+        }
+    }
+    format_tags.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), format_tag_rank(tag)));
+
+    let mut discipline_formats: BTreeMap<Discipline, Vec<(&'static str, usize, Color32)>> =
+        BTreeMap::new();
+    for (disc, map) in disc_tag_counts {
+        let mut list: Vec<(&'static str, usize, Color32)> = map
+            .into_iter()
+            .map(|(tag, (count, col))| (tag, count, col))
+            .collect();
+        list.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), format_tag_rank(tag)));
+        discipline_formats.insert(disc, list);
+    }
+
+    let summary = ScopeSummary {
+        current_count,
+        retired_count,
+        total_in_scope,
+        has_3d_cad,
+        has_pcb_cam,
+        disciplines,
+        format_tags,
+        discipline_formats,
+    };
+    let search_tooltip = format_search_tooltip(&summary);
+    CachedScopeSummary {
+        assets_gen: assets_idx.assets_gen.clone(),
+        retired: app.retired_assets,
+        owner: app.asset_owner.clone(),
+        work: app.asset_work.clone(),
+        active_disc,
+        active_tag: active_tag.map(str::to_owned),
+        summary,
+        search_tooltip,
+    }
+}
+
+fn build_library_view(
+    app: &App,
+    assets_idx: &AssetsIndexCache,
+    summary: &ScopeSummary,
+) -> CachedLibraryView {
+    let raw_filter = app.asset_filter.clone();
+    let query = raw_filter.trim().to_lowercase();
+    let search = !query.is_empty();
+    let active_disc = parse_discipline_filter(&query);
+    let format_tag = parse_format_tag(&query);
+
+    let mut disc_label_match = [false; 8];
+    if search && active_disc.is_none() && format_tag.is_none() {
+        for d in Discipline::ALL {
+            disc_label_match[d.rank()] = d
+                .label(summary.has_3d_cad, summary.has_pcb_cam)
+                .to_ascii_lowercase()
+                .contains(&query);
+        }
+    }
+
+    let mut paths: Vec<(usize, &str)> = Vec::new();
+    let mut folder_disc_sets: BTreeMap<String, BTreeSet<Discipline>> = BTreeMap::new();
+    let mut ext_counts: BTreeMap<&str, (usize, Color32)> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+    let prefix = if app.artifact_folders.directory.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", app.artifact_folders.directory)
+    };
+
+    for item in &assets_idx.items {
+        let in_scope = if app.retired_assets {
+            item.is_retired
+        } else {
+            item.is_current
+        };
+        if !in_scope
+            || (!app.asset_owner.is_empty() && item.owner != app.asset_owner)
+            || (!app.asset_work.is_empty() && item.work != app.asset_work)
+        {
+            continue;
+        }
+        let matches_query = if let Some(disc) = active_disc {
+            item.discipline == disc
+        } else if let Some(tag) = format_tag {
+            item.matches_format_tag(tag)
+        } else {
+            !search
+                || item.path_lower.contains(&query)
+                || item.cues_lower.contains(&query)
+                || item.matches_format_tag(&query)
+                || disc_label_match[item.discipline.rank()]
+        };
+        if !matches_query {
+            continue;
+        }
+        let p = item.path.as_str();
+        paths.push((item.index, p));
+
+        let in_dir = search || prefix.is_empty() || p.starts_with(&prefix);
+        if in_dir {
+            ext_counts
+                .entry(item.ext_code.as_str())
+                .or_insert((0, item.ext_col))
+                .0 += 1;
+            total_bytes = total_bytes.saturating_add(item.size_bytes);
+        }
+        if !search {
+            let rel = if prefix.is_empty() {
+                Some(p)
+            } else {
+                p.strip_prefix(&prefix)
+            };
+            if let Some(rest) = rel {
+                if let Some((first_folder, _)) = rest.split_once('/') {
+                    folder_disc_sets
+                        .entry(first_folder.to_owned())
+                        .or_default()
+                        .insert(item.discipline);
+                }
+            }
+        }
+    }
+
+    let folder_discs: BTreeMap<String, Vec<Discipline>> = folder_disc_sets
+        .into_iter()
+        .map(|(name, set)| {
+            let mut list: Vec<Discipline> = set.into_iter().collect();
+            list.sort_by_key(|d| d.rank());
+            (name, list)
+        })
+        .collect();
+
+    let mut ext_summary: Vec<(String, usize, Color32)> = ext_counts
+        .into_iter()
+        .map(|(code, (n, col))| (code.to_owned(), n, col))
+        .collect();
+    ext_summary.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let total = paths.len();
+    let rows = library_folders::entries(
+        (!search).then_some(app.artifact_folders.directory.as_str()),
+        paths,
+    );
+    let folders = rows
+        .iter()
+        .filter(|r| matches!(r, Entry::Folder { .. }))
+        .count();
+    let files_here = rows.len() - folders;
+    let browse_count_text = match (folders, files_here) {
+        (0, f) => counted(f as u64, "file", "files"),
+        (d, 0) => counted(d as u64, "folder", "folders"),
+        (d, f) => format!(
+            "{} · {}",
+            counted(d as u64, "folder", "folders"),
+            counted(f as u64, "file", "files")
+        ),
+    };
+    let ext_hover = if ext_summary.is_empty() {
+        String::new()
+    } else {
+        let scope_heading = if search {
+            "Matching file kinds"
+        } else if !app.artifact_folders.directory.is_empty() {
+            "File kinds in this folder"
+        } else {
+            "Retained file kinds"
+        };
+        let breakdown = ext_summary
+            .iter()
+            .map(|(code, n, _)| format!("{code} × {n}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if total_bytes > 0 {
+            format!(
+                "{scope_heading}:\n{breakdown}\nTotal retained size: {}",
+                size(total_bytes)
+            )
+        } else {
+            format!("{scope_heading}:\n{breakdown}")
+        }
+    };
+
+    CachedLibraryView {
+        assets_gen: assets_idx.assets_gen.clone(),
+        retired: app.retired_assets,
+        owner: app.asset_owner.clone(),
+        work: app.asset_work.clone(),
+        directory: app.artifact_folders.directory.clone(),
+        raw_filter,
+        query,
+        total,
+        rows,
+        folder_discs,
+        ext_summary,
+        ext_hover,
+        browse_count_text,
+    }
 }
 
 impl App {
@@ -139,120 +629,51 @@ impl App {
         self.viewer.clear_selection();
     }
 
-    fn scope_summary(&self) -> ScopeSummary {
-        let mut current_count = 0usize;
-        let mut retired_count = 0usize;
-        let mut total_in_scope = 0usize;
-        let mut has_3d_cad = false;
-        let mut has_pcb_cam = false;
-        let mut disc_counts: BTreeMap<Discipline, usize> = BTreeMap::new();
-        let mut tag_counts: BTreeMap<&'static str, (usize, Color32)> = BTreeMap::new();
-        let mut disc_tag_counts: BTreeMap<Discipline, BTreeMap<&'static str, (usize, Color32)>> =
-            BTreeMap::new();
-        let mut gerber_count = 0usize;
-
-        for asset in &self.snapshot.assets {
-            let b = &asset["body"];
-            if (!self.asset_owner.is_empty() && b["owner"] != self.asset_owner)
-                || (!self.asset_work.is_empty() && b["work"] != self.asset_work)
-            {
-                continue;
-            }
-            let is_retired = b["retired"] == true;
-            let is_current = !is_retired && asset["current"] != false;
-            if is_retired {
-                retired_count += 1;
-            } else if is_current {
-                current_count += 1;
-            }
-            let in_scope = if self.retired_assets {
-                is_retired
-            } else {
-                is_current
-            };
-            if !in_scope {
-                continue;
-            }
-            total_in_scope += 1;
-            let path = s(b, "path");
-            let ext = path_ext_lower(path);
-            if is_3d_cad_ext(&ext) {
-                has_3d_cad = true;
-            }
-            if is_gerber_ext(&ext) || is_pcb_cam_ext(&ext) {
-                has_pcb_cam = true;
-            }
-            let disc = Discipline::from_path(path);
-            *disc_counts.entry(disc).or_insert(0) += 1;
-            let (tag, col) = ecosystem::format_pill(path);
-            tag_counts.entry(tag).or_insert((0, col)).0 += 1;
-            disc_tag_counts
-                .entry(disc)
-                .or_default()
-                .entry(tag)
-                .or_insert((0, col))
-                .0 += 1;
-            if is_gerber_ext(&ext) {
-                gerber_count += 1;
-                disc_tag_counts
-                    .entry(disc)
-                    .or_default()
-                    .entry("GERBER")
-                    .or_insert((0, GERBER_COLOR))
-                    .0 += 1;
+    fn cached_assets_index(&self, ctx: &egui::Context) -> Arc<AssetsIndexCache> {
+        let id = egui::Id::new(ASSETS_INDEX_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<AssetsIndexCache>>(id)) {
+            if cached.assets_gen.matches(self) {
+                return cached;
             }
         }
+        let built = Arc::new(build_assets_index(self));
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
 
+    fn cached_scope_summary(
+        &self,
+        ctx: &egui::Context,
+        assets_idx: &AssetsIndexCache,
+    ) -> Arc<CachedScopeSummary> {
+        let id = egui::Id::new(SCOPE_SUMMARY_CACHE_ID);
         let active_disc = parse_discipline_filter(&self.asset_filter);
-        if let Some(d) = active_disc {
-            disc_counts.entry(d).or_insert(0);
-        }
-        let mut disciplines: Vec<(Discipline, usize, &'static str, Color32)> = disc_counts
-            .into_iter()
-            .map(|(d, count)| (d, count, d.label(has_3d_cad, has_pcb_cam), d.color()))
-            .collect();
-        disciplines.sort_by_key(|&(d, count, _, _)| (std::cmp::Reverse(count), d.rank()));
-
-        let mut format_tags: Vec<(&'static str, usize, Color32)> = tag_counts
-            .into_iter()
-            .map(|(tag, (count, col))| (tag, count, col))
-            .collect();
         let active_tag = parse_format_tag(&self.asset_filter);
-        if gerber_count > 0 || active_tag.is_some_and(|t| t.eq_ignore_ascii_case("gerber")) {
-            format_tags.push(("GERBER", gerber_count, GERBER_COLOR));
-        }
-        if let Some(tag_query) = active_tag {
-            let (canonical, col) = format_tag_pill(tag_query);
-            if !format_tags
-                .iter()
-                .any(|(t, _, _)| t.eq_ignore_ascii_case(canonical))
-            {
-                format_tags.push((canonical, 0, col));
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CachedScopeSummary>>(id)) {
+            if cached.matches(self, active_disc, active_tag) {
+                return cached;
             }
         }
-        format_tags.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), format_tag_rank(tag)));
+        let built = Arc::new(build_scope_summary(self, assets_idx, active_disc, active_tag));
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
+    }
 
-        let mut discipline_formats: BTreeMap<Discipline, Vec<(&'static str, usize, Color32)>> =
-            BTreeMap::new();
-        for (disc, map) in disc_tag_counts {
-            let mut list: Vec<(&'static str, usize, Color32)> = map
-                .into_iter()
-                .map(|(tag, (count, col))| (tag, count, col))
-                .collect();
-            list.sort_by_key(|&(tag, count, _)| (std::cmp::Reverse(count), format_tag_rank(tag)));
-            discipline_formats.insert(disc, list);
+    fn cached_library_view(
+        &self,
+        ctx: &egui::Context,
+        assets_idx: &AssetsIndexCache,
+        summary: &ScopeSummary,
+    ) -> Arc<CachedLibraryView> {
+        let id = egui::Id::new(VIEW_ROWS_CACHE_ID);
+        if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CachedLibraryView>>(id)) {
+            if cached.matches(self) {
+                return cached;
+            }
         }
-
-        ScopeSummary {
-            current_count,
-            retired_count,
-            total_in_scope,
-            has_3d_cad,
-            has_pcb_cam,
-            disciplines,
-            format_tags,
-            discipline_formats,
-        }
+        let built = Arc::new(build_library_view(self, assets_idx, summary));
+        ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&built)));
+        built
     }
 
     fn library_filters(&mut self, ui: &mut Ui, current_count: usize, retired_count: usize) {
@@ -895,7 +1316,7 @@ impl App {
                     paint_micro_pill(
                         ui,
                         "FOLDER",
-                        folder_ink,
+                        palette.ink_on(theme::ACCENT, palette.plinth),
                         palette.plinth,
                         folder_ink.gamma_multiply(0.35_f32),
                     );
@@ -934,20 +1355,23 @@ impl App {
     }
 
     fn specimen_file_row(
-        &mut self,
+        &self,
         ui: &mut Ui,
         asset: &Value,
+        indexed: &IndexedAsset,
         card_height: f32,
         three_lines: bool,
         show_work: bool,
-    ) {
+    ) -> Option<String> {
         let palette = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let b = &asset["body"];
-        let path = s(b, "path");
+        let path = indexed.path.as_str();
         let reference = s(asset, "reference");
         let (folder, filename) = ai_personas::library_folders::split(path);
-        let (ext_badge, pill_color, ext_desc) = specimen_ext_badge(path);
+        let ext_badge = indexed.ext_code.as_str();
+        let pill_color = indexed.ext_col;
+        let ext_desc = indexed.ext_desc;
         let pill_ink = palette.ink(pill_color);
         let selected = reference == self.selected_reference;
 
@@ -1086,11 +1510,12 @@ impl App {
                 // Line 1: Crisp color-coded extension micro-badge + truncated filename
                 ui.horizontal(|ui| {
                     ui.set_height(title_h);
+                    let pill_bg = pill_ink.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 });
                     paint_micro_pill(
                         ui,
-                        &ext_badge,
-                        pill_ink,
-                        pill_ink.gamma_multiply(if dark { 0.14_f32 } else { 0.10_f32 }),
+                        ext_badge,
+                        palette.ink_on(pill_color, pill_bg),
+                        pill_bg,
                         pill_ink.gamma_multiply(0.42_f32),
                     );
                     ui.add(
@@ -1142,9 +1567,10 @@ impl App {
                         if let Some(rev) = version {
                             let (v_fg, v_bg, v_stroke) = if rev > 1 {
                                 let amb = palette.ink(palette.amber);
+                                let bg = amb.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 });
                                 (
-                                    amb,
-                                    amb.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 }),
+                                    palette.ink_on(palette.amber, bg),
+                                    bg,
                                     amb.gamma_multiply(0.45_f32),
                                 )
                             } else {
@@ -1215,9 +1641,7 @@ impl App {
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(credit_hover);
-        if response.clicked() {
-            self.open_resource(ui.ctx(), ref_owned);
-        }
+        response.clicked().then_some(ref_owned)
     }
 
     pub(super) fn retained_library(&mut self, ui: &mut Ui) {
@@ -1228,61 +1652,62 @@ impl App {
             self.asset_owner.clone(),
             self.asset_work.clone(),
         );
-        let initial_summary = self.scope_summary();
-        let search_tooltip = format_search_tooltip(&initial_summary);
+        let assets_idx = self.cached_assets_index(ui.ctx());
+        let initial_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
         let short_height = ui.available_height() < 280.0_f32;
         let mut navigated = false;
         let mut clear_filter = false;
 
-        let search_box = |ui: &mut Ui, filter: &mut String, clear: &mut bool| -> bool {
-            let has_text = !filter.is_empty();
-            let mut changed = false;
-            egui::Frame::new()
-                .fill(palette.field)
-                .stroke(Stroke::new(0.85_f32, palette.border))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(7, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                        let (icon_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(13.0_f32, 13.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        theme::paint_icon(ui.painter(), icon_rect, Icon::Search, palette.muted);
-                        let clear_reserve = if has_text { 22.0_f32 } else { 0.0_f32 };
-                        let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
-                        let resp = ui
-                            .add(
-                                egui::TextEdit::singleline(filter)
-                                    .frame(false)
-                                    .hint_text("Search artifacts or disc:/type:…")
-                                    .desired_width(edit_w),
-                            )
-                            .on_hover_text(search_tooltip.as_str());
-                        changed = resp.changed();
-                        if has_text {
-                            if ui
+        let search_box =
+            |ui: &mut Ui, filter: &mut String, clear: &mut bool, tooltip: &str| -> bool {
+                let has_text = !filter.is_empty();
+                let mut changed = false;
+                egui::Frame::new()
+                    .fill(palette.field)
+                    .stroke(Stroke::new(0.85_f32, palette.border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(7, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0_f32, 13.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            theme::paint_icon(ui.painter(), icon_rect, Icon::Search, palette.muted);
+                            let clear_reserve = if has_text { 22.0_f32 } else { 0.0_f32 };
+                            let edit_w = (ui.available_width() - clear_reserve).max(40.0_f32);
+                            let resp = ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("×")
-                                            .monospace()
-                                            .size(12.0_f32)
-                                            .color(palette.muted),
-                                    )
-                                    .frame(false),
+                                    egui::TextEdit::singleline(filter)
+                                        .frame(false)
+                                        .hint_text("Search artifacts or disc:/type:…")
+                                        .desired_width(edit_w),
                                 )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Clear search filter")
-                                .clicked()
-                            {
-                                *clear = true;
+                                .on_hover_text(tooltip);
+                            changed = resp.changed();
+                            if has_text {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×")
+                                                .monospace()
+                                                .size(12.0_f32)
+                                                .color(palette.muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Clear search filter")
+                                    .clicked()
+                                {
+                                    *clear = true;
+                                }
                             }
-                        }
+                        });
                     });
-                });
-            changed
-        };
+                changed
+            };
 
         let edited = if short_height {
             ui.horizontal(|ui| {
@@ -1291,26 +1716,38 @@ impl App {
                     ui.set_max_width(270.0_f32);
                     self.library_filters(
                         ui,
-                        initial_summary.current_count,
-                        initial_summary.retired_count,
+                        initial_cached.summary.current_count,
+                        initial_cached.summary.retired_count,
                     );
-                    let menu_summary = self.scope_summary();
-                    if !menu_summary.disciplines.is_empty() || !menu_summary.format_tags.is_empty() {
+                    let menu_cached = self.cached_scope_summary(ui.ctx(), &assets_idx);
+                    if !menu_cached.summary.disciplines.is_empty()
+                        || !menu_cached.summary.format_tags.is_empty()
+                    {
                         ui.separator();
                         ui.small("Discipline & format filters");
-                        navigated |= self.discipline_filter_ribbon(ui, &menu_summary);
+                        navigated |= self.discipline_filter_ribbon(ui, &menu_cached.summary);
                     }
                 });
-                search_box(ui, &mut self.asset_filter, &mut clear_filter)
+                search_box(
+                    ui,
+                    &mut self.asset_filter,
+                    &mut clear_filter,
+                    initial_cached.search_tooltip.as_str(),
+                )
             })
             .inner
         } else {
-            let edited = search_box(ui, &mut self.asset_filter, &mut clear_filter);
+            let edited = search_box(
+                ui,
+                &mut self.asset_filter,
+                &mut clear_filter,
+                initial_cached.search_tooltip.as_str(),
+            );
             ui.add_space(3.0_f32);
             self.library_filters(
                 ui,
-                initial_summary.current_count,
-                initial_summary.retired_count,
+                initial_cached.summary.current_count,
+                initial_cached.summary.retired_count,
             );
             edited
         };
@@ -1329,20 +1766,18 @@ impl App {
         if scope_changed {
             self.artifact_folders.directory.clear();
         }
-        let summary = if scope_changed || edited || navigated {
-            self.scope_summary()
+        let summary_arc = if scope_changed || edited || navigated {
+            self.cached_scope_summary(ui.ctx(), &assets_idx)
         } else {
-            initial_summary
+            Arc::clone(&initial_cached)
         };
+        let summary = &summary_arc.summary;
         if !short_height && (!summary.disciplines.is_empty() || !summary.format_tags.is_empty()) {
             ui.add_space(3.0_f32);
-            navigated |= self.discipline_filter_ribbon(ui, &summary);
+            navigated |= self.discipline_filter_ribbon(ui, summary);
         }
 
-        let query = self.asset_filter.trim().to_lowercase();
-        let search = !query.is_empty();
-        let active_disc = parse_discipline_filter(&query);
-        let format_tag = parse_format_tag(&query);
+        let search = !self.asset_filter.trim().is_empty();
 
         ui.add_space(3.0_f32);
         ui.painter().hline(
@@ -1353,112 +1788,12 @@ impl App {
         ui.add_space(4.0_f32);
         navigated |= self.artifact_folders.location(ui, "Library folders", search);
 
-        let mut paths = Vec::new();
-        for (i, asset) in self.snapshot.assets.iter().enumerate() {
-            let b = &asset["body"];
-            let scope = if self.retired_assets {
-                b["retired"] == true
-            } else {
-                b["retired"] != true && asset["current"] != false
-            };
-            let path = s(b, "path");
-            let matches_query = if let Some(disc) = active_disc {
-                Discipline::from_path(path) == disc
-            } else if let Some(tag) = format_tag {
-                matches_format_tag(path, tag)
-            } else {
-                !search
-                    || path.to_lowercase().contains(&query)
-                    || b["cues"].to_string().to_lowercase().contains(&query)
-                    || matches_format_tag(path, &query)
-                    || Discipline::from_path(path)
-                        .label(summary.has_3d_cad, summary.has_pcb_cam)
-                        .to_ascii_lowercase()
-                        .contains(&query)
-            };
-            if scope
-                && (self.asset_owner.is_empty() || b["owner"] == self.asset_owner)
-                && (self.asset_work.is_empty() || b["work"] == self.asset_work)
-                && matches_query
-            {
-                paths.push((i, path));
-            }
-        }
-
-        // Collect real per-folder discipline dots and top extension tallies in one O(N) pass
-        let mut folder_discs: BTreeMap<String, BTreeSet<Discipline>> = BTreeMap::new();
-        let mut ext_counts: BTreeMap<String, (usize, Color32)> = BTreeMap::new();
-        let mut total_bytes: u64 = 0;
-        let prefix = if self.artifact_folders.directory.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", self.artifact_folders.directory)
-        };
-        for &(idx, p) in &paths {
-            let in_dir = search || prefix.is_empty() || p.starts_with(&prefix);
-            if in_dir {
-                let (code, col, _) = specimen_ext_badge(p);
-                ext_counts.entry(code).or_insert((0, col)).0 += 1;
-                total_bytes = total_bytes
-                    .saturating_add(self.snapshot.assets[idx]["size"].as_u64().unwrap_or(0));
-            }
-            if !search {
-                let rel = if prefix.is_empty() {
-                    Some(p)
-                } else {
-                    p.strip_prefix(&prefix)
-                };
-                if let Some(rest) = rel {
-                    if let Some((first_folder, _)) = rest.split_once('/') {
-                        folder_discs
-                            .entry(first_folder.to_owned())
-                            .or_default()
-                            .insert(Discipline::from_path(p));
-                    }
-                }
-            }
-        }
-        let mut ext_summary: Vec<(String, usize, Color32)> = ext_counts
-            .into_iter()
-            .map(|(code, (n, col))| (code, n, col))
-            .collect();
-        ext_summary.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let total = paths.len();
-        let rows = library_folders::entries(
-            (!search).then_some(&self.artifact_folders.directory[..]),
-            paths,
-        );
-        let folders = rows
-            .iter()
-            .filter(|r| matches!(r, Entry::Folder { .. }))
-            .count();
+        // O(1) cached filtered rows, folder discipline dots & extension tallies
+        let view = self.cached_library_view(ui.ctx(), &assets_idx, summary);
+        let active_disc = parse_discipline_filter(&view.query);
+        let format_tag = parse_format_tag(&view.query);
 
         // Compact status & borderless file-kind / extension summary strip (0px extra chrome)
-        let ext_hover = if ext_summary.is_empty() {
-            String::new()
-        } else {
-            let scope_heading = if search {
-                "Matching file kinds"
-            } else if !self.artifact_folders.directory.is_empty() {
-                "File kinds in this folder"
-            } else {
-                "Retained file kinds"
-            };
-            let breakdown = ext_summary
-                .iter()
-                .map(|(code, n, _)| format!("{code} × {n}"))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if total_bytes > 0 {
-                format!(
-                    "{scope_heading}:\n{breakdown}\nTotal retained size: {}",
-                    size(total_bytes)
-                )
-            } else {
-                format!("{scope_heading}:\n{breakdown}")
-            }
-        };
         if search {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1474,11 +1809,13 @@ impl App {
                         if let Some(disc) = active_disc {
                             let label = disc.label(summary.has_3d_cad, summary.has_pcb_cam);
                             let ink = palette.ink(disc.color());
+                            let disc_bg =
+                                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 });
                             paint_micro_pill(
                                 ui,
                                 label,
-                                ink,
-                                ink.gamma_multiply(if dark { 0.16_f32 } else { 0.11_f32 }),
+                                palette.ink_on(disc.color(), disc_bg),
+                                disc_bg,
                                 ink.gamma_multiply(0.45_f32),
                             );
                         } else if let Some(tag) = format_tag {
@@ -1488,7 +1825,7 @@ impl App {
                         let count_resp = ui.add(
                             egui::Label::new(
                                 RichText::new(counted(
-                                    total as u64,
+                                    view.total as u64,
                                     "matching file",
                                     "matching files",
                                 ))
@@ -1498,21 +1835,23 @@ impl App {
                             )
                             .truncate(),
                         );
-                        if !ext_hover.is_empty() {
-                            count_resp.on_hover_text(&ext_hover);
+                        if !view.ext_hover.is_empty() {
+                            count_resp.on_hover_text(&view.ext_hover);
                         }
-                        let redundant_single_tag = format_tag.is_some() && ext_summary.len() <= 1;
+                        let redundant_single_tag =
+                            format_tag.is_some() && view.ext_summary.len() <= 1;
                         if !redundant_single_tag
-                            && !ext_summary.is_empty()
+                            && !view.ext_summary.is_empty()
                             && ui.available_width() >= 76.0_f32
                         {
                             let shown_n = if ui.available_width() >= 148.0_f32 { 3 } else { 2 };
-                            let ext_job = build_ext_summary_job(&ext_summary, shown_n, palette);
+                            let ext_job =
+                                build_ext_summary_job(&view.ext_summary, shown_n, palette);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add(egui::Label::new(ext_job).truncate())
-                                        .on_hover_text(&ext_hover);
+                                        .on_hover_text(&view.ext_hover);
                                 },
                             );
                         }
@@ -1520,33 +1859,23 @@ impl App {
                 });
             });
         } else {
-            let files_here = rows.len() - folders;
-            let count_text = match (folders, files_here) {
-                (0, f) => counted(f as u64, "file", "files"),
-                (d, 0) => counted(d as u64, "folder", "folders"),
-                (d, f) => format!(
-                    "{} · {}",
-                    counted(d as u64, "folder", "folders"),
-                    counted(f as u64, "file", "files")
-                ),
-            };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                 let left_resp = ui.label(
-                    RichText::new(count_text)
+                    RichText::new(&view.browse_count_text)
                         .monospace()
                         .size(10.5_f32)
                         .color(palette.muted),
                 );
-                if !ext_hover.is_empty() {
-                    left_resp.on_hover_text(&ext_hover);
+                if !view.ext_hover.is_empty() {
+                    left_resp.on_hover_text(&view.ext_hover);
                 }
-                if !ext_summary.is_empty() && ui.available_width() >= 76.0_f32 {
+                if !view.ext_summary.is_empty() && ui.available_width() >= 76.0_f32 {
                     let shown_n = if ui.available_width() >= 150.0_f32 { 3 } else { 2 };
-                    let ext_job = build_ext_summary_job(&ext_summary, shown_n, palette);
+                    let ext_job = build_ext_summary_job(&view.ext_summary, shown_n, palette);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(ext_job).truncate())
-                            .on_hover_text(&ext_hover);
+                            .on_hover_text(&view.ext_hover);
                     });
                 }
             });
@@ -1554,6 +1883,7 @@ impl App {
 
         ui.add_space(3.0_f32);
         let mut open_directory: Option<String> = None;
+        let mut open_reference: Option<String> = None;
         let mut reset_scope = false;
         let mut show_current = false;
         let mut go_root = false;
@@ -1585,7 +1915,7 @@ impl App {
                         });
                     });
                 });
-        } else if rows.is_empty() {
+        } else if view.rows.is_empty() {
             // Zero-clutter empty-state guidance with contextual 1-click recovery
             let has_scope_filter =
                 !self.asset_owner.is_empty() || !self.asset_work.is_empty();
@@ -1742,7 +2072,7 @@ impl App {
             let scroll = egui::Id::new((
                 "library-folder-rows",
                 &self.artifact_folders.directory,
-                &query,
+                &view.query,
                 self.retired_assets,
                 &self.asset_owner,
                 &self.asset_work,
@@ -1752,22 +2082,21 @@ impl App {
                 .id_salt(scroll)
                 .max_height(scroll_max_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_stride, rows.len(), |ui, range| {
+                .show_rows(ui, row_stride, view.rows.len(), |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0_f32;
                     for i in range {
-                        match &rows[i] {
+                        match &view.rows[i] {
                             Entry::Folder { name, files } => {
-                                let mut discs: Vec<Discipline> = folder_discs
+                                let discs = view
+                                    .folder_discs
                                     .get(name.as_str())
-                                    .map(|set| set.iter().copied().collect())
-                                    .unwrap_or_default();
-                                discs.sort_by_key(|d| d.rank());
+                                    .map_or(&[][..], Vec::as_slice);
                                 ui.push_id(("folder", name), |ui| {
                                     if let Some(dir) = self.folder_row(
                                         ui,
                                         name,
                                         *files,
-                                        &discs,
+                                        discs,
                                         card_height,
                                         three_lines,
                                     ) {
@@ -1777,15 +2106,19 @@ impl App {
                                 ui.add_space(CARD_GAP);
                             }
                             Entry::File(index) => {
-                                let asset = self.snapshot.assets[*index].clone();
-                                ui.push_id(s(&asset, "reference"), |ui| {
-                                    self.specimen_file_row(
+                                let asset = &self.snapshot.assets[*index];
+                                let indexed = &assets_idx.items[*index];
+                                ui.push_id(s(asset, "reference"), |ui| {
+                                    if let Some(reference) = self.specimen_file_row(
                                         ui,
-                                        &asset,
+                                        asset,
+                                        indexed,
                                         card_height,
                                         three_lines,
                                         show_work,
-                                    );
+                                    ) {
+                                        open_reference = Some(reference);
+                                    }
                                 });
                                 ui.add_space(CARD_GAP);
                             }
@@ -1793,6 +2126,10 @@ impl App {
                     }
                     ui.add_space(10.0_f32);
                 });
+        }
+
+        if let Some(reference) = open_reference {
+            self.open_resource(ui.ctx(), reference);
         }
 
         if let Some(dir) = open_directory {
@@ -2105,9 +2442,13 @@ fn is_archive_ext(ext: &str) -> bool {
     )
 }
 
-fn specimen_ext_badge(path: &str) -> (String, Color32, &'static str) {
-    let ext = path_ext_lower(path);
-    if is_gerber_ext(&ext) {
+fn specimen_ext_badge_parts(
+    ext: &str,
+    disc: Discipline,
+    format_tag: &'static str,
+    format_col: Color32,
+) -> (String, Color32, &'static str) {
+    if is_gerber_ext(ext) {
         let code = if ext.len() <= 4 && !ext.is_empty() {
             ext.to_ascii_uppercase()
         } else {
@@ -2115,7 +2456,7 @@ fn specimen_ext_badge(path: &str) -> (String, Color32, &'static str) {
         };
         return (code, GERBER_COLOR, "Gerber PCB layer");
     }
-    match ext.as_str() {
+    match ext {
         "kicad_pcb" => ("PCB".to_owned(), EDA_COLOR, "KiCad PCB layout"),
         "kicad_sch" => ("SCH".to_owned(), EDA_COLOR, "KiCad schematic"),
         "kicad_pro" | "kicad_prl" => ("KPRO".to_owned(), EDA_COLOR, "KiCad project"),
@@ -2131,14 +2472,16 @@ fn specimen_ext_badge(path: &str) -> (String, Color32, &'static str) {
         "blend" => ("BLND".to_owned(), theme::GREEN, "Blender scene"),
         "fcstd" => ("FCAD".to_owned(), theme::GREEN, "FreeCAD model"),
         _ => {
-            let (tag, col) = ecosystem::format_pill(path);
-            let disc = Discipline::from_path(path);
             let badge = if !ext.is_empty() && ext.len() <= 4 {
                 ext.to_ascii_uppercase()
             } else {
-                tag.to_owned()
+                format_tag.to_owned()
             };
-            let color = if col == OTHER_COLOR { disc.color() } else { col };
+            let color = if format_col == OTHER_COLOR {
+                disc.color()
+            } else {
+                format_col
+            };
             let desc = match disc {
                 Discipline::CadPcb => "CAD / PCB artifact",
                 Discipline::Schematics => "Schematic / netlist",
@@ -2189,18 +2532,6 @@ fn parse_format_tag(filter: &str) -> Option<&str> {
     }
     let tag = trimmed[5..].trim();
     (!tag.is_empty()).then_some(tag)
-}
-
-fn is_gerber_path(path: &str) -> bool {
-    is_gerber_ext(&path_ext_lower(path))
-}
-
-fn matches_format_tag(path: &str, tag: &str) -> bool {
-    if tag.eq_ignore_ascii_case("gerber") {
-        is_gerber_path(path)
-    } else {
-        ecosystem::format_pill(path).0.eq_ignore_ascii_case(tag)
-    }
 }
 
 fn format_tag_rank(tag: &str) -> usize {

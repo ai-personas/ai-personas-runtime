@@ -759,13 +759,13 @@ impl App {
                     egui::Sense::click(),
                 )
             });
-            let hovered = hit.as_ref().is_some_and(|hit| hit.hovered());
+            let hovered = hit.as_ref().is_some_and(|hit| hit.hovered() || hit.has_focus());
             let stroke = egui::Stroke::new(
-                if hovered { 2.0_f32 } else { 1.0_f32 },
+                if hovered { 2.0_f32 } else { 1.2_f32 },
                 if hovered {
-                    colors.ink(theme::ACCENT)
+                    colors.ink_on(theme::ACCENT, colors.field)
                 } else {
-                    colors.muted.gamma_multiply(0.55)
+                    colors.ink_on(colors.muted, colors.field)
                 },
             );
             painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
@@ -805,19 +805,19 @@ impl App {
                 egui::Sense::click(),
             );
             let selected = self.conversation_persona.as_ref() == Some(id);
-            painter.rect_filled(
-                *node,
-                4,
-                if selected || response.hovered() {
-                    colors.selection
-                } else {
-                    colors.panel
-                },
-            );
+            let node_fill = if selected || response.hovered() || response.has_focus() {
+                colors.selection
+            } else {
+                colors.panel
+            };
+            painter.rect_filled(*node, 4, node_fill);
             painter.rect_stroke(
                 *node,
                 4,
-                egui::Stroke::new(1.0_f32, colors.ink(theme::BLUE)),
+                egui::Stroke::new(
+                    if response.has_focus() { 1.5_f32 } else { 1.0_f32 },
+                    colors.ink_on(theme::BLUE, node_fill),
+                ),
                 egui::StrokeKind::Inside,
             );
             let label = self.persona_label(id);

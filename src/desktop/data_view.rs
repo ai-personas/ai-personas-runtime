@@ -1893,11 +1893,11 @@ fn record_sheet(
 fn plot(ui: &mut Ui, series: &[(String, Vec<Option<[f64; 2]>>)], x_label: &str, height: f32) {
     let p = theme::palette(ui);
     let colors = [
-        theme::BLUE,
-        theme::ACCENT,
-        theme::GREEN,
-        egui::Color32::from_rgb(186, 148, 220),
-        egui::Color32::from_rgb(235, 198, 112),
+        p.ink_on(theme::BLUE, p.field),
+        p.ink_on(theme::ACCENT, p.field),
+        p.ink_on(theme::GREEN, p.field),
+        p.ink_on(egui::Color32::from_rgb(186, 148, 220), p.field),
+        p.ink_on(egui::Color32::from_rgb(235, 198, 112), p.field),
     ];
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
@@ -1938,18 +1938,18 @@ fn plot(ui: &mut Ui, series: &[(String, Vec<Option<[f64; 2]>>)], x_label: &str, 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0_f32;
         for (i, (label, _)) in series.iter().enumerate() {
-            let raw_color = colors[i % colors.len()];
-            let ink_color = p.ink(raw_color);
+            let plot_color = colors[i % colors.len()];
+            let label_color = p.ink_on(plot_color, p.panel);
             let short = truncate_inline(label, 32);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                 let (dot, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(8.0_f32), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5_f32, raw_color);
+                ui.painter().circle_filled(dot.center(), 3.5_f32, plot_color);
                 let resp = ui.label(
                     RichText::new(&short)
                         .size(theme::SMALL_TEXT)
-                        .color(ink_color),
+                        .color(label_color),
                 );
                 if short != *label {
                     resp.on_hover_text(label);

@@ -678,7 +678,10 @@ fn load_persona_intel(
 
 /// Atomic self-measured pill badge so `horizontal_wrapped` wraps intact pills cleanly.
 fn info_badge(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: Option<&str>) {
-    let ink = theme::palette(ui).ink(color);
+    let p = theme::palette(ui);
+    let tint = p.ink(color);
+    let fill = tint.gamma_multiply(0.10_f32);
+    let ink = p.ink_on(color, fill);
     let make_rt = || {
         let rt = RichText::new(text).size(12.0_f32).color(ink);
         if mono {
@@ -719,8 +722,8 @@ fn info_badge(ui: &mut Ui, text: &str, color: Color32, mono: bool, hover: Option
     ui.painter().rect(
         rect,
         6,
-        ink.gamma_multiply(0.10_f32),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.30_f32)),
+        fill,
+        Stroke::new(0.75_f32, tint.gamma_multiply(0.30_f32)),
         egui::StrokeKind::Inside,
     );
     ui.painter().galley(
@@ -1175,24 +1178,34 @@ impl App {
                 }
                 ui.label(design::caption("Ensemble", p.muted));
                 for (id, name, ep) in &all_people {
-                    let hue = p.ink(persona_color(id));
+                    let base_color = persona_color(id);
+                    let hue = p.ink(base_color);
                     let is_cur = *id == self.persona;
                     let text = if *ep > 0 {
                         format!("{name} · E{ep}")
                     } else {
                         name.clone()
                     };
-                    let label_rt = if is_cur {
-                        RichText::new(&text).size(12.5_f32).strong().color(hue)
-                    } else {
-                        RichText::new(&text).size(12.5_f32).color(p.text)
+                    let cur_fill = p
+                        .panel
+                        .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.08_f32 });
+                    let cur_ink = p.ink_on(base_color, cur_fill);
+                    let idle_ink = p.ink_on(p.text, p.field);
+                    let make_galley = |ui: &Ui, col: Color32| {
+                        let rt = if is_cur {
+                            RichText::new(&text).size(12.5_f32).strong().color(col)
+                        } else {
+                            RichText::new(&text).size(12.5_f32).color(col)
+                        };
+                        egui::WidgetText::from(rt).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        )
                     };
-                    let galley = egui::WidgetText::from(label_rt).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    );
+                    let initial_col = if is_cur { cur_ink } else { idle_ink };
+                    let mut galley = make_galley(ui, initial_col);
                     let sigil_d = 18.0_f32;
                     let pad_x = 7.0_f32;
                     let gap_x = 5.0_f32;
@@ -1204,14 +1217,23 @@ impl App {
                     );
                     let hovered = resp.hovered() || resp.has_focus();
                     let fill = if is_cur {
-                        p.panel
-                            .lerp_to_gamma(hue, if dark { 0.14_f32 } else { 0.08_f32 })
+                        cur_fill
                     } else if hovered {
                         p.panel
                             .lerp_to_gamma(hue, if dark { 0.08_f32 } else { 0.05_f32 })
                     } else {
                         p.field
                     };
+                    let text_col = if is_cur {
+                        cur_ink
+                    } else if hovered {
+                        p.ink_on(p.text, fill)
+                    } else {
+                        idle_ink
+                    };
+                    if text_col != initial_col {
+                        galley = make_galley(ui, text_col);
+                    }
                     let stroke = Stroke::new(
                         if is_cur { 1.25_f32 } else { 0.9_f32 },
                         if is_cur || hovered { hue } else { p.border },
@@ -1229,7 +1251,7 @@ impl App {
                             rect.center().y - galley.size().y * 0.5_f32,
                         ),
                         galley,
-                        if is_cur { hue } else { p.text },
+                        text_col,
                     );
                     let resp = resp
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1300,10 +1322,13 @@ impl App {
             ui.add_space(3.0_f32);
         }
 
-        let ink = p.ink(color);
+        let hero_fill = p
+            .panel
+            .lerp_to_gamma(color, if dark { 0.08_f32 } else { 0.045_f32 });
+        let ink = p.ink_on(color, hero_fill);
         let wide_hero = ui.available_width() >= 760.0_f32 && dossier.live_eval.is_some();
         let hero_resp = egui::Frame::new()
-            .fill(p.panel.lerp_to_gamma(color, if dark { 0.08_f32 } else { 0.045_f32 }))
+            .fill(hero_fill)
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 p.border.lerp_to_gamma(color, 0.36_f32),
@@ -1390,7 +1415,7 @@ impl App {
                                     let mut job = egui::WidgetText::from(
                                         RichText::new(bio_prose)
                                             .size(13.0_f32)
-                                            .color(p.text.gamma_multiply(0.92_f32)),
+                                            .color(p.ink_on(p.text, hero_fill)),
                                     )
                                     .into_layout_job(
                                         ui.style(),
@@ -1730,11 +1755,14 @@ impl App {
         } else {
             TEAL
         };
-        let accent_ink = p.ink(accent);
+        let card_fill = p
+            .panel
+            .lerp_to_gamma(accent, if dark { 0.055_f32 } else { 0.04_f32 });
+        let accent_ink = p.ink_on(accent, card_fill);
         let contract = FeatureContract::standard();
 
         let resp = egui::Frame::new()
-            .fill(p.panel.lerp_to_gamma(accent, if dark { 0.055_f32 } else { 0.04_f32 }))
+            .fill(card_fill)
             .stroke(Stroke::new(
                 1.0_f32,
                 p.border.lerp_to_gamma(accent, 0.34_f32),
@@ -1794,7 +1822,7 @@ impl App {
                     } else {
                         theme::ACCENT
                     };
-                    let tone_ink = p.ink(tone);
+                    let tone_ink = p.ink_on(tone, card_fill);
                     let delta_lbl = if sh.reversed {
                         format!("↔ {:+.2}", sh.delta)
                     } else {
@@ -1946,10 +1974,11 @@ impl App {
 
         let is_contextual = state.is_some_and(|st| st.basis == "contextual");
         let accent = if is_contextual { TEAL } else { color };
-        let accent_ink = p.ink(accent);
+        let card_fill = p.panel.lerp_to_gamma(accent, 0.045_f32);
+        let accent_ink = p.ink_on(accent, card_fill);
 
         let resp = egui::Frame::new()
-            .fill(p.panel.lerp_to_gamma(accent, 0.045_f32))
+            .fill(card_fill)
             .stroke(Stroke::new(
                 1.0_f32,
                 p.border.lerp_to_gamma(accent, 0.30_f32),
@@ -2508,7 +2537,13 @@ impl App {
                         } else {
                             TEAL
                         };
-                        let pill_ink = p.ink(pill_tint);
+                        let btn_fill = if is_current {
+                            pill_tint.gamma_multiply(0.14_f32)
+                        } else {
+                            p.panel
+                        };
+                        let pill_stroke = p.ink(pill_tint);
+                        let pill_ink = p.ink_on(pill_tint, btn_fill);
                         let tag = match (ep.epoch, is_rollback) {
                             (Some(n), true) => format!("E{n} ←"),
                             (Some(n), false) => format!("E{n}"),
@@ -2531,7 +2566,9 @@ impl App {
                                 .strong()
                                 .color(pill_ink)
                         } else {
-                            RichText::new(pill_label).size(11.5_f32).color(p.text)
+                            RichText::new(pill_label)
+                                .size(11.5_f32)
+                                .color(p.ink_on(p.text, btn_fill))
                         };
                         let ep_heading = match ep.epoch {
                             Some(n) => format!("Epoch {n}"),
@@ -2560,15 +2597,11 @@ impl App {
                         let btn = egui::Button::new(text)
                             .selected(is_current)
                             .wrap_mode(egui::TextWrapMode::Extend)
-                            .fill(if is_current {
-                                pill_tint.gamma_multiply(0.14_f32)
-                            } else {
-                                p.panel
-                            })
+                            .fill(btn_fill)
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if is_current {
-                                    pill_ink.gamma_multiply(0.75_f32)
+                                    pill_stroke.gamma_multiply(0.75_f32)
                                 } else {
                                     p.border
                                 },
@@ -2710,7 +2743,9 @@ fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
     } else {
         (p.muted, false)
     };
-    let ink = p.ink(tint);
+    let tint_base = p.ink(tint);
+    let fill = tint_base.gamma_multiply(0.10_f32);
+    let ink = p.ink_on(tint, fill);
     let galley = egui::WidgetText::from(RichText::new(text).size(11.5_f32).color(ink))
         .into_galley(
             ui,
@@ -2728,8 +2763,8 @@ fn dossier_state_pill(ui: &mut Ui, state_text: &str) {
     ui.painter().rect(
         rect,
         6.0_f32,
-        ink.gamma_multiply(0.10_f32),
-        Stroke::new(0.75_f32, ink.gamma_multiply(0.32_f32)),
+        fill,
+        Stroke::new(0.75_f32, tint_base.gamma_multiply(0.32_f32)),
         egui::StrokeKind::Inside,
     );
     let text_x = if with_dot {
@@ -2763,11 +2798,6 @@ fn paint_epoch_polarity_timeline_ribbon(
 ) {
     let p = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
-    let person_ink = p.ink(color);
-    let teal_ink = p.ink(TEAL);
-    let gold_ink = p.ink(SHIFT_REVERSAL_GOLD);
-    let purple_ink = p.ink(PURPLE);
-    let accent_ink = p.ink(theme::ACCENT);
 
     let plate_fill = if dark {
         Color32::from_rgb(20, 23, 27)
@@ -2779,6 +2809,11 @@ fn paint_epoch_polarity_timeline_ribbon(
     } else {
         Color32::from_rgb(236, 231, 219)
     };
+    let person_ink = p.ink_on(color, plate_fill);
+    let teal_ink = p.ink_on(TEAL, plate_fill);
+    let gold_ink = p.ink_on(SHIFT_REVERSAL_GOLD, plate_fill);
+    let purple_ink = p.ink_on(PURPLE, plate_fill);
+    let accent_ink = p.ink_on(theme::ACCENT, plate_fill);
     let plate_border = if dark {
         p.border.gamma_multiply(0.85_f32)
     } else {

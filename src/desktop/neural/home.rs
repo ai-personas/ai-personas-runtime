@@ -596,7 +596,7 @@ impl App {
                         .any(|e| e["actor"] == pid && e["state"] == "dispatched");
                 let count = act_cnt + deliv_cnt;
                 let selected = current_filter.as_deref() == Some(pid);
-                let tint = p.ink(persona_color(pid));
+                let tint = persona_color(pid);
                 let chip_lbl = if is_live {
                     format!("● {name} · {count}")
                 } else {
@@ -1168,17 +1168,28 @@ fn ensemble_filter_pill(
     let w = pad_x * 2.0_f32 + sigil_d + gap + galley.size().x;
     let h = 22.0_f32;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    let ink = p.ink(tint);
     let fill = if selected {
-        tint.gamma_multiply(if dark { 0.22_f32 } else { 0.14_f32 })
-    } else if resp.hovered() {
+        p.panel
+            .lerp_to_gamma(ink, if dark { 0.22_f32 } else { 0.15_f32 })
+    } else if resp.hovered() || resp.has_focus() {
         p.hover
     } else {
         p.field
     };
-    let border = if selected {
-        tint.gamma_multiply(0.75_f32)
+    let text_col = if selected {
+        p.ink_on(tint, fill)
+    } else if resp.hovered() || resp.has_focus() {
+        p.text
+    } else {
+        p.muted
+    };
+    let border = if resp.has_focus() {
+        if selected { text_col } else { p.accent }
+    } else if selected {
+        ink.gamma_multiply(0.75_f32)
     } else if resp.hovered() {
-        p.border.lerp_to_gamma(tint, 0.45_f32)
+        p.border.lerp_to_gamma(ink, 0.45_f32)
     } else {
         p.border.gamma_multiply(0.80_f32)
     };
@@ -1186,7 +1197,16 @@ fn ensemble_filter_pill(
         rect,
         6,
         fill,
-        Stroke::new(if selected { 1.05_f32 } else { 0.8_f32 }, border),
+        Stroke::new(
+            if resp.has_focus() {
+                1.4_f32
+            } else if selected {
+                1.05_f32
+            } else {
+                0.8_f32
+            },
+            border,
+        ),
         egui::StrokeKind::Inside,
     );
     let mut x = rect.left() + pad_x;
@@ -1198,11 +1218,6 @@ fn ensemble_filter_pill(
         app.paint_persona_sigil(ui, sr, pid, None);
         x += sigil_d + gap;
     }
-    let text_col = if selected || resp.hovered() {
-        if selected { tint } else { p.text }
-    } else {
-        p.muted
-    };
     ui.painter().galley(
         egui::pos2(x, rect.center().y - galley.size().y * 0.5_f32),
         galley,

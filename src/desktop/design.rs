@@ -104,7 +104,7 @@ pub fn brand(ui: &mut Ui) {
             ui.label(
                 RichText::new("LIVING ENSEMBLE")
                     .monospace()
-                    .color(RAIL_MUTED.gamma_multiply(0.85_f32))
+                    .color(RAIL_MUTED)
                     .extra_letter_spacing(1.1_f32)
                     .size(8.8_f32),
             );
@@ -150,7 +150,7 @@ fn apply_rail_visuals(v: &mut egui::Visuals) {
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, RAIL_TEXT);
     v.widgets.active.weak_bg_fill = active_fill;
     v.widgets.active.bg_fill = active_fill;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, CORAL);
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, Color32::from_rgb(250, 249, 243));
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(250, 249, 243));
     for widget in [
         &mut v.widgets.inactive,

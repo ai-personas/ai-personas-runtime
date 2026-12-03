@@ -48,10 +48,17 @@ fn link(ui: &mut Ui, label: &str, address: &Value, action: &mut Option<Action>) 
     }
 }
 
+fn member_label<'a>(labels: &'a BTreeMap<&str, &str>, actor: &'a str) -> &'a str {
+    match labels.get(actor) {
+        Some(&label) => label,
+        None => actor,
+    }
+}
+
 fn entry(
     ui: &mut Ui,
     e: &Value,
-    members: &[Value],
+    member_labels: &BTreeMap<&str, &str>,
     sigils: &BTreeMap<String, design::PersonaSigilSpec>,
     subject: &str,
     action: &mut Option<Action>,
@@ -90,7 +97,7 @@ fn entry(
                         .strong(),
                 );
             } else {
-                let author_name = person(members, author);
+                let author_name = member_label(member_labels, author);
                 let (sig_r, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
                 paint_member_sigil(ui, sig_r, author, author_name, sigils);
@@ -106,7 +113,7 @@ fn entry(
             kind,
             "invitation_response" | "commitment_changed" | "participation_left"
         ) {
-            let subj_name = person(members, subject);
+            let subj_name = member_label(member_labels, subject);
             let (sig_r, _) =
                 ui.allocate_exact_size(egui::Vec2::splat(16.0_f32), egui::Sense::hover());
             paint_member_sigil(ui, sig_r, subject, subj_name, sigils);
@@ -206,6 +213,14 @@ pub(super) fn show(
 ) -> Option<Action> {
     let mut action = None;
     let mut select = None;
+    let mut member_labels: BTreeMap<&str, &str> = BTreeMap::new();
+    for m in members {
+        if let Some(actor) = m["actor"].as_str() {
+            member_labels
+                .entry(actor)
+                .or_insert_with(|| m["label"].as_str().unwrap_or(actor));
+        }
+    }
     let palette = theme::palette(ui);
     let dark = ui.visuals().dark_mode;
     ui.horizontal_wrapped(|ui| {
@@ -222,9 +237,8 @@ pub(super) fn show(
         ui.spacing_mut().item_spacing = egui::vec2(6.0_f32, 4.0_f32);
         for m in members {
             let actor = s(m, "actor");
-            let label = person(members, actor);
+            let label = member_label(&member_labels, actor);
             let hue = persona_color(actor);
-            let ink = palette.ink(hue);
             let (status, pip_col) = if m["pending_resume"].is_object() {
                 ("resume requested", palette.amber)
             } else if m["state"] == "accepted" {
@@ -242,59 +256,88 @@ pub(super) fn show(
             } else {
                 palette.panel
             };
+            let ink = palette.ink_on(hue, fill);
             let stroke = if on {
                 Stroke::new(1.0_f32, deliveries_hub::dual_border(palette, dark, hue))
             } else {
                 Stroke::new(0.9_f32, palette.border)
             };
-            let pill = egui::Frame::new()
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(7)
-                .inner_margin(egui::Margin::symmetric(7, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0_f32;
-                        let (sig_rect, _) = ui.allocate_exact_size(
-                            egui::Vec2::splat(20.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        paint_member_sigil(ui, sig_rect, actor, label, sigils);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(label)
-                                    .size(12.5_f32)
-                                    .strong()
-                                    .color(if on { ink } else { palette.text }),
-                            )
-                            .selectable(false),
-                        );
-                        let (pip_r, _) = ui.allocate_exact_size(
-                            egui::vec2(6.0_f32, 12.0_f32),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .circle_filled(pip_r.center(), 2.5_f32, palette.ink(pip_col));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(status)
-                                    .size(11.5_f32)
-                                    .color(palette.muted),
-                            )
-                            .selectable(false),
-                        );
+            ui.push_id(actor, |ui| {
+                let pill = egui::Frame::new()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(7)
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0_f32;
+                            let (sig_rect, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(20.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            paint_member_sigil(ui, sig_rect, actor, label, sigils);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .size(12.5_f32)
+                                        .strong()
+                                        .color(if on { ink } else { palette.text }),
+                                )
+                                .selectable(false),
+                            );
+                            let (pip_r, _) = ui.allocate_exact_size(
+                                egui::vec2(6.0_f32, 12.0_f32),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                pip_r.center(),
+                                2.5_f32,
+                                palette.ink_on(pip_col, fill),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(status)
+                                        .size(11.5_f32)
+                                        .color(palette.muted),
+                                )
+                                .selectable(false),
+                            );
+                        });
                     });
+                let resp = pill
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Read posted offers, the persona’s choices and its recorded continuation",
+                    );
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        on,
+                        format!(
+                            "{label} ({status}) — {}",
+                            if on {
+                                "posted terms expanded"
+                            } else {
+                                "inspect posted terms"
+                            }
+                        ),
+                    )
                 });
-            let resp = pill
-                .response
-                .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(
-                    "Read posted offers, the persona’s choices and its recorded continuation",
-                );
-            if resp.clicked() {
-                select = Some(if on { None } else { Some(actor) });
-            }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        7,
+                        Stroke::new(1.5_f32, ink),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    select = Some(if on { None } else { Some(actor) });
+                }
+            });
         }
     });
     if let Some(person) = select {
@@ -325,7 +368,7 @@ pub(super) fn show(
             ui.set_min_width(ui.available_width());
             eyebrow(ui, "Participation  /  Posted terms");
             ui.horizontal_wrapped(|ui| {
-                let label = person(members, &p.actor);
+                let label = member_label(&member_labels, &p.actor);
                 let (sig_rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(26.0_f32), egui::Sense::hover());
                 paint_member_sigil(ui, sig_rect, &p.actor, label, sigils);
@@ -353,8 +396,11 @@ pub(super) fn show(
                             ui.horizontal_wrapped(|ui| {
                                 ui.small("Wake on:");
                                 let triggers = items(c, "on_events");
-                                let peers: Vec<_> =
-                                    live_board::peer_wakes(c, |id| person(members, id)).collect();
+                                let labels_ref = &member_labels;
+                                let peers: Vec<_> = live_board::peer_wakes(c, move |id| {
+                                    member_label(labels_ref, id)
+                                })
+                                .collect();
                                 if triggers.is_empty() && peers.is_empty() {
                                     ui.label("Any new arrival");
                                 }
@@ -423,7 +469,7 @@ pub(super) fn show(
                     }
                     for e in items(page, "entries") {
                         ui.push_id(e["event"].as_i64(), |ui| {
-                            entry(ui, e, members, sigils, &p.actor, &mut action)
+                            entry(ui, e, &member_labels, sigils, &p.actor, &mut action)
                         });
                     }
                 }

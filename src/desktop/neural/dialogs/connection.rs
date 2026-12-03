@@ -177,13 +177,16 @@ impl Form {
         }
         ui.add_space(6.0_f32);
         let ready = app.can_start_run();
+        let editable = !app.busy;
         let mut command = None;
         modal_plate(ui, None, |ui| {
             ui.label(design::caption("Connection for future calls", palette.muted));
             ui.add_space(4.0_f32);
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.choice, Choice::Codex, "Codex login");
-                ui.selectable_value(&mut self.choice, Choice::Platform, "OpenAI API key");
+            ui.add_enabled_ui(editable, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.choice, Choice::Codex, "Codex login");
+                    ui.selectable_value(&mut self.choice, Choice::Platform, "OpenAI API key");
+                });
             });
             ui.add_space(3.0_f32);
             command = match self.choice {
@@ -200,7 +203,8 @@ impl Form {
                         "Path to key file"
                     };
                     if ui
-                        .add(
+                        .add_enabled(
+                            editable,
                             egui::TextEdit::singleline(&mut self.key_file)
                                 .hint_text(hint)
                                 .desired_width(f32::INFINITY),
@@ -212,7 +216,10 @@ impl Form {
                     }
                     ui.add_space(4.0_f32);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Choose file…").clicked() {
+                        if ui
+                            .add_enabled(editable, egui::Button::new("Choose file…"))
+                            .clicked()
+                        {
                             if let Some(path) = rfd::FileDialog::new()
                                 .set_title("Choose OpenAI key file")
                                 .pick_file()
@@ -250,8 +257,12 @@ impl Form {
                             ("Account home", &mut c.host_home),
                             ("Codex home", &mut c.codex_home),
                         ] {
-                            ui.label(label);
-                            ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY));
+                            let lbl = ui.label(label);
+                            ui.add_enabled(
+                                editable,
+                                egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
+                            )
+                            .labelled_by(lbl.id);
                         }
                     });
                     let complete = [&c.executable, &c.host_home, &c.codex_home]

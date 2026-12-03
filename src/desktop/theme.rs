@@ -265,14 +265,14 @@ pub fn apply(ctx: &egui::Context, dark: bool, zoom: f32) {
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border.lerp_to_gamma(p.muted, 0.55_f32));
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
-    v.widgets.active.weak_bg_fill = p.selection;
-    v.widgets.active.bg_fill = p.selection;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
     let strong = if dark {
         Color32::from_rgb(250, 249, 243)
     } else {
         Color32::from_rgb(36, 36, 31)
     };
+    v.widgets.active.weak_bg_fill = p.selection;
+    v.widgets.active.bg_fill = p.selection;
+    v.widgets.active.bg_stroke = Stroke::new(1.5_f32, strong);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, strong);
     for widget in [
         &mut v.widgets.inactive,
@@ -352,9 +352,10 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
     );
 }
 pub fn primary(label: &str) -> egui::Button<'_> {
+    // Inherit widget `bg_stroke` (subtle border at rest, crisp high-contrast `strong`
+    // keyboard focus ring on Tab focus / active press).
     egui::Button::new(RichText::new(label).color(Color32::from_rgb(35, 29, 26)).strong())
         .fill(Color32::from_rgb(235, 155, 111))
-        .stroke(Stroke::NONE)
         .wrap_mode(egui::TextWrapMode::Extend)
 }
 pub fn property(ui: &mut Ui, label: &str, value: &str) {

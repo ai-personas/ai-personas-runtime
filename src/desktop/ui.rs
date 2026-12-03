@@ -647,11 +647,7 @@ impl App {
                         .map(|s| format!(" as {s}"))
                         .unwrap_or_default()
                 ))
-                .color(if ui.visuals().dark_mode {
-                    Color32::LIGHT_GREEN
-                } else {
-                    Color32::from_rgb(32, 120, 80)
-                }),
+                .color(theme::palette(ui).ink(theme::GREEN)),
             );
             if let Some(plan) = self.view.account["plan"].as_str() {
                 ui.label(format!("Plan: {plan}"));
@@ -1094,7 +1090,11 @@ impl App {
                     .fill(colors.panel)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        if highlighted { theme::BLUE } else { colors.border },
+                        if highlighted {
+                            colors.ink_on(theme::BLUE, colors.panel)
+                        } else {
+                            colors.border
+                        },
                     ))
                     .inner_margin(10)
                     .corner_radius(3)
